@@ -35,10 +35,10 @@ Run **two separate environments**: `preview` and `production`, each with its own
 3. Row-level security uses a role called `mab_app`. The migration creates it. The database user the app connects as must be a member of it:
 
    ```sql
-   grant mab_app to <app_db_user>;
+   grant mab_app to <app_db_user> with set true;
    ```
 
-   Check it with `select pg_has_role(current_user, 'mab_app', 'MEMBER');`. Without this grant the app still filters by brand in every query, but the database-level guard is off.
+   Check it with `select pg_has_role(current_user, 'mab_app', 'SET');`, which must return `t`. On Postgres 16 and later, a membership without `SET` makes every signed-in page fail with "permission denied to set role mab_app"; run the grant again with `with set true` to fix it. Without this grant the app still filters by brand in every query, but the database-level guard is off.
 4. Never run `db:reset`, `db:seed` or `demo:workflow` against preview or production.
 
 ## 2. Storage
@@ -81,7 +81,7 @@ Create one Meta app per environment (Business type). In the App Dashboard:
 | Webhooks → Ad Account object, callback | `{APP_URL}/api/meta/webhooks`, verify token `META_WEBHOOK_VERIFY_TOKEN` |
 | Privacy policy URL | Required before Live mode |
 
-- **Permissions.** Read connection: `ads_read`, `business_management`, `pages_show_list`, `pages_read_engagement`, `instagram_basic`. Managing ads adds `ads_management` and `pages_manage_ads`. Lead retrieval adds `leads_retrieval`.
+- **Permissions.** Read connection: `ads_read`, `pages_show_list`, `pages_read_engagement`, `instagram_basic`. Managing ads adds `ads_management`, `pages_manage_ads` and `business_management` (Meta shows it as "Manage your business": it can manage a whole portfolio, so it is not part of a read-only connection; without it, discovery skips business portfolios and lists the ad accounts and Pages the person is assigned to). Lead retrieval adds `leads_retrieval`.
 - **Your own ad accounts only:** Standard Access in Development mode is enough, as long as everyone who connects has a role on the app.
 - **Client-owned ad accounts:** need Advanced Access for each permission (App Review), Business Verification and Live mode. Create a Facebook Login for Business configuration and set its id as `META_LOGIN_CONFIG_ID`.
 - Details and sources: [meta-capabilities.md](meta-capabilities.md).

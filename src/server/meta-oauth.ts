@@ -19,8 +19,9 @@ import type { TokenInfo } from "@/meta/types";
  * feature that needs them (docs/meta-capabilities.md section 3).
  */
 export const SCOPE_SETS = {
-  read: ["ads_read", "business_management", "pages_show_list", "pages_read_engagement", "instagram_basic"],
-  manage: ["ads_management", "pages_manage_ads"],
+  // business_management is not read-only: it lets an app manage a whole business portfolio
+  read: ["ads_read", "pages_show_list", "pages_read_engagement", "instagram_basic"],
+  manage: ["ads_management", "pages_manage_ads", "business_management"],
   leads: ["leads_retrieval"],
 } as const;
 export type Feature = keyof typeof SCOPE_SETS;

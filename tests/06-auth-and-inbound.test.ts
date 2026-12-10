@@ -7,6 +7,8 @@ import { resetEnvCache } from "@/lib/env";
 import { decryptSecret } from "@/lib/crypto";
 import { AuthError, login, logout, requireRole, userFromToken } from "@/server/auth";
 import { completeOAuth, handleDataDeletion, handleDeauthorize, OAuthError, parseSignedRequest, startOAuth } from "@/server/meta-oauth";
+import { discoverPage } from "@/domain/sync";
+import type { MetaAdapter } from "@/meta/types";
 import { assertCron, handleCrmImport, handleMetaWebhook, InboundError, signCrmPayload, verifyWebhookSubscription } from "@/server/inbound";
 
 let ids: DemoIds;
@@ -98,6 +100,20 @@ describe("Meta OAuth", () => {
     const again = await startOAuth(db(), owner());
     const r2 = await completeOAuth({ code: "c2", state: again.state, cookieState: again.state }, owner(), { fetch: fakeFetch, inspect });
     expect(r2).toMatchObject({ connectionId: r.connectionId, reconnected: true });
+  });
+
+  it("discovers ad accounts without listing businesses when business_management is not granted", async () => {
+    const s = await startOAuth(db(), owner());
+    expect(new URL(s.url).searchParams.get("scope")!.split(",")).not.toContain("business_management");
+    const readOnly = async () => ({ ...(await inspect()), userId: "meta-user-readonly", scopes: ["ads_read", "pages_show_list", "pages_read_engagement"] });
+    const r = await completeOAuth({ code: "c", state: s.state, cookieState: s.state }, owner(), { fetch: fakeFetch, inspect: readOnly });
+    expect(r.declined).toEqual(["instagram_basic"]);
+    const asked: string[] = [];
+    const factory = async () => ({ discoverAssets: async (kind: string) => { asked.push(kind); throw new Error("me/businesses needs business_management"); } }) as unknown as MetaAdapter;
+    await expect(discoverPage(r.connectionId, "business", null, null, factory)).resolves.toEqual({ upserted: 0, next: null });
+    expect(asked).toEqual([]);
+    const next = await db()<{ kind: string }[]>`select payload->>'kind' as kind from jobs where kind = 'discover_assets' and payload->>'connectionId' = ${r.connectionId} and payload->>'kind' = 'ad_account'`;
+    expect(next.length).toBe(1);
   });
 
   it("refuses a token without ads_read", async () => {

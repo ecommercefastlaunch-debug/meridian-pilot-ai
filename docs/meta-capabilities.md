@@ -44,7 +44,7 @@ The app starts with read access and asks for more only when an owner turns on a 
 
 | Feature (setting) | Permissions | Notes |
 |---|---|---|
-| Connect and report (always) | `ads_read`, `business_management`, `pages_show_list` | `business_management` depends on `pages_read_engagement` |
+| Connect and report (always) | `ads_read`, `pages_show_list`, `pages_read_engagement` | `business_management` is left out: it lets the app manage a whole portfolio. Discovery then skips `me/businesses` |
 | Manage campaigns (Approval or Autopilot mode) | + `ads_management`, `pages_manage_ads`, `pages_read_engagement` | |
 | Lead form outcomes (lead-gen preset) | + `leads_retrieval` | The app stores lead **counts** only, never field data |
 | Comment summaries (off by default) | + `pages_read_user_content` | Aggregated into creative feedback; comments are treated as untrusted text |

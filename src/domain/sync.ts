@@ -2,7 +2,7 @@ import { withSystem, type Db } from "@/lib/db";
 import { appNow } from "@/lib/clock";
 import { adapterForConnection } from "@/meta";
 import { MetaApiError } from "@/meta/errors";
-import type { AssetKind, MetaAdapter, ObjectLevel } from "@/meta/types";
+import type { AssetKind, DiscoveredAsset, MetaAdapter, ObjectLevel } from "@/meta/types";
 import { enqueue } from "@/jobs/queue";
 import { LaneDeferred, laneForConnection } from "@/meta/lanes";
 import { audit, raiseAlert, resolveAlert } from "./audit";
@@ -59,8 +59,14 @@ const DISCOVERY_ORDER: AssetKind[] = ["business", "ad_account", "page"];
  * its own job (carrying the cursor), so a crash resumes from the last completed page.
  */
 export async function discoverPage(connectionId: string, kind: AssetKind, cursor: string | null, parent: string | null, factory: AdapterFactory = defaultFactory): Promise<{ upserted: number; next: string | null }> {
-  const adapter = await factory(connectionId, "read");
-  const page = await adapter.discoverAssets(kind, cursor, parent ?? undefined);
+  // Listing business portfolios needs business_management, which a read-only connection does not
+  // ask for (it also lets an app manage the portfolio). Without it, skip straight to ad accounts and
+  // Pages the person is assigned to.
+  const [conn] = await withSystem((tx) => tx<{ scopes: string[] }[]>`select scopes from meta_connections where id = ${connectionId}`);
+  const skipBusinesses = kind === "business" && !(conn?.scopes ?? []).includes("business_management");
+  const page = skipBusinesses
+    ? { items: [] as DiscoveredAsset[], nextCursor: null }
+    : await (await factory(connectionId, "read")).discoverAssets(kind, cursor, parent ?? undefined);
   await withSystem(async (tx) => {
     const [c] = await tx<{ tenant_id: string }[]>`select tenant_id from meta_connections where id = ${connectionId}`;
     for (const a of page.items) {
