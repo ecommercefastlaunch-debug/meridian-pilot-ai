@@ -1,0 +1,12 @@
+node_modules
+.next
+.env
+.env.local
+.env.*
+!.env.example
+.local-storage
+.local-storage-e2e
+test-results
+playwright-report
+docs/screenshots
+*.tsbuildinfo

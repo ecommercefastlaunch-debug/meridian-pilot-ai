@@ -1,0 +1,117 @@
+#!/usr/bin/env bash
+# Install, update or remove the Ads Autopilot worker as an always-on service on this Mac.
+# Run it on the Mac mini only: one worker per environment.
+#
+#   bash scripts/mac-worker/install.sh staging          # install or update
+#   bash scripts/mac-worker/install.sh staging --remove # stop and remove the service
+#
+# Needs: gh (signed in to GitHub), vercel (signed in to the account that owns the project),
+# Node 22+, ffmpeg. The code is checked out outside Google Drive; settings are pulled from the
+# Vercel project into ~/.config/meta-ads-autopilot (readable only by you) and never committed.
+set -euo pipefail
+
+ENV_NAME="${1:-}"
+case "$ENV_NAME" in
+  staging) PROJECT=meta-ads-autopilot-staging; PORT=8787 ;;
+  production) PROJECT=meta-ads-autopilot; PORT=8788 ;;
+  *) echo "usage: $0 staging|production [--remove]"; exit 1 ;;
+esac
+REPO=ecommercefastlaunch-debug/meta-ads-autopilot
+SCOPE=ecommercefastlaunch-2584s-projects
+APP_DIR="$HOME/.local/share/meta-ads-autopilot-worker/$ENV_NAME"
+CONF_DIR="$HOME/.config/meta-ads-autopilot"
+ENV_FILE="$CONF_DIR/$ENV_NAME.env"
+RUNNER="$CONF_DIR/run-$ENV_NAME.sh"
+LABEL="com.rdmorales.meta-ads-autopilot-worker.$ENV_NAME"
+PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
+LOG="$HOME/Library/Logs/meta-ads-autopilot-worker-$ENV_NAME.log"
+
+if [ "${2:-}" = "--remove" ]; then
+  launchctl bootout "gui/$(id -u)" "$PLIST" 2>/dev/null || true
+  rm -f "$PLIST" "$RUNNER"
+  echo "Removed the $ENV_NAME worker service. Settings stay in $ENV_FILE; code stays in $APP_DIR."
+  exit 0
+fi
+
+for cmd in git gh node npm vercel ffmpeg ffprobe curl; do
+  command -v "$cmd" >/dev/null || { echo "Missing $cmd. Install it first (see docs/deployment.md)."; exit 1; }
+done
+node -e 'process.exit(+process.versions.node.split(".")[0] >= 22 ? 0 : 1)' || { echo "Node 22 or newer is needed."; exit 1; }
+
+echo "1/5 Code: main branch into $APP_DIR"
+if [ -d "$APP_DIR/.git" ]; then
+  git -C "$APP_DIR" fetch -q origin main
+  git -C "$APP_DIR" reset -q --hard origin/main
+else
+  mkdir -p "$(dirname "$APP_DIR")"
+  gh repo clone "$REPO" "$APP_DIR" -- -q --branch main
+fi
+cd "$APP_DIR"
+npm ci --no-audit --no-fund --loglevel=error
+
+echo "2/5 Settings from Vercel project $PROJECT"
+mkdir -p "$CONF_DIR"; chmod 700 "$CONF_DIR"
+if ! vercel link --yes --project "$PROJECT" --scope "$SCOPE" >/dev/null 2>&1; then
+  echo "Could not open Vercel project $PROJECT. Run \`vercel login\` with the account that owns it, then run this again."
+  exit 1
+fi
+TMP="$(mktemp "$CONF_DIR/.pull.XXXXXX")"
+trap 'rm -f "$TMP"' EXIT
+vercel env pull "$TMP" --environment=production --yes >/dev/null 2>&1
+UNPOOLED="$(grep '^DATABASE_URL_UNPOOLED=' "$TMP" | cut -d= -f2- || true)"
+[ -n "$UNPOOLED" ] || { echo "The Vercel project has no DATABASE_URL_UNPOOLED. Is the Neon database connected?"; exit 1; }
+umask 077
+{
+  grep -vE '^(DATABASE_URL|NODE_ENV|PORT|WORKER_[A-Z_]+)=' "$TMP"
+  echo "DATABASE_URL=$UNPOOLED"   # the worker holds long transactions: use the direct connection
+  echo "NODE_ENV=production"
+  echo "WORKER_RUN_TICK=1"        # the worker runs the 5-minute scheduler itself (Vercel cron is daily)
+  echo "WORKER_ID=\"$(scutil --get LocalHostName 2>/dev/null || hostname -s)-$ENV_NAME\""
+  echo "WORKER_CONCURRENCY=2"
+  echo "PORT=$PORT"
+} > "$ENV_FILE"
+chmod 600 "$ENV_FILE"
+
+echo "3/5 Database migrations"
+( set -a; . "$ENV_FILE"; set +a; npx tsx scripts/migrate.ts )
+
+echo "4/5 Service $LABEL"
+TOOL_PATH="$(dirname "$(command -v node)"):$(dirname "$(command -v ffmpeg)"):/usr/bin:/bin:/usr/sbin:/sbin"
+cat > "$RUNNER" <<EOF
+#!/bin/bash
+set -a; . "$ENV_FILE"; set +a
+export PATH="$TOOL_PATH"
+cd "$APP_DIR"
+# caffeinate keeps the Mac awake (not the display) while the worker runs
+exec /usr/bin/caffeinate -is ./node_modules/.bin/tsx src/worker/main.ts
+EOF
+chmod 700 "$RUNNER"
+mkdir -p "$(dirname "$PLIST")"
+cat > "$PLIST" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>$LABEL</string>
+  <key>ProgramArguments</key><array><string>/bin/bash</string><string>$RUNNER</string></array>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>ThrottleInterval</key><integer>15</integer>
+  <key>StandardOutPath</key><string>$LOG</string>
+  <key>StandardErrorPath</key><string>$LOG</string>
+</dict></plist>
+EOF
+launchctl bootout "gui/$(id -u)" "$PLIST" 2>/dev/null || true
+launchctl bootstrap "gui/$(id -u)" "$PLIST"
+
+echo "5/5 Health check on http://127.0.0.1:$PORT/healthz"
+for _ in $(seq 1 30); do
+  if out="$(curl -fsS "http://127.0.0.1:$PORT/healthz" 2>/dev/null)"; then
+    echo "Worker is running: $out"
+    echo "Log: $LOG"
+    exit 0
+  fi
+  sleep 2
+done
+echo "The worker did not answer within 60 seconds. Last lines of $LOG:"
+tail -20 "$LOG" || true
+exit 1
