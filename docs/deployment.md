@@ -2,6 +2,20 @@
 
 Nothing here has been deployed yet. The worker image was built and started locally with Docker. Vercel, Railway and the real Meta API are untested until the owner steps in [owner-checklist.md](owner-checklist.md) are done.
 
+## Where things run now
+
+| Piece | Staging | Production (later) |
+|---|---|---|
+| Web app | Vercel project `meta-ads-autopilot-staging` (Hobby, region `sin1`), deploys from `main`; https://meta-ads-autopilot-staging.vercel.app | Separate Vercel project `meta-ads-autopilot` on Pro |
+| Database | Neon (free, Singapore), created through the Vercel Marketplace; `DATABASE_URL` pooled on Vercel, `DATABASE_URL_UNPOOLED` for the worker | Its own Neon database |
+| Storage | Neon storage (S3-compatible), private bucket `mab-staging-media`, CORS for the staging domain | Its own bucket |
+| Worker | The Mac mini, as a launchd service: `bash scripts/mac-worker/install.sh staging` | Same script with `production` |
+| Scheduler | The worker runs it every minute (`WORKER_RUN_TICK=1`); the Vercel cron is a once-a-day backup because Hobby allows nothing more frequent | Same |
+
+The Mac mini worker keeps working with the laptop closed, but it stops if the Mac mini sleeps, restarts without signing in, or loses internet. The service starts at sign-in, restarts if it crashes and keeps the Mac awake while it runs. Set the Mac mini to sign in automatically and to start after a power failure (System Settings → Energy). Log: `~/Library/Logs/meta-ads-autopilot-worker-staging.log`. Update it after each merge by running the same command again. Railway (below) remains an option if you want the worker off your own hardware.
+
+Settings live in the Vercel project (not marked sensitive, so the Mac mini can pull them). The install script copies them to `~/.config/meta-ads-autopilot/staging.env` with owner-only permissions.
+
 ## Pieces
 
 | Piece | Runs on | Does |

@@ -4,11 +4,11 @@ Only the owner can do these: they need accounts, money or business decisions. Wo
 
 ## Accounts and hosting
 
-- [ ] Create the GitHub repository and push this code. CI runs typecheck, tests, build and browser tests on every push.
-- [ ] Create two Postgres databases (preview, production), run `npm run db:migrate` on each, and run `grant mab_app to <app_db_user>;`.
-- [ ] Create two private storage buckets (Cloudflare R2 recommended) with CORS for the app's domain.
-- [ ] Create the Vercel project (Pro plan for the 5-minute cron) and the Railway worker service.
-- [ ] Generate the secrets in [deployment.md](deployment.md#3-secrets) separately for each environment. Save `TOKEN_ENCRYPTION_KEYS` in your password manager.
+- [x] GitHub repository (private) with CI on every push.
+- [x] Staging: Vercel project `meta-ads-autopilot-staging` (Singapore, deploys from `main`), Neon database and Neon storage bucket `mab-staging-media` through Vercel, schema applied, secrets generated and stored in the Vercel project.
+- [ ] Install the staging worker on the Mac mini: `bash scripts/mac-worker/install.sh staging` ([deployment.md](deployment.md#where-things-run-now)). Keep the Mac mini on and signed in.
+- [ ] Copy `TOKEN_ENCRYPTION_KEYS` from the Vercel project's settings into your password manager.
+- [ ] Production, later: upgrade Vercel to Pro (Hobby is for non-commercial use), then a separate project `meta-ads-autopilot` with its own Neon database, bucket and secrets.
 
 ## Meta
 
