@@ -186,6 +186,8 @@ export interface MetaAdapter {
   createAd(adAccountId: string, spec: AdSpec): Promise<{ id: string }>;
   setStatus(level: ObjectLevel, metaId: string, status: "ACTIVE" | "PAUSED"): Promise<void>;
   setDailyBudget(level: "campaign" | "adset", metaId: string, dailyBudgetMinor: bigint): Promise<void>;
+  /** Ad set native schedule (start_time / end_time, ISO 8601 with offset). Start can only change before delivery starts. */
+  setAdSetSchedule(adsetId: string, startTime: string | null, endTime: string | null): Promise<void>;
   getPreview(creativeId: string, adFormat: string): Promise<{ html: string } | null>;
 }
 

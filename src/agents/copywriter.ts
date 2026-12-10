@@ -11,7 +11,7 @@ import { agentProvider } from "./llm";
  * but can never downgrade a deterministic finding.
  */
 
-const CTA = ["LEARN_MORE", "SIGN_UP", "SHOP_NOW", "APPLY_NOW", "SUBSCRIBE", "GET_OFFER", "BOOK_NOW"] as const;
+export const CTA = ["LEARN_MORE", "SIGN_UP", "SHOP_NOW", "APPLY_NOW", "SUBSCRIBE", "GET_OFFER", "BOOK_NOW"] as const;
 
 export const CopyDraftSchema = z.object({
   variants: z
@@ -34,7 +34,7 @@ export const ReviewSchema = z.object({
   concerns: z.array(z.object({ detail: z.string(), where: z.string() })),
 });
 
-interface OfferRow {
+export interface OfferRow {
   id: string;
   brand_id: string;
   name: string;
@@ -48,7 +48,7 @@ interface OfferRow {
   special_ad_category: string;
 }
 
-interface VideoRow {
+export interface VideoRow {
   id: string;
   brand_id: string;
   offer_id: string | null;
@@ -61,11 +61,11 @@ interface VideoRow {
   original_filename: string;
 }
 
-function transcriptText(v: VideoRow): string {
+export function transcriptText(v: VideoRow): string {
   return (v.transcript?.segments ?? []).map((s) => s.text).join(" ").trim();
 }
 
-function ctaFor(offerType: string): (typeof CTA)[number] {
+export function ctaFor(offerType: string): (typeof CTA)[number] {
   return offerType === "product" ? "SHOP_NOW" : offerType === "course" || offerType === "event" ? "SIGN_UP" : offerType === "lead_magnet" ? "LEARN_MORE" : "LEARN_MORE";
 }
 
@@ -102,6 +102,9 @@ export async function draftVariants(db: Db, videoId: string, offerId: string, co
   const draft = await agentProvider().run(
     {
       role: "copywriter",
+      brandId: offer.brand_id,
+      actor: createdBy,
+      subject: { type: "video", id: video.id },
       system:
         "You write Meta ad copy variants for one video. Use the creator's own words from the transcript for the hook. Use only the approved claims (cite their ids in claim_ids). Never add testimonials, discounts, prices, income or result claims, or deadlines that are not approved claims. Match the offer language (English or Taglish).",
       task: `Draft ${count} distinct copy variants for this video and offer.`,
@@ -133,6 +136,28 @@ export async function draftVariants(db: Db, videoId: string, offerId: string, co
 }
 
 /** Deterministic screening first; a model review can only escalate passed -> needs_review. */
+export function deterministicScreening(
+  offer: OfferRow,
+  video: VideoRow,
+  v: { primary_text: string; headline: string; description: string; claim_ids: string[] },
+  evidenceKinds: string[],
+): ScreeningResult {
+  return screenCreative({
+    primaryText: v.primary_text,
+    headline: v.headline,
+    description: v.description,
+    onScreenText: video.on_screen_text,
+    transcript: transcriptText(video),
+    approvedUrls: offer.approved_urls,
+    approvedClaims: offer.approved_claims,
+    usedClaimIds: v.claim_ids,
+    evidenceKinds,
+    forbiddenPhrases: offer.forbidden_phrases,
+    specialAdCategory: offer.special_ad_category,
+    markets: offer.markets,
+  });
+}
+
 export async function reviewCopy(
   offer: OfferRow,
   video: VideoRow,
@@ -154,10 +179,13 @@ export async function reviewCopy(
     markets: offer.markets,
   });
   const provider = agentProvider();
-  if (provider.name === "deterministic") return result;
+  if (provider.name === "fixture") return result; // demo: deterministic screening only
   const review = await provider.run(
     {
       role: "policy_reviewer",
+      brandId: offer.brand_id,
+      actor: "system:policy_reviewer",
+      subject: { type: "video", id: video.id },
       system: "You review ad copy against Meta Advertising Standards. List only concrete concerns. You cannot approve anything; a person decides.",
       task: "List policy concerns for this ad copy and video text.",
       facts: { copy: v, special_ad_category: offer.special_ad_category, markets: offer.markets, deterministic_findings: result.findings },

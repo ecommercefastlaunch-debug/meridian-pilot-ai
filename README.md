@@ -18,7 +18,7 @@ npm run dev
 
 Open http://localhost:3200 and sign in as `owner@demo.local`, `operator@demo.local`, `approver@demo.local` or `viewer@demo.local`. The demo password is `DEMO_PASSWORD` in `src/demo/seed.ts`; it only exists in demo databases.
 
-`npm run demo:workflow` plays the acceptance scenario end to end: two videos are processed, copy is screened, a PHP 1,000/day hook test is created paused and activated after approval, payment tracking breaks, evidence is marked incomplete, scaling is blocked, the backlog arrives, the rule decides once at the end date, and managed delivery is paused in an emergency. Every Meta call goes to the simulated adapter, and every screen shows a striped **DEMO DATA** band.
+`npm run demo:workflow` plays the acceptance scenario end to end: two videos are processed, copy is screened, a PHP 1,000/day hook test is created paused and activated after approval, payment tracking breaks, evidence is marked incomplete, scaling is blocked, the backlog arrives, the rule decides once at the end date, and managed delivery is paused in an emergency. It then sets up the **AI Side Hustle Masterclass (DEMO)** brand: three hooks arrive in the simulated Drive inbox, Claude's roles (simulated fixtures) place two in the first approved slot (two may run at once) and the third waits for capacity, ready for an approver on the Schedule screen. Every Meta call goes to the simulated adapter, and every screen shows a striped **DEMO DATA** band.
 
 Run the worker in a second terminal so queued jobs execute: `npm run worker` (set `WORKER_RUN_TICK=1` locally, since there is no Vercel cron).
 
@@ -58,3 +58,7 @@ Run the worker in a second terminal so queued jobs execute: `npm run worker` (se
 - [Deployment](docs/deployment.md): Vercel, Railway, Postgres, storage, Meta app setup, monitoring, backup, rotation, rollback, costs
 - [Meta capabilities](docs/meta-capabilities.md): API version, permissions, App Review, rate limits, with sources
 - [Owner checklist](docs/owner-checklist.md): what only the owner can do before going live
+- [First run](docs/first-run.md): three Drive videos to scheduled tests, on staging then production
+- [Claude and the chat connector](docs/claude-and-mcp.md): Console keys, roles, cost controls, MCP setup
+- [Google Drive inbox](docs/google-drive.md): service account, sharing, how files are handled
+- [Scheduled tests](docs/scheduling.md): templates, approvals, states, time zones, maximum cost, Meta scheduling matrix, rules

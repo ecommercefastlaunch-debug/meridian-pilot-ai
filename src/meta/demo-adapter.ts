@@ -35,14 +35,16 @@ export const DEMO_WORLD = {
     { id: "act_demo_ph", name: "RD Masterclass PH (DEMO)", currency: "PHP", tz: "Asia/Manila", relationship: "owned" as const, pages: ["demo_page_rd", "demo_page_shop"] },
     { id: "act_demo_us", name: "BEX Shop US (DEMO)", currency: "USD", tz: "America/Los_Angeles", relationship: "owned" as const, pages: ["demo_page_shop"] },
     { id: "act_demo_client", name: "Client Brand PH (DEMO)", currency: "PHP", tz: "Asia/Manila", relationship: "client" as const, pages: ["demo_page_client"] },
+    { id: "act_demo_ash", name: "AI Side Hustle PH (DEMO)", currency: "PHP", tz: "Asia/Manila", relationship: "owned" as const, pages: ["demo_page_ash"] },
   ],
   pages: [
     { id: "demo_page_rd", name: "RD Morales (DEMO)", ig: "demo_ig_rd" },
     { id: "demo_page_shop", name: "BEX Shop (DEMO)", ig: null },
     { id: "demo_page_client", name: "Client Brand (DEMO)", ig: null },
+    { id: "demo_page_ash", name: "AI Side Hustle Masterclass (DEMO)", ig: null },
   ],
   igAccounts: [{ id: "demo_ig_rd", name: "@rdmorales.demo", page: "demo_page_rd" }],
-  datasets: [{ id: "demo_ds_1", name: "Masterclass Pixel (DEMO)", accounts: ["act_demo_ph", "act_demo_us"] }],
+  datasets: [{ id: "demo_ds_1", name: "Masterclass Pixel (DEMO)", accounts: ["act_demo_ph", "act_demo_us", "act_demo_ash"] }],
   leadForms: [{ id: "demo_form_1", name: "Masterclass Waitlist (DEMO)", page: "demo_page_rd" }],
 };
 
@@ -89,6 +91,11 @@ export class DemoAdapter implements MetaAdapter {
   ) {}
 
   // ------------------------------------------------------------------ state helpers
+  /** Demo time follows the simulated clock (sim_clock), so future schedules can be played forward. */
+  private async now(): Promise<Date> {
+    const [row] = await this.db()<{ offset_ms: bigint }[]>`select offset_ms from sim_clock where id = 1`.catch(() => []);
+    return new Date(Date.now() + Number(row?.offset_ms ?? 0));
+  }
   private async put(o: Obj) {
     const db = this.db();
     await db`insert into demo_meta_state (account_meta_id, kind, meta_id, data) values (${o.account}, ${o.level}, ${o.id}, ${db.json(o as never)})
@@ -280,6 +287,8 @@ export class DemoAdapter implements MetaAdapter {
       conversionEvent: ((o.promoted_object as Record<string, string> | undefined)?.custom_event_type as string) ?? null,
       specialAdCategories: (o.special_ad_categories as string[]) ?? [],
       placements: (o.placements as Record<string, unknown>) ?? { publisher_platforms: ["facebook", "instagram"] },
+      startTime: o.start_time ? new Date(String(o.start_time)) : null,
+      endTime: o.end_time ? new Date(String(o.end_time)) : null,
       reviewFeedback: (o.review_feedback as Record<string, unknown>) ?? null,
       issuesInfo: null,
       pageMetaId: (o.page_id as string) ?? null,
@@ -348,6 +357,8 @@ export class DemoAdapter implements MetaAdapter {
       const campaign = await this.byId(spec.campaignId);
       if (!campaign) throw new MetaApiError("invalid", "Invalid parameter: campaign_id", { code: 100 });
       if (campaign.daily_budget && spec.dailyBudgetMinor) throw new MetaApiError("invalid", "Ad set budget cannot be set on a campaign budget campaign", { code: 100, subcode: 1885621 });
+      if (spec.endTime && spec.startTime && Date.parse(spec.endTime) <= Date.parse(spec.startTime)) throw new MetaApiError("invalid", "End time must be after start time", { code: 100, subcode: 1487007 });
+      if (spec.endTime && Date.parse(spec.endTime) <= (await this.now()).getTime()) throw new MetaApiError("invalid", "End time is in the past", { code: 100, subcode: 1487007 });
       const id = await this.nextId("adset");
       await this.put({
         id,
@@ -360,6 +371,8 @@ export class DemoAdapter implements MetaAdapter {
         optimization_goal: spec.optimizationGoal,
         promoted_object: spec.promotedObject,
         placements: { publisher_platforms: (spec.targeting.publisher_platforms as string[]) ?? ["facebook", "instagram"] },
+        start_time: spec.startTime ?? null,
+        end_time: spec.endTime ?? null,
         updated_time: new Date().toISOString(),
       });
       return { id };
@@ -420,10 +433,11 @@ export class DemoAdapter implements MetaAdapter {
         patch.review_feedback = { global: { "Misleading claims": reject.reason } };
       } else {
         patch.review = "APPROVED";
-        patch.activated_on = o.activated_on ?? todayIn(DEMO_WORLD.accounts.find((a) => a.id === o.account)?.tz ?? "UTC");
+        patch.activated_on = o.activated_on ?? todayIn(DEMO_WORLD.accounts.find((a) => a.id === o.account)?.tz ?? "UTC", await this.now());
+        delete o.paused_on;
       }
     }
-    if (status === "PAUSED" && o.level === "ad") patch.paused_on = todayIn(DEMO_WORLD.accounts.find((a) => a.id === o.account)?.tz ?? "UTC");
+    if (status === "PAUSED" && o.level === "ad") patch.paused_on = todayIn(DEMO_WORLD.accounts.find((a) => a.id === o.account)?.tz ?? "UTC", await this.now());
     await this.put({ ...o, ...patch });
     void level;
   }
@@ -438,6 +452,18 @@ export class DemoAdapter implements MetaAdapter {
       throw new MetaApiError("ambiguous", `Network failure or timeout on POST ${metaId}: AbortError`);
     }
     await this.put({ ...o, daily_budget: dailyBudgetMinor.toString(), updated_time: new Date().toISOString() });
+  }
+
+  async setAdSetSchedule(adsetId: string, startTime: string | null, endTime: string | null) {
+    const o = await this.byId(adsetId);
+    await this.gate("POST", adsetId, o?.account);
+    if (!o || o.level !== "adset") throw new MetaApiError("not_found", `Object ${adsetId} does not exist`, { code: 100 });
+    const now = await this.now();
+    if (startTime && o.start_time && new Date(String(o.start_time)) <= now && startTime !== o.start_time) throw new MetaApiError("invalid", "The start time cannot be changed after the ad set has started", { code: 100, subcode: 1487007 });
+    const start = startTime ?? (o.start_time as string | null);
+    const end = endTime ?? (o.end_time as string | null);
+    if (start && end && Date.parse(end) <= Date.parse(start)) throw new MetaApiError("invalid", "End time must be after start time", { code: 100, subcode: 1487007 });
+    await this.put({ ...o, start_time: start, end_time: end, updated_time: new Date().toISOString() });
   }
 
   async getPreview(creativeId: string) {
@@ -474,14 +500,26 @@ export class DemoAdapter implements MetaAdapter {
     const ads = await this.all(adAccountId, "ad");
     const adsets = new Map((await this.all(adAccountId, "adset")).map((a) => [a.id, a]));
     const campaigns = new Map((await this.all(adAccountId, "campaign")).map((c) => [c.id, c]));
-    const today = todayIn(acct.tz);
+    const now = await this.now();
+    const today = todayIn(acct.tz, now);
     const perAd: InsightRow[] = [];
     for (const ad of ads) {
-      const from = ad.activated_on as string | undefined;
+      let from = ad.activated_on as string | undefined;
       if (!from) continue;
-      const to = (ad.paused_on as string | undefined) ?? today;
+      let to = (ad.paused_on as string | undefined) ?? today;
       const adset = adsets.get(String(ad.adset_id));
       const campaign = campaigns.get(String(ad.campaign_id));
+      // a scheduled ad set delivers only inside its start/end window (Meta native schedule)
+      if (adset?.start_time) {
+        const start = new Date(String(adset.start_time));
+        if (start > now) continue;
+        const sd = todayIn(acct.tz, start);
+        if (sd > from) from = sd;
+      }
+      if (adset?.end_time) {
+        const ed = todayIn(acct.tz, new Date(Math.min(Date.parse(String(adset.end_time)) - 1, now.getTime())));
+        if (ed < to) to = ed;
+      }
       const siblings = ads.filter((a) => a.adset_id === ad.adset_id && a.activated_on).length || 1;
       const budget = Number(adset?.daily_budget ?? campaign?.daily_budget ?? 0) / siblings;
       const p = { ...defaultProfile(ad.id), ...((ad.profile as Partial<AdProfile>) ?? {}) };

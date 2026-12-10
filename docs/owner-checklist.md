@@ -17,6 +17,17 @@ Only the owner can do these: they need accounts, money or business decisions. Wo
 - [ ] Add each operator to the Meta app (needed in Development mode).
 - [ ] Publish a privacy policy and a data deletion page on your domain.
 
+## Claude and Google (release 0003)
+
+- [ ] Claude Console: two workspaces (preview, production) with spend limits, one API key each, set in Vercel and Railway. Run `npm run setup:claude` per environment ([claude-and-mcp.md](claude-and-mcp.md)).
+- [ ] Decide the per-brand Claude monthly ceiling (default USD 25).
+- [ ] Google Cloud: one project per environment, Drive API on, one service account with a JSON key ([google-drive.md](google-drive.md)).
+- [ ] Share each editor folder with the service account (Viewer; Contributor only for the Upload button). Turn link sharing off.
+- [ ] Set `DRIVE_WEBHOOK_URL` to `{APP_URL}/api/drive/notifications` (optional; otherwise 5-minute polling).
+- [ ] Per offer: launch template (slots, test budget, length, review lead, overlap limit, missed-slot rule).
+- [ ] Connect the chat connector in Claude and approve it on the consent page.
+- [ ] On staging: approve one Drive batch and run `npm run staging:verify -- --confirm --batch <id>`; send me the output.
+
 ## Business decisions per brand
 
 - [ ] Which ad accounts, Pages, Instagram accounts and datasets belong to it.

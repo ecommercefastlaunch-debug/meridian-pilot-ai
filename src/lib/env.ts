@@ -35,7 +35,13 @@ const schema = z.object({
 
   ANTHROPIC_API_KEY: z.string().optional(),
   AGENT_MODEL: z.string().default("claude-opus-5-5"),
-  AGENT_PROVIDER: z.enum(["anthropic", "deterministic"]).default("deterministic"),
+  // demo only: "fixture" runs scripted agents (labelled as simulated). Live deployments always use Claude.
+  AGENT_PROVIDER: z.enum(["anthropic", "fixture", "deterministic"]).default("fixture"),
+  ANTHROPIC_WORKSPACE_LABEL: z.string().optional(),
+  ALLOW_ACTIVATION: z.enum(["0", "1"]).optional(),
+  GOOGLE_OAUTH_CLIENT_ID: z.string().optional(),
+  GOOGLE_OAUTH_CLIENT_SECRET: z.string().optional(),
+  DRIVE_WEBHOOK_URL: z.string().optional(),
   TRANSCRIBE_PROVIDER: z.enum(["none", "openai", "deterministic"]).default("deterministic"),
   OPENAI_API_KEY: z.string().optional(),
 
@@ -54,7 +60,7 @@ export function liveConfigProblems(e: Env): string[] {
   const problems: string[] = LIVE_REQUIRED.filter((k) => !e[k]).map((k) => `${k} is not set`);
   if (e.SESSION_SECRET && e.SESSION_SECRET.length < 32) problems.push("SESSION_SECRET must be at least 32 characters");
   if (e.NODE_ENV === "production" && e.STORAGE_DRIVER !== "s3") problems.push("STORAGE_DRIVER must be s3 on a deployed server");
-  if (e.AGENT_PROVIDER === "anthropic" && !e.ANTHROPIC_API_KEY) problems.push("ANTHROPIC_API_KEY is not set but AGENT_PROVIDER=anthropic");
+  if (e.AGENT_MODEL && !/^claude-[a-z0-9-]+$/.test(e.AGENT_MODEL)) problems.push("AGENT_MODEL must be a Claude model id such as claude-opus-5-5");
   return problems;
 }
 
@@ -78,4 +84,13 @@ export function requireEnv<K extends keyof Env>(key: K): NonNullable<Env[K]> {
     throw new Error(`Missing required environment variable ${String(key)}`);
   }
   return v as NonNullable<Env[K]>;
+}
+
+/**
+ * Spend-enabling writes (activating or scheduling delivery) are off in preview/staging unless
+ * explicitly enabled, and on in demo (simulated adapter) and production (still gated by policy).
+ */
+export function activationEnabled(e: Env = env()): boolean {
+  if (e.APP_ENV === "preview") return e.ALLOW_ACTIVATION === "1";
+  return e.ALLOW_ACTIVATION !== "0";
 }

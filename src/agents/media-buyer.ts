@@ -172,10 +172,13 @@ export async function runMediaBuyer(db: Db, brandId: string, now = new Date()): 
   const { candidates, notes } = await buildCandidates(db, brandId, now);
   let chosen = candidates.map((c, index) => ({ index, rationale: c.rationale }));
   const provider = agentProvider();
-  if (provider.name !== "deterministic" && candidates.length) {
+  if (provider.name !== "fixture" && candidates.length) {
     const r = await provider.run(
       {
         role: "media_buyer",
+        brandId,
+        actor: "system:media_buyer",
+        trigger: "scheduler",
         system: "You are a careful media buyer. Choose which rule-generated candidate actions to propose and explain each in one or two plain sentences. You may drop candidates; you cannot add new ones or change amounts.",
         task: "Pick candidates by index and write the rationale.",
         facts: { candidates: candidates.map((c, i) => ({ index: i, action: c.action, rule: c.rule, rationale: c.rationale, evidence: c.evidence })) },

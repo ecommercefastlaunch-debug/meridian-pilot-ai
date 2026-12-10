@@ -18,6 +18,11 @@ export const INTERVALS = {
   mediaBuyer: 60 * MIN,
   experiments: 60 * MIN,
   retention: 24 * 60 * MIN,
+  driveChanges: 5 * MIN, // fallback poll; push notifications make it near-instant when configured
+  driveReconcile: 6 * 60 * MIN,
+  driveChannels: 12 * 60 * MIN,
+  scheduleMonitor: 15 * MIN,
+  mediaBuyerReview: 24 * 60 * MIN,
 };
 
 export async function tick(now = new Date()): Promise<{ enqueued: number; reaped: number }> {
@@ -55,6 +60,21 @@ export async function tick(now = new Date()): Promise<{ enqueued: number; reaped
       await add(tx, { ...base, kind: "media_buyer", lane: "agent", priority: 80, runAfter: new Date(now.getTime() + 10 * MIN), idempotencyKey: `mediabuyer:${b.id}:${bucket(now, INTERVALS.mediaBuyer)}` });
       await add(tx, { ...base, kind: "evaluate_experiments", lane: "agent", priority: 70, runAfter: new Date(now.getTime() + 10 * MIN), idempotencyKey: `experiments:${b.id}:${bucket(now, INTERVALS.experiments)}` });
     }
+    // scheduled paid tests: watch Meta review, start/end, delivery and missed windows
+    const sched = await tx<{ brand_id: string }[]>`select distinct brand_id from schedule_items where status in ('review_pending','queued','meta_scheduled','eligible','delivering','awaiting_capacity','paused_draft_verified')`;
+    for (const s of sched) await add(tx, { kind: "schedule_monitor", lane: "agent", brandId: s.brand_id, priority: 25, payload: { brandId: s.brand_id }, idempotencyKey: `schedmon:${s.brand_id}:${bucket(now, INTERVALS.scheduleMonitor)}` });
+    for (const b of brands) await add(tx, { kind: "media_buyer_review", lane: "agent", brandId: b.id, tenantId: b.tenant_id, priority: 90, payload: { brandId: b.id }, runAfter: new Date(now.getTime() + 20 * MIN), idempotencyKey: `mbreview:${b.id}:${bucket(now, INTERVALS.mediaBuyerReview)}` });
+
+    const withRules = await tx<{ brand_id: string }[]>`select distinct brand_id from rules where enabled`;
+    for (const r of withRules) await add(tx, { kind: "rules_evaluate", lane: "agent", brandId: r.brand_id, priority: 60, payload: { brandId: r.brand_id }, runAfter: new Date(now.getTime() + 15 * MIN), idempotencyKey: `rules:${r.brand_id}:${bucket(now, INTERVALS.insights)}` });
+
+    // Drive inbox: changes feed per connection + Drive, periodic full reconciliation, channel renewal
+    const pairs = await tx<{ connection_id: string; drive_key: string }[]>`select distinct connection_id, coalesce(drive_id, 'user') as drive_key from drive_mappings where status <> 'disabled'`;
+    for (const pr of pairs) await add(tx, { kind: "drive_changes", lane: "drive", priority: 30, payload: { connectionId: pr.connection_id, driveKey: pr.drive_key, reason: "poll" }, idempotencyKey: `drive_changes:${pr.connection_id}:${pr.drive_key}:poll:${bucket(now, INTERVALS.driveChanges)}` });
+    const maps = await tx<{ id: string; brand_id: string }[]>`select id, brand_id from drive_mappings where status <> 'disabled'`;
+    for (const m of maps) await add(tx, { kind: "drive_reconcile", lane: "drive", brandId: m.brand_id, priority: 60, payload: { mappingId: m.id }, idempotencyKey: `drive_reconcile:${m.id}:${bucket(now, INTERVALS.driveReconcile)}` });
+    if (pairs.length) await add(tx, { kind: "drive_channels", lane: "drive", priority: 50, idempotencyKey: `drive_channels:${bucket(now, INTERVALS.driveChannels)}` });
+
     await add(tx, { kind: "retention", lane: "internal", priority: 200, idempotencyKey: `retention:${bucket(now, INTERVALS.retention)}` });
     return { enqueued, reaped };
   });

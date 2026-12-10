@@ -1,4 +1,5 @@
 import { withSystem, type Db } from "@/lib/db";
+import { appNow } from "@/lib/clock";
 import { adapterForConnection } from "@/meta";
 import { MetaApiError } from "@/meta/errors";
 import type { AssetKind, MetaAdapter, ObjectLevel } from "@/meta/types";
@@ -166,7 +167,7 @@ export async function syncInsights(brandId: string, adAccountId: string, opts: {
   if (!ctx.currency) throw new MetaApiError("invalid", "Account currency unknown; verify the account first");
   await markAttempt(brandId, adAccountId, "insights");
   const adapter = await factory(ctx.connectionId, "read");
-  const today = accountLocalDate(ctx.timezone);
+  const today = accountLocalDate(ctx.timezone, await withSystem((tx) => appNow(tx))); // real time outside demo
   const [state] = await withSystem((tx) => tx<{ last_success_at: Date | null }[]>`select last_success_at from sync_state where brand_id = ${brandId} and ad_account_meta_id = ${adAccountId} and kind = 'insights'`);
   const since = addDays(today, -(state?.last_success_at ? (opts.refetchDays ?? 7) : (opts.backfillDays ?? 30)));
   let rows = 0;

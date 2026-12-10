@@ -30,8 +30,8 @@ export interface DemoIds {
   tenantId: string;
   connectionId: string;
   users: Record<keyof typeof DEMO_USERS, string>;
-  brands: { masterclass: string; shop: string; client: string };
-  offers: { masterclass: string; shop: string; client: string };
+  brands: { masterclass: string; shop: string; client: string; sidehustle: string };
+  offers: { masterclass: string; shop: string; client: string; sidehustle: string };
 }
 
 /** Generate a short real MP4 with ffmpeg, so the full media pipeline runs on demo data. */
@@ -81,7 +81,7 @@ export async function seedDemo(opts: { withVideos?: boolean } = {}): Promise<Dem
 
     const mk = async (name: string, slug: string, preset: string, primary: string, secondary: string[]) => {
       const [b] = await tx<{ id: string }[]>`insert into brands (tenant_id, name, slug, is_demo, status, language, outcome_preset, primary_event, secondary_events)
-        values (${tenant.id}, ${name}, ${slug}, true, 'active', ${slug === "masterclass" ? "taglish" : "en"}, ${preset}, ${primary}, ${secondary}) returning id`;
+        values (${tenant.id}, ${name}, ${slug}, true, 'active', ${slug === "masterclass" || slug === "ai-side-hustle" ? "taglish" : "en"}, ${preset}, ${primary}, ${secondary}) returning id`;
       for (const [role, id] of Object.entries(users)) await tx`insert into brand_memberships (brand_id, user_id, role) values (${b.id}, ${id}, ${role})`;
       return b.id;
     };
@@ -89,6 +89,7 @@ export async function seedDemo(opts: { withVideos?: boolean } = {}): Promise<Dem
       masterclass: await mk("RD Masterclass (DEMO)", "masterclass", "paid_training", "paid_enrollment", ["registration"]),
       shop: await mk("BEX Shop (DEMO)", "bex-shop", "ecommerce", "purchase", []),
       client: await mk("Client Brand (DEMO)", "client-brand", "leadgen", "lead", []),
+      sidehustle: await mk("AI Side Hustle Masterclass (DEMO)", "ai-side-hustle", "paid_training", "paid_enrollment", ["registration"]),
     };
 
     const offer = async (brandId: string, o: Record<string, unknown>) => {
@@ -110,6 +111,14 @@ export async function seedDemo(opts: { withVideos?: boolean } = {}): Promise<Dem
         page: "demo_page_rd", ig: "demo_ig_rd", event: "registration", dataset: "demo_ds_1", folder: "masterclass",
       }),
       shop: await offer(brands.shop, { name: "BEX Starter Kit", description: "Physical product bundle.", type: "product", markets: ["US"], urls: ["https://bexshop.example/starter"], price: 4_900n, currency: "USD", page: "demo_page_shop", event: "purchase", dataset: "demo_ds_1", folder: "starter-kit" }),
+      sidehustle: await offer(brands.sidehustle, {
+        name: "AI Side Hustle Masterclass",
+        description: "A paid live online workshop on using AI tools to offer freelance services. Results vary; no income is promised.",
+        type: "course", markets: ["PH"], urls: ["https://rdmorales.example/ai-side-hustle"], language: "taglish", price: 99_700n, currency: "PHP",
+        claims: [{ id: "c_live", text: "Live 2-hour online workshop with Q&A.", evidence_ids: [] }, { id: "c_templates", text: "Includes 20 ready-to-use prompt templates.", evidence_ids: [] }],
+        forbidden: ["guaranteed income", "sigurado kikita", "passive income agad", "yayaman ka"],
+        rationale: "Online education; not a financial product (DEMO).", page: "demo_page_ash", event: "registration", dataset: "demo_ds_1", folder: "ai-side-hustle",
+      }),
       client: await offer(brands.client, { name: "Free Consultation", description: "Lead form for a consultation.", type: "lead_magnet", markets: ["PH"], urls: ["https://client.example/consult"], page: "demo_page_client", event: "lead", folder: "consult" }),
     };
 
@@ -136,6 +145,9 @@ export async function seedDemo(opts: { withVideos?: boolean } = {}): Promise<Dem
     await grant(ids.brands.shop, "dataset", "demo_ds_1");
     await grant(ids.brands.client, "ad_account", "act_demo_client", true);
     await grant(ids.brands.client, "page", "demo_page_client");
+    await grant(ids.brands.sidehustle, "ad_account", "act_demo_ash", true);
+    await grant(ids.brands.sidehustle, "page", "demo_page_ash");
+    await grant(ids.brands.sidehustle, "dataset", "demo_ds_1");
 
     // fictional limits. Masterclass: PHP 1,000/day test envelope for hook experiments.
     await savePolicyVersion(tx, ids.brands.masterclass, "brand", null, policy({
@@ -144,6 +156,13 @@ export async function seedDemo(opts: { withVideos?: boolean } = {}): Promise<Dem
       maxIncreaseMinor: 50_000n, maxIncreasePctBp: 2_000, minSpendMinor: 100_000n, minConversions: 3, cooldownHours: 24, attributionMaturityHours: 72, maxDataAgeMinutes: 180,
       allowedPageIds: ["demo_page_rd"], allowedDestinations: ["https://rdmorales.example/masterclass"],
       notes: "DEMO policy: Approval Required; PHP 1,000/day test envelope.",
+    }), ids.users.owner);
+    await savePolicyVersion(tx, ids.brands.sidehustle, "brand", null, policy({
+      mode: "approval", currency: "PHP", outcomeMetric: "cost_per_paid_enrollment",
+      targetCostMinor: 120_000n, dailyEnvelopeMinor: 200_000n, experimentAllocationMinor: 100_000n, reserveMinor: 0n,
+      maxIncreaseMinor: 30_000n, maxIncreasePctBp: 2_000, minSpendMinor: 100_000n, minConversions: 3, cooldownHours: 24, attributionMaturityHours: 72, maxDataAgeMinutes: 180,
+      allowedPageIds: ["demo_page_ash"], allowedDestinations: ["https://rdmorales.example/ai-side-hustle"],
+      notes: "DEMO policy: Approval Required; two PHP 500/day hook tests at a time.",
     }), ids.users.owner);
     await savePolicyVersion(tx, ids.brands.shop, "brand", null, policy({ mode: "observe", currency: "USD", targetCostMinor: 2_500n, notes: "DEMO: observe only, no spend authority." }), ids.users.owner);
     await savePolicyVersion(tx, ids.brands.client, "brand", null, policy({ mode: "observe", currency: "PHP", notes: "DEMO client: observe only." }), ids.users.owner);
