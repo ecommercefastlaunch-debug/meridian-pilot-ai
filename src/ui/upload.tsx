@@ -48,7 +48,7 @@ export function VideoUpload({ brandId, offers }: { brandId: string; offers: Arra
           {offers.map((o) => <option key={o.id} value={o.id}>{o.name}</option>)}
         </select>
       </label>
-      <button disabled={state.phase === "uploading"} className="rounded bg-ink px-3 py-1.5 text-sm font-medium text-white disabled:opacity-50">Upload video</button>
+      <button disabled={state.phase === "uploading"} className="rounded bg-mint px-3 py-1.5 text-sm font-medium text-navy disabled:opacity-50">Upload video</button>
       <div className="w-full" aria-live="polite">
         {state.phase === "uploading" ? <progress max={100} value={state.pct} className="w-full" aria-label="Upload progress" /> : null}
         {state.text ? <p className={`text-sm ${state.phase === "error" ? "text-stop" : "text-ink-soft"}`}>{state.text}</p> : null}

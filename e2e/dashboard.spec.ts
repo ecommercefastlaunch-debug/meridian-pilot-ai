@@ -12,12 +12,15 @@ async function signIn(page: Page, who: "owner" | "operator" | "approver" | "view
 }
 
 async function masterclass(page: Page): Promise<string> {
-  const before = page.url();
-  await page.locator("summary", { hasText: "(" }).click();
-  await page.getByRole("link", { name: /RD Masterclass/ }).click();
-  await page.waitForURL((u) => u.toString() !== before && /\/b\/[0-9a-f-]{36}$/.test(u.pathname));
-  await expect(page.locator("summary", { hasText: "RD Masterclass" })).toBeVisible();
-  return new URL(page.url()).pathname;
+  const brand = page.getByLabel("Brand", { exact: true });
+  const id = await brand.locator("option", { hasText: "RD Masterclass" }).getAttribute("value");
+  if ((await brand.inputValue()) !== id) {
+    await brand.selectOption(id!);
+    await page.waitForURL((u) => u.pathname.startsWith(`/b/${id}`));
+  }
+  await page.goto(`/b/${id}`);
+  await expect(brand.locator("option:checked")).toHaveText(/RD Masterclass/);
+  return `/b/${id}`;
 }
 
 test("sign-in is required and wrong passwords are refused", async ({ page }) => {
@@ -34,13 +37,13 @@ test("owner sees every screen with demo data clearly marked", async ({ page }) =
   const base = await masterclass(page);
   await expect(page.getByText(/DEMO DATA/)).toBeVisible();
   const screens: Array<[string, string]> = [
-    ["", "Overview"], ["/decisions", "Decisions"], ["/campaigns", "Campaigns"], ["/videos", "Videos"], ["/launch", "Launch a test"],
-    ["/experiments", "Experiments"], ["/history", "History"], ["/autopilot", "Autopilot"], ["/setup", "Brand setup"],
+    ["", "Home"], ["/review", "Needs review"], ["/campaigns", "Campaigns"], ["/creatives", "Creatives"], ["/creatives/uploads", "Uploads and copy"], ["/campaigns/new", "New campaign"],
+    ["/campaigns/experiments", "Experiments"], ["/settings/activity", "Activity history"], ["/settings/automation", "Automation and limits"], ["/settings/brand", "Brand and offers"],
   ];
   for (const [path, heading] of screens) {
     await page.goto(base + path);
     await expect(page.getByRole("heading", { level: 1, name: heading })).toBeVisible();
-    await page.screenshot({ path: `${SHOTS}/${(path || "/overview").slice(1)}.png`, fullPage: true });
+    await page.screenshot({ path: `${SHOTS}/${(path || "/home").slice(1).replace(/\//g, "-")}.png`, fullPage: true });
   }
   await page.goto("/connections");
   await expect(page.getByRole("heading", { level: 1, name: "Meta connections" })).toBeVisible();
@@ -51,12 +54,12 @@ test("owner sees every screen with demo data clearly marked", async ({ page }) =
 test("acceptance scenario is visible: tracking outage history, clicks never decide, winner chosen once", async ({ page }) => {
   await signIn(page, "approver");
   const base = await masterclass(page);
-  await page.goto(`${base}/experiments`);
+  await page.goto(`${base}/campaigns/experiments`);
   await expect(page.getByText("Clicks alone never decide", { exact: false })).toBeVisible();
   await expect(page.getByText("winner found")).toBeVisible();
   await page.getByText(/Evaluation history/).click();
   await expect(page.getByText(/evidence incomplete/).first()).toBeVisible();
-  await page.goto(`${base}/decisions`);
+  await page.goto(`${base}/review`);
   await expect(page.getByText(/Tracking down: crm:paid_enrollment/)).toBeVisible();
 });
 
@@ -67,7 +70,7 @@ test("viewer can read but not change anything", async ({ page }) => {
   await expect(page.getByRole("link", { name: "Pause managed delivery" })).toHaveCount(0);
   await page.goto(`${base}/campaigns`);
   await expect(page.getByRole("button", { name: "Pause" })).toHaveCount(0);
-  await page.goto(`${base}/autopilot`);
+  await page.goto(`${base}/settings/automation`);
   await expect(page.getByText("Only owners can change these settings.")).toBeVisible();
   await expect(page.getByRole("button", { name: "Save as new version" })).toHaveCount(0);
 });
@@ -75,7 +78,7 @@ test("viewer can read but not change anything", async ({ page }) => {
 test("pause managed delivery needs typed confirmation", async ({ page }) => {
   await signIn(page, "operator");
   const base = await masterclass(page);
-  await page.goto(`${base}/autopilot`);
+  await page.goto(`${base}/settings/automation`);
   await page.locator("#emergency").getByRole("button", { name: "Pause managed delivery" }).click();
   await expect(page.getByText("Type PAUSE to confirm").first()).toBeVisible();
   await expect(page).toHaveURL(/error=Type%20PAUSE/);
@@ -85,13 +88,13 @@ test("mobile layout has no sideways scrolling", async ({ page }) => {
   await page.setViewportSize({ width: 375, height: 812 });
   await signIn(page, "owner");
   const base = await masterclass(page);
-  for (const path of ["", "/campaigns", "/decisions", "/experiments", "/videos"]) {
+  for (const path of ["", "/campaigns", "/campaigns/new", "/review", "/campaigns/experiments", "/creatives", "/creatives/uploads", "/settings/automation"]) {
     await page.goto(base + path);
     const overflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
     expect(overflow, `sideways scroll on ${path || "/"}`).toBeLessThanOrEqual(1);
   }
   await page.goto(base);
-  await page.screenshot({ path: `${SHOTS}/mobile-overview.png`, fullPage: true });
+  await page.screenshot({ path: `${SHOTS}/mobile-home.png`, fullPage: true });
 });
 
 test("the account admin adds a brand, which starts with no ad account", async ({ page }) => {
@@ -100,6 +103,6 @@ test("the account admin adds a brand, which starts with no ad account", async ({
   await page.getByLabel("New brand name").fill("Pop-up Store");
   await page.getByRole("button", { name: "Add brand" }).click();
   await expect(page.getByText("Brand added in Observe mode")).toBeVisible();
-  await expect(page.getByRole("heading", { level: 1, name: "Brand setup" })).toBeVisible();
-  await expect(page.locator("summary", { hasText: "Pop-up Store" })).toBeVisible();
+  await expect(page.getByRole("heading", { level: 1, name: "Brand and offers" })).toBeVisible();
+  await expect(page.getByLabel("Brand", { exact: true }).locator("option:checked")).toHaveText(/Pop-up Store/);
 });

@@ -1,34 +1,76 @@
 @import "tailwindcss";
 
+/*
+ * Ads Pilot visual system (Meridian AI parent identity).
+ * New role names: canvas, surface, divider, text, text-2, steel (selection, charts), mint (primary action), navy (text on mint).
+ * The older names (ink, paper, card, rule, ledger, amber, stop) are kept as aliases so every screen
+ * picks up the same palette without a second design system.
+ */
 @theme {
-  --color-ink: #14213d;
-  --color-ink-soft: #46506a;
-  --color-paper: #f6f7f9;
-  --color-card: #ffffff;
-  --color-rule: #d6dbe2;
-  --color-ledger: #1e6b52;
-  --color-ledger-soft: #dcefe7;
-  --color-amber: #a86a12;
-  --color-amber-soft: #fbefd9;
-  --color-stop: #b42318;
-  --color-stop-soft: #fde4e1;
-  --color-reserve: #7f93b5;
-  --font-sans: ui-sans-serif, "Segoe UI", system-ui, -apple-system, "Helvetica Neue", Arial, sans-serif;
+  --color-navy: #0b1320;
+  --color-canvas: #0b1320;
+  --color-surface: #131f30;
+  --color-raised: #182739;
+  --color-divider: #293a50;
+  --color-text: #f5f8fc;
+  --color-text-2: #b3c2d2;
+  --color-steel: #719ebb;
+  --color-mint: #a8f5df;
+
+  --color-ink: #f5f8fc;
+  --color-ink-soft: #b3c2d2;
+  --color-paper: #0b1320;
+  --color-card: #131f30;
+  --color-rule: #293a50;
+  --color-ledger: #a8f5df;
+  --color-ledger-soft: #17383a;
+  --color-amber: #f2c879;
+  --color-amber-soft: #3a3020;
+  --color-stop: #ff9b8e;
+  --color-stop-soft: #3d2128;
+  --color-reserve: #719ebb;
+
+  --font-sans: var(--font-inter), ui-sans-serif, system-ui, -apple-system, "Segoe UI", "Helvetica Neue", Arial, sans-serif;
+  --radius-panel: 10px;
 }
 
-html {
-  font-variant-numeric: tabular-nums;
+@layer base {
+  html {
+    font-variant-numeric: tabular-nums;
+    color-scheme: dark;
+    -webkit-text-size-adjust: 100%;
+  }
+  body {
+    background: var(--color-canvas);
+    color: var(--color-text);
+    font-size: 16px;
+    line-height: 1.5;
+  }
+  :focus-visible {
+    outline: 2px solid var(--color-mint);
+    outline-offset: 2px;
+  }
+  ::selection {
+    background: color-mix(in srgb, var(--color-steel) 45%, transparent);
+  }
+  input,
+  select,
+  textarea {
+    background-color: var(--color-canvas);
+    color: var(--color-text);
+  }
+  input::placeholder,
+  textarea::placeholder {
+    color: color-mix(in srgb, var(--color-text-2) 70%, transparent);
+  }
+  details > summary::-webkit-details-marker {
+    display: none;
+  }
 }
-body {
-  background: var(--color-paper);
-  color: var(--color-ink);
-}
-:focus-visible {
-  outline: 3px solid #3b6fd8;
-  outline-offset: 2px;
-}
+
 .demo-band {
-  background: repeating-linear-gradient(-45deg, #f6c453 0 12px, #fbe3a6 12px 24px);
+  background: repeating-linear-gradient(-45deg, #f2c879 0 12px, #e3b462 12px 24px);
+  color: var(--color-navy);
 }
 @media (prefers-reduced-motion: reduce) {
   * {

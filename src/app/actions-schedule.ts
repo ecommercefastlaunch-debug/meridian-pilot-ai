@@ -89,7 +89,7 @@ export async function batchFromDriveAction(fd: FormData) {
       }
       return out;
     });
-    return batches.length === 1 ? { redirect: `/b/${brandId}/schedule/${batches[0]}?msg=${encodeURIComponent("Batch created. Claude is reviewing the videos; previews appear here as each one is ready.")}` } : `${batches.length} batches created, one per inbox folder. Open them on the Schedule screen.`;
+    return batches.length === 1 ? { redirect: `/b/${brandId}/campaigns/scheduled/${batches[0]}?msg=${encodeURIComponent("Batch created. Claude is reviewing the videos; previews appear here as each one is ready.")}` } : `${batches.length} batches created, one per inbox folder. Open them on the Schedule screen.`;
   });
 }
 
@@ -137,7 +137,7 @@ export async function createBatchAction(fd: FormData) {
     const videoIds = fd.getAll("videoId").map(String).filter(Boolean);
     const when = field(fd, "when") || "next";
     const r = await withSystem((tx) => createBatch(tx, { brandId, templateId: field(fd, "templateId"), videoIds, source: "dashboard", requestedBy: `user:${u.id}`, when }));
-    return { redirect: `/b/${brandId}/schedule/${r.batchId}?msg=${encodeURIComponent(r.created ? "Batch created. Claude is reviewing the videos; previews appear as each is ready." : "This batch already exists; showing it.")}` };
+    return { redirect: `/b/${brandId}/campaigns/scheduled/${r.batchId}?msg=${encodeURIComponent(r.created ? "Batch created. Claude is reviewing the videos; previews appear as each is ready." : "This batch already exists; showing it.")}` };
   });
 }
 

@@ -13,7 +13,6 @@ import { setTrackingStatus } from "@/domain/crm";
 import { resumeAutomation, startEmergencyPause, stopAutomation } from "@/domain/emergency";
 import { savePolicyVersion, type Action, type Mode } from "@/domain/policy";
 import { decideAndQueue, manualAction, optInManagement, optOutManagement, reviewScreening } from "@/domain/workflow";
-import { proposeLaunch } from "@/agents/strategist";
 import { enqueue } from "@/jobs/queue";
 import { laneForAccount } from "@/meta/lanes";
 import { brandKey, headObject, signedUploadUrl } from "@/media/storage";
@@ -272,31 +271,6 @@ export async function completeUploadAction(input: { brandId: string; videoId: st
   }
 }
 
-export async function proposeLaunchAction(fd: FormData) {
-  return run(fd, ["owner", "operator"], async (u, brandId) => {
-    const variantIds = fd.getAll("variantIds").map(String);
-    if (variantIds.length < 1) throw new AuthError("Pick at least one approved copy variant", 400);
-    const currency = s(fd, "currency");
-    const budget = s(fd, "dailyBudget") ? parseDecimalToMinor(s(fd, "dailyBudget"), currency) : null;
-    const r = await withSystem(async (tx) => {
-      const out = await proposeLaunch(tx, {
-        brandId,
-        offerId: s(fd, "offerId"),
-        variantIds,
-        adAccountId: s(fd, "adAccountId") || null,
-        dailyBudgetMinor: budget,
-        durationDays: intOrNull(fd, "durationDays") ?? 7,
-        createdBy: `user:${u.id}`,
-      });
-      const [l] = await tx<{ status: string; missing_input: string | null; ad_account_meta_id: string | null }[]>`select status, missing_input, ad_account_meta_id from launches where id = ${out.launchId}`;
-      if (l.status !== "needs_input" && l.ad_account_meta_id)
-        await enqueue(tx, { kind: "prepare_launch", lane: laneForAccount(l.ad_account_meta_id), brandId, tenantId: u.tenantId, priority: 30, payload: { launchId: out.launchId, autoCreate: true }, idempotencyKey: `prepare_launch:${out.launchId}` });
-      return l;
-    });
-    return r.status === "needs_input" ? `Saved, but it needs: ${r.missing_input}. Nothing was guessed.` : "Planned. Checks run next, then everything is built paused for review.";
-  });
-}
-
 // ---------------------------------------------------------------- connections (tenant level)
 export async function disconnectAction(fd: FormData) {
   const user = await currentUser();
@@ -364,7 +338,7 @@ export async function createBrandAction(fd: FormData) {
   try {
     if (!user.isTenantAdmin) throw new AuthError("Only the account admin can add brands", 403);
     const id = await withSystem((tx) => createBrand(tx, user.tenantId, s(fd, "name"), user.id));
-    target = `/b/${id}/setup?msg=${encodeURIComponent("Brand added in Observe mode. Map its ad account and Page next.")}`;
+    target = `/b/${id}/settings/brand?msg=${encodeURIComponent("Brand added in Observe mode. Map its ad account and Page next.")}`;
   } catch (e) {
     const shown = e instanceof AuthError || e instanceof BrandError;
     if (!shown) log.warn("create brand failed", { error: e });

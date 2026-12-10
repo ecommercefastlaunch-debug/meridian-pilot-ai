@@ -40,7 +40,7 @@ export default async function Connections({ searchParams }: { searchParams: Prom
         <Panel className="mb-6"><p className="text-sm">This deployment runs in <strong>demo mode</strong> with the simulated Meta adapter. Live connections are switched off so demo data can never be mixed with real accounts. Set APP_ENV to preview or production with your Meta app credentials to connect for real.</p></Panel>
       ) : isOwner ? (
         <div className="mb-6 flex flex-wrap gap-2">
-          <a href="/api/meta/oauth/start" className="rounded bg-ink px-3 py-1.5 text-sm font-medium text-white">Connect Meta (read-only)</a>
+          <a href="/api/meta/oauth/start" className="rounded bg-mint px-3 py-1.5 text-sm font-medium text-navy">Connect Meta (read-only)</a>
         </div>
       ) : null}
 

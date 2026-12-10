@@ -45,7 +45,7 @@ export function AgentFeed({ brandId, after, runId }: { brandId: string; after: s
           {[...events].reverse().map((e) => (
             <li key={e.id} className="grid gap-1 px-4 py-2 sm:grid-cols-[7rem_11rem_1fr]">
               <time className="text-ink-soft" dateTime={e.created_at}>{new Date(e.created_at).toLocaleTimeString("en-PH", { hour: "2-digit", minute: "2-digit", second: "2-digit" })}</time>
-              <a className="underline-offset-2 hover:underline" href={`/b/${brandId}/agents/${e.run_id}`}>{ROLE[e.role] ?? e.role}{e.provider === "fixture" ? " (simulated)" : ""}</a>
+              <a className="underline-offset-2 hover:underline" href={`/b/${brandId}/settings/agents/${e.run_id}`}>{ROLE[e.role] ?? e.role}{e.provider === "fixture" ? " (simulated)" : ""}</a>
               <span className="break-words">{e.tool_name ? <code className="mr-1 text-xs">{e.tool_name}</code> : null}{e.summary}{e.request_id ? <span className="block text-xs text-ink-soft">request {e.request_id}</span> : null}</span>
             </li>
           ))}

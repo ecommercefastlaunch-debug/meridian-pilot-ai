@@ -67,7 +67,7 @@ export function DriveUpload({ brandId, mappings }: { brandId: string; mappings: 
         <label className="text-sm"><span className="font-medium">Videos (MP4 or MOV)</span>
           <input name="files" type="file" multiple accept="video/mp4,video/quicktime" className="mt-1 block text-sm" />
         </label>
-        <button disabled={busy} className="rounded bg-ink px-3 py-1.5 text-sm font-medium text-white disabled:opacity-50">Upload to Drive</button>
+        <button disabled={busy} className="rounded bg-mint px-3 py-1.5 text-sm font-medium text-navy disabled:opacity-50">Upload to Drive</button>
       </div>
       {rows.length ? (
         <ul className="grid gap-2 text-sm" aria-live="polite">

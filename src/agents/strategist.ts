@@ -25,6 +25,8 @@ export interface StrategistInput {
   dailyBudgetMinor?: bigint | null;
   countries?: string[] | null;
   durationDays?: number;
+  /** A person-edited campaign name from the New campaign draft. Blank keeps the generated name. */
+  campaignName?: string | null;
   createdBy: string;
 }
 
@@ -94,7 +96,7 @@ export async function proposeLaunch(db: Db, i: StrategistInput): Promise<{ launc
     age_max: 65,
     placements: "advantage",
     special_ad_categories: sac === "NONE" || sac === "REVIEW_REQUIRED" ? [] : [sac],
-    campaign_name: `${offer.name} · ${h.primary_variable} test`,
+    campaign_name: i.campaignName?.trim() ? i.campaignName.trim().slice(0, 200) : `${offer.name} · ${h.primary_variable} test`,
     adset_name_prefix: offer.name.slice(0, 40),
     url_tags: "utm_source=facebook&utm_medium=paid&utm_campaign={{campaign.id}}&utm_content={{ad.id}}",
     hypothesis: h.hypothesis,

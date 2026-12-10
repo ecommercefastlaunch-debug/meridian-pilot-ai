@@ -1,11 +1,17 @@
 import Link from "next/link";
+import { cookies } from "next/headers";
 import { notFound } from "next/navigation";
+import { Suspense } from "react";
 import { logoutAction, stopAutomationAction } from "@/app/actions";
 import { AuthError } from "@/server/auth";
 import { requireUser } from "@/server/session";
 import { brandsForUser, loadBrand } from "@/ui/data";
-import { BrandNav } from "@/ui/nav";
+import { BrandMark } from "@/ui/brand-mark";
+import { Icon, NavLinks, ScopeBar } from "@/ui/shell";
+import { acctCookie, DAYS_COOKIE, parseDays } from "@/ui/scope";
 import { ago } from "@/ui/format";
+
+const ROLE_LABEL: Record<string, string> = { owner: "Owner", operator: "Operator", approver: "Approver", viewer: "Viewer" };
 
 export default async function BrandLayout({ children, params }: { children: React.ReactNode; params: Promise<{ brandId: string }> }) {
   const { brandId } = await params;
@@ -18,68 +24,118 @@ export default async function BrandLayout({ children, params }: { children: Reac
     throw e;
   }
   const brands = await brandsForUser(user);
+  const jar = await cookies();
+  const saved = { days: parseDays(jar.get(DAYS_COOKIE)?.value) ?? 7, acct: jar.get(acctCookie(brandId))?.value ?? null };
   const canStop = ctx.role === "owner" || ctx.role === "operator";
+  const canLaunch = canStop && !ctx.disconnected;
+  const base = `/b/${brandId}`;
+  const badge = ctx.pendingDecisions + ctx.openAlerts.critical;
+
+  const menuItem = "flex min-h-11 w-full items-center rounded-lg px-3 text-left text-[14px] hover:bg-raised";
+  const AccountMenu = ({ placement }: { placement: "rail" | "sheet" }) => (
+    <details className="group relative">
+      <summary
+        className={`flex min-h-11 cursor-pointer list-none flex-col items-center justify-center gap-1 rounded-[10px] text-[12px] font-medium text-ink-soft hover:bg-raised hover:text-ink ${placement === "rail" ? "w-[64px] py-2.5" : "py-1.5"}`}
+        aria-label={`Account menu for ${user.name}`}
+      >
+        <Icon name="account" />
+        Account
+      </summary>
+      <div
+        className={`absolute z-40 w-72 rounded-[10px] border border-rule bg-card p-2 shadow-[0_12px_32px_rgba(0,0,0,0.45)] ${
+          placement === "rail" ? "bottom-0 left-[76px]" : "bottom-[60px] right-0"
+        }`}
+      >
+        <p className="px-3 pb-2 pt-1 text-[14px]">
+          <span className="block font-medium">{user.name}</span>
+          <span className="text-ink-soft">{ROLE_LABEL[ctx.role] ?? ctx.role} · {ctx.brand.name}</span>
+        </p>
+        <ul className="border-t border-rule pt-1">
+          <li><Link className={menuItem} href={`${base}/settings`}>Settings</Link></li>
+          <li><Link className={menuItem} href="/connections">Connections</Link></li>
+          <li><Link className={menuItem} href={`${base}/settings/activity`}>Activity history</Link></li>
+          {canStop && !ctx.automationStopped ? (
+            <li>
+              <form action={stopAutomationAction}>
+                <input type="hidden" name="brandId" value={brandId} />
+                <input type="hidden" name="returnTo" value={`${base}/settings/automation`} />
+                <button className={`${menuItem} text-stop`} title="Cancel queued changes and block new ones. Ads keep running as they are.">Stop automation</button>
+              </form>
+            </li>
+          ) : null}
+          {canStop ? (
+            <li><Link className={`${menuItem} text-stop`} href={`${base}/settings/automation#pause-delivery`} title="Ask Meta to pause every managed campaign and confirm each one">Pause managed delivery</Link></li>
+          ) : null}
+          <li className="mt-1 border-t border-rule pt-1">
+            <form action={logoutAction}><button className={menuItem}>Sign out</button></form>
+          </li>
+        </ul>
+      </div>
+    </details>
+  );
+
   return (
-    <div className="min-h-screen">
+    <div className="min-h-screen md:pl-[84px]">
+      <a href="#main" className="sr-only focus:not-sr-only focus:absolute focus:left-2 focus:top-2 focus:z-50 focus:rounded-lg focus:bg-mint focus:px-3 focus:py-2 focus:text-navy">Skip to content</a>
       {ctx.brand.is_demo ? (
-        <div className="demo-band px-4 py-1 text-center text-sm font-semibold text-ink" role="note">
+        <div className="demo-band px-4 py-1 text-center text-[13px] font-semibold" role="note">
           DEMO DATA. This brand uses the simulated Meta adapter. Nothing here is real spend or real results.
         </div>
       ) : null}
-      <header className="border-b border-rule bg-card">
-        <div className="mx-auto flex max-w-7xl flex-wrap items-center gap-x-6 gap-y-2 px-4 py-3">
-          <Link href="/" className="font-semibold">Ads Autopilot</Link>
-          <details className="relative">
-            <summary className="cursor-pointer list-none rounded border border-rule px-2 py-1 text-sm">
-              {ctx.brand.name} <span className="text-ink-soft">({ctx.role})</span>
-            </summary>
-            <ul className="absolute z-10 mt-1 min-w-56 rounded border border-rule bg-card py-1 shadow-sm">
-              {brands.map((b) => (
-                <li key={b.id}><Link className="block px-3 py-1.5 text-sm hover:bg-paper" href={`/b/${b.id}`}>{b.name}{b.is_demo ? " (demo)" : ""}</Link></li>
-              ))}
-              <li className="border-t border-rule"><Link className="block px-3 py-1.5 text-sm hover:bg-paper" href="/connections">Meta connections</Link></li>
-            </ul>
-          </details>
-          <div className="ml-auto flex flex-wrap items-center gap-2">
-            {canStop && !ctx.automationStopped ? (
-              <form action={stopAutomationAction}>
-                <input type="hidden" name="brandId" value={brandId} />
-                <input type="hidden" name="returnTo" value={`/b/${brandId}/autopilot`} />
-                <button className="rounded border border-stop px-3 py-1.5 text-sm font-medium text-stop hover:bg-stop-soft" title="Cancel queued changes and block new ones. Ads keep running as they are.">
-                  Stop automation
-                </button>
-              </form>
-            ) : null}
-            {canStop ? (
-              <Link href={`/b/${brandId}/autopilot#pause-delivery`} className="rounded bg-stop px-3 py-1.5 text-sm font-medium text-white hover:opacity-90" title="Ask Meta to pause every managed campaign and confirm each one">
-                Pause managed delivery
-              </Link>
-            ) : null}
-            <span className="text-sm text-ink-soft">{user.name}</span>
-            <form action={logoutAction}><button className="text-sm underline underline-offset-2">Sign out</button></form>
+
+      <nav aria-label="Main" className="fixed inset-y-0 left-0 z-30 hidden w-[84px] flex-col items-center border-r border-rule bg-paper py-4 md:flex">
+        <ul className="mt-14 flex flex-col gap-1.5">
+          <NavLinks brandId={brandId} badge={badge} variant="rail" />
+        </ul>
+        <div className="mt-auto">
+          <AccountMenu placement="rail" />
+        </div>
+      </nav>
+
+      <header className="sticky top-0 z-20 border-b border-rule bg-paper/95 backdrop-blur supports-[backdrop-filter]:bg-paper/85">
+        <div className="mx-auto flex max-w-[1240px] flex-wrap items-center gap-x-4 gap-y-2 px-4 py-2.5 md:px-6">
+          <Link href={base} className="shrink-0 rounded-lg" aria-label="Ads Pilot home">
+            <BrandMark />
+          </Link>
+          <span aria-hidden className="hidden h-7 w-px bg-rule lg:block" />
+          <div className="order-3 w-full min-w-0 lg:order-none lg:w-auto lg:flex-1">
+            <Suspense fallback={<div className="h-11" />}>
+              <ScopeBar brandId={brandId} brands={brands} accounts={ctx.accounts} saved={saved} acctCookieName={acctCookie(brandId)} />
+            </Suspense>
           </div>
+          {canLaunch ? (
+            <Link href={`${base}/campaigns/new`} className="ml-auto inline-flex min-h-11 shrink-0 items-center gap-1.5 rounded-[10px] bg-mint px-4 text-[15px] font-semibold text-navy hover:bg-[#c3f9ea] lg:ml-0">
+              <span aria-hidden className="text-lg leading-none">+</span><span>New<span className="hidden sm:inline"> campaign</span></span>
+            </Link>
+          ) : null}
         </div>
       </header>
-      <div className="mx-auto max-w-7xl px-4">
+
+      <div className="mx-auto max-w-[1240px] px-4 md:px-6">
         {ctx.automationStopped ? (
-          <p role="status" className="mt-4 border-l-4 border-stop bg-card px-4 py-2 text-sm">
-            <strong>Automation is stopped for this brand.</strong> No changes are sent to Meta. Ads keep delivering as they are. <Link className="underline" href={`/b/${brandId}/autopilot`}>Review on the Autopilot page</Link>
+          <p role="status" className="mt-4 rounded-r-[10px] border-l-4 border-stop bg-card px-4 py-2.5 text-[14px]">
+            <strong>Automation is stopped for this brand.</strong> No changes are sent to Meta. Ads keep delivering as they are. <Link className="text-steel underline" href={`${base}/settings/automation`}>Review automation settings</Link>
           </p>
         ) : null}
         {ctx.disconnected ? (
-          <p role="alert" className="mt-4 border-l-4 border-stop bg-card px-4 py-2 text-sm">
-            <strong>Meta is disconnected for {ctx.accounts.filter((a) => a.connection !== "active").map((a) => a.name ?? a.metaId).join(", ")}.</strong> Numbers below are the last saved data and nothing can be changed. <Link className="underline" href="/connections">Reconnect</Link>
+          <p role="alert" className="mt-4 rounded-r-[10px] border-l-4 border-stop bg-card px-4 py-2.5 text-[14px]">
+            <strong>Meta is disconnected for {ctx.accounts.filter((a) => a.connection !== "active").map((a) => a.name ?? a.metaId).join(", ")}.</strong> Numbers are the last saved data and nothing can be changed. <Link className="text-steel underline" href="/connections">Reconnect</Link>
           </p>
         ) : ctx.anyStale ? (
-          <p role="status" className="mt-4 border-l-4 border-amber bg-card px-4 py-2 text-sm">
+          <p role="status" className="mt-4 rounded-r-[10px] border-l-4 border-amber bg-card px-4 py-2.5 text-[14px]">
             <strong>Data is out of date</strong> for {ctx.accounts.filter((a) => a.stale).map((a) => `${a.name ?? a.metaId} (last sync ${ago(a.lastSync)})`).join(", ")}. Budget increases wait for fresh data.
           </p>
         ) : null}
       </div>
-      <div className="mx-auto grid max-w-7xl gap-6 px-4 py-6 md:grid-cols-[11rem_1fr]">
-        <aside className="min-w-0"><BrandNav brandId={brandId} pending={ctx.pendingDecisions} critical={ctx.openAlerts.critical} /></aside>
-        <main id="main" className="min-w-0">{children}</main>
-      </div>
+
+      <main id="main" className="mx-auto max-w-[1240px] px-4 pb-28 pt-6 md:px-6 md:pb-12">{children}</main>
+
+      <nav aria-label="Main" className="fixed inset-x-0 bottom-0 z-30 border-t border-rule bg-paper/95 px-2 pb-[max(env(safe-area-inset-bottom),6px)] pt-1.5 backdrop-blur md:hidden">
+        <ul className="flex items-stretch gap-1">
+          <NavLinks brandId={brandId} badge={badge} variant="bottom" />
+          <li className="flex-1"><AccountMenu placement="sheet" /></li>
+        </ul>
+      </nav>
     </div>
   );
 }

@@ -12,30 +12,28 @@ async function signIn(page: Page, who: "owner" | "approver" | "viewer") {
 }
 
 async function sideHustle(page: Page): Promise<string> {
-  if (await page.locator("summary", { hasText: "AI Side Hustle" }).count()) return new URL(page.url()).pathname; // already the current brand
-  const before = page.url();
-  await page.locator("summary", { hasText: "(" }).click();
-  await page.getByRole("link", { name: /AI Side Hustle/ }).click();
-  await page.waitForURL((u) => u.toString() !== before && /\/b\/[0-9a-f-]{36}$/.test(u.pathname));
-  return new URL(page.url()).pathname;
+  const brand = page.getByLabel("Brand", { exact: true });
+  const id = await brand.locator("option", { hasText: "AI Side Hustle" }).getAttribute("value");
+  await page.goto(`/b/${id}`);
+  return `/b/${id}`;
 }
 
 test("owner sees the Drive inbox, schedule, agents and insight screens", async ({ page }) => {
   await signIn(page, "owner");
   const base = await sideHustle(page);
   const screens: Array<[string, RegExp]> = [
-    ["/drive", /Drive inbox/], ["/schedule", /Schedule/], ["/agents", /Agents/], ["/rules", /Rules/], ["/creative", /Creative/], ["/profit", /Profit/], ["/research", /Research/],
+    ["/creatives/drive", /Drive inbox/], ["/campaigns/scheduled", /Scheduled tests/], ["/settings/agents", /Agent activity/], ["/settings/rules", /Rules/], ["/creatives/performance", /Creative performance/], ["/settings/costs", /Costs and margin/], ["/settings/research", /Research/],
   ];
   for (const [path, heading] of screens) {
     await page.goto(`${base}${path}`);
     await expect(page.getByRole("heading", { level: 1, name: heading })).toBeVisible();
     await expect(page.getByText(/That did not work|Application error/)).toHaveCount(0);
   }
-  await page.goto(`${base}/drive`);
+  await page.goto(`${base}/creatives/drive`);
   await expect(page.getByText("hook-1-chatgpt-raket.mp4")).toBeVisible();
   await expect(page.getByText(/Editor uploads/).first()).toBeVisible();
   await page.screenshot({ path: `${SHOTS}/drive-inbox.png`, fullPage: true });
-  await page.goto(`${base}/agents`);
+  await page.goto(`${base}/settings/agents`);
   await expect(page.getByText(/simulated/i).first()).toBeVisible();
   await page.screenshot({ path: `${SHOTS}/agents.png`, fullPage: true });
 });
@@ -43,10 +41,10 @@ test("owner sees the Drive inbox, schedule, agents and insight screens", async (
 test("an approver reviews previews and cost, then approves the Drive batch", async ({ page }) => {
   await signIn(page, "approver");
   const base = await sideHustle(page);
-  await page.goto(`${base}/schedule`);
+  await page.goto(`${base}/campaigns/scheduled`);
   await page.screenshot({ path: `${SHOTS}/schedule-week.png`, fullPage: true });
   await page.getByRole("link", { name: /video\(s\) from drive/ }).first().click();
-  await page.waitForURL(/\/schedule\/[0-9a-f-]{36}/);
+  await page.waitForURL(/\/campaigns\/scheduled\/[0-9a-f-]{36}/);
   await expect(page.getByText(/What Claude did/)).toBeVisible();
   await expect(page.getByText(/Maximum/i).first()).toBeVisible();
   await expect(page.getByText(/Waiting for a free slot/).first()).toBeVisible();
@@ -58,7 +56,7 @@ test("an approver reviews previews and cost, then approves the Drive batch", asy
 test("a viewer cannot approve", async ({ page }) => {
   await signIn(page, "viewer");
   const base = await sideHustle(page);
-  await page.goto(`${base}/schedule`);
+  await page.goto(`${base}/campaigns/scheduled`);
   const link = page.getByRole("link", { name: /video\(s\) from drive/ }).first();
   if (await link.count()) {
     await link.click();

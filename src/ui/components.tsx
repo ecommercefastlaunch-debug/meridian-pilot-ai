@@ -1,13 +1,13 @@
-import Link from "next/link";
 import type { ReactNode } from "react";
 import { money } from "./format";
+import { SubmitButton } from "./submit-button";
 
 export function PageHead({ title, intro, actions }: { title: string; intro?: ReactNode; actions?: ReactNode }) {
   return (
     <header className="mb-6 flex flex-wrap items-end justify-between gap-4">
-      <div className="max-w-2xl">
-        <h1 className="text-2xl font-semibold tracking-tight">{title}</h1>
-        {intro ? <p className="mt-1 text-ink-soft">{intro}</p> : null}
+      <div className="max-w-3xl">
+        <h1 className="text-[28px] font-semibold leading-tight tracking-[-0.01em]">{title}</h1>
+        {intro ? <p className="mt-1.5 text-[15px] text-ink-soft">{intro}</p> : null}
       </div>
       {actions}
     </header>
@@ -16,10 +16,10 @@ export function PageHead({ title, intro, actions }: { title: string; intro?: Rea
 
 export function Panel({ title, children, aside, className = "" }: { title?: string; children: ReactNode; aside?: ReactNode; className?: string }) {
   return (
-    <section className={`rounded-md border border-rule bg-card p-4 ${className}`}>
+    <section className={`rounded-[10px] border border-rule bg-card p-4 md:p-5 ${className}`}>
       {title ? (
         <div className="mb-3 flex items-baseline justify-between gap-3">
-          <h2 className="font-semibold">{title}</h2>
+          <h2 className="text-[17px] font-semibold">{title}</h2>
           {aside}
         </div>
       ) : null}
@@ -33,16 +33,16 @@ const TONE: Record<Tone, string> = {
   ok: "bg-ledger-soft text-ledger",
   warn: "bg-amber-soft text-amber",
   stop: "bg-stop-soft text-stop",
-  neutral: "bg-paper text-ink-soft border border-rule",
+  neutral: "text-ink-soft border border-rule",
 };
 export function Tag({ tone = "neutral", children }: { tone?: Tone; children: ReactNode }) {
-  return <span className={`inline-block rounded px-1.5 py-0.5 text-xs font-medium ${TONE[tone]}`}>{children}</span>;
+  return <span className={`inline-block whitespace-nowrap rounded-md px-1.5 py-0.5 text-xs font-medium ${TONE[tone]}`}>{children}</span>;
 }
 
 export function Notice({ tone, title, children }: { tone: Tone; title: string; children?: ReactNode }) {
   const border = tone === "stop" ? "border-stop" : tone === "warn" ? "border-amber" : tone === "ok" ? "border-ledger" : "border-rule";
   return (
-    <div role={tone === "stop" ? "alert" : "status"} className={`mb-4 border-l-4 ${border} bg-card px-4 py-3`}>
+    <div role={tone === "stop" ? "alert" : "status"} className={`mb-4 rounded-r-[10px] border-l-4 ${border} bg-card px-4 py-3`}>
       <p className="font-medium">{title}</p>
       {children ? <div className="mt-1 text-sm text-ink-soft">{children}</div> : null}
     </div>
@@ -51,19 +51,9 @@ export function Notice({ tone, title, children }: { tone: Tone; title: string; c
 
 export function Empty({ title, children }: { title: string; children?: ReactNode }) {
   return (
-    <div className="rounded-md border border-dashed border-rule bg-card px-6 py-10 text-center">
+    <div className="rounded-[10px] border border-dashed border-rule px-6 py-10 text-center">
       <p className="font-medium">{title}</p>
       {children ? <div className="mx-auto mt-2 max-w-md text-sm text-ink-soft">{children}</div> : null}
-    </div>
-  );
-}
-
-export function Stat({ label, value, note }: { label: string; value: ReactNode; note?: ReactNode }) {
-  return (
-    <div>
-      <dt className="text-sm text-ink-soft">{label}</dt>
-      <dd className="text-xl font-semibold">{value}</dd>
-      {note ? <dd className="text-xs text-ink-soft">{note}</dd> : null}
     </div>
   );
 }
@@ -92,7 +82,7 @@ export function Envelope({ label, currency, limitMinor, committedMinor, reserved
         <span className="font-medium">{label}</span>
         <span className="text-ink-soft">limit {money(limitMinor, currency)} a day</span>
       </figcaption>
-      <div className="flex h-5 overflow-hidden rounded-sm border border-rule bg-paper" role="img" aria-label={`${money(committedMinor, currency)} committed, ${money(reservedMinor, currency)} reserved, ${over ? "over the limit" : `${money(left, currency)} left`}`}>
+      <div className="flex h-5 overflow-hidden rounded-md border border-rule bg-paper" role="img" aria-label={`${money(committedMinor, currency)} committed, ${money(reservedMinor, currency)} reserved, ${over ? "over the limit" : `${money(left, currency)} left`}`}>
         <div className={over ? "bg-stop" : "bg-ledger"} style={{ width: `${c}%` }} />
         <div className="bg-reserve" style={{ width: `${r}%` }} />
       </div>
@@ -106,13 +96,17 @@ export function Envelope({ label, currency, limitMinor, committedMinor, reserved
   );
 }
 
-export function Button({ children, tone = "primary", name, value, disabled }: { children: ReactNode; tone?: "primary" | "quiet" | "stop"; name?: string; value?: string; disabled?: boolean }) {
-  const cls =
-    tone === "primary" ? "bg-ink text-white hover:bg-ink-soft" : tone === "stop" ? "bg-stop text-white hover:opacity-90" : "border border-rule bg-card hover:bg-paper";
+export const BTN = {
+  primary: "inline-flex min-h-11 items-center justify-center gap-2 rounded-[10px] bg-mint px-4 text-[15px] font-semibold text-navy hover:bg-[#c3f9ea] disabled:cursor-not-allowed disabled:opacity-50",
+  quiet: "inline-flex min-h-11 items-center justify-center gap-2 rounded-[10px] border border-rule px-4 text-[15px] font-medium text-ink hover:border-steel hover:bg-raised disabled:cursor-not-allowed disabled:opacity-50",
+  stop: "inline-flex min-h-11 items-center justify-center gap-2 rounded-[10px] bg-stop px-4 text-[15px] font-semibold text-navy hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50",
+} as const;
+
+export function Button({ children, tone = "primary", name, value, disabled, pendingLabel }: { children: ReactNode; tone?: "primary" | "quiet" | "stop"; name?: string; value?: string; disabled?: boolean; pendingLabel?: string }) {
   return (
-    <button type="submit" name={name} value={value} disabled={disabled} className={`rounded px-3 py-1.5 text-sm font-medium disabled:cursor-not-allowed disabled:opacity-50 ${cls}`}>
+    <SubmitButton name={name} value={value} disabled={disabled} pendingLabel={pendingLabel} className={BTN[tone]}>
       {children}
-    </button>
+    </SubmitButton>
   );
 }
 
@@ -126,7 +120,7 @@ export function Field({ label, hint, children }: { label: string; hint?: ReactNo
   );
 }
 
-export const inputCls = "w-full rounded border border-rule bg-card px-2 py-1.5";
+export const inputCls = "w-full min-h-11 rounded-[10px] border border-rule bg-paper px-3 py-2 text-[15px] focus:border-steel";
 
 export function FlashMessages({ msg, error }: { msg?: string; error?: string }) {
   return (
@@ -137,11 +131,3 @@ export function FlashMessages({ msg, error }: { msg?: string; error?: string }) 
   );
 }
 
-export function TextLink({ href, children }: { href: string; children: ReactNode }) {
-  const external = href.startsWith("http");
-  return external ? (
-    <a href={href} target="_blank" rel="noreferrer" className="text-ink underline underline-offset-2">{children}</a>
-  ) : (
-    <Link href={href} className="text-ink underline underline-offset-2">{children}</Link>
-  );
-}

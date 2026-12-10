@@ -1,152 +1,202 @@
-import { EVENT_ACTION_TYPE, presetDef, type Preset } from "@/domain/measurement";
+import Link from "next/link";
+import type { Preset } from "@/domain/measurement";
 import { requireUser } from "@/server/session";
-import { manualChangeAction, optInAction, optOutAction } from "@/app/actions";
 import { brandRead, loadBrand } from "@/ui/data";
-import { Empty, FlashMessages, PageHead, Tag } from "@/ui/components";
-import { adsManagerUrl, money, num } from "@/ui/format";
-import { windowFor } from "@/ui/period";
+import { FlashMessages, Tag } from "@/ui/components";
+import { ListLink } from "@/ui/dialog";
+import { loadCampaigns, resultOf, statusOf, type CampaignRow, type StatusKey } from "@/ui/campaign-data";
+import { readScope } from "@/ui/scope";
+import { money, num, pct, when } from "@/ui/format";
 
-interface Obj {
-  meta_id: string;
-  parent_meta_id: string | null;
-  campaign_meta_id: string | null;
-  ad_account_meta_id: string;
-  level: "campaign" | "adset" | "ad";
-  name: string;
-  status: string | null;
-  effective_status: string | null;
-  daily_budget_minor: bigint | null;
-  lifetime_budget_minor: bigint | null;
-  is_budget_owner: boolean;
-  management: string;
-  pause_reason: string | null;
-  review_feedback: Record<string, unknown> | null;
-  currency: string | null;
-  spend: bigint | null;
-  results: bigint | null;
-}
+const EXTRA = {
+  budget: "Daily budget",
+  impressions: "Impressions",
+  ctr: "CTR",
+  cpm: "CPM",
+  roas: "ROAS",
+} as const;
+type Extra = keyof typeof EXTRA;
 
-const PAUSE_REASON: Record<string, string> = { human: "paused by a person", emergency: "emergency pause", rejected: "rejected by Meta", restricted: "account restricted", agent: "paused by a rule" };
+const LAUNCH_STATUS: Record<string, string> = {
+  draft: "planned", needs_input: "needs your input", checking: "running checks", ready: "checks passed", creating: "building in Meta, paused", created_paused: "built paused, waiting for activation",
+  activating: "turning on", failed: "failed", blocked: "blocked",
+};
 
-export default async function Campaigns({ params, searchParams }: { params: Promise<{ brandId: string }>; searchParams: Promise<{ msg?: string; error?: string }> }) {
+type SP = { msg?: string; error?: string; q?: string; status?: string; col?: string | string[]; days?: string; acct?: string };
+
+export default async function Campaigns({ params, searchParams }: { params: Promise<{ brandId: string }>; searchParams: Promise<SP> }) {
   const { brandId } = await params;
   const sp = await searchParams;
   const user = await requireUser();
   const ctx = await loadBrand(user, brandId);
-  const w = windowFor(ctx.accounts[0]?.timezone ?? null, 7);
-  const def = presetDef((ctx.brand.outcome_preset ?? "ecommerce") as Preset);
-  const metaEvent = def.primary.source === "meta" ? def.primary.event : def.secondary[0]?.event ?? "purchase";
-  const actionType = EVENT_ACTION_TYPE[metaEvent] ?? metaEvent;
-  const objs = await brandRead(brandId, (tx) => tx<Obj[]>`
-    select o.meta_id, o.parent_meta_id, o.campaign_meta_id, o.ad_account_meta_id, o.level, o.name, o.status, o.effective_status, o.daily_budget_minor, o.lifetime_budget_minor,
-      o.is_budget_owner, o.management, o.pause_reason, o.review_feedback, ma.currency, i.spend, i.results
-    from meta_objects o
-    left join meta_assets ma on ma.kind = 'ad_account' and ma.meta_id = o.ad_account_meta_id
-    left join lateral (select sum(spend_minor)::bigint as spend, sum(coalesce((actions->>${actionType})::bigint, 0))::bigint as results
-      from insights_daily d where d.brand_id = o.brand_id and d.level = o.level and d.object_meta_id = o.meta_id and d.date between ${w.since} and ${w.until}) i on true
-    where o.brand_id = ${brandId} and coalesce(o.effective_status, '') not in ('DELETED','ARCHIVED')
-    order by o.level, o.name`);
-  const campaigns = objs.filter((o) => o.level === "campaign");
-  const children = (id: string, level: string) => objs.filter((o) => o.parent_meta_id === id && o.level === level);
-  const canChange = (ctx.role === "owner" || ctx.role === "operator") && !ctx.disconnected;
-  const isOwner = ctx.role === "owner";
+  const scope = await readScope(brandId, ctx.accounts, sp);
+  const preset = (ctx.brand.outcome_preset ?? "ecommerce") as Preset;
+  const q = (sp.q ?? "").trim().slice(0, 100);
+  const status = (["active", "paused", "issues"] as const).find((s) => s === sp.status) ?? null;
+  const cols = new Set((Array.isArray(sp.col) ? sp.col : sp.col ? sp.col.split(",") : []).filter((c): c is Extra => c in EXTRA));
 
-  const Controls = ({ o }: { o: Obj }) => {
-    if (!canChange) return null;
-    const managedHere = o.management === "managed";
-    const hidden = (
-      <>
-        <input type="hidden" name="brandId" value={brandId} />
-        <input type="hidden" name="returnTo" value={`/b/${brandId}/campaigns`} />
-        <input type="hidden" name="metaId" value={o.meta_id} />
-        <input type="hidden" name="level" value={o.level} />
-        <input type="hidden" name="adAccountId" value={o.ad_account_meta_id} />
-        <input type="hidden" name="currency" value={o.currency ?? ""} />
-      </>
-    );
-    return (
-      <div className="flex flex-wrap items-center gap-2">
-        {o.status === "ACTIVE" ? (
-          <form action={manualChangeAction}>{hidden}<input type="hidden" name="action" value="pause" /><button className="rounded border border-rule px-2 py-0.5 text-xs hover:bg-paper">Pause</button></form>
-        ) : managedHere && !o.pause_reason?.match(/rejected|restricted/) ? (
-          <form action={manualChangeAction}>{hidden}<input type="hidden" name="action" value="resume" /><button className="rounded border border-rule px-2 py-0.5 text-xs hover:bg-paper">Resume</button></form>
-        ) : null}
-        {o.is_budget_owner && o.daily_budget_minor !== null && managedHere ? (
-          <form action={manualChangeAction} className="flex items-center gap-1">
-            {hidden}
-            <input type="hidden" name="action" value="change_budget" />
-            <label className="text-xs"><span className="sr-only">New daily budget for {o.name}</span>
-              <input name="newBudget" inputMode="decimal" placeholder="New daily budget" className="w-32 rounded border border-rule px-1.5 py-0.5 text-xs" />
-            </label>
-            <button className="rounded border border-rule px-2 py-0.5 text-xs hover:bg-paper">Set</button>
-          </form>
-        ) : null}
-      </div>
-    );
-  };
+  const { rows, launches } = await brandRead(brandId, async (tx) => ({
+    rows: await loadCampaigns(tx, brandId, scope.accountIds, scope.w.since, scope.w.until),
+    launches: await tx<{ id: string; status: string; missing_input: string | null; daily_budget_minor: bigint | null; currency: string | null; created_at: Date; name: string | null; proposal_id: string | null; proposal_status: string | null }[]>`
+      select l.id, l.status, l.missing_input, l.daily_budget_minor, l.currency, l.created_at, coalesce(e.name, l.plan->>'campaign_name') as name, l.proposal_id, p.status as proposal_status
+      from launches l left join experiments e on e.id = l.experiment_id left join proposals p on p.id = l.proposal_id
+      where l.brand_id = ${brandId} and l.status not in ('active') and l.created_at > now() - interval '30 days'
+        and (l.ad_account_meta_id is null or l.ad_account_meta_id = any(${scope.accountIds}))
+      order by l.created_at desc limit 5`,
+  }));
+  const counts: Record<StatusKey | "all", number> = { all: rows.length, active: 0, paused: 0, issues: 0 };
+  for (const r of rows) counts[statusOf(r).key]++;
+  const shown = rows.filter((r) => (!status || statusOf(r).key === status) && (!q || r.name.toLowerCase().includes(q.toLowerCase())));
 
-  const campaignOff = (o: Obj) => o.level !== "campaign" && campaigns.find((c) => c.meta_id === o.campaign_meta_id)?.status !== "ACTIVE";
-  const Row = ({ o, depth }: { o: Obj; depth: number }) => {
-    const review = o.review_feedback && Object.keys(o.review_feedback).length ? JSON.stringify(o.review_feedback).slice(0, 160) : null;
-    const cpa = o.results && o.results > 0n && o.spend ? o.spend / o.results : null;
-    return (
-      <li className={`grid gap-2 border-t border-rule py-2 text-sm md:grid-cols-[minmax(0,2.2fr)_1fr_1fr_1fr_auto] md:items-center ${depth ? "md:pl-6" : ""}`} style={depth > 1 ? { paddingLeft: depth * 12 } : undefined}>
-        <div className="min-w-0">
-          <p className="break-words font-medium" title={o.name}><span className="text-ink-soft">{o.level === "adset" ? "Ad set" : o.level === "ad" ? "Ad" : ""} </span>{o.name}</p>
-          <p className="flex flex-wrap gap-1">
-            {o.status === "ACTIVE" && campaignOff(o) ? <Tag>not delivering: campaign is off</Tag> : <Tag tone={o.status === "ACTIVE" ? "ok" : "neutral"}>{(o.effective_status ?? o.status ?? "unknown").toLowerCase().replace(/_/g, " ")}</Tag>}
-            {o.pause_reason ? <Tag tone={o.pause_reason === "human" ? "neutral" : "warn"}>{PAUSE_REASON[o.pause_reason] ?? o.pause_reason}</Tag> : null}
-            {o.effective_status === "DISAPPROVED" ? <Tag tone="stop">rejected</Tag> : null}
-          </p>
-          {review && o.effective_status === "DISAPPROVED" ? <p className="mt-1 text-xs text-stop">Meta: {review}</p> : null}
-        </div>
-        <p><span className="text-ink-soft md:hidden">Daily budget </span>{o.is_budget_owner ? money(o.daily_budget_minor ?? o.lifetime_budget_minor, o.currency) : <span className="text-ink-soft">—</span>}</p>
-        <p><span className="text-ink-soft md:hidden">Spend 7d </span>{money(o.spend ?? 0n, o.currency)}</p>
-        <p><span className="text-ink-soft md:hidden">{def.primary.source === "meta" ? def.primary.label : def.secondary[0]?.label} </span>{num(o.results ?? 0n)}{cpa ? <span className="text-ink-soft"> · {money(cpa, o.currency)} each</span> : null}</p>
-        <Controls o={o} />
-      </li>
-    );
+  const base = `/b/${brandId}/campaigns`;
+  const keep = (patch: Record<string, string | null>) => {
+    const u = new URLSearchParams();
+    const cur: Record<string, string | null> = { q: q || null, status, col: cols.size ? [...cols].join(",") : null, days: sp.days ?? null, acct: sp.acct ?? null, ...patch };
+    for (const [k, v] of Object.entries(cur)) if (v) u.set(k, v);
+    const s = u.toString();
+    return s ? `?${s}` : "";
   };
+  const listQs = keep({});
 
   return (
     <>
-      <PageHead title="Campaigns" intro={<>Spend and {def.primary.source === "meta" ? def.primary.label.toLowerCase() : `${def.secondary[0]?.label.toLowerCase()} (Meta)`} for the {w.label.charAt(0).toLowerCase() + w.label.slice(1)}. Imported campaigns are monitor-only until an owner opts them in.</>} />
+      <header className="mb-5 flex flex-wrap items-end justify-between gap-4">
+        <div>
+          <h1 className="text-[28px] font-semibold leading-tight tracking-[-0.01em]">Campaigns</h1>
+          <p className="mt-1 text-[14px] text-ink-soft">
+            {scope.rangeLabel} · {scope.tz ?? "UTC"} · stored data, Meta-attributed. Imported campaigns stay monitor-only until an owner opts them in.
+          </p>
+        </div>
+        <a href={`${base}/export${listQs}`} className="inline-flex min-h-11 items-center rounded-[10px] border border-rule px-4 text-[14px] font-medium hover:border-steel" download>
+          Export CSV
+        </a>
+      </header>
       <FlashMessages msg={sp.msg} error={sp.error} />
-      {campaigns.length === 0 ? (
-        <Empty title="No campaigns synced">Campaigns appear after the first structure sync of a mapped ad account, or after a launch.</Empty>
-      ) : (
-        <div className="space-y-4">
-          {campaigns.map((c) => (
-            <section key={c.meta_id} className="rounded-md border border-rule bg-card px-4 pb-2 pt-3" aria-label={c.name}>
-              <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
-                <p className="flex items-center gap-2 text-sm">
-                  <Tag tone={c.management === "managed" ? "ok" : "neutral"}>{c.management === "managed" ? "managed" : "monitor-only"}</Tag>
-                  <a className="underline underline-offset-2" target="_blank" rel="noreferrer" href={adsManagerUrl(c.ad_account_meta_id, c.meta_id)}>Ads Manager</a>
-                </p>
-                {isOwner ? (
-                  <form action={c.management === "managed" ? optOutAction : optInAction}>
-                    <input type="hidden" name="brandId" value={brandId} />
-                    <input type="hidden" name="returnTo" value={`/b/${brandId}/campaigns`} />
-                    <input type="hidden" name="campaignId" value={c.meta_id} />
-                    <button className="text-xs underline underline-offset-2">{c.management === "managed" ? "Make monitor-only" : "Let automation manage this campaign"}</button>
-                  </form>
-                ) : null}
-              </div>
-              <div className="hidden grid-cols-[minmax(0,2.2fr)_1fr_1fr_1fr_auto] gap-2 pb-1 text-xs text-ink-soft md:grid">
-                <span>Name</span><span>Daily budget</span><span>Spend 7d</span><span>Results</span><span />
-              </div>
-              <ul>
-                <Row o={c} depth={0} />
-                {children(c.meta_id, "adset").map((s) => (
-                  <li key={s.meta_id} className="list-none">
-                    <ul><Row o={s} depth={1} />{children(s.meta_id, "ad").map((a) => <Row key={a.meta_id} o={a} depth={2} />)}</ul>
-                  </li>
-                ))}
-              </ul>
-            </section>
+
+      {launches.length ? (
+        <section aria-labelledby="launches" className="mb-5 rounded-[10px] border border-rule bg-card px-5 py-3">
+          <h2 id="launches" className="text-[14px] font-semibold">Launches in progress</h2>
+          <ul className="mt-1 divide-y divide-rule text-[14px]">
+            {launches.map((l) => (
+              <li key={l.id} className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1 py-2">
+                <span className="min-w-0">
+                  <span className="font-medium">{l.name ?? "New launch"}</span>
+                  <span className="text-ink-soft"> · {money(l.daily_budget_minor, l.currency)} a day · {when(l.created_at)}</span>
+                  {l.missing_input ? <span className="block text-stop">Needs: {l.missing_input}</span> : null}
+                </span>
+                <span className="flex items-center gap-3">
+                  <Tag tone={["failed", "blocked", "needs_input"].includes(l.status) ? "stop" : "warn"}>{LAUNCH_STATUS[l.status] ?? l.status}</Tag>
+                  {l.proposal_id && l.proposal_status === "pending" ? <Link className="text-steel underline-offset-2 hover:underline" href={`/b/${brandId}/review?review=p:${l.proposal_id}`}>Review activation</Link> : null}
+                </span>
+              </li>
+            ))}
+          </ul>
+        </section>
+      ) : null}
+
+      <div className="mb-3 flex flex-wrap items-center gap-2">
+        <form method="get" role="search" className="flex min-w-[16rem] flex-1 items-center gap-2">
+          <label className="min-w-0 flex-1">
+            <span className="sr-only">Search campaigns</span>
+            <input type="search" name="q" defaultValue={q} placeholder="Search campaigns" className="min-h-11 w-full rounded-[10px] border border-rule bg-paper px-3 text-[15px]" />
+          </label>
+          {status ? <input type="hidden" name="status" value={status} /> : null}
+          {cols.size ? <input type="hidden" name="col" value={[...cols].join(",")} /> : null}
+          {sp.days ? <input type="hidden" name="days" value={sp.days} /> : null}
+          {sp.acct ? <input type="hidden" name="acct" value={sp.acct} /> : null}
+          <button className="inline-flex min-h-11 items-center rounded-[10px] border border-rule px-4 text-[14px] font-medium hover:border-steel">Search</button>
+        </form>
+        <nav aria-label="Status filter" className="flex flex-wrap gap-1">
+          {([[null, "All"], ["active", "Active"], ["paused", "Paused"], ["issues", "Issues"]] as const).map(([k, label]) => (
+            <Link key={label} href={`${base}${keep({ status: k })}`} aria-current={status === k ? "true" : undefined} className={`inline-flex min-h-11 items-center rounded-[10px] border px-3 text-[14px] ${status === k ? "border-steel bg-steel/15" : "border-rule text-ink-soft hover:text-ink"}`}>
+              {label} <span className="ml-1.5 text-ink-soft">{counts[k ?? "all"]}</span>
+            </Link>
           ))}
+        </nav>
+        <details className="relative">
+          <summary className="inline-flex min-h-11 cursor-pointer list-none items-center rounded-[10px] border border-rule px-3 text-[14px] hover:border-steel">Columns{cols.size ? ` +${cols.size}` : ""}</summary>
+          <form method="get" className="absolute right-0 z-30 mt-1 w-60 rounded-[10px] border border-rule bg-card p-3 shadow-[0_12px_32px_rgba(0,0,0,0.45)]">
+            {q ? <input type="hidden" name="q" value={q} /> : null}
+            {status ? <input type="hidden" name="status" value={status} /> : null}
+            {sp.days ? <input type="hidden" name="days" value={sp.days} /> : null}
+            {sp.acct ? <input type="hidden" name="acct" value={sp.acct} /> : null}
+            <fieldset>
+              <legend className="mb-1 text-[13px] text-ink-soft">More metrics</legend>
+              {(Object.keys(EXTRA) as Extra[]).map((k) => (
+                <label key={k} className="flex min-h-10 items-center gap-2 text-[14px]">
+                  <input type="checkbox" name="col" value={k} defaultChecked={cols.has(k)} className="h-4 w-4 accent-[#719EBB]" /> {EXTRA[k]}
+                </label>
+              ))}
+            </fieldset>
+            <button className="mt-2 inline-flex min-h-10 w-full items-center justify-center rounded-[10px] bg-mint text-[14px] font-semibold text-navy">Apply</button>
+          </form>
+        </details>
+      </div>
+
+      {rows.length === 0 ? (
+        <p className="rounded-[10px] border border-dashed border-rule px-5 py-8 text-center text-[15px] text-ink-soft">
+          {ctx.accounts.length === 0 ? <>No ad account is mapped yet. <Link className="text-steel underline" href={`/b/${brandId}/settings/brand`}>Map one in Settings</Link>.</> : <>No campaigns synced for the accounts in scope. They appear after the first structure sync, or after you <Link className="text-steel underline" href={`${base}/new`}>create one</Link>.</>}
+        </p>
+      ) : shown.length === 0 ? (
+        <p className="rounded-[10px] border border-dashed border-rule px-5 py-8 text-center text-[15px] text-ink-soft">No campaign matches these filters. <Link className="text-steel underline" href={`${base}${keep({ q: null, status: null })}`}>Clear filters</Link></p>
+      ) : (
+        <div className="rounded-[10px] border border-rule bg-card">
+          <div className="hidden gap-4 border-b border-rule px-5 py-2.5 text-[14px] text-ink-soft md:grid" style={{ gridTemplateColumns: gridCols(cols) }}>
+            <span>Campaign</span><span>Status</span><span className="text-right">Spend</span><span className="text-right">Results</span><span className="text-right">Cost per result</span>
+            {[...cols].map((c) => <span key={c} className="text-right">{EXTRA[c]}</span>)}
+            <span className="text-right">Review</span>
+          </div>
+          <ul>
+            {shown.map((c) => (
+              <Row key={c.meta_id} c={c} preset={preset} cols={cols} href={`${base}/${encodeURIComponent(c.meta_id)}${listQs}`} reviewHref={`${base}/${encodeURIComponent(c.meta_id)}${listQs}#review`} />
+            ))}
+          </ul>
         </div>
       )}
+      <p className="mt-3 text-[13px] text-ink-soft">Results follow each campaign&rsquo;s own objective. Campaigns with different goals are never added together.</p>
     </>
+  );
+}
+
+function gridCols(cols: Set<string>) {
+  return `minmax(0,2.4fr) minmax(7rem,0.9fr) repeat(${3 + cols.size}, minmax(6.5rem,1fr)) 6.5rem`;
+}
+
+function Row({ c, preset, cols, href, reviewHref }: { c: CampaignRow; preset: Preset; cols: Set<Extra>; href: string; reviewHref: string }) {
+  const st = statusOf(c);
+  const r = resultOf(c, preset);
+  const cpr = r.count !== null && r.count > 0n && c.spend ? c.spend / r.count : null;
+  const budget = c.is_budget_owner ? (c.daily_budget_minor ?? c.lifetime_budget_minor) : c.adset_daily_budget_minor;
+  const extra: Record<Extra, string> = {
+    budget: budget === null ? "—" : `${money(budget, c.currency)}${c.is_budget_owner && c.daily_budget_minor === null && c.lifetime_budget_minor !== null ? " lifetime" : ""}`,
+    impressions: c.days ? num(c.impressions ?? 0n) : "—",
+    ctr: c.days && c.impressions ? pct(Number(c.clicks ?? 0n) / Number(c.impressions)) : "—",
+    cpm: c.days && c.impressions ? money(Math.round((Number(c.spend ?? 0n) * 1000) / Number(c.impressions)), c.currency) : "—",
+    roas: c.objective === "OUTCOME_SALES" && c.days && c.spend ? (c.revenue === null ? "No revenue" : `${(Number(c.revenue) / Number(c.spend)).toFixed(2)}×`) : "—",
+  };
+  return (
+    <li className="grid grid-cols-1 gap-x-4 gap-y-1 border-t border-rule px-5 py-3 first:border-t-0 md:items-center md:[grid-template-columns:var(--cols)]" style={{ ["--cols" as string]: gridCols(cols) }}>
+      <div className="min-w-0">
+        <ListLink href={href} className="line-clamp-2 text-[15px] font-medium hover:text-steel hover:underline">{c.name}</ListLink>
+        <p className="mt-0.5 text-[12px] text-ink-soft">{c.management === "managed" ? "Managed" : "Monitor-only"}{c.objective ? ` · ${c.objective.replace(/^OUTCOME_/, "").toLowerCase()}` : ""}</p>
+      </div>
+      <p className="text-[14px]"><span className="sr-only">Status </span><Tag tone={st.key === "active" ? "ok" : st.key === "issues" ? "stop" : "neutral"}>{st.label}</Tag></p>
+      <Cell label="Spend">{c.days ? money(c.spend ?? 0n, c.currency) : <span className="text-ink-soft">No data</span>}</Cell>
+      <Cell label="Results">{r.count === null ? <span className="text-ink-soft">{c.days ? "Not comparable" : "No data"}</span> : <>{num(r.count)} <span className="text-ink-soft">{r.unit}</span></>}</Cell>
+      <Cell label="Cost per result">{cpr === null ? <span className="text-ink-soft">—</span> : money(cpr, c.currency)}</Cell>
+      {[...cols].map((k) => <Cell key={k} label={EXTRA[k]}>{extra[k]}</Cell>)}
+      <div className="text-[14px] md:text-right">
+        {c.reviews ? <Link href={reviewHref} className="inline-flex min-h-11 items-center rounded-[10px] border border-steel/60 px-3 font-medium hover:bg-steel/15">{c.reviews} to review</Link> : <span className="text-ink-soft"><span className="md:hidden">Review: </span>—</span>}
+      </div>
+    </li>
+  );
+}
+
+function Cell({ label, children }: { label: string; children: React.ReactNode }) {
+  return (
+    <p className="flex items-baseline justify-between gap-3 text-[14px] md:block md:text-right">
+      <span className="text-ink-soft md:hidden">{label}</span>
+      <span>{children}</span>
+    </p>
   );
 }
