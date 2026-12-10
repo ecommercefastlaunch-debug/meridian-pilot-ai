@@ -1,8 +1,0 @@
-node_modules
-.next
-.env*
-!.env.example
-.local-storage*
-test-results
-playwright-report
-docs/screenshots

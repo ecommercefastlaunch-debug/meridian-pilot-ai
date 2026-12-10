@@ -8,6 +8,7 @@ import { decryptSecret } from "@/lib/crypto";
 import { AuthError, login, logout, requireRole, userFromToken } from "@/server/auth";
 import { completeOAuth, handleDataDeletion, handleDeauthorize, OAuthError, parseSignedRequest, startOAuth } from "@/server/meta-oauth";
 import { discoverPage } from "@/domain/sync";
+import { GraphAdapter } from "@/meta/graph-adapter";
 import type { MetaAdapter } from "@/meta/types";
 import { assertCron, handleCrmImport, handleMetaWebhook, InboundError, signCrmPayload, verifyWebhookSubscription } from "@/server/inbound";
 
@@ -114,6 +115,23 @@ describe("Meta OAuth", () => {
     expect(asked).toEqual([]);
     const next = await db()<{ kind: string }[]>`select payload->>'kind' as kind from jobs where kind = 'discover_assets' and payload->>'connectionId' = ${r.connectionId} and payload->>'kind' = 'ad_account'`;
     expect(next.length).toBe(1);
+  });
+
+  it("lists ad accounts without the owning business when business_management is missing", async () => {
+    const asked: string[] = [];
+    const f = (async (u: URL | string) => {
+      const fields = new URL(String(u)).searchParams.get("fields") ?? "";
+      asked.push(fields);
+      if (fields.includes("business{id}")) {
+        return new Response(JSON.stringify({ error: { message: "(#100) Requires business_management permission to access the field.", type: "OAuthException", code: 100 } }), { status: 400 });
+      }
+      return new Response(JSON.stringify({ data: [{ id: "act_1", name: "Shop", currency: "PHP", timezone_name: "Asia/Manila", account_status: 1, user_tasks: ["ANALYZE"] }] }), { status: 200 });
+    }) as typeof fetch;
+    const r = await new GraphAdapter("TOKEN", undefined, f).discoverAssets("ad_account", null);
+    expect(asked).toHaveLength(2);
+    expect(asked[1]).not.toContain("business");
+    expect(r.items).toMatchObject([{ kind: "ad_account", metaId: "act_1", businessMetaId: null }]);
+    expect(r.items[0].relationship).toBeUndefined();
   });
 
   it("refuses a token without ads_read", async () => {

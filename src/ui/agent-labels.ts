@@ -1,2 +1,0 @@
-export const STATUS_TONE: Record<string, "ok" | "warn" | "stop" | "neutral"> = { queued: "neutral", working: "warn", awaiting_approval: "warn", failed: "stop", completed: "ok", cancelled: "neutral" };
-export const STATUS_LABEL: Record<string, string> = { queued: "Queued", working: "Working", awaiting_approval: "Awaiting approval", failed: "Failed", completed: "Completed", cancelled: "Cancelled" };

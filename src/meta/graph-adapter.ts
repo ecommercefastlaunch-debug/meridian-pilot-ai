@@ -97,8 +97,16 @@ export class GraphAdapter implements MetaAdapter {
         // Owned and client (shared) accounts of a business, or the user's own accounts when no business given.
         const fields = "id,name,currency,timezone_name,account_status,disable_reason,business{id},user_tasks";
         if (!parentMetaId) {
-          const r = await this.client.get<Paged<AdAcct>>("me/adaccounts", { ...params, fields });
-          return page(r, (a) => adAccount(a, a.business?.id ?? null, a.business ? "shared" : "personal"));
+          try {
+            const r = await this.client.get<Paged<AdAcct>>("me/adaccounts", { ...params, fields });
+            return page(r, (a) => adAccount(a, a.business?.id ?? null, a.business ? "shared" : "personal"));
+          } catch (e) {
+            // The owning business is visible only with business_management, which a read-only
+            // connection does not have. List the accounts without it; the owner stays unknown.
+            if (!(e instanceof MetaApiError) || !/business_management/.test(e.message)) throw e;
+            const r = await this.client.get<Paged<AdAcct>>("me/adaccounts", { ...params, fields: fields.replace(",business{id}", "") });
+            return page(r, (a) => adAccount(a, null, undefined));
+          }
         }
         const [edge, after] = decodeCursor(cursor, "owned_ad_accounts");
         const r = await this.client.get<Paged<AdAcct>>(`${parentMetaId}/${edge}`, { limit: 100, after: after ?? undefined, fields });
