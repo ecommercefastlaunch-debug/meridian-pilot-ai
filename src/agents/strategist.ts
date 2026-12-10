@@ -68,6 +68,8 @@ export async function proposeLaunch(db: Db, i: StrategistInput): Promise<{ launc
   const h = await agentProvider().run(
     {
       role: "strategist",
+      brandId: i.brandId,
+      actor: i.createdBy,
       system: "You write one falsifiable test hypothesis for a Meta ad experiment. One variable only. Do not mention budgets or targeting.",
       task: "Write the hypothesis and name the single variable being tested.",
       facts,

@@ -58,6 +58,8 @@ export interface LaunchRow {
   missing_input: string | null;
   check_results: CheckResult[];
   idempotency_key: string;
+  parent_campaign_meta_id?: string | null;
+  schedule_item_id?: string | null;
 }
 
 export interface CheckResult {
@@ -153,6 +155,8 @@ export async function prepareLaunch(launchId: string, factory: AdapterFactory = 
       const acct = await adapter.getAccount(l.ad_account_meta_id!);
       add("account_status", acct.accountStatus === 1, acct.accountStatus === 1 ? "Ad account active" : `Ad account status ${acct.accountStatus}`);
     } catch (err) {
+      // rate limits and outages are "try again later", not a failed check
+      if (err instanceof LaneDeferred || (err instanceof MetaApiError && (err.errorClass === "throttled" || err.errorClass === "transient"))) throw err;
       add("meta_checks", false, `Could not verify with Meta: ${(err as Error).message}`);
     }
   }
@@ -256,11 +260,23 @@ export async function createPausedLaunch(launchId: string, factory: AdapterFacto
     // Equal ad-set budgets per variant reduce allocation bias versus several ads in one ad set.
     const perVariant = l.daily_budget_minor! / BigInt(Math.max(1, variants.length));
 
-    created.campaign = await runStep(l, adapter, "campaign", "campaign", (ref) =>
-      adapter
-        .createCampaign(account, { name: plan.campaign_name, objective: plan.objective, specialAdCategories: plan.special_ad_categories, specialAdCategoryCountries: plan.special_ad_categories.length ? plan.countries : undefined, dailyBudgetMinor: null, clientRef: ref })
-        .then((r) => r.id),
-    );
+    let campaignId: string;
+    if (l.parent_campaign_meta_id) {
+      // an existing campaign holds the isolated test ad set; it is never edited (budget, status, schedule)
+      const parent = await adapter.getObject("campaign", l.parent_campaign_meta_id);
+      if (parent.dailyBudgetMinor !== null || parent.lifetimeBudgetMinor !== null)
+        throw new MetaApiError("invalid", "The chosen parent campaign has its own campaign budget (Advantage+ campaign budget). Scheduled tests need their own ad set budget: pick a campaign without a campaign budget, or leave the parent empty.");
+      if (parent.status === "PAUSED") throw new MetaApiError("invalid", "The chosen parent campaign is paused by a person. It is not switched on automatically: turn it on yourself or leave the parent empty.");
+      if (parent.endTime && plan.end_time && parent.endTime < new Date(plan.end_time)) throw new MetaApiError("invalid", "The parent campaign stops before this test would end; its stop time would cut the test short.");
+      campaignId = parent.metaId;
+    } else {
+      created.campaign = await runStep(l, adapter, "campaign", "campaign", (ref) =>
+        adapter
+          .createCampaign(account, { name: plan.campaign_name, objective: plan.objective, specialAdCategories: plan.special_ad_categories, specialAdCategoryCountries: plan.special_ad_categories.length ? plan.countries : undefined, dailyBudgetMinor: null, clientRef: ref })
+          .then((r) => r.id),
+      );
+      campaignId = created.campaign;
+    }
 
     for (const v of variants) {
       // upload each video once per ad account
@@ -271,7 +287,7 @@ export async function createPausedLaunch(launchId: string, factory: AdapterFacto
         adapter
           .createAdSet(account, {
             name: `${plan.adset_name_prefix} · ${v.label}`,
-            campaignId: created.campaign,
+            campaignId,
             dailyBudgetMinor: perVariant,
             optimizationGoal: plan.optimization_goal,
             billingEvent: "IMPRESSIONS",
@@ -304,6 +320,8 @@ export async function createPausedLaunch(launchId: string, factory: AdapterFacto
       const snap = await adapter.getObject(level, metaId);
       if (snap.status !== "PAUSED") problems.push(`${key} is ${snap.status}, expected PAUSED`);
       if (level === "adset" && snap.dailyBudgetMinor?.toString() !== perVariant.toString()) problems.push(`${key} budget ${snap.dailyBudgetMinor} != ${perVariant}`);
+      if (level === "adset" && plan.start_time && snap.startTime?.getTime() !== new Date(plan.start_time).getTime()) problems.push(`${key} start time ${snap.startTime?.toISOString() ?? "none"} != ${plan.start_time}`);
+      if (level === "adset" && plan.end_time && snap.endTime?.getTime() !== new Date(plan.end_time).getTime()) problems.push(`${key} end time ${snap.endTime?.toISOString() ?? "none"} != ${plan.end_time}`);
       if (level === "campaign" && plan.special_ad_categories.some((c) => !(snap.specialAdCategories ?? []).includes(c))) problems.push(`campaign special ad categories not applied`);
       await withSystem(async (tx) => {
         await applySnapshot(tx, l.brand_id, snap, { kind: "own_write", proposalId: null });

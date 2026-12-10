@@ -189,3 +189,8 @@ The internal checklist (`src/domain/compliance.ts`) links each check to the rele
 - Whether the `ads_api_access_tier` header values changed after the May 2026 rename.
 - The definition of `video_thruplay_watched_actions`.
 - The Meta Postman collection, which did not render during verification.
+
+
+## Scheduling
+
+Native ad set start and end times, review timing, parent campaigns and pauses by people: see [scheduling.md](scheduling.md#meta-capability-matrix-scheduling).

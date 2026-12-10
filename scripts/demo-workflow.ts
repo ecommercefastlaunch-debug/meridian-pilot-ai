@@ -22,6 +22,7 @@ import { evaluateAndRecord } from "@/domain/experiments";
 import { startEmergencyPause } from "@/domain/emergency";
 import { syncInsights, syncStructure } from "@/domain/sync";
 import { formatMoney } from "@/lib/money";
+import { editorDropsThreeHooks, setupSideHustle } from "@/demo/side-hustle";
 
 const step = (n: number, s: string) => console.log(`\n${n}. ${s}`);
 const daysAgo = (d: number) => new Date(Date.now() - d * 86_400_000).toISOString();
@@ -32,7 +33,7 @@ async function ensureDemo(): Promise<DemoIds> {
   if (live.length) throw new Error("A live Meta connection exists in this database; refusing to run the demo workflow here");
   const [u] = await sql()<{ id: string }[]>`select id from users where email = ${DEMO_USERS.owner}`;
   if (!u) return seedDemo();
-  throw new Error("Demo data already exists. Run `npm run db:reset` first, then `npm run demo:workflow`.");
+  throw new Error("Demo data already exists. Run `npx tsx scripts/migrate.ts --reset` first, then `npm run demo:workflow`.");
 }
 
 async function main() {
@@ -122,6 +123,13 @@ async function main() {
   const [run] = await sql()<{ status: string; results: Array<{ name: string; confirmed: boolean }> }[]>`select status, results from emergency_runs where id = ${runId}`;
   console.log(`   run: ${run.status}`);
   for (const x of run.results) console.log(`   ${x.name}: ${x.confirmed ? "paused (confirmed)" : "NOT confirmed"}`);
+
+  step(13, "AI Side Hustle Masterclass: an editor drops 3 hooks into the Drive inbox; Claude's roles (simulated) prepare a batch");
+  const ash = await setupSideHustle(ids);
+  const batchId = await editorDropsThreeHooks(ash.connectionId, ash.mappingId);
+  const its = await sql()<{ status: string; slot_start: Date | null }[]>`select status, slot_start from schedule_items where batch_id = ${batchId} order by slot_start nulls last`;
+  for (const i of its) console.log(`   ${i.status}${i.slot_start ? ` at ${i.slot_start.toISOString()}` : ""}`);
+  console.log(`   batch ${batchId.slice(0, 8)} waits for an approver in the dashboard (Schedule screen)`);
 
   const [{ n }] = await sql()<{ n: bigint }[]>`select count(*)::bigint as n from audit_log where brand_id = ${B}`;
   console.log(`\nDone. ${n} audit entries recorded. No real money was spent: every call went to the simulated adapter.`);

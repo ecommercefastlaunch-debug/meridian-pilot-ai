@@ -25,6 +25,8 @@ export const ACTION_LABEL: Record<string, string> = {
   resume: "Resume",
   change_budget: "Change daily budget",
   launch_test: "Launch test",
+  schedule_delivery: "Schedule paid test",
+  cancel_schedule: "Cancel scheduled test",
   request_review: "Request review",
   emergency_pause: "Emergency pause",
 };

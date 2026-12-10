@@ -281,6 +281,15 @@ export async function evaluateTrackingHealth(db: Db, brandId: string, signal: st
   if (cur?.detail.startsWith("Manually marked")) return cur.status as "down";
   await db`insert into tracking_health (brand_id, signal, status, detail, last_event_at, checked_at) values (${brandId}, ${signal}, ${status}, ${detail}, ${last.last}, now())
     on conflict (brand_id, signal) do update set status = excluded.status, detail = excluded.detail, last_event_at = excluded.last_event_at, checked_at = now()`;
+  const { raiseAlert, resolveAlert } = await import("./audit");
+  if (status === "down") {
+    await raiseAlert(db, {
+      brandId, severity: "critical", kind: "tracking_down", dedupeKey: `tracking_down:${signal}`,
+      title: `${eventType.replace(/_/g, " ")} tracking stopped`,
+      body: `${detail} while ads are still spending. Results so far are kept, but budget increases are blocked and ${eventType.replace(/_/g, " ")} counts are treated as unknown until events arrive again.`,
+      suggestedAction: "Check the payment or CRM webhook and the last successful event.",
+    });
+  } else if (status === "healthy") await resolveAlert(db, brandId, `tracking_down:${signal}`);
   return status;
 }
 

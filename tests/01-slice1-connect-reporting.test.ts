@@ -12,8 +12,8 @@ describe("slice 1: read-only connect, discovery, mapping and reporting", () => {
   it("discovers every demo asset through paginated jobs", async () => {
     const assets = await db()<{ kind: string; n: bigint }[]>`select kind, count(*)::bigint as n from meta_assets group by kind order by kind`;
     const byKind = Object.fromEntries(assets.map((a) => [a.kind, Number(a.n)]));
-    expect(byKind.ad_account).toBe(3);
-    expect(byKind.page).toBe(3);
+    expect(byKind.ad_account).toBe(4); // incl. the AI Side Hustle demo account
+    expect(byKind.page).toBe(4);
     expect(byKind.ig_account).toBe(1);
     expect(byKind.dataset).toBeGreaterThanOrEqual(1);
     const client = await db()<{ relationship: string }[]>`select relationship from meta_assets where meta_id = 'act_demo_client'`;

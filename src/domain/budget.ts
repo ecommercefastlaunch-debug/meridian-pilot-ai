@@ -32,6 +32,13 @@ export interface ReservationRequest {
   policy: EffectivePolicy;
   /** True when the action is an experiment launch funded from the experiment allocation. */
   isExperiment?: boolean;
+  /**
+   * A scheduled delivery window. Exposure that cannot overlap it (other windows that end before it
+   * starts or start after it ends) does not count against it; everything unbounded still does.
+   */
+  window?: { start: Date; end: Date } | null;
+  scheduleItemId?: string | null;
+  scheduleVersion?: number | null;
 }
 
 export type ReservationResult =
@@ -122,15 +129,19 @@ export async function reserveBudget(tx: Tx, r: ReservationRequest, now = new Dat
     if (capPct !== null && base > 0n && r.dailyDeltaMinor > bpOf(base, capPct)) return { ok: false, reason: `Increase exceeds the ${capPct / 100}% per-change limit` };
   }
 
-  const owners = await liveOwners(tx, r.tenantId, r.currency);
+  const w = r.window ?? null;
+  const overlaps = (start: Date | null, end: Date | null) => !w || ((start === null || start < w.end) && (end === null || end > w.start));
+  const owners = (await liveOwners(tx, r.tenantId, r.currency)).filter((o) => overlaps(o.start_time, o.end_time));
   for (const o of owners) {
     if (dailyExposure(o, now) === null && (o.ad_account_meta_id === r.adAccountId || o.brand_id === r.brandId)) {
       return { ok: false, reason: `Shared exposure unknown: ${o.meta_id} has a lifetime budget without a known end date or remaining amount. Increases are blocked until it is known.` };
     }
   }
-  const held = await tx<{ brand_id: string; ad_account_meta_id: string; budget_owner_meta_id: string | null; daily_delta_minor: bigint }[]>`
-    select br.brand_id, br.ad_account_meta_id, br.budget_owner_meta_id, br.daily_delta_minor from budget_reservations br
-    where br.tenant_id = ${r.tenantId} and br.currency = ${r.currency} and br.status = 'held'`;
+  const held = (
+    await tx<{ brand_id: string; ad_account_meta_id: string; budget_owner_meta_id: string | null; daily_delta_minor: bigint; window_start: Date | null; window_end: Date | null; schedule_item_id: string | null }[]>`
+    select br.brand_id, br.ad_account_meta_id, br.budget_owner_meta_id, br.daily_delta_minor, br.window_start, br.window_end, br.schedule_item_id from budget_reservations br
+    where br.tenant_id = ${r.tenantId} and br.currency = ${r.currency} and br.status = 'held'`
+  ).filter((h) => overlaps(h.window_start, h.window_end));
 
   const sum = (rows: Array<{ minor: bigint }>) => rows.reduce((a, b) => a + b.minor, 0n);
   const ownersAs = (filter: (o: OwnerRow) => boolean, label: (o: OwnerRow) => string) =>
@@ -151,7 +162,19 @@ export async function reserveBudget(tx: Tx, r: ReservationRequest, now = new Dat
     const [exp] = await tx<{ total: bigint }[]>`
       select coalesce(sum(e.budget_minor / greatest(e.duration_days, 1)), 0)::bigint as total from experiments e
       where e.brand_id = ${r.brandId} and e.status in ('launching','running') and e.currency = ${r.currency}`;
-    exposure.experiments = [{ label: "running experiments (daily share)", minor: exp.total }];
+    // scheduled test ad sets count against the same allocation while their windows overlap this one
+    const sched = await tx<{ minor: bigint }[]>`
+      select coalesce(sum(daily_budget_minor), 0)::bigint as minor from schedule_items
+      where brand_id = ${r.brandId} and currency = ${r.currency} and status in ('meta_scheduled','eligible','delivering')
+        and (${r.scheduleItemId ?? null}::uuid is null or id <> ${r.scheduleItemId ?? null}::uuid)
+        and (${w?.end ?? null}::timestamptz is null or slot_start < ${w?.end ?? null}::timestamptz)
+        and (${w?.start ?? null}::timestamptz is null or slot_end > ${w?.start ?? null}::timestamptz)`;
+    const schedHeld = held.filter((h) => h.brand_id === r.brandId && h.schedule_item_id && h.schedule_item_id !== r.scheduleItemId).reduce((a, h) => a + h.daily_delta_minor, 0n);
+    exposure.experiments = [
+      { label: "running experiments (daily share)", minor: exp.total },
+      { label: "scheduled tests overlapping this window", minor: sched[0].minor },
+      { label: "scheduled tests being sent to Meta", minor: schedHeld },
+    ];
     checks.push({ scope: "experiment allocation", limit: p.brand.experiment_allocation_minor, lines: exposure.experiments });
   }
 
@@ -191,9 +214,11 @@ export async function reserveBudget(tx: Tx, r: ReservationRequest, now = new Dat
 
   // (3) insert; the UNIQUE(proposal_id) makes a second reservation for the same proposal fail
   const [row] = await tx<{ id: string }[]>`
-    insert into budget_reservations (brand_id, tenant_id, proposal_id, ad_account_meta_id, budget_owner_meta_id, currency, daily_delta_minor, account_date)
-    values (${r.brandId}, ${r.tenantId}, ${r.proposalId}, ${r.adAccountId}, ${r.budgetOwnerMetaId}, ${r.currency}, ${r.dailyDeltaMinor}, ${r.accountDate})
-    on conflict (proposal_id) do nothing returning id`;
+    insert into budget_reservations (brand_id, tenant_id, proposal_id, ad_account_meta_id, budget_owner_meta_id, currency, daily_delta_minor, account_date,
+      window_start, window_end, schedule_item_id, schedule_version)
+    values (${r.brandId}, ${r.tenantId}, ${r.proposalId}, ${r.adAccountId}, ${r.budgetOwnerMetaId}, ${r.currency}, ${r.dailyDeltaMinor}, ${r.accountDate},
+      ${w?.start ?? null}, ${w?.end ?? null}, ${r.scheduleItemId ?? null}, ${r.scheduleVersion ?? null})
+    on conflict do nothing returning id`;
   if (!row) return { ok: false, reason: "This proposal already holds a reservation", exposure };
   return { ok: true, reservationId: row.id, exposure, headroomMinor: (minHeadroom ?? 0n) - r.dailyDeltaMinor };
 }

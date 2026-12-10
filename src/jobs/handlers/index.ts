@@ -13,6 +13,10 @@ import { applyRetention } from "@/domain/retention";
 import { checkConnection, discoverPage, syncInsights, syncStructure, verifyAccountGrant } from "@/domain/sync";
 import { requestLaunchActivation } from "@/domain/workflow";
 import { processVideo } from "@/media/process";
+import { prepareBatch, runMediaBuyerReview } from "@/agents/pipeline";
+import { executeCancel, executeItem, monitorSchedules } from "@/domain/schedule";
+import { autoBatch, ensureChannels, importVersion, processChanges, reconcileMapping } from "@/drive/inbox";
+import { DriveError } from "@/drive/client";
 import { enqueue, NonRetryableError, type JobRow } from "../queue";
 
 export type Handler = (job: JobRow, factory?: AdapterFactory) => Promise<unknown>;
@@ -85,7 +89,46 @@ export const HANDLERS: Record<string, Handler> = {
       return out;
     }),
   retention: () => withSystem((tx) => applyRetention(tx)),
+
+  // scheduling paid delivery
+  schedule_prepare: async (j) => {
+    try {
+      return await prepareBatch(p(j, "batchId"), (j.payload.when as string) ?? "next");
+    } catch (err) {
+      if (err instanceof Error && /still processing/.test(err.message)) throw new MetaApiError("transient", err.message);
+      throw err;
+    }
+  },
+  schedule_item_execute: (j, f) => executeItem(p(j, "itemId"), Number(j.payload.version), f),
+  schedule_item_cancel: (j, f) => executeCancel(p(j, "itemId"), p(j, "reason"), p(j, "actor"), f),
+  schedule_monitor: (j, f) => monitorSchedules(p(j, "brandId"), f),
+  media_buyer_review: (j) => runMediaBuyerReview(p(j, "brandId")),
+
+  // Drive inbox. Quota and 5xx errors from Drive are retried by the queue; a permanent refusal is not.
+  drive_reconcile: (j) => driveSettled(() => reconcileMapping(p(j, "mappingId"))),
+  drive_changes: (j) => driveSettled(() => processChanges(p(j, "connectionId"), p(j, "driveKey"))),
+  drive_import: (j) => driveSettled(() => importVersion(p(j, "versionId"))),
+  drive_autobatch: (j) => autoBatch(p(j, "mappingId")),
+  drive_channels: () => ensureChannels(),
+  rules_evaluate: async (j) => {
+    const { evaluateRules } = await import("@/domain/rules");
+    const { appNow } = await import("@/lib/clock");
+    return withSystem(async (tx) => {
+      const today = (await appNow(tx)).toISOString().slice(0, 10);
+      const r = await evaluateRules(tx, p(j, "brandId"), today, { dryRun: false, actor: "system:rules" });
+      return { matched: r.filter((e) => e.matched).length, applied: r.filter((e) => e.applied).length };
+    });
+  },
 };
+
+async function driveSettled<T>(fn: () => Promise<T>): Promise<T> {
+  try {
+    return await fn();
+  } catch (err) {
+    if (err instanceof DriveError && !err.retryable && err.status >= 400 && err.status < 500 && err.status !== 409) throw new NonRetryableError(err.message);
+    throw err;
+  }
+}
 
 export async function runJob(job: JobRow, factory?: AdapterFactory): Promise<unknown> {
   const h = HANDLERS[job.kind];

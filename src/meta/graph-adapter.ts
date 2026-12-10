@@ -352,6 +352,13 @@ export class GraphAdapter implements MetaAdapter {
     await this.client.post(metaId, { daily_budget: dailyBudgetMinor.toString() });
   }
 
+  async setAdSetSchedule(adsetId: string, startTime: string | null, endTime: string | null) {
+    const body: Record<string, string> = {};
+    if (startTime) body.start_time = startTime;
+    if (endTime) body.end_time = endTime;
+    await this.client.post(adsetId, body);
+  }
+
   async getPreview(creativeId: string, adFormat: string) {
     const r = await this.client.get<{ data: Array<{ body: string }> }>(`${creativeId}/previews`, { ad_format: adFormat });
     return r.data[0] ? { html: r.data[0].body } : null;

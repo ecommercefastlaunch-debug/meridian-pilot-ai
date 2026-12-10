@@ -239,7 +239,7 @@ describe("rejections and untrusted content", () => {
 describe("token revocation and data deletion", () => {
   it("disconnect purges the token and the data obtained through it", async () => {
     const r = await sys((tx) => purgeConnection(tx, ids.connectionId, "user:test", "Disconnect requested"));
-    expect(r.accounts.sort()).toEqual(["act_demo_client", "act_demo_ph", "act_demo_us"]);
+    expect(r.accounts.sort()).toEqual(["act_demo_ash", "act_demo_client", "act_demo_ph", "act_demo_us"]);
     const [c] = await db()<{ token_ciphertext: string | null; status: string }[]>`select token_ciphertext, status from meta_connections where id = ${ids.connectionId}`;
     expect(c).toEqual({ token_ciphertext: null, status: "disconnected" });
     expect((await db()`select 1 from insights_daily`).length).toBe(0);

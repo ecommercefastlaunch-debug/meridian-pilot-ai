@@ -8,7 +8,6 @@ import { promisify } from "node:util";
 import type { Db } from "@/lib/db";
 import { env } from "@/lib/env";
 import { audit } from "@/domain/audit";
-import { describeFrames } from "@/agents/vision";
 import { brandKey, downloadToFile, getObjectBuffer, headObject, putObject } from "./storage";
 import { transcribe, type Transcript } from "./transcribe";
 
@@ -45,6 +44,44 @@ async function sha256File(file: string): Promise<string> {
 async function frameAt(file: string, seconds: number, out: string, width = 480): Promise<Buffer> {
   await run("ffmpeg", ["-v", "error", "-y", "-ss", String(seconds), "-i", file, "-frames:v", "1", "-vf", `scale=${width}:-2`, out]);
   return readFile(out);
+}
+
+/** Frame sample times (seconds): dense in the 0-3 s hook window, then spread across the video. */
+export function frameTimes(durationMs: number): number[] {
+  const d = durationMs / 1000;
+  const hook = [0, 0.5, 1, 1.5, 2, 3].filter((t) => t < d);
+  const rest = [0.25, 0.5, 0.75, 0.95].map((f) => Math.round(d * f * 10) / 10).filter((t) => t > 3.5 && t < d);
+  return [...hook, ...rest];
+}
+
+export interface Cues {
+  scene_cuts_ms: number[];
+  silences: Array<{ start_ms: number; end_ms: number }>;
+  has_audio: boolean;
+  analysed_ms: number;
+}
+
+/** Scene cuts and silences in the first 90 s, from ffmpeg filters. Deterministic, no model. */
+export async function extractCues(file: string, durationMs: number, hasAudio: boolean): Promise<Cues> {
+  const limit = String(Math.min(90, Math.ceil(durationMs / 1000)));
+  const cuts: number[] = [];
+  const silences: Cues["silences"] = [];
+  const scene = await run("ffmpeg", ["-v", "info", "-t", limit, "-i", file, "-vf", "select='gt(scene,0.3)',showinfo", "-an", "-f", "null", "-"], { maxBuffer: 20_000_000 }).catch((e) => ({ stderr: String(e.stderr ?? "") }));
+  for (const m of String(scene.stderr).matchAll(/pts_time:([0-9.]+)/g)) cuts.push(Math.round(Number(m[1]) * 1000));
+  if (hasAudio) {
+    const sil = await run("ffmpeg", ["-v", "info", "-t", limit, "-i", file, "-af", "silencedetect=n=-35dB:d=0.4", "-vn", "-f", "null", "-"], { maxBuffer: 20_000_000 }).catch((e) => ({ stderr: String(e.stderr ?? "") }));
+    let start: number | null = null;
+    for (const line of String(sil.stderr).split("\n")) {
+      const a = line.match(/silence_start: ([0-9.]+)/);
+      const b = line.match(/silence_end: ([0-9.]+)/);
+      if (a) start = Math.round(Number(a[1]) * 1000);
+      if (b && start !== null) {
+        silences.push({ start_ms: start, end_ms: Math.round(Number(b[1]) * 1000) });
+        start = null;
+      }
+    }
+  }
+  return { scene_cuts_ms: cuts.slice(0, 60), silences: silences.slice(0, 60), has_audio: hasAudio, analysed_ms: Number(limit) * 1000 };
 }
 
 /** Keyword tags; clearly a heuristic. A person or the creative analyst can override them. */
@@ -105,8 +142,15 @@ export async function processVideo(db: Db, videoId: string): Promise<{ status: s
     const thumb = await frameAt(file, Math.min(1, p.durationMs / 2000), path.join(dir, "thumb.jpg"));
     const thumbKey = brandKey(v.brand_id, "thumbs", `${videoId}.jpg`);
     await putObject(thumbKey, thumb, "image/jpeg");
-    const frames = [];
-    for (const s of [0, 1.5, 3]) if (s * 1000 < p.durationMs) frames.push(await frameAt(file, s, path.join(dir, `f${s}.jpg`), 768));
+    // sampled frames go to storage; the Creative Analyst sees these images, never the MP4 itself
+    const frameKeys: Array<{ t_ms: number; key: string }> = [];
+    for (const t of frameTimes(p.durationMs)) {
+      const buf = await frameAt(file, t, path.join(dir, `f${t}.jpg`), 768);
+      const key = brandKey(v.brand_id, "frames", `${videoId}/${Math.round(t * 1000)}.jpg`);
+      await putObject(key, buf, "image/jpeg");
+      frameKeys.push({ t_ms: Math.round(t * 1000), key });
+    }
+    const cues = await extractCues(file, p.durationMs, p.hasAudio);
 
     let transcript: Transcript | null = null;
     let transcriptNote: string | null = null;
@@ -116,15 +160,15 @@ export async function processVideo(db: Db, videoId: string): Promise<{ status: s
     } catch (err) {
       transcriptNote = `Transcription failed: ${(err as Error).message}`;
     }
-    const vision = await describeFrames(frames).catch((err: Error) => ({ onScreenText: null, first3s: `Unavailable: ${err.message}` }));
     const text = (transcript?.segments ?? []).map((s) => s.text).join(" ");
     const opening = transcript?.segments.find((s) => s.start_ms < 3000)?.text ?? transcript?.segments[0]?.text ?? null;
     const orientation = p.height > p.width ? "vertical" : p.height === p.width ? "square" : "horizontal";
 
     await db`update videos set status = 'ready', content_hash = ${hash}, duration_ms = ${p.durationMs}, width = ${p.width}, height = ${p.height},
         thumbnail_key = ${thumbKey}, transcript = ${transcript ? db.json(transcript as never) : null}, opening_line = ${opening},
-        on_screen_text = ${vision.onScreenText}, first3s_description = ${vision.first3s ?? `${orientation} ${p.width}x${p.height}; opening line: ${opening ?? "none"}`},
-        tags = ${db.json({ ...heuristicTags(`${text} ${vision.onScreenText ?? ""}`), orientation, ...(transcriptNote ? { transcript_note: transcriptNote } : {}) } as never)},
+        first3s_description = coalesce(first3s_description, ${`${orientation} ${p.width}x${p.height}; opening line: ${opening ?? "none"}`}),
+        frame_keys = ${db.json(frameKeys as never)}, cues = ${db.json(cues as never)},
+        tags = ${db.json({ ...heuristicTags(text), orientation, ...(transcriptNote ? { transcript_note: transcriptNote } : {}) } as never)},
         failure_reason = null, processed_at = now()
       where id = ${videoId}`;
     await audit(db, { brandId: v.brand_id, actor: "system:media", action: "video.processed", target: videoId, detail: { duration_ms: p.durationMs, width: p.width, height: p.height, transcript: !!transcript } });

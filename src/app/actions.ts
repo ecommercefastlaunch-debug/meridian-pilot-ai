@@ -52,13 +52,14 @@ async function run(fd: FormData, roles: Role[], fn: (u: SessionUser, brandId: st
 
 // ---------------------------------------------------------------- session
 export async function loginAction(fd: FormData) {
-  let target = "/";
+  const next = s(fd, "next");
+  let target = next.startsWith("/") && !next.startsWith("//") && !next.startsWith("/\\") ? next : "/";
   try {
     const h = await headers();
     const { token, expires } = await login(s(fd, "email"), String(fd.get("password") ?? ""), h.get("x-forwarded-for") ?? "");
     (await cookies()).set(SESSION_COOKIE, token, cookieOptions(expires));
   } catch (e) {
-    target = `/login?error=${encodeURIComponent(e instanceof AuthError ? e.message : "Sign-in failed")}`;
+    target = `/login?error=${encodeURIComponent(e instanceof AuthError ? e.message : "Sign-in failed")}${next ? `&next=${encodeURIComponent(next)}` : ""}`;
   }
   redirect(target);
 }

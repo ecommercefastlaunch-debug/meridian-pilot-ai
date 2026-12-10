@@ -1,14 +1,14 @@
 import type { Db } from "@/lib/db";
 import { audit } from "./audit";
 
-export const ACTIONS = ["create_paused", "activate", "pause", "resume", "change_budget", "launch_test", "request_review", "emergency_pause"] as const;
+export const ACTIONS = ["create_paused", "activate", "pause", "resume", "change_budget", "launch_test", "request_review", "emergency_pause", "schedule_delivery", "cancel_schedule"] as const;
 export type Action = (typeof ACTIONS)[number];
 export type Mode = "observe" | "approval" | "autopilot";
 
 /** Actions that can increase spend. Blank limits never authorise these. */
-export const POSITIVE_SPEND_ACTIONS: ReadonlySet<Action> = new Set(["activate", "resume", "change_budget", "launch_test"]);
+export const POSITIVE_SPEND_ACTIONS: ReadonlySet<Action> = new Set(["activate", "resume", "change_budget", "launch_test", "schedule_delivery"]);
 /** Actions an owner may allow to run unattended in Autopilot. */
-export const AUTOPILOT_SELECTABLE: Action[] = ["launch_test", "create_paused", "activate", "pause", "resume", "change_budget"];
+export const AUTOPILOT_SELECTABLE: Action[] = ["launch_test", "schedule_delivery", "create_paused", "activate", "pause", "resume", "change_budget"];
 
 export interface PolicyVersion {
   id: string;

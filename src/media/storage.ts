@@ -75,6 +75,19 @@ export async function putObject(key: string, body: Buffer, contentType: string):
   await writeFile(p, body);
 }
 
+/** Stream a local file (worker temp file) into storage without buffering it in memory. */
+export async function putFile(key: string, file: string, contentType: string): Promise<void> {
+  if (env().STORAGE_DRIVER === "s3") {
+    const { size } = await stat(file);
+    await client().send(new PutObjectCommand({ Bucket: env().S3_BUCKET, Key: key, Body: createReadStream(file), ContentLength: size, ContentType: contentType }));
+    return;
+  }
+  const p = localPath(key);
+  await mkdir(path.dirname(p), { recursive: true });
+  const { copyFile } = await import("node:fs/promises");
+  await copyFile(file, p);
+}
+
 export async function getObjectBuffer(key: string): Promise<Buffer> {
   if (env().STORAGE_DRIVER === "s3") {
     const res = await client().send(new GetObjectCommand({ Bucket: env().S3_BUCKET, Key: key }));

@@ -78,6 +78,44 @@ Create one Meta app per environment (Business type). In the App Dashboard:
 2. Run `npm run smoke:meta` locally with the preview `DATABASE_URL` and keys. It makes GET requests only and prints counts.
 3. Map one ad account to a brand. Leave the brand in **Observe**. Watch one day of syncs before allowing any writes.
 
+## 7. Release 0003: Claude, Drive inbox and scheduling
+
+Additive migration `0003_claude_drive_scheduling.sql`: new tables only, new nullable or defaulted columns on `videos`, `variants`, `budget_reservations`, `proposals` and `launches`, and two new allowed proposal actions. Existing data and screens are unchanged.
+
+Order:
+
+1. Take a restore point (point-in-time recovery or `pg_dump`).
+2. `DATABASE_URL=... npm run db:migrate` (Railway also runs it before the worker deploy).
+3. Deploy the worker, then the web app. Both need the same new variables (table below).
+4. Run `npm run setup:claude` for that environment.
+5. On staging, run `npm run staging:verify -- --confirm` ([first-run.md](first-run.md)).
+
+The worker does all the work (Drive changes, imports, Claude runs, Meta writes, monitoring), so nothing depends on a laptop or a browser tab staying open. Vercel only serves pages, OAuth, the MCP endpoint and webhooks, and enqueues jobs.
+
+**Rollback of 0003:** roll back the web app and worker first (previous deployment). The older code ignores the new tables, so usually that is all you need. To remove the schema too, cancel every scheduled test still on Meta, take a restore point, then run `migrations/rollback/0003_down.sql` by hand with `psql`. It refuses while scheduled ad sets are still active on Meta.
+
+### Variables and secrets
+
+Same names in Vercel and Railway; different values per environment. Never commit them.
+
+| Name | Needed | Notes |
+|---|---|---|
+| `APP_ENV`, `APP_URL` | always | `preview` or `production`; public https URL without trailing slash |
+| `DATABASE_URL` | always | pooled URL on Vercel, direct on Railway |
+| `SESSION_SECRET`, `CRON_SECRET`, `CRM_WEBHOOK_SECRET`, `CUSTOMER_HASH_SALT`, `META_WEBHOOK_VERIFY_TOKEN` | always | `openssl rand -hex 32` each |
+| `TOKEN_ENCRYPTION_KEYS`, `TOKEN_ENCRYPTION_ACTIVE_VERSION` | always | also encrypts the Google key and Drive upload sessions |
+| `META_APP_ID`, `META_APP_SECRET`, `META_LOGIN_CONFIG_ID` | always | one Meta app per environment |
+| `STORAGE_DRIVER=s3`, `S3_ENDPOINT`, `S3_REGION`, `S3_BUCKET`, `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY` | always | private bucket |
+| `ANTHROPIC_API_KEY` | for Claude | one key per environment, from that environment's Console workspace |
+| `AGENT_MODEL` | for Claude | `claude-opus-5-5` |
+| `ANTHROPIC_WORKSPACE_LABEL` | optional | shown on runs |
+| `DRIVE_WEBHOOK_URL` | optional | `{APP_URL}/api/drive/notifications`; without it, polling every 5 minutes |
+| `GOOGLE_OAUTH_CLIENT_ID`, `GOOGLE_OAUTH_CLIENT_SECRET` | only for the OAuth option | the service account key is pasted in the dashboard instead |
+| `ALLOW_ACTIVATION` | **never on staging** | staging stops at verified paused drafts unless this is `1` |
+| `TRANSCRIBE_PROVIDER`, `OPENAI_API_KEY` | optional | `openai` for Whisper transcripts |
+
+Live spend is never enabled by installing: a new brand starts in Observe, staging cannot activate, and production needs your approval (or a standing authorization you create) for every test.
+
 ## Monitoring
 
 - **Health:** `/api/healthz` (web, checks the database) and the worker's `/healthz` (database plus a loop heartbeat). Point an uptime monitor at both.
@@ -114,15 +152,16 @@ Create one Meta app per environment (Business type). In the App Dashboard:
 | Railway worker (small, always on) | about USD 5–20/month by usage |
 | Postgres (Neon or Supabase starter paid tier) | about USD 19–25/month |
 | Cloudflare R2 | storage about USD 0.015/GB-month, no egress fees |
-| Anthropic API (only with `AGENT_PROVIDER=anthropic`) | by tokens used; hourly agent runs per brand |
+| Anthropic API | by tokens used: a few calls per new video and per batch, one review per brand per day; capped per brand on the Agents screen (default USD 25/month) and by the Console workspace limit |
+| Google Drive API | free |
 | OpenAI Whisper (only with `TRANSCRIBE_PROVIDER=openai`) | per audio minute |
 | Meta Marketing API | free |
 
-The deterministic agent provider costs nothing and is the default. Ad spend is separate and controlled by the envelopes.
+Demo fixtures cost nothing. Ad spend is separate and controlled by the envelopes.
 
 ## Known gaps
 
 - Insights are synced at account and object level. Breakdowns (age, placement and so on) are checked for compatibility but not synced on a schedule yet.
 - Organic posting and comment replies are not built; the flags exist and default to off.
-- On-screen text and the first-3-seconds description need a vision provider. Without one they fall back to the transcript and frame metadata.
-- Nothing has run against the real Meta API. The first live check above is the way to find differences between the documentation and real responses.
+- Nothing has run against the real Meta API, Google Drive API or the Claude API with a production key; the staging verification script is the first live check of each.
+- The chat connector has been tested with the protocol's JSON-RPC messages and the OAuth flow in automated tests, not yet from Claude itself. The first live check above is the way to find differences between the documentation and real responses.
