@@ -74,12 +74,13 @@ export async function applySnapshot(db: Db, brandId: string, s: MetaObjectSnapsh
     await db`insert into meta_objects (brand_id, ad_account_meta_id, level, meta_id, parent_meta_id, campaign_meta_id, name, objective, status, effective_status,
         daily_budget_minor, lifetime_budget_minor, budget_remaining_minor, spend_cap_minor, is_budget_owner, bid_strategy, optimization_goal, conversion_event,
         special_ad_categories, placements, start_time, end_time, review_feedback, issues_info, page_meta_id, link_url, pause_reason, state_hash,
-        meta_updated_time, last_synced_at, management)
+        meta_updated_time, last_synced_at, management, creative_meta_id, meta_created_time)
       values (${brandId}, ${s.accountMetaId}, ${s.level}, ${s.metaId}, ${s.parentMetaId}, ${s.campaignMetaId}, ${s.name}, ${s.objective ?? null}, ${s.status},
         ${s.effectiveStatus}, ${s.dailyBudgetMinor}, ${s.lifetimeBudgetMinor}, ${s.budgetRemainingMinor ?? null}, ${s.spendCapMinor ?? null}, ${isBudgetOwner},
         ${s.bidStrategy ?? null}, ${s.optimizationGoal ?? null}, ${s.conversionEvent ?? null}, ${s.specialAdCategories ?? []}, ${json(s.placements ?? {})},
         ${s.startTime ?? null}, ${s.endTime ?? null}, ${json(s.reviewFeedback)}, ${json(s.issuesInfo)}, ${s.pageMetaId ?? null}, ${s.linkUrl ?? null},
-        ${pauseReason}, ${hash}, ${s.updatedTime ?? null}, now(), ${origin.kind === "own_write" ? "managed" : "monitor_only"})`;
+        ${pauseReason}, ${hash}, ${s.updatedTime ?? null}, now(), ${origin.kind === "own_write" ? "managed" : "monitor_only"},
+        ${s.creativeMetaId ?? null}, ${s.createdTime ?? null})`;
     return { changed: true, external: false };
   }
 
@@ -92,10 +93,13 @@ export async function applySnapshot(db: Db, brandId: string, s: MetaObjectSnapsh
       review_feedback = ${json(s.reviewFeedback)}, issues_info = ${json(s.issuesInfo)}, page_meta_id = coalesce(${s.pageMetaId ?? null}, page_meta_id),
       link_url = coalesce(${s.linkUrl ?? null}, link_url), pause_reason = ${pauseReason}, state_hash = ${hash}, meta_updated_time = ${s.updatedTime ?? null},
       last_synced_at = now(),
+      creative_meta_id = coalesce(${s.creativeMetaId ?? null}, creative_meta_id), meta_created_time = coalesce(${s.createdTime ?? null}, meta_created_time),
       local_version = local_version + ${changed ? 1 : 0},
       manual_override_until = case when ${external} and management = 'managed' then now() + interval '7 days' else manual_override_until end,
       manual_override_note = case when ${external} and management = 'managed' then 'Edited outside this app; automation respects the edit until released' else manual_override_note end
     where id = ${prev.id}`;
+  if (statusChanged && s.level === "ad")
+    await audit(db, { brandId, actor: origin.kind === "sync" ? "system:sync" : "system:executor", action: "object.status_changed", target: `ad:${s.metaId}`, detail: { from: prev.effective_status, to: s.effectiveStatus } });
 
   if (external) {
     // a manual edit invalidates every pending write bound to the old object version

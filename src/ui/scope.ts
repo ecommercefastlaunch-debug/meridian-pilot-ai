@@ -1,4 +1,6 @@
 import { cookies } from "next/headers";
+import { appNow } from "@/lib/clock";
+import { sql } from "@/lib/db";
 import type { BrandContext } from "./data";
 import { priorWindow, shortRange, windowFor } from "./period";
 import { chosenAccounts } from "./chosen-accounts";
@@ -41,10 +43,12 @@ export async function readScope(brandId: string, accounts: Account[], sp: { days
   const chosen = chosenAccounts(accounts, sp.acct ?? jar.get(acctCookie(brandId))?.value ?? null);
   const account = chosen.length === 1 ? chosen[0] : null;
   const tz = chosen[0]?.timezone ?? null;
-  const today = localToday(tz);
+  // the demo world runs on its simulated clock; elsewhere appNow is the real time
+  const now = await appNow(sql());
+  const today = localToday(tz, now);
   const range: Range = parseRange(sp.days, today) ?? parseRange(jar.get(DAYS_COOKIE)?.value, today) ?? { kind: "preset", days: 7 };
   const w = range.kind === "preset"
-    ? windowFor(tz, range.days)
+    ? windowFor(tz, range.days, now)
     : { since: range.since, until: range.until, label: `${range.since} to ${range.until} (${tz ?? "UTC"})` };
   const days = range.kind === "preset" ? range.days : spanDays(range.since, range.until);
   const prev = priorWindow(w, days);

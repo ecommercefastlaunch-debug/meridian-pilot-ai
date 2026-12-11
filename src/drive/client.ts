@@ -15,7 +15,7 @@ import { UserError } from "@/lib/errors";
  */
 
 export const DRIVE_SCOPES = ["https://www.googleapis.com/auth/drive.readonly", "https://www.googleapis.com/auth/drive.file"];
-export const FILE_FIELDS = "id,name,mimeType,size,md5Checksum,parents,trashed,driveId,createdTime,modifiedTime,owners(emailAddress),lastModifyingUser(emailAddress),capabilities(canDownload)";
+export const FILE_FIELDS = "id,name,mimeType,size,md5Checksum,parents,trashed,driveId,createdTime,modifiedTime,owners(emailAddress),lastModifyingUser(emailAddress),capabilities(canDownload),appProperties,shortcutDetails(targetId,targetMimeType)";
 
 export interface DriveFile {
   id: string;
@@ -31,6 +31,9 @@ export interface DriveFile {
   owners?: Array<{ emailAddress?: string }>;
   lastModifyingUser?: { emailAddress?: string };
   capabilities?: { canDownload?: boolean };
+  /** Set by Ads Pilot on folders it creates (e.g. adsPilotRole=archive). */
+  appProperties?: Record<string, string>;
+  shortcutDetails?: { targetId?: string; targetMimeType?: string };
 }
 
 export interface DriveChange {

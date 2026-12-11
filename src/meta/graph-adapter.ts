@@ -4,6 +4,13 @@ import { MetaApiError } from "./errors";
 import { GraphClient, type GraphClientHooks } from "./graph-client";
 import type {
   AccountInfo,
+  CreativeInfo,
+  HistoryPage,
+  MediaImage,
+  MediaKey,
+  MediaSource,
+  MediaVideo,
+  PagePost,
   AdSetSpec,
   AdSpec,
   AssetKind,
@@ -18,6 +25,7 @@ import type {
   TokenInfo,
   VideoUploadInput,
   WindowReach,
+  CustomAudienceInfo, DeliveryEstimate, InterestResult, LookalikeSpec, PostGone, WebsiteAudienceSpec,
 } from "./types";
 
 type Paged<T> = { data: T[]; paging?: { cursors?: { after?: string }; next?: string } };
@@ -26,8 +34,8 @@ const OBJECT_FIELDS: Record<ObjectLevel, string> = {
   campaign:
     "id,name,objective,status,effective_status,daily_budget,lifetime_budget,budget_remaining,spend_cap,bid_strategy,special_ad_categories,start_time,stop_time,updated_time,issues_info",
   adset:
-    "id,name,campaign_id,status,effective_status,daily_budget,lifetime_budget,budget_remaining,bid_strategy,optimization_goal,promoted_object,targeting{publisher_platforms,facebook_positions,instagram_positions,geo_locations},start_time,end_time,updated_time,issues_info",
-  ad: "id,name,adset_id,campaign_id,status,effective_status,creative{id},ad_review_feedback,issues_info,updated_time",
+    "id,name,campaign_id,status,effective_status,daily_budget,lifetime_budget,budget_remaining,bid_strategy,optimization_goal,promoted_object,targeting,start_time,end_time,updated_time,issues_info",
+  ad: "id,name,adset_id,campaign_id,status,effective_status,creative{id},ad_review_feedback,issues_info,updated_time,created_time",
   creative: "id,name,status,object_story_spec,effective_object_story_id,thumbnail_url",
 };
 
@@ -37,6 +45,7 @@ const INSIGHT_FIELDS = [
   "reach",
   "outbound_clicks",
   "inline_link_clicks",
+  "clicks",
   "actions",
   "action_values",
   "video_play_actions",
@@ -60,8 +69,8 @@ export class GraphAdapter implements MetaAdapter {
   private client: GraphClient;
   constructor(
     private readonly accessToken: string,
-    hooks?: GraphClientHooks,
-    fetchImpl?: typeof fetch,
+    private readonly hooks?: GraphClientHooks,
+    private readonly fetchImpl?: typeof fetch,
   ) {
     this.client = new GraphClient({ accessToken, appSecret: env().META_APP_SECRET, hooks, fetchImpl });
   }
@@ -324,33 +333,61 @@ export class GraphAdapter implements MetaAdapter {
       campaign_id: spec.campaignId,
       status: "PAUSED",
       daily_budget: spec.dailyBudgetMinor ? spec.dailyBudgetMinor.toString() : undefined,
+      lifetime_budget: spec.lifetimeBudgetMinor ? spec.lifetimeBudgetMinor.toString() : undefined,
       billing_event: spec.billingEvent,
       optimization_goal: spec.optimizationGoal,
       promoted_object: spec.promotedObject,
       targeting: spec.targeting,
       start_time: spec.startTime,
       end_time: spec.endTime,
-      bid_strategy: spec.dailyBudgetMinor ? "LOWEST_COST_WITHOUT_CAP" : undefined,
+      bid_strategy: spec.dailyBudgetMinor || spec.lifetimeBudgetMinor ? "LOWEST_COST_WITHOUT_CAP" : undefined,
     });
   }
 
   async createCreative(adAccountId: string, spec: CreativeSpec) {
-    return this.client.post<{ id: string }>(`${adAccountId}/adcreatives`, {
-      name: `${spec.name} [${spec.clientRef}]`,
-      url_tags: spec.urlTags,
-      object_story_spec: {
-        page_id: spec.pageId,
-        instagram_user_id: spec.instagramUserId ?? undefined,
-        video_data: {
-          video_id: spec.videoId,
-          image_url: spec.thumbnailUrl ?? undefined,
-          message: spec.primaryText,
-          title: spec.headline,
-          link_description: spec.description,
-          call_to_action: { type: spec.ctaType, value: { link: spec.linkUrl } },
+    const cta = { type: spec.ctaType, value: { link: spec.linkUrl } };
+    let body: Record<string, unknown>;
+    if (spec.objectStoryId) {
+      // reuse an existing post as-is: Meta keeps its id, copy and eligible engagement
+      body = { object_story_id: spec.objectStoryId };
+    } else if (spec.videoId) {
+      body = {
+        object_story_spec: {
+          page_id: spec.pageId,
+          instagram_user_id: spec.instagramUserId ?? undefined,
+          video_data: {
+            video_id: spec.videoId,
+            image_hash: spec.imageHash ?? undefined,
+            image_url: spec.imageHash ? undefined : (spec.thumbnailUrl ?? undefined),
+            message: spec.primaryText,
+            title: spec.headline,
+            link_description: spec.description,
+            call_to_action: cta,
+          },
         },
-      },
-    });
+      };
+    } else if (spec.imageHash) {
+      body = {
+        object_story_spec: {
+          page_id: spec.pageId,
+          instagram_user_id: spec.instagramUserId ?? undefined,
+          link_data: { image_hash: spec.imageHash, link: spec.linkUrl, message: spec.primaryText, name: spec.headline, description: spec.description || undefined, call_to_action: cta },
+        },
+      };
+    } else throw new MetaApiError("invalid", "A creative needs a video, an image or an existing post");
+    return this.client.post<{ id: string }>(`${adAccountId}/adcreatives`, { name: `${spec.name} [${spec.clientRef}]`, url_tags: spec.urlTags, ...body });
+  }
+
+  async uploadImage(adAccountId: string, input: { bytes: Buffer; name: string }) {
+    const r = await this.client.post<{ images?: Record<string, { hash?: string; url?: string }> }>(`${adAccountId}/adimages`, { bytes: input.bytes.toString("base64"), name: input.name.slice(0, 100) });
+    const first = Object.values(r.images ?? {})[0];
+    if (!first?.hash) throw new MetaApiError("invalid", "Meta did not return an image hash");
+    return { hash: first.hash, url: first.url ?? null };
+  }
+
+  async getCreative(adAccountId: string, creativeId: string): Promise<CreativeInfo> {
+    const r = await this.client.get<Record<string, unknown>>(creativeId, { fields: CREATIVE_FIELDS, thumbnail_width: 480, thumbnail_height: 480 });
+    return toCreativeInfo(adAccountId, r);
   }
 
   async createAd(adAccountId: string, spec: AdSpec) {
@@ -375,6 +412,203 @@ export class GraphAdapter implements MetaAdapter {
     if (startTime) body.start_time = startTime;
     if (endTime) body.end_time = endTime;
     await this.client.post(adsetId, body);
+  }
+
+  // ----------------------------------------------------------------------------- creative library (read only)
+
+  async listAdsHistory(adAccountId: string, cursor: string | null): Promise<HistoryPage<MetaObjectSnapshot>> {
+    // The ads edge leaves out archived and deleted ads unless asked by status. Deleted ads are only
+    // returned for a while after deletion; if Meta refuses the DELETED filter, ask again without it.
+    const [mode, after] = decodeCursor(cursor, "all");
+    const statuses = mode === "all" ? [...AD_HISTORY_STATUSES, "DELETED"] : AD_HISTORY_STATUSES;
+    try {
+      const r = await this.client.get<Paged<Record<string, unknown>>>(`${adAccountId}/ads`, {
+        // the ad set and campaign come in the same call, so archived parents get names and dates too
+        fields: `${OBJECT_FIELDS.ad},adset{${OBJECT_FIELDS.adset}},campaign{${OBJECT_FIELDS.campaign}}`,
+        filtering: JSON.stringify([{ field: "effective_status", operator: "IN", value: statuses }]),
+        limit: 200,
+        after: after ?? undefined,
+      });
+      const next = r.paging?.next ? (r.paging.cursors?.after ?? null) : null;
+      const parents = new Map<string, MetaObjectSnapshot>();
+      for (const o of r.data) {
+        const c = o.campaign as Record<string, unknown> | undefined;
+        const s = o.adset as Record<string, unknown> | undefined;
+        if (c?.id) parents.set(`c:${c.id}`, toSnapshot("campaign", adAccountId, c));
+        if (s?.id) parents.set(`s:${s.id}`, toSnapshot("adset", adAccountId, s));
+      }
+      return { items: r.data.map((o) => toSnapshot("ad", adAccountId, o)), nextCursor: next ? encodeCursor(mode, next) : null, parents: [...parents.values()] };
+    } catch (err) {
+      if (mode === "all" && !after && err instanceof MetaApiError && err.errorClass === "invalid") {
+        const page = await this.listAdsHistory(adAccountId, encodeCursor("nodeleted", null));
+        return { ...page, note: "Meta did not return deleted ads for this account; archived, paused and completed ads are included." };
+      }
+      throw err;
+    }
+  }
+
+  async listCreatives(adAccountId: string, cursor: string | null): Promise<HistoryPage<CreativeInfo>> {
+    const r = await this.client.get<Paged<Record<string, unknown>>>(`${adAccountId}/adcreatives`, {
+      fields: CREATIVE_FIELDS,
+      thumbnail_width: 480,
+      thumbnail_height: 480,
+      limit: 100,
+      after: cursor ?? undefined,
+    });
+    return { items: r.data.map((c) => toCreativeInfo(adAccountId, c)), nextCursor: r.paging?.next ? (r.paging.cursors?.after ?? null) : null };
+  }
+
+  async listAdImages(adAccountId: string, cursor: string | null): Promise<HistoryPage<MediaImage>> {
+    const r = await this.client.get<Paged<Record<string, unknown>>>(`${adAccountId}/adimages`, {
+      fields: "hash,name,url,width,height,original_width,original_height,created_time,status",
+      limit: 200,
+      after: cursor ?? undefined,
+    });
+    return {
+      items: r.data.filter((i) => i.status !== "DELETED").map((i) => ({
+        hash: String(i.hash),
+        name: String(i.name ?? i.hash),
+        url: (i.url as string | undefined) ?? null,
+        width: num(i.width),
+        height: num(i.height),
+        originalWidth: num(i.original_width),
+        originalHeight: num(i.original_height),
+        createdTime: i.created_time ? new Date(String(i.created_time)) : null,
+      })),
+      nextCursor: r.paging?.next ? (r.paging.cursors?.after ?? null) : null,
+    };
+  }
+
+  async listAdVideos(adAccountId: string, cursor: string | null): Promise<HistoryPage<MediaVideo>> {
+    const r = await this.client.get<Paged<Record<string, unknown>>>(`${adAccountId}/advideos`, {
+      fields: "id,title,picture,length,created_time",
+      limit: 100,
+      after: cursor ?? undefined,
+    });
+    return {
+      items: r.data.map((v) => ({
+        id: String(v.id),
+        title: String(v.title ?? `Video ${v.id}`),
+        thumbnailUrl: (v.picture as string | undefined) ?? null,
+        durationMs: v.length !== undefined ? Math.round(Number(v.length) * 1000) : null,
+        createdTime: v.created_time ? new Date(String(v.created_time)) : null,
+      })),
+      nextCursor: r.paging?.next ? (r.paging.cursors?.after ?? null) : null,
+    };
+  }
+
+  async listPagePosts(pageId: string, cursor: string | null): Promise<HistoryPage<PagePost>> {
+    // Page posts are read with the Page's own token, fetched here and kept in memory for this call only.
+    const tok = await this.client.get<{ access_token?: string }>(pageId, { fields: "access_token" });
+    if (!tok.access_token) throw new MetaApiError("permission", "No Page access: the connected Meta user needs a role on this Page with pages_read_engagement");
+    const pageClient = new GraphClient({ accessToken: tok.access_token, appSecret: env().META_APP_SECRET, hooks: this.hooks, fetchImpl: this.fetchImpl });
+    // promotable_posts with include_inline=true also returns posts created inside ads (dark posts)
+    const r = await pageClient.get<Paged<Record<string, unknown>>>(`${pageId}/promotable_posts`, {
+      fields: POST_FIELDS,
+      include_inline: "true",
+      limit: 50,
+      after: cursor ?? undefined,
+    });
+    return { items: r.data.map((p) => toPagePost(p, pageId)), nextCursor: r.paging?.next ? (r.paging.cursors?.after ?? null) : null };
+  }
+
+  async getPost(pageId: string, postId: string): Promise<PagePost | PostGone> {
+    const tok = await this.client.get<{ access_token?: string }>(pageId, { fields: "access_token" }).catch(() => ({ access_token: undefined }));
+    if (!tok.access_token) return { missing: "inaccessible", detail: "No Page access: the connected Meta user needs a role on this Page" };
+    const pageClient = new GraphClient({ accessToken: tok.access_token, appSecret: env().META_APP_SECRET, hooks: this.hooks, fetchImpl: this.fetchImpl });
+    try {
+      return toPagePost(await pageClient.get<Record<string, unknown>>(postId, { fields: POST_FIELDS }), pageId);
+    } catch (err) {
+      if (err instanceof MetaApiError && err.errorClass === "not_found") return { missing: "deleted", detail: "Meta no longer returns this post (deleted, or removed by Meta)" };
+      if (err instanceof MetaApiError && err.errorClass === "permission") return { missing: "inaccessible", detail: err.message };
+      throw err;
+    }
+  }
+
+  async listCustomAudiences(adAccountId: string, cursor: string | null): Promise<Page<CustomAudienceInfo>> {
+    const r = await this.client.get<Paged<Record<string, unknown>>>(`${adAccountId}/customaudiences`, { fields: AUDIENCE_FIELDS, limit: 100, after: cursor ?? undefined });
+    return { items: r.data.map(toAudience), nextCursor: r.paging?.next ? (r.paging.cursors?.after ?? null) : null };
+  }
+
+  async getCustomAudience(audienceId: string): Promise<CustomAudienceInfo> {
+    return toAudience(await this.client.get<Record<string, unknown>>(audienceId, { fields: AUDIENCE_FIELDS }));
+  }
+
+  async searchInterests(adAccountId: string, q: string): Promise<InterestResult[]> {
+    const r = await this.client.get<{ data: Array<{ id: string; name: string; path?: string[]; audience_size_lower_bound?: number }> }>("search", { type: "adinterest", q: q.slice(0, 100), limit: 25 });
+    return r.data.map((i) => ({ id: String(i.id), name: i.name, path: i.path ?? [], audienceSize: i.audience_size_lower_bound ?? null }));
+  }
+
+  async validateInterests(adAccountId: string, ids: string[]) {
+    if (!ids.length) return [];
+    const r = await this.client.get<{ data: Array<{ id: string; name: string; valid: boolean; audience_size?: number }> }>("search", { type: "adinterestvalid", interest_fbid_list: JSON.stringify(ids) });
+    return r.data.map((i) => ({ id: String(i.id), name: i.name, valid: !!i.valid, audienceSize: i.audience_size ?? null }));
+  }
+
+  async createLookalike(adAccountId: string, spec: LookalikeSpec) {
+    // from v27.0 lookalike_spec takes no country; the ad set's own location targeting applies
+    const lookalike = { ratio: spec.ratio, ...(spec.startingRatio !== undefined ? { starting_ratio: spec.startingRatio } : {}) };
+    return this.client.post<{ id: string }>(`${adAccountId}/customaudiences`, { name: `${spec.name} [${spec.clientRef}]`, subtype: "LOOKALIKE", origin_audience_id: spec.originAudienceId, lookalike_spec: JSON.stringify(lookalike) });
+  }
+
+  async createWebsiteAudience(adAccountId: string, spec: WebsiteAudienceSpec) {
+    const rule = {
+      inclusions: {
+        operator: "or",
+        rules: [{
+          event_sources: [{ id: spec.pixelId, type: "pixel" }],
+          retention_seconds: spec.retentionDays * 86_400,
+          ...(spec.event ? { filter: { operator: "and", filters: [{ field: "event", operator: "eq", value: spec.event }] } } : {}),
+        }],
+      },
+    };
+    return this.client.post<{ id: string }>(`${adAccountId}/customaudiences`, { name: `${spec.name} [${spec.clientRef}]`, rule: JSON.stringify(rule), retention_days: spec.retentionDays, prefill: "true" });
+  }
+
+  async findAudienceByClientRef(adAccountId: string, clientRef: string): Promise<string | null> {
+    let after: string | undefined;
+    for (let i = 0; i < 10; i++) {
+      const r = await this.client.get<Paged<{ id: string; name?: string }>>(`${adAccountId}/customaudiences`, { fields: "id,name", limit: 200, after });
+      const hit = r.data.find((o) => (o.name ?? "").includes(clientRef));
+      if (hit) return hit.id;
+      if (!r.paging?.next) return null;
+      after = r.paging.cursors?.after;
+    }
+    return null;
+  }
+
+  async getTargetingSentence(adsetId: string): Promise<string[]> {
+    const r = await this.client.get<{ data?: Array<{ content?: string; children?: string[] }> }>(`${adsetId}/targetingsentencelines`, {});
+    return (r.data ?? []).map((l) => [l.content, ...(l.children ?? [])].filter(Boolean).join(" ")).filter(Boolean);
+  }
+
+  async deliveryEstimate(adAccountId: string, targeting: Record<string, unknown>, optimizationGoal: string, promotedObject: Record<string, string> | null): Promise<DeliveryEstimate | null> {
+    const r = await this.client.get<{ data?: Array<{ estimate_ready?: boolean; estimate_mau?: number; estimate_dau?: number; estimate_mau_lower_bound?: number; estimate_mau_upper_bound?: number }> }>(`${adAccountId}/delivery_estimate`, {
+      targeting_spec: JSON.stringify(targeting), optimization_goal: optimizationGoal, ...(promotedObject ? { promoted_object: JSON.stringify(promotedObject) } : {}),
+    });
+    const e = r.data?.[0];
+    if (!e) return null;
+    const n = (x: number | undefined) => (x === undefined || x < 0 ? null : x);
+    return { ready: !!e.estimate_ready, mau: n(e.estimate_mau), dau: n(e.estimate_dau), lower: n(e.estimate_mau_lower_bound), upper: n(e.estimate_mau_upper_bound) };
+  }
+
+  async mediaSource(adAccountId: string, kind: "video" | "image", key: string): Promise<MediaSource | null> {
+    if (kind === "video") {
+      const v = await this.client.get<{ source?: string; length?: number; format?: Array<{ width?: number; height?: number }> }>(key, { fields: "source,length" }).catch((err) => {
+        if (err instanceof MetaApiError && err.errorClass === "not_found") return null;
+        throw err;
+      });
+      if (!v?.source) return null;
+      return { url: v.source, quality: "rendition", mime: "video/mp4", durationMs: v.length !== undefined ? Math.round(v.length * 1000) : null };
+    }
+    const r = await this.client.get<Paged<{ hash: string; url?: string; width?: number; height?: number; original_width?: number; original_height?: number }>>(`${adAccountId}/adimages`, {
+      fields: "hash,url,width,height,original_width,original_height",
+      hashes: JSON.stringify([key]),
+    });
+    const img = r.data[0];
+    if (!img?.url) return null;
+    const original = !!img.original_width && img.width === img.original_width && img.height === img.original_height;
+    return { url: img.url, quality: original ? "original" : "rendition", mime: "image/jpeg", width: img.width ?? null, height: img.height ?? null };
   }
 
   async getPreview(creativeId: string, adFormat: string) {
@@ -436,11 +670,113 @@ function toSnapshot(level: ObjectLevel, accountId: string, o: Record<string, unk
     conversionEvent: promoted.custom_event_type ?? null,
     specialAdCategories: (o.special_ad_categories as string[] | undefined) ?? [],
     placements: { publisher_platforms: t.publisher_platforms, facebook_positions: t.facebook_positions, instagram_positions: t.instagram_positions },
+    ...(level === "adset" ? { targeting: o.targeting ? t : null } : {}),
     startTime: o.start_time ? new Date(String(o.start_time)) : null,
     endTime: o.end_time || o.stop_time ? new Date(String(o.end_time ?? o.stop_time)) : null,
     reviewFeedback: (o.ad_review_feedback as Record<string, unknown> | undefined) ?? null,
     issuesInfo: (o.issues_info as unknown[] | undefined) ?? null,
     updatedTime: o.updated_time ? new Date(String(o.updated_time)) : null,
+    ...(level === "ad"
+      ? { creativeMetaId: ((o.creative as { id?: string } | undefined)?.id ?? null), createdTime: o.created_time ? new Date(String(o.created_time)) : null }
+      : {}),
+  };
+}
+
+const AD_HISTORY_STATUSES = ["ACTIVE", "PAUSED", "PENDING_REVIEW", "DISAPPROVED", "PREAPPROVED", "PENDING_BILLING_INFO", "CAMPAIGN_PAUSED", "ADSET_PAUSED", "ARCHIVED", "IN_PROCESS", "WITH_ISSUES"];
+
+const POST_FIELDS = "id,message,created_time,full_picture,permalink_url,is_published,is_hidden,is_eligible_for_promotion,promotable_id,call_to_action,attachments{media_type,target{id}}";
+const AUDIENCE_FIELDS = "id,name,subtype,approximate_count_lower_bound,approximate_count_upper_bound,delivery_status,operation_status,lookalike_spec,retention_days,rule,customer_file_source,data_source";
+
+function toPagePost(p: Record<string, unknown>, pageId: string): PagePost {
+  const att = ((p.attachments as { data?: Array<{ media_type?: string; target?: { id?: string } }> } | undefined)?.data ?? [])[0];
+  const type = att?.media_type === "video" ? "video" : att?.media_type === "photo" || att?.media_type === "album" ? "image" : "other";
+  const cta = p.call_to_action as { type?: string; value?: { link?: string } } | undefined;
+  const created = p.created_time;
+  return {
+    id: String(p.id),
+    pageMetaId: pageId,
+    message: (p.message as string | undefined) ?? null,
+    createdTime: created ? new Date(typeof created === "number" ? created * 1000 : String(created)) : null,
+    pictureUrl: (p.full_picture as string | undefined) ?? null,
+    mediaType: type,
+    videoId: type === "video" ? (att?.target?.id ?? null) : null,
+    permalink: (p.permalink_url as string | undefined) ?? null,
+    isPublished: (p.is_published as boolean | undefined) ?? null,
+    isHidden: (p.is_hidden as boolean | undefined) ?? null,
+    eligibleForPromotion: (p.is_eligible_for_promotion as boolean | undefined) ?? null,
+    promotableId: (p.promotable_id as string | undefined) ?? null,
+    ctaType: cta?.type ?? null,
+    ctaLink: cta?.value?.link ?? null,
+  };
+}
+
+function toAudience(a: Record<string, unknown>): CustomAudienceInfo {
+  const st = (x: unknown) => (x && typeof x === "object" ? (x as { code?: number; description?: string }) : null);
+  const n = (x: unknown) => (typeof x === "number" && x >= 0 ? x : null);
+  const lal = (a.lookalike_spec ?? null) as { origin?: Array<{ id?: string }>; ratio?: number } | null;
+  let rule: { inclusions?: { rules?: Array<{ event_sources?: Array<{ id?: string }>; filter?: { filters?: Array<{ field?: string; value?: string }> } }> } } | null = null;
+  try { rule = typeof a.rule === "string" ? JSON.parse(a.rule) : ((a.rule as typeof rule) ?? null); } catch { rule = null; }
+  const r0 = rule?.inclusions?.rules?.[0];
+  return {
+    id: String(a.id), name: String(a.name ?? a.id), subtype: String(a.subtype ?? "CUSTOM"),
+    approxLower: n(a.approximate_count_lower_bound), approxUpper: n(a.approximate_count_upper_bound),
+    deliveryStatus: st(a.delivery_status)?.code ?? null, operationStatus: st(a.operation_status)?.code ?? null, operationDetail: st(a.operation_status)?.description ?? null,
+    originAudienceId: lal?.origin?.[0]?.id ?? null, ratio: lal?.ratio ?? null, retentionDays: n(a.retention_days),
+    pixelId: r0?.event_sources?.[0]?.id ?? null, customerFile: !!a.customer_file_source || String(a.subtype) === "CUSTOM" && !r0,
+    ruleEvent: r0?.filter?.filters?.find((f) => f.field === "event")?.value ?? null,
+  };
+}
+
+const CREATIVE_FIELDS = [
+  "id", "name", "status", "object_type", "body", "title", "call_to_action_type", "link_url", "image_hash", "video_id", "thumbnail_url",
+  "object_story_id", "effective_object_story_id",
+  "object_story_spec{link_data{message,name,description,link,image_hash,call_to_action,child_attachments{image_hash,video_id,link,name}},video_data{video_id,image_hash,message,title,call_to_action}}",
+  "asset_feed_spec{images{hash},videos{video_id},bodies{text},titles{text},link_urls{website_url},call_to_action_types}",
+].join(",");
+
+const num = (v: unknown) => (v === undefined || v === null ? null : Number(v));
+
+/** Read a creative's copy and media, whichever of Meta's creative shapes it uses. */
+export function toCreativeInfo(accountId: string, c: Record<string, unknown>): CreativeInfo {
+  const spec = (c.object_story_spec ?? {}) as { link_data?: Record<string, unknown>; video_data?: Record<string, unknown> };
+  const link = spec.link_data ?? {};
+  const video = spec.video_data ?? {};
+  const feed = (c.asset_feed_spec ?? null) as { images?: Array<{ hash?: string }>; videos?: Array<{ video_id?: string }>; bodies?: Array<{ text?: string }>; titles?: Array<{ text?: string }>; link_urls?: Array<{ website_url?: string }>; call_to_action_types?: string[] } | null;
+  const cards = (link.child_attachments as Array<{ image_hash?: string; video_id?: string }> | undefined) ?? [];
+  const media: MediaKey[] = [];
+  const add = (kind: "video" | "image", key: unknown) => {
+    if (typeof key === "string" && key && !media.some((m) => m.kind === kind && m.key === key)) media.push({ kind, key });
+  };
+  for (const card of cards) card.video_id ? add("video", card.video_id) : add("image", card.image_hash);
+  for (const v of feed?.videos ?? []) add("video", v.video_id);
+  for (const i of feed?.images ?? []) add("image", i.hash);
+  const videoId = (video.video_id as string | undefined) ?? (c.video_id as string | undefined) ?? null;
+  const imageHash = (link.image_hash as string | undefined) ?? (c.image_hash as string | undefined) ?? null;
+  if (!media.length) {
+    if (videoId) add("video", videoId);
+    else if (imageHash) add("image", imageHash);
+  }
+  const cta = ((video.call_to_action ?? link.call_to_action) as { type?: string } | undefined)?.type ?? (c.call_to_action_type as string | undefined) ?? feed?.call_to_action_types?.[0] ?? null;
+  const ctaLink = ((video.call_to_action ?? link.call_to_action) as { value?: { link?: string } } | undefined)?.value?.link;
+  return {
+    metaId: String(c.id),
+    accountMetaId: accountId,
+    name: String(c.name ?? ""),
+    status: (c.status as string | undefined) ?? null,
+    objectType: (c.object_type as string | undefined) ?? null,
+    primaryText: (video.message ?? link.message ?? c.body ?? feed?.bodies?.[0]?.text ?? null) as string | null,
+    headline: (video.title ?? link.name ?? c.title ?? feed?.titles?.[0]?.text ?? null) as string | null,
+    description: (link.description as string | undefined) ?? null,
+    ctaType: cta,
+    linkUrl: (ctaLink ?? link.link ?? c.link_url ?? feed?.link_urls?.[0]?.website_url ?? null) as string | null,
+    objectStoryId: (c.object_story_id as string | undefined) ?? null,
+    effectiveObjectStoryId: (c.effective_object_story_id as string | undefined) ?? null,
+    videoId,
+    imageHash,
+    coverHash: (video.image_hash as string | undefined) ?? null,
+    thumbnailUrl: (c.thumbnail_url as string | undefined) ?? null,
+    media,
+    isMultiAsset: media.length > 1,
   };
 }
 
@@ -475,6 +811,7 @@ function toInsight(level: InsightRow["level"], r: Record<string, unknown>): Insi
     reach: toBig(pick("reach") ?? null),
     outboundClicks: actionCount(pick("outbound_clicks"), "outbound_click"),
     linkClicks: toBig(pick("inline_link_clicks") ?? null),
+    clicks: toBig(r.clicks ?? null),
     landingPageViews: actions.landing_page_view !== undefined ? BigInt(actions.landing_page_view) : null,
     video3sPlays: actions.video_view !== undefined ? BigInt(actions.video_view) : null,
     videoThruplays: actionCount(r.video_thruplay_watched_actions, "video_view"),

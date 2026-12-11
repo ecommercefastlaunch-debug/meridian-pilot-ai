@@ -3,6 +3,13 @@ import { sql, type Db, type Tx } from "@/lib/db";
 import { MetaApiError } from "./errors";
 import type { GraphClientHooks } from "./graph-client";
 import type {
+  CreativeInfo,
+  HistoryPage,
+  MediaImage,
+  MediaKey,
+  MediaSource,
+  MediaVideo,
+  PagePost,
   AccountInfo,
   AdSetSpec,
   AdSpec,
@@ -18,6 +25,7 @@ import type {
   TokenInfo,
   VideoUploadInput,
   WindowReach,
+  CustomAudienceInfo, DeliveryEstimate, InterestResult, LookalikeSpec, PostGone, WebsiteAudienceSpec,
 } from "./types";
 
 /**
@@ -55,7 +63,9 @@ export type DemoFault =
   | { type: "token_revoked" }
   | { type: "video_processing_error"; times: number }
   | { type: "review_reject"; reason: string }
-  | { type: "pause_fail"; metaId: string };
+  | { type: "pause_fail"; metaId: string }
+  /** Meta refuses a write as invalid (e.g. a policy or spec error), for partial-failure tests. */
+  | { type: "write_invalid"; op: string; times: number; message: string };
 
 export interface AdProfile {
   cpmMinor: number; // cost per 1000 impressions in minor units
@@ -67,10 +77,30 @@ export interface AdProfile {
   hookRateBp: number; // 3-second plays per impression
 }
 
-type Obj = Record<string, unknown> & { id: string; account: string; level: ObjectLevel | "video" };
+type Obj = Record<string, unknown> & { id: string; account: string; level: ObjectLevel | "video" | "image" | "post" | "audience" };
 
 function h(s: string): number {
   return parseInt(createHash("sha256").update(s).digest("hex").slice(0, 8), 16);
+}
+
+/** Demo Targeting Search catalogue. Fixture ids; Meta's real ids come only from Meta. */
+const DEMO_INTERESTS: ReadonlyArray<InterestResult> = [
+  { id: "demo_int_real_estate", name: "Real estate", path: ["Interests", "Business and industry", "Real estate"], audienceSize: 410_000_000 },
+  { id: "demo_int_re_investing", name: "Real estate investing", path: ["Interests", "Business and industry", "Real estate", "Real estate investing"], audienceSize: 28_000_000 },
+  { id: "demo_int_personal_finance", name: "Personal finance", path: ["Interests", "Business and industry", "Personal finance"], audienceSize: 210_000_000 },
+  { id: "demo_int_investment", name: "Investment", path: ["Interests", "Business and industry", "Investment"], audienceSize: 240_000_000 },
+  { id: "demo_int_passive_income", name: "Passive income", path: ["Interests", "Business and industry", "Passive income"], audienceSize: 19_000_000 },
+  { id: "demo_int_entrepreneurship", name: "Entrepreneurship", path: ["Interests", "Business and industry", "Entrepreneurship"], audienceSize: 330_000_000 },
+  { id: "demo_int_property_mgmt", name: "Property management", path: ["Interests", "Business and industry", "Real estate", "Property management"], audienceSize: 12_000_000 },
+];
+
+function demoPost(p: Record<string, unknown> & { id: string }, pageId: string): PagePost {
+  return {
+    id: p.id, pageMetaId: pageId, message: (p.message as string) ?? null, createdTime: p.created_time ? new Date(String(p.created_time)) : null,
+    pictureUrl: `fixture://thumb/${p.id}`, mediaType: (p.media_type as "video" | "image" | "other") ?? "image", videoId: (p.video_id as string) ?? null, permalink: p.is_published === false ? null : `https://facebook.example/${p.id}`,
+    isPublished: (p.is_published as boolean | undefined) ?? true, isHidden: (p.is_hidden as boolean | undefined) ?? false, eligibleForPromotion: (p.eligible as boolean | undefined) ?? true,
+    promotableId: p.id, ctaType: (p.cta_type as string) ?? null, ctaLink: (p.cta_link as string) ?? null,
+  };
 }
 
 function todayIn(tz: string, now = new Date()): string {
@@ -157,6 +187,8 @@ export class DemoAdapter implements MetaAdapter {
 
   private async writeGate(op: string, account: string, apply: () => Promise<{ id: string }>): Promise<{ id: string }> {
     await this.gate("POST", op, account);
+    const invalid = await this.takeFault("write_invalid", (f) => f.op === op);
+    if (invalid) throw new MetaApiError("invalid", `${(invalid as { message?: string }).message ?? "Invalid parameter"} (DEMO)`, { code: 100 });
     if (await this.takeFault("write_timeout_before_apply", (f) => f.op === op)) {
       throw new MetaApiError("ambiguous", `Network failure or timeout on POST ${op}: AbortError`);
     }
@@ -237,7 +269,8 @@ export class DemoAdapter implements MetaAdapter {
   async listObjects(adAccountId: string, level: ObjectLevel, cursor: string | null): Promise<Page<MetaObjectSnapshot>> {
     await this.gate("GET", `${adAccountId}/${level}s`, adAccountId);
     await this.ensureLegacy(adAccountId);
-    const objs = await this.all(adAccountId, level);
+    // Like Meta's edges, the default list leaves out archived and deleted objects.
+    const objs = (await this.all(adAccountId, level)).filter((o) => o.status !== "ARCHIVED" && o.status !== "DELETED" && !o.insights_only);
     const start = cursor ? Number(cursor) : 0;
     const slice = objs.slice(start, start + 50);
     return { items: await Promise.all(slice.map((o) => this.snapshot(o))), nextCursor: start + 50 < objs.length ? String(start + 50) : null };
@@ -281,8 +314,9 @@ export class DemoAdapter implements MetaAdapter {
       status: String(o.status ?? "PAUSED"),
       effectiveStatus: await this.effectiveStatus(o),
       dailyBudgetMinor: o.daily_budget ? BigInt(String(o.daily_budget)) : null,
-      lifetimeBudgetMinor: null,
+      lifetimeBudgetMinor: o.lifetime_budget ? BigInt(String(o.lifetime_budget)) : null,
       bidStrategy: (o.bid_strategy as string) ?? null,
+      ...(o.level === "adset" ? { targeting: (o.targeting as Record<string, unknown>) ?? null } : {}),
       optimizationGoal: (o.optimization_goal as string) ?? null,
       conversionEvent: ((o.promoted_object as Record<string, string> | undefined)?.custom_event_type as string) ?? null,
       specialAdCategories: (o.special_ad_categories as string[]) ?? [],
@@ -294,6 +328,7 @@ export class DemoAdapter implements MetaAdapter {
       pageMetaId: (o.page_id as string) ?? null,
       linkUrl: (o.link as string) ?? null,
       updatedTime: o.updated_time ? new Date(String(o.updated_time)) : null,
+      ...(o.level === "ad" ? { creativeMetaId: (o.creative_id as string) ?? null, createdTime: o.created_time ? new Date(String(o.created_time)) : o.activated_on ? new Date(`${o.activated_on}T00:00:00Z`) : null } : {}),
     };
   }
 
@@ -386,6 +421,8 @@ export class DemoAdapter implements MetaAdapter {
         campaign_id: spec.campaignId,
         status: "PAUSED",
         daily_budget: spec.dailyBudgetMinor ? spec.dailyBudgetMinor.toString() : null,
+        lifetime_budget: spec.lifetimeBudgetMinor ? spec.lifetimeBudgetMinor.toString() : null,
+        targeting: spec.targeting,
         optimization_goal: spec.optimizationGoal,
         promoted_object: spec.promotedObject,
         placements: { publisher_platforms: (spec.targeting.publisher_platforms as string[]) ?? ["facebook", "instagram"] },
@@ -399,10 +436,38 @@ export class DemoAdapter implements MetaAdapter {
 
   async createCreative(adAccountId: string, spec: CreativeSpec) {
     return this.writeGate("createCreative", adAccountId, async () => {
+      if (spec.objectStoryId) {
+        const post = await this.byId(spec.objectStoryId);
+        if (!post || post.level !== "post" || post.unavailable) throw new MetaApiError("invalid", "Invalid parameter: object_story_id does not exist or is not available", { code: 100 });
+        if (post.eligible === false) throw new MetaApiError("invalid", "This post can't be used in an ad (not eligible for promotion) (DEMO)", { code: 100 });
+      } else if (!spec.videoId && !spec.imageHash) throw new MetaApiError("invalid", "A creative needs a video, an image or an existing post", { code: 100 });
+      if (spec.imageHash && !(await this.byId(spec.imageHash))) throw new MetaApiError("invalid", "Invalid parameter: image_hash not found in this ad account", { code: 100 });
       const id = await this.nextId("creative");
-      await this.put({ id, account: adAccountId, level: "creative", name: `${spec.name} [${spec.clientRef}]`, page_id: spec.pageId, video_id: spec.videoId, link: spec.linkUrl, headline: spec.headline, message: spec.primaryText, cta: spec.ctaType });
+      const post = spec.objectStoryId ? await this.byId(spec.objectStoryId) : null;
+      await this.put({
+        id, account: adAccountId, level: "creative", name: `${spec.name} [${spec.clientRef}]`, page_id: post?.page_id ?? spec.pageId,
+        video_id: spec.videoId ?? post?.video_id ?? null, image_hash: spec.videoId ? null : (spec.imageHash ?? post?.image_hash ?? null), cover_hash: spec.videoId ? (spec.imageHash ?? null) : null,
+        story_id: spec.objectStoryId ?? null, link: post?.link ?? post?.cta_link ?? spec.linkUrl, headline: post ? (post.headline ?? null) : spec.headline, message: post ? (post.message ?? null) : spec.primaryText, cta: post?.cta ?? post?.cta_type ?? spec.ctaType,
+        object_type: spec.objectStoryId ? "SHARE" : spec.videoId ? "VIDEO" : "SHARE",
+      });
       return { id };
     });
+  }
+
+  async uploadImage(adAccountId: string, input: { bytes: Buffer; name: string }) {
+    const r = await this.writeGate("uploadImage", adAccountId, async () => {
+      const hash = createHash("sha256").update(input.bytes).digest("hex").slice(0, 32);
+      if (!(await this.byId(hash))) await this.put({ id: hash, account: adAccountId, level: "image", name: input.name, hash, width: null, height: null, url: `fixture://img/${hash}` });
+      return { id: hash };
+    });
+    return { hash: r.id, url: `fixture://img/${r.id}` };
+  }
+
+  async getCreative(adAccountId: string, creativeId: string): Promise<CreativeInfo> {
+    await this.gate("GET", creativeId, adAccountId);
+    const c = await this.byId(creativeId);
+    if (!c || c.level !== "creative") throw new MetaApiError("not_found", `Object ${creativeId} does not exist`, { code: 100 });
+    return demoCreativeInfo(adAccountId, c);
   }
 
   async createAd(adAccountId: string, spec: AdSpec) {
@@ -482,6 +547,271 @@ export class DemoAdapter implements MetaAdapter {
     const end = endTime ?? (o.end_time as string | null);
     if (start && end && Date.parse(end) <= Date.parse(start)) throw new MetaApiError("invalid", "End time must be after start time", { code: 100, subcode: 1487007 });
     await this.put({ ...o, start_time: start, end_time: end, updated_time: new Date().toISOString() });
+  }
+
+  // ------------------------------------------------------------------ creative library (read only)
+  /** Tests lower this to exercise paging. */
+  static historyPageSize = 50;
+  private pageOf<T>(items: T[], cursor: string | null, size = DemoAdapter.historyPageSize): HistoryPage<T> {
+    const start = cursor ? Number(cursor) : 0;
+    return { items: items.slice(start, start + size), nextCursor: start + size < items.length ? String(start + size) : null };
+  }
+
+  async listAdsHistory(adAccountId: string, cursor: string | null): Promise<HistoryPage<MetaObjectSnapshot>> {
+    await this.gate("GET", `${adAccountId}/ads`, adAccountId);
+    await this.ensureLegacy(adAccountId);
+    // ads seen only in insights (Meta no longer lists them) are left out, as on Meta
+    const ads = (await this.all(adAccountId, "ad")).filter((o) => !o.insights_only);
+    const page = this.pageOf(ads, cursor);
+    const parentIds = [...new Set(page.items.flatMap((o) => [o.adset_id, o.campaign_id].filter(Boolean).map(String)))];
+    const parents = (await Promise.all(parentIds.map((id) => this.byId(id)))).filter((o): o is Obj => !!o);
+    return { ...page, items: await Promise.all(page.items.map((o) => this.snapshot(o))), parents: await Promise.all(parents.map((o) => this.snapshot(o))) };
+  }
+
+  async listCreatives(adAccountId: string, cursor: string | null): Promise<HistoryPage<CreativeInfo>> {
+    await this.gate("GET", `${adAccountId}/adcreatives`, adAccountId);
+    const creatives = (await this.all(adAccountId, "creative")).filter((c) => !c.unavailable);
+    const page = this.pageOf(creatives, cursor);
+    return {
+      ...page,
+      items: page.items.map((c) => demoCreativeInfo(adAccountId, c)),
+    };
+  }
+
+  async listAdImages(adAccountId: string, cursor: string | null): Promise<HistoryPage<MediaImage>> {
+    await this.gate("GET", `${adAccountId}/adimages`, adAccountId);
+    const page = this.pageOf(await this.all(adAccountId, "image"), cursor);
+    return {
+      ...page,
+      items: page.items.map((i) => ({
+        hash: i.id, name: String(i.name), url: `fixture://image/${i.id}`, width: 1080, height: 1080, originalWidth: 1080, originalHeight: 1080,
+        createdTime: i.created_time ? new Date(String(i.created_time)) : null,
+      })),
+    };
+  }
+
+  async listAdVideos(adAccountId: string, cursor: string | null): Promise<HistoryPage<MediaVideo>> {
+    await this.gate("GET", `${adAccountId}/advideos`, adAccountId);
+    const page = this.pageOf((await this.all(adAccountId, "video")).filter((v) => !v.unavailable), cursor);
+    return {
+      ...page,
+      items: page.items.map((v) => ({
+        id: v.id, title: String(v.name), thumbnailUrl: `fixture://thumb/${v.id}`, durationMs: Number(v.duration_ms ?? 2000),
+        createdTime: v.created_time ? new Date(String(v.created_time)) : null,
+      })),
+    };
+  }
+
+  async listPagePosts(pageId: string, cursor: string | null): Promise<HistoryPage<PagePost>> {
+    await this.gate("GET", `${pageId}/promotable_posts`);
+    const page = this.pageOf(await this.all(pageId, "post"), cursor);
+    return {
+      ...page,
+      items: page.items.filter((p) => !p.unavailable).map((p) => demoPost(p, pageId)),
+    };
+  }
+
+  async getPost(pageId: string, postId: string): Promise<PagePost | PostGone> {
+    await this.gate("GET", postId);
+    const p = await this.byId(postId);
+    if (!p || p.level !== "post" || p.unavailable) return { missing: "deleted", detail: "Meta no longer returns this post (deleted, or removed by Meta) (DEMO)" };
+    if (p.inaccessible) return { missing: "inaccessible", detail: "This connection has no role on the post's Page (DEMO)" };
+    return demoPost(p, String(p.account ?? pageId));
+  }
+
+  private async audienceInfo(o: Obj): Promise<CustomAudienceInfo> {
+    const now = await this.now();
+    const populating = o.ready_at && new Date(String(o.ready_at)) > now;
+    return {
+      id: o.id, name: String(o.name), subtype: String(o.subtype), approxLower: populating ? null : ((o.size as number) ?? null), approxUpper: populating ? null : o.size ? Math.round((o.size as number) * 1.2) : null,
+      deliveryStatus: populating ? 300 : ((o.delivery_status as number) ?? 200), operationStatus: populating ? 441 : 200, operationDetail: populating ? "Finding people who fit your audience criteria (DEMO)" : "Normal (DEMO)",
+      originAudienceId: (o.origin as string) ?? null, ratio: (o.ratio as number) ?? null, retentionDays: (o.retention_days as number) ?? null, pixelId: (o.pixel as string) ?? null,
+      customerFile: !!o.customer_file, ruleEvent: (o.event as string) ?? null,
+    };
+  }
+
+  async listCustomAudiences(adAccountId: string, cursor: string | null): Promise<Page<CustomAudienceInfo>> {
+    await this.gate("GET", `${adAccountId}/customaudiences`, adAccountId);
+    const all = await this.all(adAccountId, "audience");
+    const page = this.pageOf(all, cursor, 100);
+    return { items: await Promise.all(page.items.map((o) => this.audienceInfo(o))), nextCursor: page.nextCursor };
+  }
+
+  async getCustomAudience(audienceId: string): Promise<CustomAudienceInfo> {
+    await this.gate("GET", audienceId);
+    const o = await this.byId(audienceId);
+    if (!o || o.level !== "audience") throw new MetaApiError("not_found", `Audience ${audienceId} does not exist (DEMO)`, { code: 100 });
+    return this.audienceInfo(o);
+  }
+
+  async searchInterests(adAccountId: string, q: string): Promise<InterestResult[]> {
+    await this.gate("GET", "search?type=adinterest", adAccountId);
+    const words = q.toLowerCase().split(/\s+/).filter((w) => w.length > 2);
+    return DEMO_INTERESTS.filter((i) => words.some((w) => i.name.toLowerCase().includes(w) || i.path.some((p) => p.toLowerCase().includes(w)))).map((i) => ({ ...i, path: [...i.path] }));
+  }
+
+  async validateInterests(adAccountId: string, ids: string[]) {
+    await this.gate("GET", "search?type=adinterestvalid", adAccountId);
+    return ids.map((id) => {
+      const i = DEMO_INTERESTS.find((x) => x.id === id);
+      return { id, name: i?.name ?? "", valid: !!i, audienceSize: i?.audienceSize ?? null };
+    });
+  }
+
+  async createLookalike(adAccountId: string, spec: LookalikeSpec) {
+    return this.writeGate("createLookalike", adAccountId, async () => {
+      const seed = await this.byId(spec.originAudienceId);
+      if (!seed || seed.level !== "audience") throw new MetaApiError("invalid", "Invalid parameter: origin_audience_id (DEMO)", { code: 100 });
+      if (((seed.size as number) ?? 0) < 100) throw new MetaApiError("invalid", "The source audience is too small: it needs at least 100 people (DEMO)", { code: 2654 });
+      if (spec.ratio < 0.01 || spec.ratio > 0.2) throw new MetaApiError("invalid", "ratio must be between 0.01 and 0.20 (DEMO)", { code: 100 });
+      const id = await this.nextId("demo_aud_");
+      const readyAt = new Date((await this.now()).getTime() + 2 * 3_600_000);
+      await this.put({ id, account: adAccountId, level: "audience", name: `${spec.name} [${spec.clientRef}]`, subtype: "LOOKALIKE", origin: spec.originAudienceId, ratio: spec.ratio, size: Math.round(1_200_000 * spec.ratio * 100), ready_at: readyAt.toISOString() });
+      return { id };
+    });
+  }
+
+  async createWebsiteAudience(adAccountId: string, spec: WebsiteAudienceSpec) {
+    return this.writeGate("createWebsiteAudience", adAccountId, async () => {
+      if (spec.retentionDays < 1 || spec.retentionDays > 180) throw new MetaApiError("invalid", "retention_days must be 1-180 (DEMO)", { code: 100 });
+      const id = await this.nextId("demo_aud_");
+      const size = spec.event === "Purchase" ? 420 : Math.round(900 * spec.retentionDays);
+      await this.put({ id, account: adAccountId, level: "audience", name: `${spec.name} [${spec.clientRef}]`, subtype: "WEBSITE", pixel: spec.pixelId, retention_days: spec.retentionDays, event: spec.event, size });
+      return { id };
+    });
+  }
+
+  async findAudienceByClientRef(adAccountId: string, clientRef: string): Promise<string | null> {
+    await this.gate("GET", `${adAccountId}/customaudiences`, adAccountId);
+    return (await this.all(adAccountId, "audience")).find((a) => String(a.name).includes(clientRef))?.id ?? null;
+  }
+
+  async getTargetingSentence(adsetId: string): Promise<string[]> {
+    await this.gate("GET", `${adsetId}/targetingsentencelines`);
+    const o = await this.byId(adsetId);
+    if (!o) throw new MetaApiError("not_found", `Ad set ${adsetId} does not exist (DEMO)`, { code: 100 });
+    const t = (o.targeting ?? {}) as Record<string, unknown>;
+    const lines: string[] = [];
+    const geo = t.geo_locations as { countries?: string[] } | undefined;
+    if (geo?.countries?.length) lines.push(`Location: ${geo.countries.join(", ")}`);
+    lines.push(`Age: ${t.age_min ?? 18} - ${t.age_max === 65 || !t.age_max ? "65+" : t.age_max}`);
+    const ca = (t.custom_audiences as Array<{ id: string }> | undefined) ?? [];
+    if (ca.length) lines.push(`Custom Audience: ${ca.map((c) => c.id).join(", ")}`);
+    const ex = (t.excluded_custom_audiences as Array<{ id: string }> | undefined) ?? [];
+    if (ex.length) lines.push(`Excluded Custom Audience: ${ex.map((c) => c.id).join(", ")}`);
+    const fs = (t.flexible_spec as Array<{ interests?: Array<{ id: string; name?: string }> }> | undefined) ?? [];
+    const ints = fs.flatMap((f) => f.interests ?? []);
+    if (ints.length) lines.push(`Interests: ${ints.map((i) => i.name ?? i.id).join(", ")}`);
+    if ((t.targeting_automation as { advantage_audience?: number } | undefined)?.advantage_audience === 1) lines.push("Advantage+ audience: on (Meta may reach people beyond these suggestions)");
+    return lines.map((l) => `${l} (DEMO)`);
+  }
+
+  async deliveryEstimate(adAccountId: string, targeting: Record<string, unknown>): Promise<DeliveryEstimate | null> {
+    await this.gate("GET", `${adAccountId}/delivery_estimate`, adAccountId);
+    const ca = (targeting.custom_audiences as Array<{ id: string }> | undefined) ?? [];
+    if (ca.length) {
+      let total = 0;
+      for (const c of ca) {
+        const a = await this.byId(c.id);
+        if (!a || (a.ready_at && new Date(String(a.ready_at)) > (await this.now()))) return { ready: false, mau: null, dau: null, lower: null, upper: null };
+        total += (a.size as number) ?? 0;
+      }
+      return { ready: true, mau: total, dau: Math.round(total * 0.35), lower: null, upper: null };
+    }
+    const fs = (targeting.flexible_spec as Array<{ interests?: Array<{ id: string }> }> | undefined) ?? [];
+    const sizes = fs.flatMap((f) => f.interests ?? []).map((i) => DEMO_INTERESTS.find((x) => x.id === i.id)?.audienceSize ?? 0);
+    const mau = sizes.length ? sizes.reduce((a, b) => a + b, 0) : 38_000_000;
+    return { ready: true, mau, dau: Math.round(mau * 0.4), lower: null, upper: null };
+  }
+
+  /** Demo only: the account's audiences (website, buyers, video viewers, a CRM list, a ready lookalike, a too-small seed) and a dark post. */
+  static async seedAudienceFixture(db: Db, account = "act_demo_ph", pageId = "demo_page_rd") {
+    const put = (o: Obj) => db`insert into demo_meta_state (account_meta_id, kind, meta_id, data) values (${o.account}, ${o.level}, ${o.id}, ${db.json(o as never)}) on conflict (account_meta_id, kind, meta_id) do update set data = excluded.data`;
+    const a = (id: string, o: Record<string, unknown>) => put({ id, account, level: "audience", ...o });
+    await a("demo_aud_visitors_30", { name: "Website visitors 30 days", subtype: "WEBSITE", pixel: "demo_ds_1", retention_days: 30, event: null, size: 24_000 });
+    await a("demo_aud_buyers_180", { name: "Registered 180 days", subtype: "WEBSITE", pixel: "demo_ds_1", retention_days: 180, event: "CompleteRegistration", size: 1_800 });
+    await a("demo_aud_video_50", { name: "Video viewers 50% (30 days)", subtype: "ENGAGEMENT", retention_days: 30, size: 41_000 });
+    await a("demo_aud_crm", { name: "Customer list (CRM upload)", subtype: "CUSTOM", customer_file: true, size: 3_200 });
+    await a("demo_aud_lal_buyers", { name: "Lookalike 1% of Registered 180 days", subtype: "LOOKALIKE", origin: "demo_aud_buyers_180", ratio: 0.01, size: 1_200_000 });
+    await a("demo_aud_tiny_seed", { name: "Webinar attendees (too small)", subtype: "WEBSITE", pixel: "demo_ds_1", retention_days: 30, size: 60, delivery_status: 300 });
+    const iso = new Date(Date.now() - 9 * 86_400_000).toISOString();
+    await put({ id: `${pageId}_dark_1`, account: pageId, level: "post", name: "Ad post", message: "Paano mag-invest sa real estate kahit maliit ang puhunan? Watch until the end.", media_type: "video", created_time: iso, is_published: false, cta_type: "LEARN_MORE", cta_link: "https://rdmorales.example/masterclass" });
+    // an earlier ad's creative that shows the dark post (so reuse can take this creative as it is)
+    await put({ id: "lib_cr_dark_1", account, level: "creative", name: "Real estate hook (dark post)", story_id: `${pageId}_dark_1`, page_id: pageId, message: "Paano mag-invest sa real estate kahit maliit ang puhunan? Watch until the end.", cta: "LEARN_MORE", link: "https://rdmorales.example/masterclass", object_type: "VIDEO" });
+    await put({ id: `${pageId}_hidden_1`, account: pageId, level: "post", name: "Hidden post", message: "Old promo (hidden from the Page).", media_type: "image", created_time: iso, is_hidden: true, cta_type: "SIGN_UP", cta_link: "https://rdmorales.example/masterclass" });
+    await put({ id: `${pageId}_ineligible_1`, account: pageId, level: "post", name: "Shared link post", message: "Shared someone else's article.", media_type: "other", created_time: iso, eligible: false });
+    await put({ id: `${pageId}_deleted_1`, account: pageId, level: "post", name: "Deleted post", message: "This was deleted.", media_type: "image", created_time: iso, unavailable: true });
+  }
+
+
+  async mediaSource(adAccountId: string, kind: "video" | "image", key: string): Promise<MediaSource | null> {
+    await this.gate("GET", kind === "video" ? key : `${adAccountId}/adimages`, adAccountId);
+    const o = await this.byId(key);
+    if (!o || o.unavailable || o.level !== kind) return null;
+    // same fixture content => same bytes, so duplicates across accounts can be verified by checksum
+    const content = String(o.fixture_content ?? key);
+    return kind === "video"
+      ? { url: `fixture://video/${content}`, quality: "rendition", mime: "video/mp4", width: 320, height: 568, durationMs: 2000 }
+      : { url: `fixture://image/${content}`, quality: "original", mime: "image/png", width: 64, height: 64 };
+  }
+
+  /**
+   * Opt-in library history for an account (tests and the local demo): every case the Creatives library
+   * has to handle, laid out on real dates relative to today. Running it twice changes nothing.
+   */
+  static async seedLibraryFixture(db: Db, account: "act_demo_ph" | "act_demo_us") {
+    const tz = DEMO_WORLD.accounts.find((a) => a.id === account)!.tz;
+    const today = todayIn(tz);
+    const ago = (n: number) => addDays(today, -n);
+    const iso = (d: string) => `${d}T02:00:00.000Z`;
+    const future = new Date(Date.now() + 3 * 86_400_000);
+    future.setUTCMinutes(0, 0, 0);
+    const objs: Obj[] =
+      account === "act_demo_ph"
+        ? [
+            { id: "lib_campaign_evergreen", account, level: "campaign", name: "Library Evergreen (DEMO)", objective: "OUTCOME_SALES", status: "ACTIVE", special_ad_categories: [] },
+            { id: "lib_adset_main", account, level: "adset", name: "Broad PH (DEMO)", campaign_id: "lib_campaign_evergreen", status: "ACTIVE", daily_budget: "60000", optimization_goal: "OFFSITE_CONVERSIONS", promoted_object: { pixel_id: "demo_ds_1", custom_event_type: "PURCHASE" } },
+            { id: "lib_adset_old", account, level: "adset", name: "Old tests (DEMO)", campaign_id: "lib_campaign_evergreen", status: "ACTIVE", daily_budget: "40000", optimization_goal: "OFFSITE_CONVERSIONS" },
+            { id: "lib_adset_future", account, level: "adset", name: "Launch next week (DEMO)", campaign_id: "lib_campaign_evergreen", status: "ACTIVE", daily_budget: "30000", start_time: future.toISOString(), optimization_goal: "OFFSITE_CONVERSIONS" },
+            // media library
+            { id: "lib_vid_testimonial", account, level: "video", name: "Testimonial-Ana.mp4", created_time: iso(ago(70)), fixture_content: "testimonial-ana", duration_ms: 2000 },
+            { id: "lib_vid_oldhook", account, level: "video", name: "Hook-test-2025.mp4", created_time: iso(ago(305)), fixture_content: "old-hook", duration_ms: 2000 },
+            { id: "lib_vid_launch", account, level: "video", name: "Launch-teaser.mp4", created_time: iso(ago(2)), fixture_content: "launch-teaser", duration_ms: 2000 },
+            { id: "lib_vid_gone", account, level: "video", name: "Deleted-original.mp4", created_time: iso(ago(110)), unavailable: true },
+            { id: "lib_img_unused", account, level: "image", name: "Unused-banner.png", created_time: iso(ago(15)), fixture_content: "unused-banner" },
+            { id: "lib_img_card1", account, level: "image", name: "Card-1.png", created_time: iso(ago(25)), fixture_content: "card-1" },
+            { id: "lib_img_card2", account, level: "image", name: "Card-2.png", created_time: iso(ago(25)), fixture_content: "card-2" },
+            { id: "lib_img_card3", account, level: "image", name: "Card-3.png", created_time: iso(ago(25)), fixture_content: "card-3" },
+            // creatives: two copies of one video, an old hook, a carousel, a scheduled launch, one with media Meta no longer serves
+            { id: "lib_cr_ana_a", account, level: "creative", name: "Ana A", video_id: "lib_vid_testimonial", message: "Ana went from zero to her first sale in 9 days.", headline: "Start this week", cta: "LEARN_MORE", link: "https://rdmorales.example/masterclass", page_id: "demo_page_rd" },
+            { id: "lib_cr_ana_b", account, level: "creative", name: "Ana B", video_id: "lib_vid_testimonial", message: "What Ana wishes she knew before starting.", headline: "Watch Ana's story", cta: "LEARN_MORE", link: "https://rdmorales.example/masterclass", page_id: "demo_page_rd" },
+            { id: "lib_cr_oldhook", account, level: "creative", name: "Old hook", video_id: "lib_vid_oldhook", message: "Stop scrolling.", headline: "Old hook", cta: "SIGN_UP", link: "https://rdmorales.example/masterclass", page_id: "demo_page_rd" },
+            { id: "lib_cr_carousel", account, level: "creative", name: "Three cards", image_hash: "lib_img_card1", children: [{ kind: "image", key: "lib_img_card1" }, { kind: "image", key: "lib_img_card2" }, { kind: "image", key: "lib_img_card3" }], message: "Three ways to start.", headline: "Pick your path", cta: "SHOP_NOW", link: "https://rdmorales.example/masterclass", page_id: "demo_page_rd", object_type: "SHARE" },
+            { id: "lib_cr_launch", account, level: "creative", name: "Launch teaser", video_id: "lib_vid_launch", message: "Doors open Monday.", headline: "Save your seat", cta: "SIGN_UP", link: "https://rdmorales.example/masterclass", page_id: "demo_page_rd" },
+            { id: "lib_cr_gone", account, level: "creative", name: "Gone", video_id: "lib_vid_gone", message: "An old video whose file is gone.", headline: "Old", cta: "LEARN_MORE", link: "https://rdmorales.example/masterclass", page_id: "demo_page_rd" },
+            // ads
+            { id: "lib_ad_ana_running", account, level: "ad", name: "Ana A · running (DEMO)", campaign_id: "lib_campaign_evergreen", adset_id: "lib_adset_main", creative_id: "lib_cr_ana_a", status: "ACTIVE", review: "APPROVED", activated_on: ago(20), created_time: iso(ago(20)) },
+            { id: "lib_ad_ana_paused", account, level: "ad", name: "Ana B · paused (DEMO)", campaign_id: "lib_campaign_evergreen", adset_id: "lib_adset_old", creative_id: "lib_cr_ana_b", status: "PAUSED", review: "APPROVED", activated_on: ago(60), paused_on: ago(45), created_time: iso(ago(60)) },
+            { id: "lib_ad_oldhook", account, level: "ad", name: "Old hook · archived (DEMO)", campaign_id: "lib_campaign_evergreen", adset_id: "lib_adset_old", creative_id: "lib_cr_oldhook", status: "ARCHIVED", review: "APPROVED", activated_on: ago(300), paused_on: ago(280), created_time: iso(ago(300)) },
+            { id: "lib_ad_carousel", account, level: "ad", name: "Three cards · running (DEMO)", campaign_id: "lib_campaign_evergreen", adset_id: "lib_adset_main", creative_id: "lib_cr_carousel", status: "ACTIVE", review: "APPROVED", activated_on: ago(10), created_time: iso(ago(10)) },
+            { id: "lib_ad_launch", account, level: "ad", name: "Launch teaser · scheduled (DEMO)", campaign_id: "lib_campaign_evergreen", adset_id: "lib_adset_future", creative_id: "lib_cr_launch", status: "ACTIVE", review: "APPROVED", activated_on: ago(0), created_time: iso(ago(1)) },
+            { id: "lib_ad_gone", account, level: "ad", name: "Gone media · completed (DEMO)", campaign_id: "lib_campaign_evergreen", adset_id: "lib_adset_old", creative_id: "lib_cr_gone", status: "PAUSED", review: "APPROVED", activated_on: ago(100), paused_on: ago(90), created_time: iso(ago(100)) },
+            { id: "lib_ad_insights_only", account, level: "ad", name: "Deleted ad (DEMO)", campaign_id: "lib_campaign_evergreen", adset_id: "lib_adset_old", status: "DELETED", insights_only: true, activated_on: ago(30), paused_on: ago(25) },
+            // a published Page post that was never paid for
+            { id: "demo_page_rd_post_1", account: "demo_page_rd", level: "post", name: "Page post", message: "Behind the scenes of the masterclass.", media_type: "video", created_time: iso(ago(5)) },
+          ]
+        : [
+            { id: "lib_us_campaign", account, level: "campaign", name: "US Evergreen (DEMO)", objective: "OUTCOME_SALES", status: "ACTIVE", special_ad_categories: [] },
+            { id: "lib_us_adset", account, level: "adset", name: "US Broad (DEMO)", campaign_id: "lib_us_campaign", status: "ACTIVE", daily_budget: "2000", optimization_goal: "OFFSITE_CONVERSIONS" },
+            // the same testimonial bytes uploaded again in the US account (a different Meta video id)
+            { id: "lib_us_vid_testimonial", account, level: "video", name: "ana_testimonial_final.mp4", created_time: iso(ago(40)), fixture_content: "testimonial-ana", duration_ms: 2000 },
+            { id: "lib_us_cr_ana", account, level: "creative", name: "Ana US", video_id: "lib_us_vid_testimonial", message: "Ana's story, now in the US.", headline: "Start today", cta: "SHOP_NOW", link: "https://bexshop.example/starter", page_id: "demo_page_shop" },
+            { id: "lib_us_ad_ana", account, level: "ad", name: "Ana US · running (DEMO)", campaign_id: "lib_us_campaign", adset_id: "lib_us_adset", creative_id: "lib_us_cr_ana", status: "ACTIVE", review: "APPROVED", activated_on: ago(14), created_time: iso(ago(14)) },
+          ];
+    for (const o of objs) {
+      await db`insert into demo_meta_state (account_meta_id, kind, meta_id, data) values (${o.account}, ${o.level}, ${o.id}, ${db.json(o as never)})
+        on conflict (account_meta_id, kind, meta_id) do nothing`;
+    }
   }
 
   async getPreview(creativeId: string) {
@@ -564,6 +894,7 @@ export class DemoAdapter implements MetaAdapter {
           reach: BigInt(Math.round(impressions / 1.35)),
           outboundClicks: BigInt(outbound),
           linkClicks: BigInt(Math.round(outbound * 1.2)),
+          clicks: BigInt(Math.round(outbound * 1.7)),
           landingPageViews: BigInt(lpv),
           video3sPlays: BigInt(plays),
           videoThruplays: BigInt(Math.round(plays * 0.32)),
@@ -593,7 +924,7 @@ export class DemoAdapter implements MetaAdapter {
         map.set(k, { ...r, level, objectMetaId: keyOf(r), reach: null, unavailable: ["reach"] , actions: { ...r.actions }, actionValuesMinor: { ...r.actionValuesMinor } });
         continue;
       }
-      for (const f of ["spendMinor", "impressions", "outboundClicks", "linkClicks", "landingPageViews", "video3sPlays", "videoThruplays", "videoP25", "videoP50", "videoP75", "videoP95", "videoP100"] as const) {
+      for (const f of ["spendMinor", "impressions", "outboundClicks", "linkClicks", "clicks", "landingPageViews", "video3sPlays", "videoThruplays", "videoP25", "videoP50", "videoP75", "videoP95", "videoP100"] as const) {
         cur[f] = ((cur[f] ?? 0n) + (r[f] ?? 0n)) as bigint;
       }
       for (const [a, v] of Object.entries(r.actions)) cur.actions[a] = (cur.actions[a] ?? 0) + v;
@@ -633,5 +964,30 @@ export function defaultProfile(seed: string): AdProfile {
     purchaseRateBp: 150 + (x % 150),
     purchaseValueMinor: 199_700,
     hookRateBp: 2_500 + (x % 1_500),
+  };
+}
+
+function demoCreativeInfo(adAccountId: string, c: Record<string, unknown> & { id: string }): CreativeInfo {
+  const children = (c.children as MediaKey[] | undefined) ?? [];
+  const media: MediaKey[] = children.length ? children : c.video_id ? [{ kind: "video", key: String(c.video_id) }] : c.image_hash ? [{ kind: "image", key: String(c.image_hash) }] : [];
+  return {
+    metaId: c.id,
+    accountMetaId: adAccountId,
+    name: String(c.name ?? ""),
+    status: "ACTIVE",
+    objectType: (c.object_type as string) ?? (c.video_id ? "VIDEO" : "SHARE"),
+    primaryText: (c.message as string) ?? null,
+    headline: (c.headline as string) ?? null,
+    description: null,
+    ctaType: (c.cta as string) ?? null,
+    linkUrl: (c.link as string) ?? null,
+    objectStoryId: (c.story_id as string) ?? null,
+    effectiveObjectStoryId: (c.story_id as string) ?? `${c.page_id ?? "demo_page"}_${c.id}`,
+    videoId: (c.video_id as string) ?? null,
+    imageHash: (c.image_hash as string) ?? null,
+    coverHash: (c.cover_hash as string) ?? null,
+    thumbnailUrl: `fixture://thumb/${c.cover_hash ?? c.video_id ?? c.image_hash ?? c.id}`,
+    media,
+    isMultiAsset: media.length > 1,
   };
 }

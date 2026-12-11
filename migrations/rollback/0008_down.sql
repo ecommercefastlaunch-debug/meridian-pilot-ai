@@ -1,0 +1,14 @@
+drop table if exists media_downloads;
+drop table if exists library_ads;
+drop table if exists library_creatives;
+drop table if exists library_asset_keys;
+drop table if exists library_assets;
+alter table sync_state drop constraint if exists sync_state_kind_check;
+delete from sync_state where kind like 'library_%';
+alter table sync_state add constraint sync_state_kind_check check (kind in ('structure','insights','insights_window','assets'));
+alter table insights_daily drop column if exists clicks;
+drop index if exists meta_objects_creative;
+alter table meta_objects drop column if exists meta_created_time;
+alter table meta_objects drop column if exists creative_meta_id;
+alter table google_connections drop column if exists archive_folder_id;
+alter table drive_mappings drop column if exists subfolder_ids;

@@ -1,0 +1,22 @@
+-- Reverse 0010_post_reuse_audiences. Reuse batches and post items are removed first.
+drop table if exists media_learnings;
+drop table if exists media_plans;
+drop table if exists created_audiences;
+alter table schedule_items drop column if exists audience_row_id;
+drop table if exists launch_audiences;
+delete from schedule_items where video_id is null;
+delete from schedule_batches where kind = 'reuse';
+alter table schedule_items drop constraint if exists schedule_items_media_source;
+alter table schedule_items drop column if exists eligibility;
+alter table schedule_items drop column if exists source_creative_id;
+alter table schedule_items drop column if exists source_post_id;
+alter table schedule_items alter column video_id set not null;
+alter table schedule_batches drop column if exists target_roas;
+alter table schedule_batches drop column if exists target_cpa_minor;
+alter table schedule_batches drop column if exists plan_id;
+alter table schedule_batches drop column if exists purpose;
+alter table schedule_batches drop column if exists source_asset_id;
+alter table schedule_batches drop constraint if exists schedule_batches_folder_template;
+alter table schedule_batches add constraint schedule_batches_folder_template check (kind = 'folder' or template_id is not null);
+alter table schedule_batches drop constraint if exists schedule_batches_kind_check;
+alter table schedule_batches add constraint schedule_batches_kind_check check (kind in ('slots', 'folder'));

@@ -7,8 +7,8 @@ export function addDays(date: string, n: number) {
 }
 
 /** Reporting windows are in the ad account's own time zone, matching Meta's day boundaries. */
-export function windowFor(tz: string | null, days: number) {
-  const until = accountLocalDate(tz ?? "UTC");
+export function windowFor(tz: string | null, days: number, now?: Date) {
+  const until = accountLocalDate(tz ?? "UTC", now);
   return { since: addDays(until, -(days - 1)), until, label: days === 1 ? `Today, ${until} (${tz ?? "UTC"}, partial)` : `Last ${days} days to ${until} (${tz ?? "UTC"}, today is partial)` };
 }
 

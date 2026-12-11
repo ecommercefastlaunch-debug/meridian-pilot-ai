@@ -17,6 +17,8 @@
     "db:reset": "tsx scripts/migrate.ts --reset && tsx scripts/seed-demo.ts",
     "smoke:meta": "tsx scripts/smoke-meta-readonly.ts",
     "demo:workflow": "tsx scripts/demo-workflow.ts",
+    "demo:library": "tsx scripts/demo-library.ts",
+    "demo:launch": "tsx scripts/demo-launch.ts",
     "test": "vitest run",
     "test:watch": "vitest",
     "test:e2e": "playwright test",
