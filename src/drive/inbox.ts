@@ -10,8 +10,9 @@ import { decryptSecret, encryptSecret, randomToken, sha256Hex, safeEqualHex } fr
 import { audit, raiseAlert } from "@/domain/audit";
 import { createBatch, getTemplate } from "@/domain/schedule";
 import { enqueue } from "@/jobs/queue";
-import { processVideo } from "@/media/process";
+import { ALLOWED_IMAGE_MIME, processVideo } from "@/media/process";
 import { brandKey, putFile, putObject } from "@/media/storage";
+import { syncLocalAssets } from "@/library/sync";
 import { DriveError, RestDriveClient, refreshTokenTokens, serviceAccountTokens, SUPPORTED_VIDEO, type DriveClient, type DriveFile } from "./client";
 import { FixtureDriveClient } from "./fixture";
 import { markGoogleBroken } from "@/server/google-oauth";
@@ -43,7 +44,18 @@ export interface MappingRow {
   folder_ancestors: string[];
   status: string;
   access_check: Record<string, unknown>;
+  subfolder_ids?: string[];
 }
+
+const FOLDER = "application/vnd.google-apps.folder";
+/** The inbox folder and every subfolder found at the last full check. */
+export const inboxFolders = (m: MappingRow) => [m.folder_id, ...(m.subfolder_ids ?? [])];
+/** Folders Ads Pilot writes into (the download archive) are never read as a source of new creatives. */
+async function archiveFolders(db: Db, connectionId: string): Promise<Set<string>> {
+  const rows = await db<{ archive_folder_id: string | null }[]>`select archive_folder_id from google_connections where id = ${connectionId} or tenant_id = (select tenant_id from google_connections where id = ${connectionId})`;
+  return new Set(rows.map((r) => r.archive_folder_id).filter((v): v is string => !!v));
+}
+const isArchive = (f: DriveFile, archive: Set<string>) => archive.has(f.id) || f.appProperties?.adsPilotRole === "archive";
 
 // ---------------------------------------------------------------------------- connections
 
@@ -198,7 +210,8 @@ async function blockUnlaunched(db: Db, fileRowId: string, brandId: string, reaso
 
 export async function upsertFile(db: Db, m: MappingRow, f: DriveFile | null, fileId: string, removed: boolean): Promise<FileOutcome> {
   const [row] = await db<{ id: string; name: string; content_hash: string | null; status: string }[]>`select id, name, content_hash, status from drive_files where brand_id = ${m.brand_id} and drive_file_id = ${fileId}`;
-  const inFolder = !!f && !f.trashed && (f.parents ?? []).includes(m.folder_id);
+  const folders = inboxFolders(m);
+  const inFolder = !!f && !f.trashed && (f.parents ?? []).some((p) => folders.includes(p));
   if (removed || !f || !inFolder) {
     if (!row || row.status === "removed" || row.status === "access_lost") return "ignored";
     const status = removed || !f ? "access_lost" : "removed";
@@ -257,19 +270,44 @@ export async function reconcileMapping(mappingId: string): Promise<Record<string
   const client = await withSystem((tx) => driveClientFor(tx, m.connection_id));
   const counts: Record<string, number> = {};
   const seen = new Set<string>();
-  let pageToken: string | undefined;
-  do {
-    const page = await client.listFolder(m.folder_id, m.drive_id, pageToken);
-    await withSystem(async (tx) => {
+  const archive = await withSystem((tx) => archiveFolders(tx, m.connection_id));
+  // walk the folder and its subfolders (breadth first, bounded), skipping Ads Pilot's own archive
+  const queue: Array<{ id: string; depth: number }> = [{ id: m.folder_id, depth: 0 }];
+  const subfolders: string[] = [];
+  const MAX_DEPTH = 6;
+  const MAX_FOLDERS = 500;
+  while (queue.length) {
+    const { id: folderId, depth } = queue.shift()!;
+    let pageToken: string | undefined;
+    do {
+      const page = await client.listFolder(folderId, m.drive_id, pageToken);
+      const files = page.files.filter((f) => f.mimeType !== FOLDER);
       for (const f of page.files) {
-        if (f.mimeType === "application/vnd.google-apps.folder") continue;
-        seen.add(f.id);
-        const o = await upsertFile(tx, m, f, f.id, false);
-        counts[o] = (counts[o] ?? 0) + 1;
+        if (f.mimeType !== FOLDER || f.trashed) continue;
+        if (isArchive(f, archive)) {
+          counts.archive_skipped = (counts.archive_skipped ?? 0) + 1;
+          continue;
+        }
+        if (depth + 1 > MAX_DEPTH || subfolders.length >= MAX_FOLDERS) {
+          counts.too_deep = (counts.too_deep ?? 0) + 1;
+          continue;
+        }
+        subfolders.push(f.id);
+        queue.push({ id: f.id, depth: depth + 1 });
       }
-    });
-    pageToken = page.nextPageToken;
-  } while (pageToken);
+      const mm = { ...m, subfolder_ids: [...new Set([...(m.subfolder_ids ?? []), ...subfolders])] };
+      await withSystem(async (tx) => {
+        for (const f of files) {
+          seen.add(f.id);
+          const o = await upsertFile(tx, mm, f, f.id, false);
+          counts[o] = (counts[o] ?? 0) + 1;
+        }
+      });
+      pageToken = page.nextPageToken;
+    } while (pageToken);
+  }
+  m.subfolder_ids = subfolders;
+  await withSystem((tx) => tx`update drive_mappings set subfolder_ids = ${subfolders} where id = ${m.id}`);
   // files we knew that are no longer listed: confirm individually before treating them as gone
   const known = await withSystem((tx) => tx<{ drive_file_id: string }[]>`select drive_file_id from drive_files where mapping_id = ${m.id} and status not in ('removed','access_lost')`);
   for (const k of known.filter((k) => !seen.has(k.drive_file_id))) {
@@ -301,7 +339,19 @@ export async function processChanges(connectionId: string, driveKey: string): Pr
         const parents = c.file?.parents ?? [];
         // a file is processed for the mapping whose folder holds it, or for the mapping that knew it before (moves, removals)
         const known = await tx<{ mapping_id: string }[]>`select mapping_id from drive_files where drive_file_id = ${c.fileId} and mapping_id = any(${mappings.map((m) => m.id)})`;
-        const targets = mappings.filter((m) => parents.includes(m.folder_id) || known.some((k) => k.mapping_id === m.id));
+        // a new subfolder inside an inbox joins it right away (the archive never does)
+        if (c.file && c.file.mimeType === FOLDER && !c.file.trashed && !c.removed) {
+          const archive = await archiveFolders(tx, connectionId);
+          for (const m of mappings) {
+            if (!isArchive(c.file, archive) && parents.some((p) => inboxFolders(m).includes(p)) && !inboxFolders(m).includes(c.file.id)) {
+              m.subfolder_ids = [...(m.subfolder_ids ?? []), c.file.id];
+              await tx`update drive_mappings set subfolder_ids = ${m.subfolder_ids} where id = ${m.id}`;
+            }
+          }
+          outcomes.folder = (outcomes.folder ?? 0) + 1;
+          continue;
+        }
+        const targets = mappings.filter((m) => parents.some((p) => inboxFolders(m).includes(p)) || known.some((k) => k.mapping_id === m.id));
         if (targets.length === 0) {
           outcomes.ignored = (outcomes.ignored ?? 0) + 1;
           continue;
@@ -409,6 +459,7 @@ export async function importVersion(versionId: string): Promise<{ status: string
       await tx`update drive_file_versions set status = ${ok ? "imported" : "failed"}, status_detail = ${r.reason ?? (r.status === "duplicate" ? "Same bytes as an earlier video" : null)} where id = ${v.id}`;
       await tx`update drive_files set status = ${ok ? "imported" : "failed"}, status_detail = ${r.reason ?? null} where id = ${v.drive_file_row_id} and current_version_id = ${v.id}`;
       await audit(tx, { brandId: m.brand_id, actor: "system:drive", action: "drive.imported", target: videoId, detail: { file: f.name, status: r.status } });
+      if (ok) await syncLocalAssets(tx, m.brand_id);
       if (r.status === "ready") {
         // collect files that arrive together into one batch after a short quiet period
         await enqueue(tx, { kind: "drive_autobatch", lane: "agent", brandId: m.brand_id, priority: 60, runAfter: new Date(Date.now() + 3 * 60_000), payload: { mappingId: m.id }, idempotencyKey: `drive_autobatch:${m.id}:${Math.floor(Date.now() / 180_000)}` });
@@ -455,14 +506,51 @@ export async function startDashboardUpload(db: Db, i: { mappingId: string; brand
   return { uploadId: row.id, chunkBytes: 4 * 1024 * 1024 };
 }
 
+/**
+ * Upload from "Launch from folder": the file goes into <Ads Pilot root>/Uploads/<Brand>/<date> in the
+ * brand's Google Drive first, so Drive stays the one source of new creatives, then the batch reads it
+ * from there like any other Drive file. Folders are private and inherit the root's sharing.
+ */
+export async function startLaunchUpload(db: Db, i: { batchId: string; brandId: string; userId: string; filename: string; mime: string; size: number }): Promise<{ uploadId: string; chunkBytes: number }> {
+  const [b] = await db<{ id: string; status: string; brand_name: string; tenant_id: string }[]>`select s.id, s.status, br.name as brand_name, br.tenant_id from schedule_batches s join brands br on br.id = s.brand_id
+    where s.id = ${i.batchId} and s.brand_id = ${i.brandId} and s.kind = 'folder'`;
+  if (!b) throw new DriveError("Launch batch not found");
+  if (!["preparing", "awaiting_approval"].includes(b.status)) throw new DriveError("This batch was already approved; start a new batch to add files");
+  if (![...SUPPORTED_VIDEO, ...ALLOWED_IMAGE_MIME].includes(i.mime)) throw new DriveError("Use an MP4 or MOV video, or a JPG, PNG or WebP image");
+  if (!(i.size > 0) || i.size > env().MAX_VIDEO_BYTES) throw new DriveError(`File size must be between 1 byte and ${(env().MAX_VIDEO_BYTES / 1e9).toFixed(1)} GB`);
+  const [g] = await db<{ id: string; root_folder_id: string | null; upload_folders: Record<string, string> }[]>`select id, root_folder_id, upload_folders from google_connections
+    where tenant_id = ${b.tenant_id} and status = 'active' and environment = ${env().APP_ENV} order by (kind = 'oauth_user') desc, created_at desc limit 1`;
+  if (!g) throw new DriveError("Connect Google Drive first (Connections), so uploads have a place to go");
+  if (!g.root_folder_id) throw new DriveError("Choose the Ads Pilot folder in Google Drive first (Connections)");
+  const client = await driveClientFor(db, g.id);
+  const date = new Date().toLocaleDateString("en-CA", { timeZone: "Asia/Manila" });
+  const cache = { ...g.upload_folders };
+  const ensure = async (key: string, name: string, parent: string, role: string) => {
+    const known = cache[key] ? await client.getFile(cache[key]).catch(() => null) : null;
+    if (known && !known.trashed) return known.id;
+    const f = await client.createFolder(name, parent, { adsPilotRole: role, adsPilotBrand: i.brandId });
+    cache[key] = f.id;
+    return f.id;
+  };
+  const uploads = await ensure("uploads", "Uploads", g.root_folder_id, "uploads");
+  const brandFolder = await ensure(`brand:${i.brandId}`, b.brand_name.replace(/[\\/]/g, "_").slice(0, 100), uploads, "uploads_brand");
+  const folder = await ensure(`brand:${i.brandId}:${date}`, date, brandFolder, "uploads_day");
+  await db`update google_connections set upload_folders = ${db.json(cache as never)} where id = ${g.id}`;
+  const sessionUri = await client.startResumableUpload(folder, i.filename.replace(/[\\/]/g, "_").slice(0, 200), i.mime, i.size);
+  const enc = encryptSecret(sessionUri); // a bearer credential: encrypted, never sent to the browser
+  const [row] = await db<{ id: string }[]>`insert into drive_uploads (tenant_id, brand_id, mapping_id, connection_id, folder_id, launch_batch_id, user_id, filename, mime, size_bytes, session_ciphertext, session_key_version, status)
+    values (${b.tenant_id}, ${i.brandId}, null, ${g.id}, ${folder}, ${b.id}, ${i.userId}, ${i.filename.slice(0, 200)}, ${i.mime}, ${i.size}, ${enc.ciphertext}, ${enc.keyVersion}, 'uploading') returning id`;
+  return { uploadId: row.id, chunkBytes: 4 * 1024 * 1024 };
+}
+
 export async function uploadDashboardChunk(db: Db, i: { uploadId: string; brandId: string; userId: string; offset: number; chunk: Buffer }): Promise<{ received: number; complete: boolean }> {
-  const [u] = await db<{ id: string; mapping_id: string; user_id: string; size_bytes: bigint; session_ciphertext: string | null; session_key_version: number | null; status: string; bytes_confirmed: bigint }[]>`
+  const [u] = await db<{ id: string; mapping_id: string | null; connection_id: string | null; launch_batch_id: string | null; filename: string; user_id: string; size_bytes: bigint; session_ciphertext: string | null; session_key_version: number | null; status: string; bytes_confirmed: bigint }[]>`
     select * from drive_uploads where id = ${i.uploadId} and brand_id = ${i.brandId}`;
   if (!u || u.user_id !== i.userId) throw new DriveError("Upload not found");
   if (u.status === "complete") return { received: Number(u.size_bytes), complete: true };
   if (u.status !== "uploading" || !u.session_ciphertext) throw new DriveError(`Upload is ${u.status}`);
-  const [m] = await db<MappingRow[]>`select * from drive_mappings where id = ${u.mapping_id}`;
-  const client = await driveClientFor(db, m.connection_id);
+  const [m] = u.mapping_id ? await db<MappingRow[]>`select * from drive_mappings where id = ${u.mapping_id}` : [];
+  const client = await driveClientFor(db, m?.connection_id ?? u.connection_id!);
   const uri = decryptSecret(u.session_ciphertext, u.session_key_version!);
   const total = Number(u.size_bytes);
   let p;
@@ -475,8 +563,15 @@ export async function uploadDashboardChunk(db: Db, i: { uploadId: string; brandI
   if (p.complete) {
     await db`update drive_uploads set status = 'complete', bytes_confirmed = ${total}, drive_file_id = ${p.fileId ?? null}, session_ciphertext = null, updated_at = now() where id = ${u.id}`;
     // pick the new file up right away (the changes feed would also find it)
-    const f = p.fileId ? await client.getFile(p.fileId) : null;
-    if (f && p.fileId) await upsertFile(db, m, f, p.fileId, false);
+    if (m) {
+      const f = p.fileId ? await client.getFile(p.fileId) : null;
+      if (f && p.fileId) await upsertFile(db, m, f, p.fileId, false);
+    } else if (u.launch_batch_id && p.fileId) {
+      // the uploaded Drive file becomes one more source of its launch batch, read like a pasted link
+      await db`insert into launch_sources (brand_id, batch_id, kind, input, drive_item_id, label, created_by) values (${i.brandId}, ${u.launch_batch_id}, 'upload', ${u.filename}, ${p.fileId}, ${u.filename}, ${i.userId})`;
+      await db`update schedule_batches set status = 'preparing', updated_at = now() where id = ${u.launch_batch_id} and status = 'awaiting_approval'`;
+      await enqueue(db, { kind: "launch_scan", lane: "media", brandId: i.brandId, priority: 35, payload: { batchId: u.launch_batch_id }, idempotencyKey: `launch_scan:${u.launch_batch_id}:upload:${u.id}` });
+    }
     return { received: total, complete: true };
   }
   await db`update drive_uploads set bytes_confirmed = ${p.received}, error = null, updated_at = now() where id = ${u.id}`;

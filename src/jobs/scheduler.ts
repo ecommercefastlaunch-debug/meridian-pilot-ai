@@ -14,6 +14,8 @@ export const INTERVALS = {
   connectionCheck: 6 * 60 * MIN,
   structure: 15 * MIN,
   insights: 60 * MIN,
+  library: 6 * 60 * MIN,
+  watchedFolders: 60 * MIN,
   tracking: 15 * MIN,
   mediaBuyer: 60 * MIN,
   experiments: 60 * MIN,
@@ -74,6 +76,14 @@ export async function tick(now = new Date()): Promise<{ enqueued: number; reaped
     const maps = await tx<{ id: string; brand_id: string }[]>`select id, brand_id from drive_mappings where status <> 'disabled'`;
     for (const m of maps) await add(tx, { kind: "drive_reconcile", lane: "drive", brandId: m.brand_id, priority: 60, payload: { mappingId: m.id }, idempotencyKey: `drive_reconcile:${m.id}:${bucket(now, INTERVALS.driveReconcile)}` });
     if (pairs.length) await add(tx, { kind: "drive_channels", lane: "drive", priority: 50, idempotencyKey: `drive_channels:${bucket(now, INTERVALS.driveChannels)}` });
+
+    // creative library: brands that imported once are refreshed every 6 hours (new ads, changed status, new files)
+    const libs = await tx<{ brand_id: string; tenant_id: string }[]>`select distinct s.brand_id, b.tenant_id from sync_state s join brands b on b.id = s.brand_id
+      where s.kind = 'library_creatives' and b.status = 'active'`;
+    for (const l of libs) await add(tx, { kind: "library_refresh", lane: "internal", brandId: l.brand_id, tenantId: l.tenant_id, priority: 90, payload: { brandId: l.brand_id }, idempotencyKey: `library_refresh:${l.brand_id}:${bucket(now, INTERVALS.library)}` });
+    // remembered launch folders: rescanned hourly; new files only ever become drafts awaiting review
+    const watched = await tx<{ brand_id: string; tenant_id: string }[]>`select distinct s.brand_id, b.tenant_id from launch_sources s join brands b on b.id = s.brand_id where s.remember and s.status <> 'stopped'`;
+    for (const w of watched) await add(tx, { kind: "launch_watch", lane: "internal", brandId: w.brand_id, tenantId: w.tenant_id, priority: 90, payload: {}, idempotencyKey: `launch_watch:${w.brand_id}:${bucket(now, INTERVALS.watchedFolders)}` });
 
     await add(tx, { kind: "retention", lane: "internal", priority: 200, idempotencyKey: `retention:${bucket(now, INTERVALS.retention)}` });
     return { enqueued, reaped };

@@ -84,7 +84,7 @@ export function firstMissingInput(l: LaunchRow): string | null {
   if (!l.conversion_event) return "Choose the conversion event to optimise for.";
   if (!l.dataset_meta_id && l.plan.optimization_goal !== "LEAD_GENERATION") return "Choose the dataset (pixel) that records the conversion event.";
   if (!l.daily_budget_minor || l.daily_budget_minor <= 0n) return "Set the daily test budget for this launch.";
-  if (!l.variant_ids.length) return "Add at least one ad variant (video + approved copy).";
+  if (!l.variant_ids.length && !((l.plan as { ads?: Array<{ kind: string }> }).ads ?? []).some((a) => a.kind === "post")) return "Add at least one ad variant (video + approved copy).";
   if (!l.plan.countries?.length) return "Choose the market (country) to target.";
   return null;
 }
@@ -141,7 +141,8 @@ export async function prepareLaunch(launchId: string, factory: AdapterFactory = 
   const down = tracking.filter((t) => t.status === "down" || t.status === "degraded");
   add("tracking", down.length === 0, down.length ? `Tracking problem: ${down.map((t) => `${t.signal} ${t.status}`).join(", ")}` : "Tracking healthy");
   add("screening", variants.length === l.variant_ids.length && variants.every((v) => v.internal_screening === "passed"), variants.filter((v) => v.internal_screening !== "passed").map((v) => `${v.label}: ${v.internal_screening}`).join("; ") || "All variants passed internal screening");
-  add("media", videos.length > 0 && videos.every((v) => v.status === "ready"), videos.filter((v) => v.status !== "ready").map((v) => `${v.original_filename}: ${v.status}`).join("; ") || "All videos processed");
+  const postAds = ((l.plan as { ads?: Array<{ kind: string }> }).ads ?? []).filter((a) => a.kind === "post").length;
+  add("media", (videos.length > 0 || postAds > 0) && videos.every((v) => v.status === "ready"), videos.filter((v) => v.status !== "ready").map((v) => `${v.original_filename}: ${v.status}`).join("; ") || "All videos processed");
 
   if (ctx && ctx.connectionStatus === "active") {
     try {
@@ -179,7 +180,7 @@ interface StepRow {
   client_ref: string;
 }
 
-async function runStep(
+export async function runStep(
   launch: LaunchRow,
   adapter: MetaAdapter,
   key: string,
@@ -224,7 +225,7 @@ async function runStep(
   return id;
 }
 
-async function markStep(launchId: string, key: string, status: string, metaId: string | null, error?: string) {
+export async function markStep(launchId: string, key: string, status: string, metaId: string | null, error?: string) {
   await withSystem((tx) => tx`update launch_steps set status = ${status}, meta_id = coalesce(${metaId}, meta_id), error = ${error ?? null}, updated_at = now()
     where launch_id = ${launchId} and step_key = ${key}`);
 }
@@ -362,7 +363,7 @@ export async function createPausedLaunch(launchId: string, factory: AdapterFacto
   }
 }
 
-function buildTargeting(plan: LaunchPlan): Record<string, unknown> {
+export function buildTargeting(plan: LaunchPlan): Record<string, unknown> {
   const special = plan.special_ad_categories.length > 0;
   const t: Record<string, unknown> = {
     geo_locations: { countries: plan.countries },
@@ -376,7 +377,7 @@ function buildTargeting(plan: LaunchPlan): Record<string, unknown> {
   return t;
 }
 
-async function ensureVideo(adapter: MetaAdapter, l: LaunchRow, videoId: string): Promise<string> {
+export async function ensureVideo(adapter: MetaAdapter, l: LaunchRow, videoId: string): Promise<string> {
   const account = l.ad_account_meta_id!;
   const [row] = await withSystem((tx) => tx<{ meta_video_id: string | null; status: string }[]>`
     insert into meta_video_uploads (brand_id, video_id, ad_account_meta_id) values (${l.brand_id}, ${videoId}, ${account})

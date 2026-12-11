@@ -12,11 +12,16 @@ import type { Actor } from "@/domain/policy";
 import { applyRetention } from "@/domain/retention";
 import { checkConnection, discoverPage, syncInsights, syncStructure, verifyAccountGrant } from "@/domain/sync";
 import { requestLaunchActivation } from "@/domain/workflow";
-import { processVideo } from "@/media/process";
+import { ensureCoverFrames, processVideo } from "@/media/process";
 import { prepareBatch, runMediaBuyerReview } from "@/agents/pipeline";
 import { executeCancel, executeItem, monitorSchedules } from "@/domain/schedule";
 import { autoBatch, ensureChannels, importVersion, processChanges, reconcileMapping } from "@/drive/inbox";
 import { DriveError } from "@/drive/client";
+import { libraryHistoryChunk, librarySyncPage, startLibrarySync, syncLocalAssets, type SyncPayload } from "@/library/sync";
+import { cacheThumbnails, runDownload } from "@/library/media";
+import { fillCovers, rescanRemembered } from "@/launch/batch";
+import { executeFolderBatch } from "@/launch/publish";
+import { importFile, scanBatch, type FoundFile } from "@/launch/sources";
 import { enqueue, NonRetryableError, type JobRow } from "../queue";
 
 export type Handler = (job: JobRow, factory?: AdapterFactory) => Promise<unknown>;
@@ -53,6 +58,7 @@ export const HANDLERS: Record<string, Handler> = {
     withSystem(async (tx) => {
       const r = await processVideo(tx, p(j, "videoId"));
       if (r.status === "ready" && j.payload.offerId) await draftVariants(tx, p(j, "videoId"), p(j, "offerId"), Number(j.payload.variantCount ?? 2));
+      if (r.status === "ready" || r.status === "duplicate") await syncLocalAssets(tx, j.brand_id ?? (await tx<{ brand_id: string }[]>`select brand_id from videos where id = ${p<string>(j, "videoId")}`)[0].brand_id);
       return r;
     }),
   draft_variants: (j) => withSystem((tx) => draftVariants(tx, p(j, "videoId"), p(j, "offerId"), Number(j.payload.count ?? 2))),
@@ -111,6 +117,28 @@ export const HANDLERS: Record<string, Handler> = {
   drive_import: (j) => driveSettled(() => importVersion(p(j, "versionId"))),
   drive_autobatch: (j) => autoBatch(p(j, "mappingId")),
   drive_channels: () => ensureChannels(),
+  // creative library (read-only imports from Meta, downloads to our own storage)
+  library_refresh: (j) => withSystem((tx) => startLibrarySync(tx, p(j, "brandId"), { reason: "scheduled" })),
+  library_sync: (j, f) => librarySyncPage(j.payload as unknown as SyncPayload, f),
+  library_history: (j, f) => libraryHistoryChunk(p(j, "brandId"), p(j, "adAccountId"), p(j, "run"), f),
+  library_thumbs: async (j) => {
+    const r = await cacheThumbnails(p(j, "brandId"));
+    if (r.more && r.cached > 0)
+      await withSystem((tx) => enqueue(tx, { kind: "library_thumbs", lane: "media", brandId: j.brand_id, tenantId: j.tenant_id, priority: 85, payload: j.payload, idempotencyKey: `${j.idempotency_key}:+` }));
+    return r;
+  },
+  media_download: (j, f) => runDownload(p(j, "downloadId"), f),
+  launch_scan: (j) => scanBatch(p(j, "batchId")),
+  launch_covers: async (j) => {
+    const covers = await withSystem((tx) => ensureCoverFrames(tx, p(j, "videoId")));
+    await withSystem((tx) => fillCovers(tx, p(j, "itemId"), covers));
+    return { covers: covers.length };
+  },
+  launch_import: (j) => importFile(p(j, "batchId"), p<FoundFile>(j, "file")),
+  launch_batch_execute: (j, f) => executeFolderBatch(p(j, "batchId"), Number(j.payload.version), f),
+  launch_watch: (j) => withSystem((tx) => rescanRemembered(tx, j.brand_id!)),
+  reuse_check: async (j, f) => (await import("@/audience/research")).checkReusePost(p(j, "batchId"), f),
+  audience_propose: async (j, f) => (await import("@/audience/research")).proposeAudiences(p(j, "batchId"), f, { fresh: (j.payload as { fresh?: boolean }).fresh === true }),
   rules_evaluate: async (j) => {
     const { evaluateRules } = await import("@/domain/rules");
     const { appNow } = await import("@/lib/clock");

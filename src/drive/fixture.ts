@@ -143,6 +143,8 @@ export class FixtureDriveClient implements DriveClient {
     await db`insert into demo_drive_state (file_id, parent_id, drive_id, name, mime_type, owner_email, visible_to, is_folder)
       values (${folderId}, ${parentId}, ${driveId}, ${name}, 'application/vnd.google-apps.folder', 'owner@demo.example', ${visibleTo}, true)
       on conflict (file_id) do update set name = excluded.name, visible_to = excluded.visible_to`;
+    // Drive reports new folders in the changes feed too
+    await db`insert into demo_drive_changes (file_id) values (${folderId})`;
   }
   /** A person puts a file in a folder (e.g. an editor uploading in the Drive app). */
   static async putFile(db: Db, f: { fileId: string; parentId: string; name: string; bytes: Buffer | null; mime?: string; owner: string; visibleTo: string[]; transcript?: Array<{ start_ms: number; end_ms: number; text: string }> }) {

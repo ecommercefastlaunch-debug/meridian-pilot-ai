@@ -11,4 +11,5 @@ export default async function globalSetup() {
   await admin.end();
   execSync("npx tsx scripts/migrate.ts --reset", { stdio: "inherit", env: process.env });
   execSync("npx tsx scripts/demo-workflow.ts", { stdio: "ignore", env: process.env });
+  execSync("npx tsx scripts/demo-library.ts", { stdio: "ignore", env: process.env }); // library, posts and audiences for reuse and audience tests
 }

@@ -12,6 +12,8 @@ import { loadReviewQueue, ReviewPanel, ReviewRow } from "@/ui/review";
 import { readScope } from "@/ui/scope";
 import { SubmitButton } from "@/ui/submit-button";
 import { adsManagerUrl, ago, money, num, pct, when } from "@/ui/format";
+import { attributionChoices, audienceTests } from "@/audience/monitor";
+import { AudienceTests } from "@/ui/audience-tests";
 
 interface Child {
   meta_id: string;
@@ -39,7 +41,7 @@ interface Child {
 
 const EXP_STATUS: Record<string, string> = { planned: "planned", running: "running", evaluating: "evaluating", concluded: "concluded", stopped: "stopped" };
 
-type SP = { msg?: string; error?: string; review?: string; days?: string; acct?: string; q?: string; status?: string; col?: string };
+type SP = { msg?: string; error?: string; review?: string; days?: string; acct?: string; q?: string; status?: string; col?: string; attr?: string };
 
 export default async function CampaignDetail({ params, searchParams }: { params: Promise<{ brandId: string; campaignId: string }>; searchParams: Promise<SP> }) {
   const { brandId, campaignId: raw } = await params;
@@ -82,10 +84,14 @@ export default async function CampaignDetail({ params, searchParams }: { params:
       select a.id, a.actor, a.action, a.target, a.created_at, u.name as actor_name from audit_log a
       left join users u on a.actor like 'user:%' and u.id::text = substring(a.actor from 6)
       where a.brand_id = ${brandId} and (a.target = any(${ids}) or a.detail->>'campaign_meta_id' = ${campaignId}) order by a.id desc limit 15`;
-    return { c, children, queue, experiments, history };
+    const attrChoices = await attributionChoices(tx, brandId);
+    const attribution = sp.attr && attrChoices.includes(sp.attr) ? sp.attr : attrChoices.includes("account_default") ? "account_default" : attrChoices[0];
+    const tests = await audienceTests(tx, brandId, { campaignMetaId: campaignId, accountIds: scope.accountIds, since: scope.w.since, until: scope.w.until, attribution });
+    const learnings = tests.length ? await tx<{ version: number; batch_id: string | null; finding: string; created_at: Date }[]>`select version, batch_id, finding, created_at from media_learnings where brand_id = ${brandId} and batch_id = any(${tests.map((g) => g.batchId)}) order by version` : [];
+    return { c, children, queue, experiments, history, tests, attribution, attrChoices, learnings };
   });
   if (!data) notFound();
-  const { c, children, queue, experiments, history } = data;
+  const { c, children, queue, experiments, history, tests, attribution, attrChoices, learnings } = data;
   const thumbs = new Map(await Promise.all(children.filter((x) => x.thumbnail_key).map(async (x) => [x.meta_id, await signedReadUrl(x.thumbnail_key!, 900)] as const)));
 
   const acct = ctx.accounts.find((a) => a.metaId === c.ad_account_meta_id);
@@ -206,6 +212,9 @@ export default async function CampaignDetail({ params, searchParams }: { params:
           <p className="text-[14px] text-ink-soft">Nothing open for this campaign.</p>
         )}
       </section>
+
+      <AudienceTests groups={tests} attribution={attribution} choices={attrChoices} since={scope.w.since} until={scope.w.until} brandId={brandId} back={`${here}#audience-test`} canEdit={roleCanChange} learnings={learnings}
+        filterHref={(a) => `${here}${listQs ? "&" : "?"}attr=${encodeURIComponent(a)}#audience-test`} />
 
       <section aria-labelledby="c-structure" className="mb-7">
         <h2 id="c-structure" className="mb-2 text-[19px] font-semibold">Ad sets and ads <span className="text-[15px] font-normal text-ink-soft">{adsets.length} ad sets · {children.length - adsets.length} ads</span></h2>

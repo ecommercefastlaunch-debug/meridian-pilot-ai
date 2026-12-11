@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { createReadStream } from "node:fs";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -14,6 +14,11 @@ import { transcribe, type Transcript } from "./transcribe";
 const run = promisify(execFile);
 
 export const ALLOWED_MIME = ["video/mp4", "video/quicktime", "video/x-m4v"];
+/** Static ad images Meta accepts as an ad image. */
+export const ALLOWED_IMAGE_MIME = ["image/jpeg", "image/png", "image/webp"];
+export const MIN_IMAGE_SIDE_PX = 600;
+/** Where candidate cover frames are taken, as fractions of the video's length. */
+export const COVER_FRACTIONS = [0.04, 0.2, 0.36, 0.52, 0.68, 0.84];
 export const MAX_DURATION_MS = 241 * 60_000; // Meta feed video limit
 export const MIN_SIDE_PX = 120;
 
@@ -33,6 +38,48 @@ export async function probe(file: string): Promise<Probe> {
   const v = j.streams.find((s) => s.codec_type === "video");
   if (!v || !v.width || !v.height) throw new VideoValidationError("File has no readable video stream");
   return { durationMs: Math.round(Number(j.format.duration ?? 0) * 1000), width: v.width, height: v.height, codec: v.codec_name, hasAudio: j.streams.some((s) => s.codec_type === "audio") };
+}
+
+/** Six candidate covers spread across the video; the person picks one in the launch review. */
+async function coverFrames(file: string, dir: string, brandId: string, videoId: string, durationMs: number): Promise<Array<{ t_ms: number; key: string }>> {
+  const covers: Array<{ t_ms: number; key: string }> = [];
+  for (const f of COVER_FRACTIONS) {
+    const t = Math.max(0, Math.round((durationMs / 1000) * f * 10) / 10);
+    const buf = await frameAt(file, t, path.join(dir, `c${t}.jpg`), 1080);
+    const key = brandKey(brandId, "covers", `${videoId}/${Math.round(t * 1000)}.jpg`);
+    await putObject(key, buf, "image/jpeg");
+    covers.push({ t_ms: Math.round(t * 1000), key });
+  }
+  return covers;
+}
+
+/** Videos processed before cover frames existed get them on first use in a launch. Idempotent. */
+export async function ensureCoverFrames(db: Db, videoId: string): Promise<Array<{ t_ms: number; key: string }>> {
+  const [v] = await db<{ brand_id: string; storage_key: string; status: string; media_kind: string; duration_ms: number | null; cover_candidates: Array<{ t_ms: number; key: string }> }[]>`
+    select brand_id, storage_key, status, media_kind, duration_ms, cover_candidates from videos where id = ${videoId}`;
+  if (!v || v.status !== "ready" || v.media_kind !== "video" || v.cover_candidates.length) return v?.cover_candidates ?? [];
+  const dir = await mkdtemp(path.join(tmpdir(), "mab-covers-"));
+  try {
+    const file = path.join(dir, "source");
+    await downloadToFile(v.storage_key, file);
+    const covers = await coverFrames(file, dir, v.brand_id, videoId, v.duration_ms ?? (await probe(file)).durationMs);
+    await db`update videos set cover_candidates = ${db.json(covers as never)} where id = ${videoId} and cover_candidates = '[]'::jsonb`;
+    return covers;
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+}
+
+/** Width and height of an image held in memory (cover uploads), read with ffprobe from a private temp file. */
+export async function probeImage(bytes: Buffer): Promise<{ width: number; height: number }> {
+  const dir = await mkdtemp(path.join(tmpdir(), "mab-cover-"));
+  const file = path.join(dir, "cover");
+  try {
+    await writeFile(file, bytes, { mode: 0o600 });
+    return await probe(file);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 }
 
 async function sha256File(file: string): Promise<string> {
@@ -111,7 +158,8 @@ export async function processVideo(db: Db, videoId: string): Promise<{ status: s
     await audit(db, { brandId: v.brand_id, actor: "system:media", action: "video.failed", target: videoId, detail: { reason } });
     return { status: "failed", reason };
   };
-  if (!ALLOWED_MIME.includes(v.mime)) return fail(`Unsupported type ${v.mime}. Use MP4 or MOV.`);
+  const isImage = ALLOWED_IMAGE_MIME.includes(v.mime);
+  if (!ALLOWED_MIME.includes(v.mime) && !isImage) return fail(`Unsupported type ${v.mime}. Use MP4 or MOV video, or a JPG, PNG or WebP image.`);
   const head = await headObject(v.storage_key);
   if (!head) return fail("Upload not found in storage. Upload the file again.");
   if (head.size > env().MAX_VIDEO_BYTES) return fail(`File is ${(head.size / 1e9).toFixed(1)} GB; the limit is ${(env().MAX_VIDEO_BYTES / 1e9).toFixed(1)} GB.`);
@@ -128,6 +176,8 @@ export async function processVideo(db: Db, videoId: string): Promise<{ status: s
       await audit(db, { brandId: v.brand_id, actor: "system:media", action: "video.duplicate", target: videoId, detail: { duplicate_of: dupe.id } });
       return { status: "duplicate" };
     }
+
+    if (isImage) return await finishImage(db, v.brand_id, videoId, file, dir, hash, fail);
 
     let p: Probe;
     try {
@@ -150,6 +200,7 @@ export async function processVideo(db: Db, videoId: string): Promise<{ status: s
       await putObject(key, buf, "image/jpeg");
       frameKeys.push({ t_ms: Math.round(t * 1000), key });
     }
+    const covers = await coverFrames(file, dir, v.brand_id, videoId, p.durationMs);
     const cues = await extractCues(file, p.durationMs, p.hasAudio);
 
     let transcript: Transcript | null = null;
@@ -167,7 +218,7 @@ export async function processVideo(db: Db, videoId: string): Promise<{ status: s
     await db`update videos set status = 'ready', content_hash = ${hash}, duration_ms = ${p.durationMs}, width = ${p.width}, height = ${p.height},
         thumbnail_key = ${thumbKey}, transcript = ${transcript ? db.json(transcript as never) : null}, opening_line = ${opening},
         first3s_description = coalesce(first3s_description, ${`${orientation} ${p.width}x${p.height}; opening line: ${opening ?? "none"}`}),
-        frame_keys = ${db.json(frameKeys as never)}, cues = ${db.json(cues as never)},
+        frame_keys = ${db.json(frameKeys as never)}, cover_candidates = ${db.json(covers as never)}, cues = ${db.json(cues as never)},
         tags = ${db.json({ ...heuristicTags(text), orientation, ...(transcriptNote ? { transcript_note: transcriptNote } : {}) } as never)},
         failure_reason = null, processed_at = now()
       where id = ${videoId}`;
@@ -176,6 +227,27 @@ export async function processVideo(db: Db, videoId: string): Promise<{ status: s
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
+}
+
+/** Images: read dimensions, make a preview, and the image is its own cover. */
+async function finishImage(db: Db, brandId: string, id: string, file: string, dir: string, hash: string, fail: (r: string) => Promise<{ status: string; reason?: string }>) {
+  let p: Probe;
+  try {
+    p = await probe(file);
+  } catch {
+    return fail("Could not read the image (corrupt or unsupported format).");
+  }
+  if (Math.min(p.width, p.height) < MIN_IMAGE_SIDE_PX) return fail(`Image is ${p.width}x${p.height}; Meta needs at least ${MIN_IMAGE_SIDE_PX} px on the short side for a feed image ad.`);
+  const thumb = await frameAt(file, 0, path.join(dir, "thumb.jpg"), 480);
+  const thumbKey = brandKey(brandId, "thumbs", `${id}.jpg`);
+  await putObject(thumbKey, thumb, "image/jpeg");
+  const orientation = p.height > p.width ? "vertical" : p.height === p.width ? "square" : "horizontal";
+  await db`update videos set status = 'ready', media_kind = 'image', content_hash = ${hash}, duration_ms = null, width = ${p.width}, height = ${p.height}, thumbnail_key = ${thumbKey},
+      first3s_description = coalesce(first3s_description, ${`${orientation} image ${p.width}x${p.height}`}), tags = ${db.json({ orientation, media: "image" } as never)},
+      failure_reason = null, processed_at = now()
+    where id = ${id}`;
+  await audit(db, { brandId, actor: "system:media", action: "video.processed", target: id, detail: { image: true, width: p.width, height: p.height } });
+  return { status: "ready" };
 }
 
 export { getObjectBuffer };

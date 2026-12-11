@@ -1,5 +1,5 @@
 import type { Db, Tx } from "@/lib/db";
-import { bpOf, minorUnitDigits, UnknownCurrencyError } from "@/lib/money";
+import { bpOf, formatMoney, minorUnitDigits, UnknownCurrencyError } from "@/lib/money";
 import type { EffectivePolicy } from "./policy";
 
 /**
@@ -164,11 +164,14 @@ export async function reserveBudget(tx: Tx, r: ReservationRequest, now = new Dat
       where e.brand_id = ${r.brandId} and e.status in ('launching','running') and e.currency = ${r.currency}`;
     // scheduled test ad sets count against the same allocation while their windows overlap this one
     const sched = await tx<{ minor: bigint }[]>`
-      select coalesce(sum(daily_budget_minor), 0)::bigint as minor from schedule_items
-      where brand_id = ${r.brandId} and currency = ${r.currency} and status in ('meta_scheduled','eligible','delivering')
-        and (${r.scheduleItemId ?? null}::uuid is null or id <> ${r.scheduleItemId ?? null}::uuid)
-        and (${w?.end ?? null}::timestamptz is null or slot_start < ${w?.end ?? null}::timestamptz)
-        and (${w?.start ?? null}::timestamptz is null or slot_end > ${w?.start ?? null}::timestamptz)`;
+      select coalesce(sum(m), 0)::bigint as minor from (
+        -- ads launched from one folder share one ad set budget: count each ad set once
+        select distinct on (coalesce(adset_meta_id, id::text)) daily_budget_minor as m from schedule_items
+        where brand_id = ${r.brandId} and currency = ${r.currency} and status in ('meta_scheduled','eligible','delivering')
+          and (${r.scheduleItemId ?? null}::uuid is null or id <> ${r.scheduleItemId ?? null}::uuid)
+          and (${w?.end ?? null}::timestamptz is null or slot_start < ${w?.end ?? null}::timestamptz)
+          and (${w?.start ?? null}::timestamptz is null or slot_end > ${w?.start ?? null}::timestamptz)
+        order by coalesce(adset_meta_id, id::text), daily_budget_minor desc) x`;
     const schedHeld = held.filter((h) => h.brand_id === r.brandId && h.schedule_item_id && h.schedule_item_id !== r.scheduleItemId).reduce((a, h) => a + h.daily_delta_minor, 0n);
     exposure.experiments = [
       { label: "running experiments (daily share)", minor: exp.total },
@@ -208,7 +211,7 @@ export async function reserveBudget(tx: Tx, r: ReservationRequest, now = new Dat
     const headroom = c.limit - used;
     if (minHeadroom === null || headroom < minHeadroom) minHeadroom = headroom;
     if (used + r.dailyDeltaMinor > c.limit) {
-      return { ok: false, reason: `${c.scope} limit: ${used} + ${r.dailyDeltaMinor} exceeds ${c.limit} (${r.currency} minor units)`, exposure };
+      return { ok: false, reason: `${c.scope} limit: ${formatMoney(used, r.currency)} a day already committed + ${formatMoney(r.dailyDeltaMinor, r.currency)} new is more than the ${formatMoney(c.limit, r.currency)} daily limit`, exposure };
     }
   }
 

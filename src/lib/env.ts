@@ -32,6 +32,10 @@ const schema = z.object({
   S3_ACCESS_KEY_ID: z.string().optional(),
   S3_SECRET_ACCESS_KEY: z.string().optional(),
   MAX_VIDEO_BYTES: z.coerce.number().default(4 * 1024 * 1024 * 1024),
+  /** Worker's own data folder (partial downloads, staged copies). Defaults to ~/Library/Application Support/Ads Pilot/<env> on a Mac. Never inside Google Drive. */
+  APP_DATA_DIR: z.string().optional(),
+  /** Colon-separated folders that Drive for desktop syncs (default: ~/Library/CloudStorage and /Volumes/GoogleDrive). */
+  DRIVE_DESKTOP_ROOTS: z.string().optional(),
 
   ANTHROPIC_API_KEY: z.string().optional(),
   AGENT_MODEL: z.string().default("claude-opus-5-5"),

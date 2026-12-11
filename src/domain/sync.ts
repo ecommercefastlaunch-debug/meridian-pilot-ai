@@ -3,7 +3,7 @@ import { withSystem, type Db } from "@/lib/db";
 import { appNow } from "@/lib/clock";
 import { adapterForConnection } from "@/meta";
 import { MetaApiError } from "@/meta/errors";
-import type { AssetKind, DiscoveredAsset, MetaAdapter, ObjectLevel } from "@/meta/types";
+import type { AssetKind, DiscoveredAsset, InsightRow, MetaAdapter, ObjectLevel } from "@/meta/types";
 import { enqueue } from "@/jobs/queue";
 import { LaneDeferred, laneForConnection } from "@/meta/lanes";
 import { audit, raiseAlert, resolveAlert } from "./audit";
@@ -219,17 +219,7 @@ export async function syncInsights(brandId: string, adAccountId: string, opts: {
       await withSystem(async (tx) => {
         for (const r of data) {
           if (r.currency && r.currency !== ctx.currency) throw new MetaApiError("invalid", `Insights currency ${r.currency} differs from account currency ${ctx.currency}`);
-          await tx`insert into insights_daily (brand_id, ad_account_meta_id, level, object_meta_id, date, currency, spend_minor, impressions, reach, outbound_clicks,
-              link_clicks, landing_page_views, video_3s_plays, video_thruplays, video_p25, video_p50, video_p75, video_p95, video_p100, actions, action_values, unavailable, fetched_at)
-            values (${brandId}, ${adAccountId}, ${level}, ${r.objectMetaId}, ${r.date}, ${ctx.currency!}, ${r.spendMinor}, ${r.impressions}, ${r.reach}, ${r.outboundClicks},
-              ${r.linkClicks}, ${r.landingPageViews}, ${r.video3sPlays}, ${r.videoThruplays}, ${r.videoP25}, ${r.videoP50}, ${r.videoP75}, ${r.videoP95}, ${r.videoP100},
-              ${tx.json(r.actions as never)}, ${tx.json(r.actionValuesMinor as never)}, ${r.unavailable}, now())
-            on conflict (ad_account_meta_id, level, object_meta_id, date, attribution_setting) do update set
-              spend_minor = excluded.spend_minor, impressions = excluded.impressions, reach = excluded.reach, outbound_clicks = excluded.outbound_clicks,
-              link_clicks = excluded.link_clicks, landing_page_views = excluded.landing_page_views, video_3s_plays = excluded.video_3s_plays,
-              video_thruplays = excluded.video_thruplays, video_p25 = excluded.video_p25, video_p50 = excluded.video_p50, video_p75 = excluded.video_p75,
-              video_p95 = excluded.video_p95, video_p100 = excluded.video_p100, actions = excluded.actions, action_values = excluded.action_values,
-              unavailable = excluded.unavailable, fetched_at = now()`;
+          await storeInsightRow(tx, brandId, adAccountId, ctx.currency!, r);
           rows += 1;
         }
       });
@@ -255,6 +245,21 @@ export async function syncInsights(brandId: string, adAccountId: string, opts: {
     throw err;
   }
   return { rows };
+}
+
+/** Upsert one daily insights row (any level). Late attribution means recent days are written again. */
+export async function storeInsightRow(tx: Db, brandId: string, adAccountId: string, currency: string, r: InsightRow) {
+  await tx`insert into insights_daily (brand_id, ad_account_meta_id, level, object_meta_id, date, currency, spend_minor, impressions, reach, outbound_clicks,
+      link_clicks, clicks, landing_page_views, video_3s_plays, video_thruplays, video_p25, video_p50, video_p75, video_p95, video_p100, actions, action_values, unavailable, fetched_at)
+    values (${brandId}, ${adAccountId}, ${r.level}, ${r.objectMetaId}, ${r.date}, ${currency}, ${r.spendMinor}, ${r.impressions}, ${r.reach}, ${r.outboundClicks},
+      ${r.linkClicks}, ${r.clicks ?? null}, ${r.landingPageViews}, ${r.video3sPlays}, ${r.videoThruplays}, ${r.videoP25}, ${r.videoP50}, ${r.videoP75}, ${r.videoP95}, ${r.videoP100},
+      ${tx.json(r.actions as never)}, ${tx.json(r.actionValuesMinor as never)}, ${r.unavailable}, now())
+    on conflict (ad_account_meta_id, level, object_meta_id, date, attribution_setting) do update set
+      spend_minor = excluded.spend_minor, impressions = excluded.impressions, reach = excluded.reach, outbound_clicks = excluded.outbound_clicks,
+      link_clicks = excluded.link_clicks, clicks = excluded.clicks, landing_page_views = excluded.landing_page_views, video_3s_plays = excluded.video_3s_plays,
+      video_thruplays = excluded.video_thruplays, video_p25 = excluded.video_p25, video_p50 = excluded.video_p50, video_p75 = excluded.video_p75,
+      video_p95 = excluded.video_p95, video_p100 = excluded.video_p100, actions = excluded.actions, action_values = excluded.action_values,
+      unavailable = excluded.unavailable, fetched_at = now()`;
 }
 
 /** How far back daily insights are kept downloaded: 3 months plus the 3 months before them, for comparisons. */
@@ -291,17 +296,17 @@ export async function historyFrom(tx: Db, brandId: string, adAccountIds: string[
   return rows.map((r) => r.history_since!).sort().at(-1)!;
 }
 
-async function markAttempt(brandId: string, adAccountId: string, kind: string) {
+export async function markAttempt(brandId: string, adAccountId: string, kind: string) {
   await withSystem((tx) => tx`insert into sync_state (brand_id, ad_account_meta_id, kind, last_attempt_at) values (${brandId}, ${adAccountId}, ${kind}, now())
     on conflict (brand_id, ad_account_meta_id, kind) do update set last_attempt_at = now()`);
 }
-async function markSuccess(brandId: string, adAccountId: string, kind: string) {
+export async function markSuccess(brandId: string, adAccountId: string, kind: string) {
   await withSystem(async (tx) => {
     await tx`update sync_state set last_success_at = now(), last_error = null where brand_id = ${brandId} and ad_account_meta_id = ${adAccountId} and kind = ${kind}`;
     await resolveAlert(tx, brandId, `sync:${adAccountId}:${kind}`);
   });
 }
-async function markError(brandId: string, adAccountId: string, kind: string, err: unknown) {
+export async function markError(brandId: string, adAccountId: string, kind: string, err: unknown) {
   const msg = err instanceof Error ? err.message : String(err);
   await withSystem(async (tx) => {
     await tx`update sync_state set last_error = ${msg} where brand_id = ${brandId} and ad_account_meta_id = ${adAccountId} and kind = ${kind}`;

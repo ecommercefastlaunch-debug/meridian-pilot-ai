@@ -199,6 +199,7 @@ export async function seedDemo(opts: { withVideos?: boolean } = {}): Promise<Dem
     });
     await drain(undefined, 20, ["process_video"]);
   }
+  await DemoAdapter.seedAudienceFixture(await import("@/lib/db").then((m) => m.sql()));
   await DemoAdapter.clearFaults(await import("@/lib/db").then((m) => m.sql()));
   return ids;
 }

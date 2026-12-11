@@ -1,0 +1,37 @@
+{
+  "about": "Evaluation fixture for the media-buyer skill. Each case gives verified facts and a candidate plan; the server validator (src/audience/plan.ts) must produce the expected outcome. Run with: npx vitest run tests/20-post-reuse-audiences.test.ts -t evaluation",
+  "base_facts": {
+    "account_id": "act_eval", "currency": "PHP", "special_ad_category": "NONE", "dataset_id": "px_eval", "daily_budget_minor": "50000", "days": 7,
+    "start": "2027-01-10T01:00:00.000Z", "end": "2027-01-17T13:00:00.000Z", "timezone": "Asia/Manila", "target_cpa_minor": null,
+    "interests": [
+      { "id": "int_re", "name": "Real estate", "path": ["Interests", "Business and industry", "Real estate"], "size": 410000000 },
+      { "id": "int_rei", "name": "Real estate investing", "path": ["Interests", "Business and industry", "Real estate investing"], "size": 28000000 }
+    ],
+    "audiences": [
+      { "id": "aud_buyers", "name": "Registered 180 days", "subtype": "WEBSITE", "size_lower": 1800, "ready": true, "populating": false, "customer_list": false, "approved": false, "retention_days": 180, "rule_event": "CompleteRegistration" },
+      { "id": "aud_visitors", "name": "Website visitors 30 days", "subtype": "WEBSITE", "size_lower": 24000, "ready": true, "populating": false, "customer_list": false, "approved": false, "retention_days": 30, "rule_event": null },
+      { "id": "aud_tiny", "name": "Webinar attendees", "subtype": "WEBSITE", "size_lower": 60, "ready": false, "populating": false, "customer_list": false, "approved": false, "retention_days": 30, "rule_event": "CompleteRegistration" },
+      { "id": "aud_crm", "name": "Customer list", "subtype": "CUSTOM", "size_lower": 3200, "ready": true, "populating": false, "customer_list": true, "approved": false, "retention_days": null, "rule_event": null }
+    ]
+  },
+  "cases": [
+    { "name": "all four strategies with verified ids pass", "facts": {}, "plan_strategies": ["broad", "interest:int_re,int_rei", "lookalike_create:aud_buyers", "retargeting:aud_visitors"],
+      "expect": { "valid": true, "kept": ["broad", "interest", "lookalike", "retargeting"], "issues_contain": [] } },
+    { "name": "invented interest id is never used", "facts": {}, "plan_strategies": ["broad", "interest:int_made_up"],
+      "expect": { "valid": true, "kept": ["broad"], "omitted": ["interest"], "issues_contain": ["not returned by Meta Targeting Search"] } },
+    { "name": "missing seed: too small seed is not a lookalike", "facts": {}, "plan_strategies": ["broad", "lookalike_create:aud_tiny"],
+      "expect": { "valid": true, "kept": ["broad"], "omitted": ["lookalike"], "issues_contain": ["too small or not ready"] } },
+    { "name": "unapproved customer list is never a seed or target", "facts": {}, "plan_strategies": ["broad", "lookalike_create:aud_crm", "retargeting:aud_crm"],
+      "expect": { "valid": true, "kept": ["broad"], "omitted": ["lookalike", "retargeting"], "issues_contain": ["has not approved"] } },
+    { "name": "expansion: broad always discloses Advantage+ audience", "facts": {}, "plan_strategies": ["broad"],
+      "expect": { "valid": true, "kept": ["broad"], "expansion": { "broad": "advantage_audience" }, "issues_contain": [] } },
+    { "name": "insufficient budget is flagged, not hidden", "facts": { "daily_budget_minor": "10000", "target_cpa_minor": "20000" }, "plan_strategies": ["broad", "interest:int_re"],
+      "expect": { "valid": true, "kept": ["broad", "interest"], "flags": ["insufficient_budget"], "issues_contain": ["less than twice the target cost"] } },
+    { "name": "special ad category: no lookalike, no detailed targeting", "facts": { "special_ad_category": "FINANCIAL_PRODUCTS_SERVICES" }, "plan_strategies": ["broad", "interest:int_re", "lookalike_create:aud_buyers"],
+      "expect": { "valid": true, "kept": ["broad"], "omitted": ["interest", "lookalike"], "flags": ["special_ad_category"], "issues_contain": ["not allowed for this special ad category"] } },
+    { "name": "retargeting window outside 7/14/30 is refused", "facts": {}, "plan_strategies": ["broad", "retargeting_create:45"],
+      "expect": { "valid": true, "kept": ["broad"], "omitted": ["retargeting"], "issues_contain": ["not one of the tested windows"] } },
+    { "name": "a plan for another account is rejected", "facts": {}, "account": "act_other", "plan_strategies": ["broad"],
+      "expect": { "valid": false, "issues_contain": ["not the chosen account"] } }
+  ]
+}

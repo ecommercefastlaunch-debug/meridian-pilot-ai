@@ -55,6 +55,8 @@ export interface MetaObjectSnapshot {
   conversionEvent?: string | null;
   specialAdCategories?: string[];
   placements?: Record<string, unknown>;
+  /** Ad sets: the targeting Meta stored (read back after a write; includes Advantage audience settings). */
+  targeting?: Record<string, unknown> | null;
   startTime?: Date | null;
   endTime?: Date | null;
   reviewFeedback?: Record<string, unknown> | null;
@@ -62,6 +64,9 @@ export interface MetaObjectSnapshot {
   pageMetaId?: string | null;
   linkUrl?: string | null;
   updatedTime?: Date | null;
+  /** Ads only: the creative the ad uses, and when the ad was made. */
+  creativeMetaId?: string | null;
+  createdTime?: Date | null;
 }
 
 export interface AccountInfo {
@@ -93,6 +98,8 @@ export interface InsightRow {
   videoP75: bigint | null;
   videoP95: bigint | null;
   videoP100: bigint | null;
+  /** All clicks (any part of the ad). Optional: older fixtures do not report it. */
+  clicks?: bigint | null;
   actions: Record<string, number>;
   actionValuesMinor: Record<string, string>;
   unavailable: string[];
@@ -119,6 +126,8 @@ export interface AdSetSpec {
   name: string;
   campaignId: string;
   dailyBudgetMinor?: bigint | null; // ad-set level budget (ABO)
+  /** Lifetime budget for the ad set; needs an end time. Never set together with a daily budget. */
+  lifetimeBudgetMinor?: bigint | null;
   optimizationGoal: string; // OFFSITE_CONVERSIONS, LEAD_GENERATION, ...
   billingEvent: string; // IMPRESSIONS
   promotedObject: Record<string, string>; // {pixel_id, custom_event_type} or {page_id}
@@ -132,7 +141,12 @@ export interface CreativeSpec {
   name: string;
   pageId: string;
   instagramUserId?: string | null;
-  videoId: string;
+  /** A video ad: the uploaded video id. */
+  videoId?: string | null;
+  /** Video ads: the cover image hash (an uploaded image). Image ads: the ad image itself. */
+  imageHash?: string | null;
+  /** Reuse an existing Page post as the ad (keeps the post's id and engagement). Copy fields are then ignored. */
+  objectStoryId?: string | null;
   thumbnailUrl?: string | null;
   primaryText: string;
   headline: string;
@@ -160,6 +174,138 @@ export interface VideoUploadInput {
   clientRef: string;
 }
 
+
+// ------------------------------------------------------------------------------- creative library (read only)
+
+export type MediaKey = { kind: "video" | "image"; key: string };
+
+export interface CreativeInfo {
+  metaId: string;
+  accountMetaId: string;
+  name: string;
+  status: string | null;
+  objectType: string | null;
+  primaryText: string | null;
+  headline: string | null;
+  description: string | null;
+  ctaType: string | null;
+  linkUrl: string | null;
+  objectStoryId: string | null;
+  effectiveObjectStoryId: string | null;
+  videoId: string | null;
+  imageHash: string | null;
+  /** Video ads: the hash of the cover image set on the video (read back to verify the chosen cover). */
+  coverHash?: string | null;
+  thumbnailUrl: string | null;
+  /** Every image and video the creative can show (carousel cards, asset feed options). */
+  media: MediaKey[];
+  /** More than one image or video: Meta does not split its results per asset. */
+  isMultiAsset: boolean;
+}
+
+export interface MediaImage {
+  hash: string;
+  name: string;
+  url: string | null;
+  width: number | null;
+  height: number | null;
+  originalWidth: number | null;
+  originalHeight: number | null;
+  createdTime: Date | null;
+}
+
+export interface MediaVideo {
+  id: string;
+  title: string;
+  thumbnailUrl: string | null;
+  durationMs: number | null;
+  createdTime: Date | null;
+}
+
+export interface PagePost {
+  id: string;
+  pageMetaId: string;
+  message: string | null;
+  createdTime: Date | null;
+  pictureUrl: string | null;
+  mediaType: "video" | "image" | "other";
+  videoId: string | null;
+  permalink: string | null;
+  /** From promotable_posts (include_inline=true): dark posts created inside ads have isPublished false. */
+  isPublished?: boolean | null;
+  isHidden?: boolean | null;
+  eligibleForPromotion?: boolean | null;
+  promotableId?: string | null;
+  ctaType?: string | null;
+  ctaLink?: string | null;
+}
+
+/** A post that can no longer be used: Meta says it is gone, or this connection may not read it. */
+export interface PostGone {
+  missing: "deleted" | "inaccessible";
+  detail: string;
+}
+
+/** A custom or lookalike audience in an ad account. Counts are Meta's own approximate bounds (-1 or null = not given). */
+export interface CustomAudienceInfo {
+  id: string;
+  name: string;
+  subtype: string;
+  approxLower: number | null;
+  approxUpper: number | null;
+  /** 200 ready; 300 too small; >= 400 not usable (Meta delivery_status). */
+  deliveryStatus: number | null;
+  /** 200 normal; 441 still being populated (ads can run); others are warnings or errors. */
+  operationStatus: number | null;
+  operationDetail: string | null;
+  originAudienceId: string | null;
+  ratio: number | null;
+  retentionDays: number | null;
+  pixelId: string | null;
+  /** Customer-file (CRM list) audiences are never used unless the brand approved that list. */
+  customerFile: boolean;
+  /** The event the rule filters on, for website audiences (e.g. Purchase). */
+  ruleEvent: string | null;
+}
+
+/** An interest from Meta's Targeting Search. Only ids that came back from Meta are ever used. */
+export interface InterestResult {
+  id: string;
+  name: string;
+  path: string[];
+  audienceSize: number | null;
+}
+
+/** Meta's delivery estimate, shown only as Meta gives it; null values mean Meta gave none. */
+export interface DeliveryEstimate {
+  ready: boolean;
+  mau: number | null;
+  dau: number | null;
+  lower: number | null;
+  upper: number | null;
+}
+
+export interface LookalikeSpec { name: string; originAudienceId: string; ratio: number; startingRatio?: number; clientRef: string }
+export interface WebsiteAudienceSpec { name: string; pixelId: string; retentionDays: number; event: string | null; clientRef: string }
+
+/** A fresh, short-lived download address for a media file (Meta's CDN; it carries no token). */
+export interface MediaSource {
+  url: string;
+  /** "original" only when Meta returns the uploaded file itself; videos come back as Meta's rendition. */
+  quality: "original" | "rendition";
+  mime: string;
+  width?: number | null;
+  height?: number | null;
+  durationMs?: number | null;
+}
+
+export interface HistoryPage<T> extends Page<T> {
+  /** Something Meta would not return, said in plain words (for the coverage report). */
+  note?: string | null;
+  /** Ad sets and campaigns of the listed ads (archived ones included), read in the same call. */
+  parents?: MetaObjectSnapshot[];
+}
+
 export interface MetaAdapter {
   readonly kind: "demo" | "graph";
   debugToken(): Promise<TokenInfo>;
@@ -183,12 +329,40 @@ export interface MetaAdapter {
   createCampaign(adAccountId: string, spec: CampaignSpec): Promise<{ id: string }>;
   createAdSet(adAccountId: string, spec: AdSetSpec): Promise<{ id: string }>;
   createCreative(adAccountId: string, spec: CreativeSpec): Promise<{ id: string }>;
+  /** Upload image bytes to the account's image library. Content-addressed: the same bytes return the same hash. */
+  uploadImage(adAccountId: string, input: { bytes: Buffer; name: string }): Promise<{ hash: string; url: string | null }>;
+  /** Read one creative back (copy, media, cover, story ids) to verify what Meta stored. */
+  getCreative(adAccountId: string, creativeId: string): Promise<CreativeInfo>;
   createAd(adAccountId: string, spec: AdSpec): Promise<{ id: string }>;
   setStatus(level: ObjectLevel, metaId: string, status: "ACTIVE" | "PAUSED"): Promise<void>;
   setDailyBudget(level: "campaign" | "adset", metaId: string, dailyBudgetMinor: bigint): Promise<void>;
   /** Ad set native schedule (start_time / end_time, ISO 8601 with offset). Start can only change before delivery starts. */
   setAdSetSchedule(adsetId: string, startTime: string | null, endTime: string | null): Promise<void>;
   getPreview(creativeId: string, adFormat: string): Promise<{ html: string } | null>;
+
+  /** Every ad in the account whatever its status (active, paused, archived, deleted where Meta still returns them). */
+  listAdsHistory(adAccountId: string, cursor: string | null): Promise<HistoryPage<MetaObjectSnapshot>>;
+  listCreatives(adAccountId: string, cursor: string | null): Promise<HistoryPage<CreativeInfo>>;
+  listAdImages(adAccountId: string, cursor: string | null): Promise<HistoryPage<MediaImage>>;
+  listAdVideos(adAccountId: string, cursor: string | null): Promise<HistoryPage<MediaVideo>>;
+  /** Promotable posts of a Page, dark (ad-created) posts included. Needs pages_read_engagement; throws a permission error without it. */
+  listPagePosts(pageId: string, cursor: string | null): Promise<HistoryPage<PagePost>>;
+  /** One post, to validate reuse right before it is used. */
+  getPost(pageId: string, postId: string): Promise<PagePost | PostGone>;
+  listCustomAudiences(adAccountId: string, cursor: string | null): Promise<Page<CustomAudienceInfo>>;
+  getCustomAudience(audienceId: string): Promise<CustomAudienceInfo>;
+  /** Meta Targeting Search (type=adinterest). */
+  searchInterests(adAccountId: string, q: string): Promise<InterestResult[]>;
+  /** adinterestvalid by id: names change, ids are checked. */
+  validateInterests(adAccountId: string, ids: string[]): Promise<Array<{ id: string; name: string; valid: boolean; audienceSize: number | null }>>;
+  createLookalike(adAccountId: string, spec: LookalikeSpec): Promise<{ id: string }>;
+  createWebsiteAudience(adAccountId: string, spec: WebsiteAudienceSpec): Promise<{ id: string }>;
+  findAudienceByClientRef(adAccountId: string, clientRef: string): Promise<string | null>;
+  /** The ad set's targeting as Meta describes it (targetingsentencelines). */
+  getTargetingSentence(adsetId: string): Promise<string[]>;
+  deliveryEstimate(adAccountId: string, targeting: Record<string, unknown>, optimizationGoal: string, promotedObject: Record<string, string> | null): Promise<DeliveryEstimate | null>;
+  /** Where to download a media file now, or null when Meta no longer serves it. */
+  mediaSource(adAccountId: string, kind: "video" | "image", key: string): Promise<MediaSource | null>;
 }
 
 export function adsManagerUrl(adAccountId: string, level: ObjectLevel | "account", metaId?: string): string {
