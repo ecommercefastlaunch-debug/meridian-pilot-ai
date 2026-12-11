@@ -7,6 +7,8 @@ import { SCOPE_SETS } from "@/server/meta-oauth";
 import { brandsForUser } from "@/ui/data";
 import { Button, Empty, Field, FlashMessages, inputCls, PageHead, Panel, Tag } from "@/ui/components";
 import { ago, when } from "@/ui/format";
+import { brandAssets, loadWorkspace } from "@/ui/asset-choices";
+import { BrandAssetSetup } from "@/ui/brand-assets";
 
 interface Conn {
   id: string; environment: string; adapter: string; meta_user_name: string | null; scopes: string[]; declined_scopes: string[]; token_type: string | null; access_tier: string | null;
@@ -14,7 +16,7 @@ interface Conn {
   assets: bigint; ad_accounts: bigint;
 }
 
-export default async function Connections({ searchParams }: { searchParams: Promise<{ msg?: string; error?: string; connected?: string; declined?: string }> }) {
+export default async function Connections({ searchParams }: { searchParams: Promise<{ msg?: string; error?: string; connected?: string; declined?: string; q?: string; b?: string }> }) {
   const sp = await searchParams;
   const user = await requireUser();
   const brands = await brandsForUser(user);
@@ -26,14 +28,18 @@ export default async function Connections({ searchParams }: { searchParams: Prom
   const appEnv = env().APP_ENV;
   const isOwner = user.isTenantAdmin || Object.values(user.roles).includes("owner");
   const writeScopes: readonly string[] = SCOPE_SETS.manage;
+  // brands this person can set up: only a brand's owners may change its Meta assets
+  const q = (sp.q ?? "").trim().slice(0, 80);
+  const editable = brands.filter((b) => user.roles[b.id] === "owner");
+  const ws = editable.length && conns.length ? await loadWorkspace(user.tenantId) : null;
   return (
-    <div className="mx-auto max-w-4xl px-4 py-6">
+    <div className="mx-auto max-w-5xl px-4 py-6">
       <div className="mb-6 flex items-center justify-between text-sm">
         <Link href={brands[0] ? `/b/${brands[0].id}` : "/"} className="underline underline-offset-2">Back to brands</Link>
         <form action={logoutAction}><button className="underline underline-offset-2">Sign out</button></form>
       </div>
       <PageHead title="Meta connections" intro="Connections start read-only. Write permissions are asked for only when an owner turns on campaign management, and every brand must still be mapped to its own ad account." />
-      <FlashMessages msg={sp.msg ?? (sp.connected ? "Connected. Assets are being discovered; map them to a brand on Brand setup." : undefined)} error={sp.error} />
+      <FlashMessages msg={(sp.b ? undefined : sp.msg) ?? (sp.connected ? "Connected. Your Business Managers, ad accounts, Pages and pixels are being looked up; set them up for each brand below." : undefined)} error={sp.b ? undefined : sp.error} />
       {sp.declined ? <p className="mb-4 text-sm text-amber">Not granted: {sp.declined.split(",").join(", ")}. Features that need them stay off.</p> : null}
 
       {appEnv === "demo" ? (
@@ -83,10 +89,30 @@ export default async function Connections({ searchParams }: { searchParams: Prom
         </ul>
       )}
 
+      {ws ? (
+        <section aria-labelledby="brand-assets" className="mt-10">
+          <h2 id="brand-assets" className="text-lg font-semibold">Set up each brand</h2>
+          <p className="mt-1 text-sm text-ink-soft">Choose the Business Managers, ad accounts, Facebook Pages and pixels that belong to each brand. A brand can have several of each; an ad account belongs to one brand only. Adding an ad account is checked with Meta, and its reports start syncing.</p>
+          <form method="get" className="mb-4 mt-3 flex max-w-xl items-center gap-2">
+            <input name="q" defaultValue={q} placeholder="Search by name, ID or Business Manager" aria-label="Search Meta assets" className={inputCls} />
+            <button className="shrink-0 rounded border border-rule px-3 py-1.5 text-sm">Search</button>
+            {q ? <a href="/connections" className="shrink-0 text-sm underline underline-offset-2">Clear</a> : null}
+          </form>
+          <div className="space-y-4">
+            {editable.map((b) => (
+              <BrandAssetSetup key={b.id} brandId={b.id} brandName={b.name} data={brandAssets(ws, b.id, q)} searching={q !== ""} canEdit
+                returnTo={`/connections?b=${b.id}${q ? `&q=${encodeURIComponent(q)}` : ""}#brand-${b.id}`}
+                msg={sp.b === b.id ? sp.msg : undefined} error={sp.b === b.id ? sp.error : undefined} />
+            ))}
+          </div>
+          <p className="mt-3 text-xs text-ink-soft">Business Managers you are not a member of cannot be added, but their ad accounts, Pages and pixels are listed under their ID. Missing something? Reconnect Meta above and it is looked up again.</p>
+        </section>
+      ) : null}
+
       {user.isTenantAdmin ? (
         <section aria-labelledby="brands" className="mt-10">
           <h2 id="brands" className="text-lg font-semibold">Brands ({brands.length})</h2>
-          {brands.length ? <p className="mt-1 text-sm text-ink-soft">{brands.map((b) => b.name).join(", ")}</p> : <p className="mt-1 text-sm text-ink-soft">No brands yet. Add one, then map its ad account and Page on Brand setup.</p>}
+          {brands.length ? <p className="mt-1 text-sm text-ink-soft">{brands.map((b) => b.name).join(", ")}</p> : <p className="mt-1 text-sm text-ink-soft">No brands yet. Add one, then set up its Meta assets above.</p>}
           <form action={createBrandAction} className="mt-3 flex max-w-md items-end gap-2">
             <div className="flex-1"><Field label="New brand name"><input name="name" required minLength={2} maxLength={80} className={inputCls} /></Field></div>
             <Button>Add brand</Button>
