@@ -90,6 +90,9 @@ export async function tick(now = new Date()): Promise<{ enqueued: number; reaped
     // Autopilot: only brands whose owner started it; the cycle itself re-checks status and stop state
     const auto = await tx<{ brand_id: string; tenant_id: string }[]>`select a.brand_id, b.tenant_id from autopilot_settings a join brands b on b.id = a.brand_id where a.status = 'running'`;
     for (const a of auto) await add(tx, { kind: "autopilot_cycle", lane: "agent", brandId: a.brand_id, tenantId: a.tenant_id, priority: 35, payload: { brandId: a.brand_id }, idempotencyKey: `autopilot:${a.brand_id}:${bucket(now, INTERVALS.autopilot)}` });
+    // Routines RD confirmed in chat (none exist until he does); one job per routine per due time
+    const { dueRoutines } = await import("@/autopilot/routines");
+    for (const r of await dueRoutines(tx)) await add(tx, { kind: "routine_run", lane: "agent", brandId: r.brand_id, tenantId: r.tenant_id, priority: 34, payload: { routineId: r.id }, idempotencyKey: `routine:${r.id}:${r.next_run_at.toISOString()}` });
     // Notion Brain: copy queued entries for brands that linked a page
     const notion = await tx<{ brand_id: string; tenant_id: string }[]>`select l.brand_id, b.tenant_id from notion_links l join brands b on b.id = l.brand_id
       where exists (select 1 from notion_outbox o where o.brand_id = l.brand_id and o.status = 'pending' and o.next_attempt_at <= ${now})`;

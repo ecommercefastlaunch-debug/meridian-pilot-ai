@@ -26,16 +26,32 @@ Your workspace's daily limit still caps everything. Autopilot never raises its o
 
 ## Every day
 
-- **Home** shows a compact Autopilot panel: the budget split, running tests and the latest decisions.
 - **Autopilot page**: the full view, with tests and winners, the decisions log (each with its evidence and
   its next check), and the controls.
-- **Ask Ads Pilot** (top right on every page) answers from the dashboard's own numbers. You can say:
-  - "Start three tests": starts at once, inside the testing budget. Tests that don't fit wait in a queue.
-  - "Stop all testing until Monday 8:00": starts at once. Running tests pause at the next check;
-    winners keep running.
-  - "Pause Autopilot": starts at once.
-  - Raising a budget, changing limits, or setting an offer's numbers comes back as a card with
-    **Confirm**. Nothing changes until the owner clicks it.
+- **Ask Ads Pilot** is the round button near the right edge of every page. It starts closed.
+  - Drag it anywhere; a drag never opens it. It remembers the spot on this device. With the keyboard:
+    Alt + arrow keys move it, Alt + Home puts it back.
+  - Click or tap it to open the chat beside it. Escape or Close shuts it; the conversation and any
+    pending results stay when you close it or move to another page.
+  - Opening, closing or dragging it never changes anything. Only Send and the Confirm buttons do.
+  - It uses the ad account and dates chosen in the top bar, and the creative open on the Creatives page.
+    Each action keeps the account it was asked for, even if you switch accounts before confirming.
+- What you can say (English or Taglish):
+  - A question, such as "Which creatives should I test next?": an answer, with the ranked creatives and the
+    evidence for each. Nothing changes.
+  - A one-time order, such as "Test this creative at ₱300/day" (with the creative open): one campaign,
+    one ad set and one ad, inside the testing budget. Above your per-test cap it tells you the cap; with no
+    cap saved it asks for one. If the testing budget is full, the test is queued.
+  - An ongoing instruction, such as "Every morning at 9 Manila time, find a new creative to test within my
+    testing budget": a card with the amount, account, how often and when it stops. Nothing runs until the
+    owner clicks **Confirm**. The card then shows the next run.
+  - "Stop looking for new tests. Keep my current ads running.": starts at once. No new tests launch,
+    queued tests won't start and the daily find-a-test job stops. Running ads keep delivering.
+  - "What did you do today?": today's verified actions for the selected account, each linked to its record.
+  - "Start three tests", "Stop all testing until Monday 8:00", "Pause Autopilot": start at once.
+  - Raising a budget, changing limits, setting an offer's numbers or turning new tests back on comes back
+    as a card with **Confirm**. Nothing changes until it is clicked.
+  - Each card shows the real state of the work: queued, running, confirmed or failed.
   - Anything outside its list of actions is refused, whatever the wording.
 - **Videos to study**: paste YouTube links on the Autopilot page or in the chat.
   - The Mac worker opens each video in Chrome like a viewer: YouTube's transcript panel and a few still
@@ -50,7 +66,8 @@ Your workspace's daily limit still caps everything. Autopilot never raises its o
 
 | You want | Do this | What happens |
 | --- | --- | --- |
-| No new tests for a while | "Stop testing until" on the page, or in the chat | Running tests pause at the next check; winners keep running |
+| No new tests, current ads keep running | "Stop looking for new tests" in the chat | Nothing new launches, queued tests and the daily find-a-test job stop; running tests keep delivering |
+| No tests at all for a while | "Stop testing until" on the page, or in the chat | Running tests pause at the next check; winners keep running |
 | Autopilot to stop deciding | **Pause Autopilot** | Ads keep running exactly as they are; nothing new is started or changed |
 | Ads off on Meta | **Stop managed delivery** (type STOP) | Asks Meta to pause every campaign Autopilot manages, then confirms each one |
 | Everything frozen | Sidebar: cancel queued changes and block new ones | The global stop: every write is refused until you lift it |
@@ -81,3 +98,8 @@ Research) and starts copying. If Notion can't see the page, the panel says so.
 Migration `0011_autopilot_24_7.sql` adds the Autopilot tables. Roll back with
 `migrations/rollback/0011_down.sql`; that removes Autopilot's history. Discovery batches stay, minus
 their label, because their ads exist on Meta.
+
+Migration `0012_floating_assistant.sql` adds the account each chat action is bound to, the "stop looking
+for new tests" switch and the table of confirmed recurring jobs. It creates no job and changes no
+spending. Roll back with `migrations/rollback/0012_down.sql` (roll back 0012 before 0011); that deletes
+the recurring jobs.

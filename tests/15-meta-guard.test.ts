@@ -178,10 +178,12 @@ describe("Refresh now", () => {
 
 describe("date ranges", () => {
   const today = "2026-12-11";
-  it("offers 1, 7, 14 and 30 days and valid custom ranges only", () => {
+  it("reads 1, 3, 7, 14, 30, 90 and Max (400) days and valid custom ranges only", () => {
     expect(parseRange("1", today)).toEqual({ kind: "preset", days: 1 });
     expect(parseRange("30", today)).toEqual({ kind: "preset", days: 30 });
-    expect(parseRange("3", today)).toBeNull();
+    expect(parseRange("3", today)).toEqual({ kind: "preset", days: 3 });
+    expect(parseRange("400", today)).toEqual({ kind: "preset", days: 400 });
+    expect(parseRange("5", today)).toBeNull();
     expect(parseRange("2026-12-01_2026-12-10", today)).toEqual({ kind: "custom", since: "2026-12-01", until: "2026-12-10" });
     expect(parseRange("2026-12-10_2026-12-01", today)).toBeNull();
     expect(parseRange("2026-12-01_2026-12-12", today)).toBeNull();
@@ -223,8 +225,11 @@ describe("campaign sorting", () => {
 
 describe("quick ranges and older history", () => {
   const today = "2026-12-11";
-  it("offers 1D, 7D, 1M and 3M, and still reads old 14-day links", () => {
-    expect(QUICK.map((q) => q.label)).toEqual(["1D", "7D", "1M", "3M"]);
+  it("offers 1D, 3D, 7D and Max, and still reads old 14, 30 and 90-day links", () => {
+    expect(QUICK.map((q) => q.label)).toEqual(["1D", "3D", "7D", "Max"]);
+    expect(presetLabel(400)).toBe("Max");
+    expect(shortRange("2025-11-16", "2026-12-20")).toBe("Nov 16, 2025 – Dec 20, 2026");
+    expect(shortRange("2026-12-05", "2026-12-11")).toBe("Dec 5 – Dec 11");
     expect(parseRange("90", today)).toEqual({ kind: "preset", days: 90 });
     expect(parseRange("14", today)).toEqual({ kind: "preset", days: 14 });
     expect(presetLabel(1)).toBe("Today");

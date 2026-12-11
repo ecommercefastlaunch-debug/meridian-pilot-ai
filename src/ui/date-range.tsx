@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
-import { addDays, customRangeProblem, localToday, MAX_LOOKBACK_DAYS, parseRange, presetLabel, QUICK, rangeValue, shortRange, spanDays } from "./range";
+import { addDays, customRangeProblem, localToday, MAX_CUSTOM_DAYS, MAX_LOOKBACK_DAYS, parseRange, presetLabel, QUICK, rangeValue, shortRange, spanDays } from "./range";
 
 const WEEKDAYS = ["Su", "Mo", "Tu", "We", "Th", "Fr", "Sa"];
 const monthOf = (d: string) => d.slice(0, 7); // "2026-12"
@@ -21,7 +21,7 @@ function monthCells(m: string): (string | null)[] {
 
 /**
  * The top bar's date range. One button shows the range; it opens two months (one on a phone) where a
- * click picks the first day and a second click the last, with 1D, 7D, 1M and 3M underneath.
+ * click picks the first day and a second click the last, with 1D, 3D, 7D and Max underneath.
  * Days are the ad account's local days, like Ads Manager. The chosen value is reported with onChange.
  */
 export function DateRangePicker({ value, tz, onChange }: { value: string; tz: string | null; onChange: (v: string) => void }) {
@@ -32,8 +32,12 @@ export function DateRangePicker({ value, tz, onChange }: { value: string; tz: st
   const curUntil = current.kind === "custom" ? current.until : today;
 
   const [open, setOpen] = useState(false);
-  const [start, setStart] = useState<string | null>(curSince);
-  const [end, setEnd] = useState<string | null>(curUntil);
+  // "Max" is longer than a range you can pick by hand, so the calendar opens with nothing selected
+  const pickable = current.kind === "custom" || current.days <= MAX_CUSTOM_DAYS;
+  const draftSince = pickable ? curSince : null;
+  const draftUntil = pickable ? curUntil : null;
+  const [start, setStart] = useState<string | null>(draftSince);
+  const [end, setEnd] = useState<string | null>(draftUntil);
   const [hover, setHover] = useState<string | null>(null);
   const [view, setView] = useState(monthOf(curUntil)); // the right-hand month
   const [focus, setFocus] = useState(curUntil);
@@ -45,7 +49,7 @@ export function DateRangePicker({ value, tz, onChange }: { value: string; tz: st
   const [shift, setShift] = useState(0);
 
   const reset = () => {
-    setStart(curSince); setEnd(curUntil); setHover(null); setView(monthOf(curUntil)); setFocus(curUntil);
+    setStart(draftSince); setEnd(draftUntil); setHover(null); setView(monthOf(curUntil)); setFocus(curUntil);
   };
   const close = (refocus = true) => {
     setOpen(false);

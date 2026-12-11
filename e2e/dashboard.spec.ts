@@ -143,7 +143,7 @@ test("account form dropdowns show a search box when opened", async ({ page }) =>
   await expect(form.locator("button[aria-haspopup=listbox]").nth(1)).toBeEnabled();
 });
 
-test("dates are picked on a two-month calendar, with 1D, 7D, 1M and 3M under it", async ({ page }) => {
+test("dates are picked on a two-month calendar, with 1D, 3D, 7D and Max under it", async ({ page }) => {
   await signIn(page, "owner");
   const home = await masterclass(page);
   const open = page.getByRole("button", { name: /^Date range:/ });
@@ -161,8 +161,12 @@ test("dates are picked on a two-month calendar, with 1D, 7D, 1M and 3M under it"
   await expect(open).toContainText(/\w{3} 10 – \w{3} 20/);
   // a quick range applies straight away
   await open.click();
-  await dialog.getByRole("button", { name: "3M" }).click();
-  await expect(page).toHaveURL(/days=90/);
-  await expect(open).toContainText("Last 90 days");
+  await dialog.getByRole("button", { name: "3D" }).click();
+  await expect(page).toHaveURL(/days=3(&|$)/);
+  await expect(open).toContainText("Last 3 days");
+  await open.click();
+  await dialog.getByRole("button", { name: "Max" }).click();
+  await expect(page).toHaveURL(/days=400/);
+  await expect(open).toContainText("Max");
   await expect(page).toHaveURL(new RegExp(home));
 });
