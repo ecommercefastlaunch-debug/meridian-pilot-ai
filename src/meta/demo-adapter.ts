@@ -554,7 +554,8 @@ export class DemoAdapter implements MetaAdapter {
   static historyPageSize = 50;
   private pageOf<T>(items: T[], cursor: string | null, size = DemoAdapter.historyPageSize): HistoryPage<T> {
     const start = cursor ? Number(cursor) : 0;
-    return { items: items.slice(start, start + size), nextCursor: start + size < items.length ? String(start + size) : null };
+    const page = items.slice(start, start + size);
+    return { items: page, nextCursor: start + size < items.length ? String(start + size) : null, total: items.length, read: page.length };
   }
 
   async listAdsHistory(adAccountId: string, cursor: string | null): Promise<HistoryPage<MetaObjectSnapshot>> {

@@ -28,7 +28,8 @@ import type {
   CustomAudienceInfo, DeliveryEstimate, InterestResult, LookalikeSpec, PostGone, WebsiteAudienceSpec,
 } from "./types";
 
-type Paged<T> = { data: T[]; paging?: { cursors?: { after?: string }; next?: string } };
+type Paged<T> = { data: T[]; paging?: { cursors?: { after?: string }; next?: string }; summary?: { total_count?: number } };
+const totalOf = (r: { summary?: { total_count?: number } }) => (typeof r.summary?.total_count === "number" ? r.summary.total_count : null);
 
 const OBJECT_FIELDS: Record<ObjectLevel, string> = {
   campaign:
@@ -416,13 +417,29 @@ export class GraphAdapter implements MetaAdapter {
 
   // ----------------------------------------------------------------------------- creative library (read only)
 
+  /** Paged list read that also asks Meta for the list's total (for "133/159" progress). If Meta refuses
+   *  the summary on this edge, ask again without it and remember, so a missing total never stops an import. */
+  private static noSummary = new Set<string>();
+  private async getCounted(path: string, params: Record<string, string | number | undefined>): Promise<Paged<Record<string, unknown>>> {
+    const edge = path.slice(path.lastIndexOf("/") + 1);
+    if (!GraphAdapter.noSummary.has(edge)) {
+      try {
+        return await this.client.get<Paged<Record<string, unknown>>>(path, { ...params, summary: "total_count" });
+      } catch (err) {
+        if (!(err instanceof MetaApiError && err.errorClass === "invalid")) throw err;
+        GraphAdapter.noSummary.add(edge);
+      }
+    }
+    return this.client.get<Paged<Record<string, unknown>>>(path, params);
+  }
+
   async listAdsHistory(adAccountId: string, cursor: string | null): Promise<HistoryPage<MetaObjectSnapshot>> {
     // The ads edge leaves out archived and deleted ads unless asked by status. Deleted ads are only
     // returned for a while after deletion; if Meta refuses the DELETED filter, ask again without it.
     const [mode, after] = decodeCursor(cursor, "all");
     const statuses = mode === "all" ? [...AD_HISTORY_STATUSES, "DELETED"] : AD_HISTORY_STATUSES;
     try {
-      const r = await this.client.get<Paged<Record<string, unknown>>>(`${adAccountId}/ads`, {
+      const r = await this.getCounted(`${adAccountId}/ads`, {
         // the ad set and campaign come in the same call, so archived parents get names and dates too
         fields: `${OBJECT_FIELDS.ad},adset{${OBJECT_FIELDS.adset}},campaign{${OBJECT_FIELDS.campaign}}`,
         filtering: JSON.stringify([{ field: "effective_status", operator: "IN", value: statuses }]),
@@ -437,7 +454,7 @@ export class GraphAdapter implements MetaAdapter {
         if (c?.id) parents.set(`c:${c.id}`, toSnapshot("campaign", adAccountId, c));
         if (s?.id) parents.set(`s:${s.id}`, toSnapshot("adset", adAccountId, s));
       }
-      return { items: r.data.map((o) => toSnapshot("ad", adAccountId, o)), nextCursor: next ? encodeCursor(mode, next) : null, parents: [...parents.values()] };
+      return { items: r.data.map((o) => toSnapshot("ad", adAccountId, o)), nextCursor: next ? encodeCursor(mode, next) : null, parents: [...parents.values()], total: totalOf(r) };
     } catch (err) {
       if (mode === "all" && !after && err instanceof MetaApiError && err.errorClass === "invalid") {
         const page = await this.listAdsHistory(adAccountId, encodeCursor("nodeleted", null));
@@ -448,18 +465,18 @@ export class GraphAdapter implements MetaAdapter {
   }
 
   async listCreatives(adAccountId: string, cursor: string | null): Promise<HistoryPage<CreativeInfo>> {
-    const r = await this.client.get<Paged<Record<string, unknown>>>(`${adAccountId}/adcreatives`, {
+    const r = await this.getCounted(`${adAccountId}/adcreatives`, {
       fields: CREATIVE_FIELDS,
       thumbnail_width: 480,
       thumbnail_height: 480,
       limit: 100,
       after: cursor ?? undefined,
     });
-    return { items: r.data.map((c) => toCreativeInfo(adAccountId, c)), nextCursor: r.paging?.next ? (r.paging.cursors?.after ?? null) : null };
+    return { items: r.data.map((c) => toCreativeInfo(adAccountId, c)), nextCursor: r.paging?.next ? (r.paging.cursors?.after ?? null) : null, total: totalOf(r) };
   }
 
   async listAdImages(adAccountId: string, cursor: string | null): Promise<HistoryPage<MediaImage>> {
-    const r = await this.client.get<Paged<Record<string, unknown>>>(`${adAccountId}/adimages`, {
+    const r = await this.getCounted(`${adAccountId}/adimages`, {
       fields: "hash,name,url,width,height,original_width,original_height,created_time,status",
       limit: 200,
       after: cursor ?? undefined,
@@ -476,11 +493,13 @@ export class GraphAdapter implements MetaAdapter {
         createdTime: i.created_time ? new Date(String(i.created_time)) : null,
       })),
       nextCursor: r.paging?.next ? (r.paging.cursors?.after ?? null) : null,
+      total: totalOf(r),
+      read: r.data.length,
     };
   }
 
   async listAdVideos(adAccountId: string, cursor: string | null): Promise<HistoryPage<MediaVideo>> {
-    const r = await this.client.get<Paged<Record<string, unknown>>>(`${adAccountId}/advideos`, {
+    const r = await this.getCounted(`${adAccountId}/advideos`, {
       fields: "id,title,picture,length,created_time",
       limit: 100,
       after: cursor ?? undefined,
@@ -494,6 +513,8 @@ export class GraphAdapter implements MetaAdapter {
         createdTime: v.created_time ? new Date(String(v.created_time)) : null,
       })),
       nextCursor: r.paging?.next ? (r.paging.cursors?.after ?? null) : null,
+      total: totalOf(r),
+      read: r.data.length,
     };
   }
 

@@ -158,6 +158,25 @@ describe("creative library: import from Meta (read only)", () => {
     expect(both.converted).toContain("PHP 65 = USD 1");
   });
 
+  it("shows how far the import is: read so far out of Meta's total, per source, from 0 again on every run", async () => {
+    const creatives = (await db()<{ n: number }[]>`select count(*)::int as n from demo_meta_state where account_meta_id = ${PH} and kind = 'creative' and not coalesce((data->>'unavailable')::boolean, false)`)[0].n;
+    await sys((tx) => startLibrarySync(tx, ids.brands.masterclass, { reason: "manual", accounts: [PH] }));
+    let cov = await sys((tx) => libraryCoverage(tx, ids.brands.masterclass));
+    let row = cov.rows.find((r) => r.key === PH && r.kind === "library_creatives")!;
+    expect([row.read, row.total, row.complete]).toEqual([0, null, false]); // a new run starts from zero
+    await drain(undefined, 1, ["library_sync"]); // one page of creatives (2 per page in this test)
+    cov = await sys((tx) => libraryCoverage(tx, ids.brands.masterclass));
+    row = cov.rows.find((r) => r.key === PH && r.kind === "library_creatives")!;
+    expect(cov.running).toBe(true);
+    expect(row.read).toBe(2);
+    expect(row.total).toBe(creatives);
+    await drain(undefined, 200, LIB_KINDS);
+    cov = await sys((tx) => libraryCoverage(tx, ids.brands.masterclass));
+    row = cov.rows.find((r) => r.key === PH && r.kind === "library_creatives")!;
+    expect([row.read, row.total, row.complete]).toEqual([creatives, creatives, true]);
+    expect(cov.rows.find((r) => r.key === PH && r.kind === "library_ads")!.total).toBeGreaterThan(0);
+  });
+
   it("a second refresh changes nothing and leaves no duplicates", async () => {
     const before = await list(ids.brands.masterclass, [PH, US]);
     await syncAll(ids.brands.masterclass);
