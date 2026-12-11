@@ -106,3 +106,25 @@ test("the account admin adds a brand, which starts with no ad account", async ({
   await expect(page.getByRole("heading", { level: 1, name: "Brand and offers" })).toBeVisible();
   await expect(page.getByLabel("Brand", { exact: true }).locator("option:checked")).toHaveText(/Pop-up Store/);
 });
+
+test("account form dropdowns show a search box when opened", async ({ page }) => {
+  await signIn(page, "owner");
+  await page.goto("/connections");
+  const card = page.locator("section[id^=brand-]", { has: page.getByRole("heading", { name: /Client Brand/ }) });
+  await card.getByText("Add another account").click();
+  const form = card.locator("form", { has: page.getByRole("button", { name: "Add account" }) });
+  // closed: a plain dropdown, no search box yet
+  await expect(form.getByRole("combobox")).toHaveCount(0);
+  await form.locator("button[aria-haspopup=listbox]").first().click();
+  const search = form.getByRole("combobox", { name: "Search Business Managers" });
+  await expect(search).toBeFocused();
+  await search.fill("no such business");
+  await expect(form.getByText("Nothing matches")).toBeVisible();
+  await search.fill("rd morales");
+  await search.press("Enter");
+  await expect(form.getByRole("combobox")).toHaveCount(0);
+  await expect(form.locator("input[name=businessId]")).toHaveValue(/.+/);
+  await expect(form.locator("button[aria-haspopup=listbox]").first()).toContainText("RD Morales Media");
+  // the ad account dropdown unlocks once a Business Manager is chosen
+  await expect(form.locator("button[aria-haspopup=listbox]").nth(1)).toBeEnabled();
+});
