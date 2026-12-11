@@ -5,20 +5,22 @@
  *           use, so every link and the saved cookie carry it unchanged.
  * A custom range is limited to 92 days and to the last 400 days, and cannot end after today.
  */
-export const PRESETS = [1, 7, 14, 30, 90] as const;
-/** The quick choices under the calendar. 14 days stays valid for old links but is not offered. */
+export const MAX_LOOKBACK_DAYS = 400;
+/** "Max": everything stored, as far back as reports go. */
+export const MAX_DAYS = MAX_LOOKBACK_DAYS;
+export const PRESETS = [1, 3, 7, 14, 30, 90, MAX_DAYS] as const;
+/** The quick choices under the calendar. 14, 30 and 90 days stay valid for old links but are not offered. */
 export const QUICK: { days: number; label: string; title: string }[] = [
   { days: 1, label: "1D", title: "Today so far" },
+  { days: 3, label: "3D", title: "Last 3 days, today included" },
   { days: 7, label: "7D", title: "Last 7 days, today included" },
-  { days: 30, label: "1M", title: "Last 30 days, today included" },
-  { days: 90, label: "3M", title: "Last 90 days, today included" },
+  { days: MAX_DAYS, label: "Max", title: `Everything stored, up to the last ${MAX_DAYS} days` },
 ];
-/** "Today", "Last 7 days", … for a preset. */
+/** "Today", "Last 7 days", "Max" for a preset. */
 export function presetLabel(days: number): string {
-  return days === 1 ? "Today" : `Last ${days} days`;
+  return days === 1 ? "Today" : days === MAX_DAYS ? "Max" : `Last ${days} days`;
 }
 export const MAX_CUSTOM_DAYS = 92;
-export const MAX_LOOKBACK_DAYS = 400;
 
 export type Range = { kind: "preset"; days: number } | { kind: "custom"; since: string; until: string };
 
@@ -70,8 +72,9 @@ export function localToday(tz: string | null, now = new Date()): string {
   }
 }
 
-/** "Dec 5 – Dec 11", or "Dec 11" for one day. */
+/** "Dec 5 – Dec 11", or "Dec 11" for one day; with years when the range crosses one ("Nov 16, 2025 – Dec 20, 2026"). */
 export function shortRange(since: string, until: string) {
-  const f = (d: string) => new Date(`${d}T00:00:00Z`).toLocaleDateString("en-US", { month: "short", day: "numeric", timeZone: "UTC" });
+  const years = since.slice(0, 4) !== until.slice(0, 4);
+  const f = (d: string) => new Date(`${d}T00:00:00Z`).toLocaleDateString("en-US", { month: "short", day: "numeric", ...(years ? { year: "numeric" } : {}), timeZone: "UTC" });
   return since === until ? f(since) : `${f(since)} – ${f(until)}`;
 }
