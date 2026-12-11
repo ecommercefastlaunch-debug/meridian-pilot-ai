@@ -115,6 +115,23 @@ A brand has one or more **accounts**, each with a name the owner chooses ("Accou
 
 **Disconnect** revokes the token and deletes everything the app stored from that connection. Removing the app from Facebook settings does the same through Meta's deauthorize and data-deletion callbacks.
 
+## Refreshing data and Meta's limits
+
+Reports update on their own every hour. **Refresh now** on Home and Campaigns downloads the chosen accounts again straight away. It can be used once every 15 minutes per ad account, not while a download is already running, and not while Meta has paused calls for that account; the button says when it can be used again. Viewers cannot start a refresh.
+
+The date bar offers 1, 7, 14 and 30 days, or **Custom** for any range of up to 92 days within the last 400. One day means today in the ad account's time zone, so it is always partial.
+
+The app keeps itself well inside Meta's rate limits and never retries around a refusal:
+
+- Every Meta call is logged (method, path without its query string, status, error class; never a token) and kept for 7 days.
+- Each ad account, each connection and the whole app has an hourly call budget. On Meta's development tier: 200 per ad account, 400 per connection and 1,500 for the app; standard tier: 1,500, 3,000 and 15,000. A tier Meta has not reported counts as development. When a budget is used up, reads and writes wait until the hour rolls over; pausing a campaign is never held back.
+- Reads stop while less than 40% of Meta's own usage allowance is left (25% on the standard tier), so writes and pauses always have room.
+- After 10 refused calls in an hour (permission, invalid request, not found, policy), the app stops asking that account for 30 minutes.
+- Asset scans run one at a time per connection, at most once every 10 minutes unless the permissions changed, and skip Instagram and lead-form lookups the connection has no permission for.
+- Scheduled syncs skip an account synced in the last 10 minutes, and report downloads are polled with a growing wait instead of a tight loop.
+
+Connections shows each connection's calls in the last hour against its budget, refused and throttled calls, and any account Meta has paused.
+
 ## Organic posting and comments
 
 Off by default. This version does not post to Pages or reply to comments.

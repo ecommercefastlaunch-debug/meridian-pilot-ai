@@ -1,10 +1,13 @@
 import Link from "next/link";
+import { refreshState } from "@/domain/refresh";
+import { RefreshControl } from "@/ui/refresh-control";
 import type { Preset } from "@/domain/measurement";
 import { requireUser } from "@/server/session";
 import { brandRead, loadBrand } from "@/ui/data";
 import { FlashMessages, Tag } from "@/ui/components";
 import { ListLink } from "@/ui/dialog";
-import { loadCampaigns, resultOf, statusOf, type CampaignRow, type StatusKey } from "@/ui/campaign-data";
+import { SortHeader } from "@/ui/sort-header";
+import { FIRST_DIR, loadCampaigns, resultOf, SORT_KEYS, sortCampaigns, statusOf, type CampaignRow, type SortDir, type SortKey, type StatusKey } from "@/ui/campaign-data";
 import { readScope } from "@/ui/scope";
 import { money, num, pct, when } from "@/ui/format";
 
@@ -22,7 +25,7 @@ const LAUNCH_STATUS: Record<string, string> = {
   activating: "turning on", failed: "failed", blocked: "blocked",
 };
 
-type SP = { msg?: string; error?: string; q?: string; status?: string; col?: string | string[]; days?: string; acct?: string };
+type SP = { msg?: string; error?: string; q?: string; status?: string; col?: string | string[]; days?: string; acct?: string; sort?: string; dir?: string };
 
 export default async function Campaigns({ params, searchParams }: { params: Promise<{ brandId: string }>; searchParams: Promise<SP> }) {
   const { brandId } = await params;
@@ -35,8 +38,9 @@ export default async function Campaigns({ params, searchParams }: { params: Prom
   const status = (["active", "paused", "issues"] as const).find((s) => s === sp.status) ?? null;
   const cols = new Set((Array.isArray(sp.col) ? sp.col : sp.col ? sp.col.split(",") : []).filter((c): c is Extra => c in EXTRA));
 
-  const { rows, launches } = await brandRead(brandId, async (tx) => ({
+  const { rows, launches, refresh } = await brandRead(brandId, async (tx) => ({
     rows: await loadCampaigns(tx, brandId, scope.accountIds, scope.w.since, scope.w.until),
+    refresh: await refreshState(tx, scope.accountIds),
     launches: await tx<{ id: string; status: string; missing_input: string | null; daily_budget_minor: bigint | null; currency: string | null; created_at: Date; name: string | null; proposal_id: string | null; proposal_status: string | null }[]>`
       select l.id, l.status, l.missing_input, l.daily_budget_minor, l.currency, l.created_at, coalesce(e.name, l.plan->>'campaign_name') as name, l.proposal_id, p.status as proposal_status
       from launches l left join experiments e on e.id = l.experiment_id left join proposals p on p.id = l.proposal_id
@@ -46,12 +50,16 @@ export default async function Campaigns({ params, searchParams }: { params: Prom
   }));
   const counts: Record<StatusKey | "all", number> = { all: rows.length, active: 0, paused: 0, issues: 0 };
   for (const r of rows) counts[statusOf(r).key]++;
-  const shown = rows.filter((r) => (!status || statusOf(r).key === status) && (!q || r.name.toLowerCase().includes(q.toLowerCase())));
+  // no sort chosen: spend, highest first (the order campaigns load in)
+  const sortKey: SortKey = SORT_KEYS.find((k) => k === sp.sort) ?? "spend";
+  const sortDir: SortDir = sp.dir === "asc" || sp.dir === "desc" ? sp.dir : FIRST_DIR[sortKey];
+  const sorted = sp.sort ? sortCampaigns(rows, sortKey, sortDir, preset) : rows;
+  const shown = sorted.filter((r) => (!status || statusOf(r).key === status) && (!q || r.name.toLowerCase().includes(q.toLowerCase())));
 
   const base = `/b/${brandId}/campaigns`;
   const keep = (patch: Record<string, string | null>) => {
     const u = new URLSearchParams();
-    const cur: Record<string, string | null> = { q: q || null, status, col: cols.size ? [...cols].join(",") : null, days: sp.days ?? null, acct: sp.acct ?? null, ...patch };
+    const cur: Record<string, string | null> = { q: q || null, status, col: cols.size ? [...cols].join(",") : null, days: sp.days ?? null, acct: sp.acct ?? null, sort: sp.sort ? sortKey : null, dir: sp.sort ? sortDir : null, ...patch };
     for (const [k, v] of Object.entries(cur)) if (v) u.set(k, v);
     const s = u.toString();
     return s ? `?${s}` : "";
@@ -67,9 +75,12 @@ export default async function Campaigns({ params, searchParams }: { params: Prom
             {scope.rangeLabel} · {scope.tz ?? "UTC"} · stored data, Meta-attributed. Imported campaigns stay monitor-only until an owner opts them in.
           </p>
         </div>
-        <a href={`${base}/export${listQs}`} className="inline-flex min-h-11 items-center rounded-[10px] border border-rule px-4 text-[14px] font-medium hover:border-steel" download>
-          Export CSV
-        </a>
+        <div className="flex flex-wrap items-center gap-3">
+          <RefreshControl brandId={brandId} accountIds={scope.accountIds} returnTo={`${base}${listQs}`} state={refresh} canRefresh={ctx.role !== "viewer"} tz={scope.tz} />
+          <a href={`${base}/export${listQs}`} className="inline-flex min-h-11 items-center rounded-[10px] border border-rule px-4 text-[14px] font-medium hover:border-steel" download>
+            Export CSV
+          </a>
+        </div>
       </header>
       <FlashMessages msg={sp.msg} error={sp.error} />
 
@@ -104,6 +115,7 @@ export default async function Campaigns({ params, searchParams }: { params: Prom
           {cols.size ? <input type="hidden" name="col" value={[...cols].join(",")} /> : null}
           {sp.days ? <input type="hidden" name="days" value={sp.days} /> : null}
           {sp.acct ? <input type="hidden" name="acct" value={sp.acct} /> : null}
+          {sp.sort ? <><input type="hidden" name="sort" value={sortKey} /><input type="hidden" name="dir" value={sortDir} /></> : null}
           <button className="inline-flex min-h-11 items-center rounded-[10px] border border-rule px-4 text-[14px] font-medium hover:border-steel">Search</button>
         </form>
         <nav aria-label="Status filter" className="flex flex-wrap gap-1">
@@ -120,6 +132,7 @@ export default async function Campaigns({ params, searchParams }: { params: Prom
             {status ? <input type="hidden" name="status" value={status} /> : null}
             {sp.days ? <input type="hidden" name="days" value={sp.days} /> : null}
             {sp.acct ? <input type="hidden" name="acct" value={sp.acct} /> : null}
+            {sp.sort ? <><input type="hidden" name="sort" value={sortKey} /><input type="hidden" name="dir" value={sortDir} /></> : null}
             <fieldset>
               <legend className="mb-1 text-[13px] text-ink-soft">More metrics</legend>
               {(Object.keys(EXTRA) as Extra[]).map((k) => (
@@ -142,7 +155,11 @@ export default async function Campaigns({ params, searchParams }: { params: Prom
       ) : (
         <div className="rounded-[10px] border border-rule bg-card">
           <div className="hidden gap-4 border-b border-rule px-5 py-2.5 text-[14px] text-ink-soft md:grid" style={{ gridTemplateColumns: gridCols(cols) }}>
-            <span>Campaign</span><span>Status</span><span className="text-right">Spend</span><span className="text-right">Results</span><span className="text-right">Cost per result</span>
+            <span>Campaign</span>
+            <SortHeader label="Status" k="status" active={sortKey} dir={sortDir} href={(k, d) => `${base}${keep({ sort: k, dir: d })}`} />
+            <SortHeader label="Spend" k="spend" active={sortKey} dir={sortDir} href={(k, d) => `${base}${keep({ sort: k, dir: d })}`} right />
+            <SortHeader label="Results" k="results" active={sortKey} dir={sortDir} href={(k, d) => `${base}${keep({ sort: k, dir: d })}`} right />
+            <SortHeader label="Cost per result" k="cpr" active={sortKey} dir={sortDir} href={(k, d) => `${base}${keep({ sort: k, dir: d })}`} right />
             {[...cols].map((c) => <span key={c} className="text-right">{EXTRA[c]}</span>)}
             <span className="text-right">Review</span>
           </div>

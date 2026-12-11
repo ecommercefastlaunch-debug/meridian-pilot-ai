@@ -8,7 +8,7 @@ import { requireUser } from "@/server/session";
 import { brandsForUser, loadBrand } from "@/ui/data";
 import { BrandMark } from "@/ui/brand-mark";
 import { Icon, NavLinks, ScopeBar } from "@/ui/shell";
-import { acctCookie, DAYS_COOKIE, parseDays } from "@/ui/scope";
+import { acctCookie, DAYS_COOKIE, parseSaved } from "@/ui/scope";
 import { ago } from "@/ui/format";
 
 const ROLE_LABEL: Record<string, string> = { owner: "Owner", operator: "Operator", approver: "Approver", viewer: "Viewer" };
@@ -25,7 +25,7 @@ export default async function BrandLayout({ children, params }: { children: Reac
   }
   const brands = await brandsForUser(user);
   const jar = await cookies();
-  const saved = { days: parseDays(jar.get(DAYS_COOKIE)?.value) ?? 7, acct: jar.get(acctCookie(brandId))?.value ?? null };
+  const saved = { days: parseSaved(jar.get(DAYS_COOKIE)?.value) ?? "7", acct: jar.get(acctCookie(brandId))?.value ?? null };
   const canStop = ctx.role === "owner" || ctx.role === "operator";
   const canLaunch = canStop && !ctx.disconnected;
   const base = `/b/${brandId}`;

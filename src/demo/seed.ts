@@ -77,7 +77,7 @@ export async function seedDemo(opts: { withVideos?: boolean } = {}): Promise<Dem
       users[role as keyof typeof DEMO_USERS] = u.id;
     }
     const [conn] = await tx<{ id: string }[]>`insert into meta_connections (tenant_id, environment, adapter, meta_user_id, meta_user_name, token_type, scopes, status, created_by, expires_at)
-      values (${tenant.id}, 'demo', 'demo', 'demo_user_1', 'Demo Owner', 'system_user', ${["ads_read", "ads_management", "business_management", "pages_show_list", "pages_read_engagement"]}, 'active', ${users.owner}, null) returning id`;
+      values (${tenant.id}, 'demo', 'demo', 'demo_user_1', 'Demo Owner', 'system_user', ${["ads_read", "ads_management", "business_management", "pages_show_list", "pages_read_engagement", "instagram_basic", "pages_manage_ads"]}, 'active', ${users.owner}, null) returning id`;
 
     const mk = async (name: string, slug: string, preset: string, primary: string, secondary: string[]) => {
       const [b] = await tx<{ id: string }[]>`insert into brands (tenant_id, name, slug, is_demo, status, language, outcome_preset, primary_event, secondary_events)

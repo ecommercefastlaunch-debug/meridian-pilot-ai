@@ -5,6 +5,7 @@ import { DemoAdapter } from "./demo-adapter";
 import { MetaApiError } from "./errors";
 import { GraphAdapter } from "./graph-adapter";
 import type { GraphClientHooks } from "./graph-client";
+import { checkBudget, recordCall } from "./guard";
 import { checkLane, laneForAccount, laneForConnection, recordUsage, type PriorityClass } from "./lanes";
 import type { MetaAdapter } from "./types";
 
@@ -47,13 +48,24 @@ function laneFromPath(connectionId: string, path: string): string {
 
 export function laneHooks(connectionId: string, priority: PriorityClass, db: Db): GraphClientHooks {
   let lastLane = laneForConnection(connectionId);
+  let lastMethod: "GET" | "POST" = "GET";
+  let lastPath = "";
   return {
-    beforeRequest: async (_method, path) => {
+    beforeRequest: async (method, path) => {
       lastLane = laneFromPath(connectionId, path);
+      lastMethod = method === "POST" ? "POST" : "GET";
+      lastPath = path;
       await checkLane(db, lastLane, priority);
+      await checkBudget(db, lastLane, connectionId, priority);
     },
-    afterResponse: async (usage, requestId) => {
+    afterResponse: async (usage, requestId, outcome) => {
       await recordUsage(db, lastLane, usage, requestId);
+      // every call is counted, including refused and failed ones: Meta counts those too
+      await recordCall(db, {
+        lane: lastLane, connectionId, method: outcome?.method ?? lastMethod, path: outcome?.path ?? lastPath,
+        httpStatus: outcome ? outcome.httpStatus : usage.maxPct !== null && usage.maxPct >= 100 ? 429 : 200,
+        errorCode: outcome?.errorCode ?? null, errorClass: outcome?.errorClass ?? (usage.maxPct !== null && usage.maxPct >= 100 ? "throttled" : null),
+      });
     },
   };
 }

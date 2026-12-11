@@ -1,6 +1,7 @@
 "use client";
 
 import Link from "next/link";
+import { DateRangePicker } from "./date-range";
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import type { ReactNode } from "react";
 
@@ -86,13 +87,13 @@ export function ScopeBar({
   brandId: string;
   brands: Array<{ id: string; name: string; is_demo: boolean }>;
   accounts: Array<{ metaId: string; name: string | null; label?: string | null; currency: string | null; timezone: string | null }>;
-  saved: { days: number; acct: string | null };
+  saved: { days: string; acct: string | null };
   acctCookieName: string;
 }) {
   const router = useRouter();
   const path = usePathname();
   const sp = useSearchParams();
-  const days = Number(sp.get("days")) || saved.days;
+  const days = sp.get("days") ?? saved.days;
   const acctParam = sp.get("acct") ?? saved.acct;
   const acct = accounts.length === 1 ? accounts[0].metaId : accounts.some((a) => a.metaId === acctParam) ? acctParam! : "";
 
@@ -139,23 +140,14 @@ export function ScopeBar({
           <span className="ml-2 whitespace-nowrap text-ink-soft">{accounts[0].currency ?? "?"}<span className="hidden sm:inline"> · {accounts[0].timezone ?? "UTC"}</span></span>
         </p>
       ) : null}
-      <div className="flex shrink-0 rounded-[10px] border border-rule p-0.5" role="radiogroup" aria-label="Date range">
-        {[7, 14, 30].map((d) => (
-          <button
-            key={d}
-            type="button"
-            role="radio"
-            aria-checked={days === d}
-            onClick={() => {
-              setCookie("ap_days", String(d));
-              go({ days: String(d) });
-            }}
-            className={`min-h-10 min-w-11 rounded-[8px] px-2.5 text-[14px] font-medium ${days === d ? "bg-steel/20 text-ink" : "text-ink-soft hover:text-ink"}`}
-          >
-            {d}d
-          </button>
-        ))}
-      </div>
+      <DateRangePicker
+        value={days}
+        tz={(accounts.find((a) => a.metaId === acct) ?? accounts[0])?.timezone ?? null}
+        onChange={(v) => {
+          setCookie("ap_days", v);
+          go({ days: v });
+        }}
+      />
     </div>
   );
 }

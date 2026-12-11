@@ -9,8 +9,12 @@ import { loadReviewQueue, queuedCount, ReviewPanel, ReviewRow } from "@/ui/revie
 import { readScope } from "@/ui/scope";
 import { TrendChart } from "@/ui/trend";
 import { canCombine, inPhp, rateLabel, REPORTING_CURRENCY } from "@/ui/fx";
-import { bySpend } from "@/ui/campaign-data";
+import { bySpend, FIRST_DIR, SORT_KEYS, type SortDir, type SortKey } from "@/ui/campaign-data";
+import { SORT_WORDS, SortHeader } from "@/ui/sort-header";
 import { ago, money, num } from "@/ui/format";
+import { refreshState } from "@/domain/refresh";
+import { localToday } from "@/ui/range";
+import { RefreshControl } from "@/ui/refresh-control";
 
 interface TopCampaign {
   meta_id: string;
@@ -25,7 +29,7 @@ interface TopCampaign {
 
 const OBJECTIVE_FOR_GOAL = { sales: "OUTCOME_SALES", leads: "OUTCOME_LEADS" } as const;
 
-export default async function Home({ params, searchParams }: { params: Promise<{ brandId: string }>; searchParams: Promise<{ msg?: string; error?: string; days?: string; acct?: string; review?: string }> }) {
+export default async function Home({ params, searchParams }: { params: Promise<{ brandId: string }>; searchParams: Promise<{ msg?: string; error?: string; days?: string; acct?: string; review?: string; top?: string; tdir?: string }> }) {
   const { brandId } = await params;
   const sp = await searchParams;
   const user = await requireUser();
@@ -37,6 +41,9 @@ export default async function Home({ params, searchParams }: { params: Promise<{
   const actionType = EVENT_ACTION_TYPE[event] ?? event;
   const inScope = ctx.accounts.filter((a) => scope.accountIds.includes(a.metaId));
 
+  // "Top campaigns" can be ranked by any of its columns; default is spend, highest first
+  const topKey: SortKey = SORT_KEYS.find((k) => k === sp.top) ?? "spend";
+  const topDir: SortDir = sp.tdir === "asc" || sp.tdir === "desc" ? sp.tdir : FIRST_DIR[topKey];
   const data = await brandRead(brandId, async (tx) => {
     const tracking = await tx<{ signal: string; status: string }[]>`select signal, status from tracking_health where brand_id = ${brandId}`;
     const opts = { level: "account", objectIds: scope.accountIds, primaryEvent: event };
@@ -53,7 +60,8 @@ export default async function Home({ params, searchParams }: { params: Promise<{
       where o.brand_id = ${brandId} and o.level = 'campaign' and o.ad_account_meta_id = any(${scope.accountIds})
       group by o.meta_id, o.name, o.status, o.effective_status, o.objective, ma.currency
       order by sum(d.spend_minor) desc nulls last limit 50`;
-    return { tracking, cur, prior, queue, queued, top: [...top].sort(bySpend).slice(0, 5) };
+    const refresh = await refreshState(tx, scope.accountIds);
+    return { tracking, cur, prior, queue, queued, refresh, top: sortTop([...top].sort(bySpend), topKey, topDir, goal).slice(0, 5) };
   });
 
   const synced = inScope.length > 0 && inScope.every((a) => a.lastSync && a.connection === "active");
@@ -79,6 +87,8 @@ export default async function Home({ params, searchParams }: { params: Promise<{
     return s ? `?${s}` : "";
   };
   const base = `/b/${brandId}`;
+  const topHref = (k: SortKey, d: SortDir) => `${base}${qs({ top: k === "spend" && d === "desc" ? undefined : k, tdir: k === "spend" && d === "desc" ? undefined : d })}#top-campaigns`;
+  const ariaSort = (k: SortKey) => (topKey === k ? (topDir === "asc" ? "ascending" : "descending") : undefined);
   const closeHref = `${base}${qs({})}`;
   const open = sp.review ? data.queue.find((i) => i.key === sp.review) ?? null : null;
   const top3 = data.queue.slice(0, 3);
@@ -91,11 +101,14 @@ export default async function Home({ params, searchParams }: { params: Promise<{
         <div>
           <h1 className="text-[28px] font-semibold leading-tight tracking-[-0.01em]">Home</h1>
           <p className="mt-1 text-[14px] text-ink-soft">
-            {scope.rangeLabel} <span className="text-ink-soft/70">vs</span> {scope.prevLabel} · {scope.tz ?? "UTC"}, today is partial · Meta-attributed with each ad set&rsquo;s attribution setting ·{" "}
+            {scope.rangeLabel} <span className="text-ink-soft/70">vs</span> {scope.prevLabel} · {scope.tz ?? "UTC"}{scope.w.until === localToday(scope.tz) ? ", today is partial" : ""} · Meta-attributed with each ad set&rsquo;s attribution setting ·{" "}
             {lastSync ? <>synced {ago(lastSync)}</> : <span className="text-amber">not synced yet</span>}
           </p>
         </div>
-        {scope.portfolio ? <p className="text-[13px] text-ink-soft">All {inScope.length} accounts, read-only. Pick one account in the top bar to make changes.</p> : null}
+        <div className="flex flex-col items-end gap-1">
+          <RefreshControl brandId={brandId} accountIds={scope.accountIds} returnTo={`${base}${qs({})}`} state={data.refresh} canRefresh={ctx.role !== "viewer"} tz={scope.tz} />
+          {scope.portfolio ? <p className="text-[13px] text-ink-soft">All {inScope.length} accounts, read-only. Pick one account in the top bar to make changes.</p> : null}
+        </div>
       </header>
       <FlashMessages msg={sp.msg} error={sp.error} />
 
@@ -157,7 +170,7 @@ export default async function Home({ params, searchParams }: { params: Promise<{
 
       <section aria-labelledby="top-campaigns" className="mt-7">
         <div className="mb-2 flex flex-wrap items-baseline justify-between gap-3">
-          <h2 id="top-campaigns" className="text-[19px] font-semibold">Top campaigns</h2>
+          <h2 id="top-campaigns" className="text-[19px] font-semibold">Top campaigns {topKey !== "spend" || topDir !== "desc" ? <span className="text-[14px] font-normal text-ink-soft">by {({ spend: "spend", results: goal === "sales" ? "purchases" : "leads", status: "status", cpr: goal === "sales" ? "cost per purchase" : "cost per lead" } as const)[topKey]}, {SORT_WORDS[topKey][topDir]}</span> : null}</h2>
           <Link href={`${base}/campaigns${qs({})}`} className="inline-flex min-h-11 items-center text-[14px] text-steel underline-offset-2 hover:underline">All campaigns</Link>
         </div>
         {data.top.length === 0 ? (
@@ -168,10 +181,10 @@ export default async function Home({ params, searchParams }: { params: Promise<{
               <thead>
                 <tr className="text-left text-ink-soft">
                   <th scope="col" className="px-5 py-2.5 font-medium">Campaign</th>
-                  <th scope="col" className="px-3 py-2.5 font-medium">Status</th>
-                  <th scope="col" className="px-3 py-2.5 text-right font-medium">Spend</th>
-                  <th scope="col" className="px-3 py-2.5 text-right font-medium">{goal === "sales" ? "Purchases" : "Leads"}</th>
-                  <th scope="col" className="px-5 py-2.5 text-right font-medium">{goal === "sales" ? "Cost per purchase" : "Cost per lead"}</th>
+                  <th scope="col" aria-sort={ariaSort("status")} className="px-3 py-2.5 font-medium"><SortHeader label="Status" k="status" active={topKey} dir={topDir} href={topHref} /></th>
+                  <th scope="col" aria-sort={ariaSort("spend")} className="px-3 py-2.5 text-right font-medium"><SortHeader label="Spend" k="spend" active={topKey} dir={topDir} href={topHref} /></th>
+                  <th scope="col" aria-sort={ariaSort("results")} className="px-3 py-2.5 text-right font-medium"><SortHeader label={goal === "sales" ? "Purchases" : "Leads"} k="results" active={topKey} dir={topDir} href={topHref} /></th>
+                  <th scope="col" aria-sort={ariaSort("cpr")} className="px-5 py-2.5 text-right font-medium"><SortHeader label={goal === "sales" ? "Cost per purchase" : "Cost per lead"} k="cpr" active={topKey} dir={topDir} href={topHref} /></th>
                 </tr>
               </thead>
               <tbody>
@@ -251,4 +264,24 @@ function KpiCell({ k, currency, prevLabel, edge }: { k: Kpi; currency: string; p
 function StatusTag({ status }: { status: string | null }) {
   const s = (status ?? "unknown").toUpperCase();
   return <Tag tone={s === "ACTIVE" ? "ok" : s === "DISAPPROVED" || s === "WITH_ISSUES" ? "stop" : "neutral"}>{s.toLowerCase().replace(/_/g, " ")}</Tag>;
+}
+
+/** Rank the window's campaigns by one column. Rows with nothing to compare go last; ties keep spend order. */
+function sortTop(rows: TopCampaign[], key: SortKey, dir: SortDir, goal: "sales" | "leads"): TopCampaign[] {
+  const val = (c: TopCampaign): bigint | number | null => {
+    const comparable = !c.objective || c.objective === OBJECTIVE_FOR_GOAL[goal];
+    const eff = (c.effective_status ?? c.status ?? "").toUpperCase();
+    if (key === "status") return eff === "ACTIVE" ? 0 : eff === "DISAPPROVED" || eff === "WITH_ISSUES" ? 1 : 2;
+    if (key === "spend") return c.spend;
+    if (key === "results") return comparable ? c.results : null;
+    return comparable && c.results > 0n ? (c.spend * 1000n) / c.results : null;
+  };
+  const order = new Map(rows.map((r, i) => [r.meta_id, i]));
+  return [...rows].sort((a, b) => {
+    const va = val(a);
+    const vb = val(b);
+    if (va === null || vb === null) return va === vb ? order.get(a.meta_id)! - order.get(b.meta_id)! : va === null ? 1 : -1;
+    const d = va < vb ? -1 : va > vb ? 1 : 0;
+    return (dir === "asc" ? d : -d) || order.get(a.meta_id)! - order.get(b.meta_id)!;
+  });
 }

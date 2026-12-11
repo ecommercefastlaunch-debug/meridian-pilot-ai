@@ -1,16 +1,18 @@
 import { cookies } from "next/headers";
 import type { BrandContext } from "./data";
 import { priorWindow, shortRange, windowFor } from "./period";
-
-export const RANGES = [7, 14, 30] as const;
-export type RangeDays = (typeof RANGES)[number];
+import { localToday, parseRange, rangeValue, spanDays, type Range } from "./range";
 export const DAYS_COOKIE = "ap_days";
 export const acctCookie = (brandId: string) => `ap_acct_${brandId.replace(/-/g, "")}`;
 
 export type Account = BrandContext["accounts"][number];
 
 export interface Scope {
-  days: RangeDays;
+  /** Number of days in the window (1 for today only). */
+  days: number;
+  range: Range;
+  /** The value written to the "days" URL setting and cookie, e.g. "7" or "2026-12-01_2026-12-10". */
+  rangeValue: string;
   /** The one ad account in scope, or null for the read-only portfolio of all the brand's accounts. */
   account: Account | null;
   accountIds: string[];
@@ -23,9 +25,9 @@ export interface Scope {
   prevLabel: string;
 }
 
-export function parseDays(v: string | undefined | null): RangeDays | null {
-  const n = Number(v);
-  return (RANGES as readonly number[]).includes(n) ? (n as RangeDays) : null;
+/** A saved or linked range, checked against today in UTC (a day of slack either side of any zone). */
+export function parseSaved(v: string | undefined | null): string | null {
+  return parseRange(v, localToday("Pacific/Kiritimati")) ? v! : null;
 }
 
 /**
@@ -35,14 +37,20 @@ export function parseDays(v: string | undefined | null): RangeDays | null {
  */
 export async function readScope(brandId: string, accounts: Account[], sp: { days?: string; acct?: string } = {}): Promise<Scope> {
   const jar = await cookies();
-  const days = parseDays(sp.days) ?? parseDays(jar.get(DAYS_COOKIE)?.value) ?? 7;
   const wanted = sp.acct ?? jar.get(acctCookie(brandId))?.value ?? null;
   const account = accounts.length === 1 ? accounts[0] : (accounts.find((a) => a.metaId === wanted) ?? null);
   const tz = account?.timezone ?? accounts[0]?.timezone ?? null;
-  const w = windowFor(tz, days);
+  const today = localToday(tz);
+  const range: Range = parseRange(sp.days, today) ?? parseRange(jar.get(DAYS_COOKIE)?.value, today) ?? { kind: "preset", days: 7 };
+  const w = range.kind === "preset"
+    ? windowFor(tz, range.days)
+    : { since: range.since, until: range.until, label: `${range.since} to ${range.until} (${tz ?? "UTC"})` };
+  const days = range.kind === "preset" ? range.days : spanDays(range.since, range.until);
   const prev = priorWindow(w, days);
   return {
     days,
+    range,
+    rangeValue: rangeValue(range),
     account,
     accountIds: account ? [account.metaId] : accounts.map((a) => a.metaId),
     portfolio: !account && accounts.length > 1,

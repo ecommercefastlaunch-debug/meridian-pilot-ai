@@ -11,6 +11,7 @@ import { audit } from "@/domain/audit";
 import { BrandError, createBrand } from "@/domain/brands";
 import { assertRemovable, BrandAccountError, deleteBrandAccount, saveBrandAccount } from "@/domain/brand-accounts";
 import { setTrackingStatus } from "@/domain/crm";
+import { refreshMessage, requestRefresh } from "@/domain/refresh";
 import { resumeAutomation, startEmergencyPause, stopAutomation } from "@/domain/emergency";
 import { savePolicyVersion, type Action, type Mode } from "@/domain/policy";
 import { decideAndQueue, manualAction, optInManagement, optOutManagement, reviewScreening } from "@/domain/workflow";
@@ -117,6 +118,23 @@ export async function acknowledgeAlertAction(fd: FormData) {
       await audit(tx, { brandId, actor: `user:${u.id}`, action: "alert.acknowledged", target: s(fd, "alertId"), detail: {} });
     });
     return "Alert acknowledged. It reopens if the problem is detected again.";
+  });
+}
+
+// ---------------------------------------------------------------- data refresh
+/** "Refresh now". Limits live in requestRefresh; viewers cannot start one (it spends Meta calls). */
+export async function refreshDataAction(fd: FormData) {
+  return run(fd, ["owner", "operator", "approver"], async (u, brandId) => {
+    const ids = [...new Set(fd.getAll("adAccountId").map(String).filter((v) => /^act_[A-Za-z0-9_]{1,64}$/.test(v)))].slice(0, 20);
+    const { result, names, tz } = await withSystem(async (tx) => {
+      const result = await requestRefresh(tx, brandId, ids, u.id);
+      const rows = await tx<{ meta_id: string; label: string | null; name: string | null; timezone_name: string | null }[]>`
+        select ma.meta_id, ba.name as label, ma.name, ma.timezone_name from meta_assets ma
+        left join brand_accounts ba on ba.ad_account_meta_id = ma.meta_id and ba.brand_id = ${brandId}
+        where ma.kind = 'ad_account' and ma.meta_id = any(${ids})`;
+      return { result, names: new Map(rows.map((r) => [r.meta_id, r.label ?? r.name ?? r.meta_id])), tz: rows.find((r) => r.timezone_name)?.timezone_name ?? "UTC" };
+    });
+    return refreshMessage(result, (id) => names.get(id) ?? id, (d) => d.toLocaleTimeString("en-PH", { hour: "numeric", minute: "2-digit", timeZone: tz }));
   });
 }
 

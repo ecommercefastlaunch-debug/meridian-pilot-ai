@@ -4,9 +4,8 @@ import { withSystem, type Db } from "@/lib/db";
 import { env, requireEnv } from "@/lib/env";
 import { audit, raiseAlert, resolveAlert } from "@/domain/audit";
 import { purgeConnection } from "@/domain/retention";
-import { enqueue } from "@/jobs/queue";
+import { startDiscovery } from "@/domain/sync";
 import { GraphAdapter } from "@/meta/graph-adapter";
-import { laneForConnection } from "@/meta/lanes";
 import { GRAPH_API_VERSION } from "@/meta/version";
 import type { TokenInfo } from "@/meta/types";
 
@@ -126,7 +125,7 @@ export async function completeOAuth(
   const enc = encryptSecret(token);
 
   return withSystem(async (tx) => {
-    const [existing] = await tx<{ id: string }[]>`select id from meta_connections
+    const [existing] = await tx<{ id: string; scopes: string[] }[]>`select id, scopes from meta_connections
       where tenant_id = ${user.tenantId} and environment = ${env().APP_ENV} and adapter = 'graph' and meta_user_id = ${info.userId}`;
     let id: string;
     if (existing) {
@@ -145,7 +144,8 @@ export async function completeOAuth(
       id = c.id;
     }
     await audit(tx, { brandId: null, tenantId: user.tenantId, actor: `user:${user.id}`, action: existing ? "connection.reconnected" : "connection.created", target: id, detail: { scopes: info.scopes, declined, token_type: info.type } });
-    await enqueue(tx, { kind: "discover_assets", lane: laneForConnection(id), tenantId: user.tenantId, priority: 20, payload: { connectionId: id, kind: "business", cursor: null, parent: null }, idempotencyKey: `discover:${id}:${Date.now()}` });
+    const permissionsChanged = !existing || [...existing.scopes].sort().join(",") !== [...info.scopes].sort().join(",");
+    await startDiscovery(tx, id, user.tenantId, { permissionsChanged });
     return { connectionId: id, declined, reconnected: !!existing };
   });
 }

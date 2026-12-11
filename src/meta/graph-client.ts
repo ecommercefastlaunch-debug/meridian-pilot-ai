@@ -7,8 +7,17 @@ import { GRAPH_API_VERSION } from "./version";
 export interface GraphClientHooks {
   /** Called before every request; throws LaneDeferred when the lane must wait. */
   beforeRequest?: (method: string, path: string) => Promise<void>;
-  /** Called after every response with parsed usage headers and Meta's request id. */
-  afterResponse?: (usage: UsageSnapshot, requestId: string | null) => Promise<void>;
+  /** Called after every call with parsed usage headers, Meta's request id and the outcome (for the call log). */
+  afterResponse?: (usage: UsageSnapshot, requestId: string | null, outcome?: CallOutcome) => Promise<void>;
+}
+
+export interface CallOutcome {
+  method: "GET" | "POST";
+  /** URL path only, never the query string (which carries the token). */
+  path: string;
+  httpStatus: number | null;
+  errorCode?: number;
+  errorClass?: string;
 }
 
 export interface GraphClientOptions {
@@ -100,24 +109,26 @@ export class GraphClient {
     } catch (err) {
       // The request may or may not have reached Meta. Reads are safe to retry; writes are ambiguous.
       const cls = method === "POST" ? "ambiguous" : "transient";
+      await this.opts.hooks?.afterResponse?.({ maxPct: null, regainAfterMs: null, accessTier: null, byHeader: {} }, null, { method, path: u.pathname, httpStatus: null, errorClass: cls });
       throw new MetaApiError(cls, `Network failure or timeout on ${method} ${u.pathname}: ${(err as Error).name}`);
     } finally {
       clearTimeout(timeout);
     }
     const usage = parseUsageHeaders((n) => res.headers.get(n));
     const requestId = res.headers.get("x-fb-trace-id") ?? res.headers.get("x-fb-request-id");
-    await this.opts.hooks?.afterResponse?.(usage, requestId);
     const text = await res.text();
     const json = safeJson(text);
     if (!res.ok || (json && typeof json === "object" && "error" in (json as object))) {
       const retryAfterMs = usage.regainAfterMs ?? (res.headers.get("retry-after") ? Number(res.headers.get("retry-after")) * 1000 : undefined);
       const err = classifyGraphError(res.status, json as never, retryAfterMs ?? undefined);
+      await this.opts.hooks?.afterResponse?.(usage, requestId, { method, path: u.pathname, httpStatus: res.status, errorCode: err.info.code, errorClass: err.errorClass });
       if (method === "POST" && res.status >= 500 && err.errorClass === "transient") {
         // 5xx on a write: Meta may have applied it. Treat as ambiguous.
         throw new MetaApiError("ambiguous", err.message, err.info);
       }
       throw err;
     }
+    await this.opts.hooks?.afterResponse?.(usage, requestId, { method, path: u.pathname, httpStatus: res.status });
     return json as T;
   }
 }
