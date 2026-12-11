@@ -300,6 +300,10 @@ export interface MediaSource {
 }
 
 export interface HistoryPage<T> extends Page<T> {
+  /** How many rows the whole list has, when Meta says (summary=total_count); null when it doesn't. */
+  total?: number | null;
+  /** Rows Meta returned on this page before any were skipped (defaults to items.length); progress counts these against total. */
+  read?: number;
   /** Something Meta would not return, said in plain words (for the coverage report). */
   note?: string | null;
   /** Ad sets and campaigns of the listed ads (archived ones included), read in the same call. */

@@ -324,6 +324,9 @@ export interface Coverage {
   startedAt?: string;
   pages?: number;
   items?: number;
+  /** rows Meta returned so far this run, and Meta's total for the list when it gave one */
+  read?: number;
+  total?: number | null;
   complete?: boolean;
   note?: string | null;
   /** library_history only */
@@ -366,11 +369,11 @@ export async function startLibrarySync(tx: Db, brandId: string, opts: { reason: 
     if (g.kind === "ad_account") {
       if (opts.accounts && !opts.accounts.includes(g.meta_id)) continue;
       accounts.push(g.meta_id);
-      await setCoverage(tx, brandId, g.meta_id, SOURCE_KIND.creatives, { run, startedAt, pages: 0, items: 0, complete: false, note: null });
+      await setCoverage(tx, brandId, g.meta_id, SOURCE_KIND.creatives, { run, startedAt, pages: 0, items: 0, read: 0, total: null, complete: false, note: null });
       await enqueue(tx, { kind: "library_sync", lane: laneForAccount(g.meta_id), brandId, tenantId: g.tenant_id, priority, payload: { brandId, adAccountId: g.meta_id, source: "creatives", cursor: null, run, startedAt }, idempotencyKey: `library:${brandId}:${g.meta_id}:${run}:creatives:start` });
     } else if (!opts.accounts) {
       pages.push(g.meta_id);
-      await setCoverage(tx, brandId, g.meta_id, SOURCE_KIND.posts, { run, startedAt, pages: 0, items: 0, complete: false, note: null });
+      await setCoverage(tx, brandId, g.meta_id, SOURCE_KIND.posts, { run, startedAt, pages: 0, items: 0, read: 0, total: null, complete: false, note: null });
       await enqueue(tx, { kind: "library_sync", lane: laneForConnection(g.connection_id), brandId, tenantId: g.tenant_id, priority: priority + 5, payload: { brandId, pageId: g.meta_id, connectionId: g.connection_id, source: "posts", cursor: null, run, startedAt }, idempotencyKey: `library:${brandId}:${g.meta_id}:${run}:posts:start` });
     }
   }
@@ -416,33 +419,35 @@ export async function librarySyncPage(p: SyncPayload, factory: AdapterFactory = 
   let stored = 0;
   let next: string | null = null;
   let note: string | null | undefined;
+  let read = 0;
+  let total: number | null = null;
   try {
     const run = async () => {
       switch (p.source) {
         case "creatives": {
           const r = await adapter.listCreatives(key, p.cursor);
           await withSystem((tx) => storeCreatives(tx, p.brandId, key, r.items));
-          return { n: r.items.length, next: r.nextCursor, note: r.note };
+          return { n: r.items.length, next: r.nextCursor, note: r.note, read: r.read ?? r.items.length, total: r.total ?? null };
         }
         case "ads": {
           const r = await adapter.listAdsHistory(key, p.cursor);
           await withSystem((tx) => storeAds(tx, p.brandId, key, r.items, r.parents));
-          return { n: r.items.length, next: r.nextCursor, note: r.note };
+          return { n: r.items.length, next: r.nextCursor, note: r.note, read: r.read ?? r.items.length, total: r.total ?? null };
         }
         case "images": {
           const r = await adapter.listAdImages(key, p.cursor);
           await withSystem((tx) => storeImages(tx, p.brandId, key, r.items));
-          return { n: r.items.length, next: r.nextCursor, note: r.note };
+          return { n: r.items.length, next: r.nextCursor, note: r.note, read: r.read ?? r.items.length, total: r.total ?? null };
         }
         case "videos": {
           const r = await adapter.listAdVideos(key, p.cursor);
           await withSystem((tx) => storeVideos(tx, p.brandId, key, r.items));
-          return { n: r.items.length, next: r.nextCursor, note: r.note };
+          return { n: r.items.length, next: r.nextCursor, note: r.note, read: r.read ?? r.items.length, total: r.total ?? null };
         }
         case "posts": {
           const r = await adapter.listPagePosts(key, p.cursor);
           await withSystem((tx) => storePosts(tx, p.brandId, r.items));
-          return { n: r.items.length, next: r.nextCursor, note: r.note };
+          return { n: r.items.length, next: r.nextCursor, note: r.note, read: r.read ?? r.items.length, total: r.total ?? null };
         }
       }
     };
@@ -450,6 +455,8 @@ export async function librarySyncPage(p: SyncPayload, factory: AdapterFactory = 
     stored = r.n;
     next = r.next;
     note = r.note;
+    read = r.read;
+    total = r.total;
   } catch (err) {
     if (err instanceof LaneDeferred || !isRefusal(err)) {
       await markError(p.brandId, key, kind, err);
@@ -461,7 +468,9 @@ export async function librarySyncPage(p: SyncPayload, factory: AdapterFactory = 
   }
   await withSystem(async (tx) => {
     await tx`update sync_state set cursor = coalesce(cursor, '{}'::jsonb) || jsonb_build_object(
-        'pages', coalesce((cursor->>'pages')::int, 0) + 1, 'items', coalesce((cursor->>'items')::int, 0) + ${stored}::int, 'complete', ${next === null}::boolean)
+        'pages', coalesce((cursor->>'pages')::int, 0) + 1, 'items', coalesce((cursor->>'items')::int, 0) + ${stored}::int, 'complete', ${next === null}::boolean,
+        'read', coalesce((cursor->>'read')::int, 0) + ${read}::int)
+        || case when ${total}::int is null then '{}'::jsonb else jsonb_build_object('total', ${total}::int) end
         || case when ${note ?? null}::text is null then '{}'::jsonb else jsonb_build_object('note', ${note ?? null}::text) end
       where brand_id = ${p.brandId} and ad_account_meta_id = ${key} and kind = ${kind}`;
   });
@@ -491,7 +500,7 @@ async function advance(p: SyncPayload, tenantId: string, next: string | null, fa
     const i = ACCOUNT_SOURCES.indexOf(p.source as (typeof ACCOUNT_SOURCES)[number]);
     if (i < ACCOUNT_SOURCES.length - 1) {
       const src = ACCOUNT_SOURCES[i + 1];
-      await setCoverage(tx, p.brandId, key, SOURCE_KIND[src], { run: p.run, startedAt: p.startedAt, pages: 0, items: 0, complete: false, note: null });
+      await setCoverage(tx, p.brandId, key, SOURCE_KIND[src], { run: p.run, startedAt: p.startedAt, pages: 0, items: 0, read: 0, total: null, complete: false, note: null });
       await enqueue(tx, { ...base, kind: "library_sync", payload: { ...p, source: src, cursor: null }, idempotencyKey: `library:${p.brandId}:${key}:${p.run}:${src}:start` });
       return;
     }

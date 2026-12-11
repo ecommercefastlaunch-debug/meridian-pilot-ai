@@ -362,6 +362,9 @@ export interface CoverageRow {
   lastError: string | null;
   pages: number;
   items: number;
+  /** Rows read so far this run, and Meta's total when known: shown as "133/159". */
+  read: number;
+  total: number | null;
   complete: boolean;
   note: string | null;
   historySince: string | null;
@@ -382,6 +385,8 @@ export async function libraryCoverage(tx: Db, brandId: string): Promise<{ rows: 
       lastError: r.last_error,
       pages: Number(r.cursor?.pages ?? 0),
       items: Number(r.cursor?.items ?? 0),
+      read: Number(r.cursor?.read ?? r.cursor?.items ?? 0),
+      total: typeof r.cursor?.total === "number" ? (r.cursor.total as number) : null,
       complete: Boolean(r.cursor?.complete ?? r.last_success_at),
       note: (r.cursor?.note as string | null) ?? null,
       historySince: (r.cursor?.historySince as string | null) ?? null,

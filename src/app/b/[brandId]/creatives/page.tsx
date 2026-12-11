@@ -66,6 +66,13 @@ const SOURCE_KIND_LABEL: Record<string, string> = {
 };
 
 const dash = <span className="text-ink-soft">—</span>;
+
+/** Import order per ad account; Page posts run beside it. */
+const ACCOUNT_STEPS = ["library_creatives", "library_ads", "library_images", "library_videos"];
+const STEP_NOUN: Record<string, string> = { library_creatives: "creatives", library_ads: "ads", library_images: "images", library_videos: "videos", library_posts: "Page posts" };
+/** "133/159" when Meta gave a total, otherwise "133 read". Never above the total (Meta's count can lag deletions). */
+const progressText = (r: { read: number; total: number | null }) =>
+  r.total !== null ? `${Math.min(r.read, r.total).toLocaleString("en-PH")}/${r.total.toLocaleString("en-PH")}` : r.read ? `${r.read.toLocaleString("en-PH")} read` : "starting";
 const fmtMoney = (v: bigint | number | null, cur: string) => (v === null ? dash : formatMoney(typeof v === "number" ? BigInt(Math.round(v)) : v, cur));
 const fmtNum = (v: bigint | number | null) => (v === null ? dash : Number(v).toLocaleString("en-PH", { maximumFractionDigits: 1 }));
 const fmtPct = (v: number | null) => (v === null ? dash : `${v.toFixed(2)}%`);
@@ -162,6 +169,14 @@ export default async function CreativeLibrary({ params, searchParams }: { params
   const busy = coverage.running || data.dl.active > 0;
   const noImportYet = coverage.rows.length === 0;
   const errors = coverage.rows.filter((r) => r.lastError);
+  // what the import is reading right now: one line per account or Page still in progress
+  const inProgress = coverage.running
+    ? coverage.rows.filter((r) => !r.complete && !r.lastError && STEP_NOUN[r.kind]).map((r) => ({
+      ...r, step: ACCOUNT_STEPS.indexOf(r.kind), pct: r.total ? Math.min(100, Math.round((r.read / Math.max(1, r.total)) * 100)) : null,
+    }))
+    : [];
+  const adAccounts = new Set(coverage.rows.filter((r) => ACCOUNT_STEPS.includes(r.kind)).map((r) => r.key)).size;
+  const historyRunning = coverage.running && !inProgress.length && coverage.rows.some((r) => r.kind === "library_history" && !r.complete);
   const accountName = (key: string) => ctx.accounts.find((a) => a.metaId === key)?.name ?? key;
   const pill = "inline-flex min-h-9 items-center whitespace-nowrap rounded-[8px] border border-rule px-2.5 text-[13px] text-ink-soft hover:border-steel hover:text-ink";
 
@@ -329,7 +344,27 @@ export default async function CreativeLibrary({ params, searchParams }: { params
           <span className={`h-2 w-2 shrink-0 rounded-full ${coverage.running ? "animate-pulse bg-mint" : errors.length ? "bg-amber" : noImportYet ? "bg-ink-soft" : "bg-ledger"}`} aria-hidden />
           <span className="min-w-0 flex-1">
             {coverage.running
-              ? `Importing from Meta: ${coverage.rows.reduce((s, r) => s + r.items, 0).toLocaleString("en-PH")} items read so far. Rows appear as each page arrives.`
+              ? inProgress.length
+                ? <>
+                    Importing from Meta:{" "}
+                    {inProgress.map((r, i) => (
+                      <span key={`${r.key}:${r.kind}`} className="whitespace-nowrap">
+                        {i ? "; " : ""}
+                        {r.step >= 0 && adAccounts > 1 ? `${accountName(r.key)}: ` : null}
+                        <span className="font-semibold tabular-nums">{progressText(r)}</span> {STEP_NOUN[r.kind]}
+                        {r.step >= 0 ? <span className="text-ink-soft">, step {r.step + 1} of {ACCOUNT_STEPS.length}</span> : null}
+                      </span>
+                    ))}
+                    . <span className="text-ink-soft">Rows appear as each page arrives.</span>
+                    {inProgress[0].pct !== null ? (
+                      <span className="mt-1.5 block h-1.5 w-full max-w-sm overflow-hidden rounded-full bg-raised" role="progressbar" aria-label={`${STEP_NOUN[inProgress[0].kind]} imported`} aria-valuemin={0} aria-valuemax={inProgress[0].total ?? 0} aria-valuenow={Math.min(inProgress[0].read, inProgress[0].total ?? 0)}>
+                        <span className="block h-full rounded-full bg-mint transition-[width] duration-500" style={{ width: `${inProgress[0].pct}%` }} />
+                      </span>
+                    ) : null}
+                  </>
+                : historyRunning
+                  ? "Importing from Meta: every creative is listed; now reading older results, newest first."
+                  : "Importing from Meta: saving previews."
               : noImportYet
                 ? "Nothing imported from Meta yet. Import reads every ad, creative, image, video and Page post, including paused, archived and never-run ones. It changes nothing on Meta."
                 : `Last full refresh ${coverage.lastRefresh ? ago(coverage.lastRefresh) : "not finished yet"}. Refreshes on its own every 6 hours.`}
@@ -350,7 +385,7 @@ export default async function CreativeLibrary({ params, searchParams }: { params
                   <tr key={`${r.key}:${r.kind}`} className="border-t border-rule align-top">
                     <td className="py-1.5 pr-3">{accountName(r.key)}</td>
                     <td className="py-1.5 pr-3">{SOURCE_KIND_LABEL[r.kind] ?? r.kind}</td>
-                    <td className="py-1.5 pr-3">{r.kind === "library_history" ? (r.historySince ? `back to ${r.historySince}${r.floor ? ` (earliest available ${r.floor})` : ""}` : "waiting") : `${r.items.toLocaleString("en-PH")} in ${r.pages} page${r.pages === 1 ? "" : "s"}`}</td>
+                    <td className="py-1.5 pr-3">{r.kind === "library_history" ? (r.historySince ? `back to ${r.historySince}${r.floor ? ` (earliest available ${r.floor})` : ""}` : "waiting") : r.total !== null ? progressText(r) : `${r.items.toLocaleString("en-PH")} in ${r.pages} page${r.pages === 1 ? "" : "s"}`}</td>
                     <td className="py-1.5">
                       {r.lastError ? <span className="text-amber">{r.lastError}</span> : r.complete ? <span className="text-ink-soft">Complete{r.lastSuccessAt ? `, ${ago(r.lastSuccessAt)}` : ""}</span> : <span>Reading…</span>}
                       {r.note ? <span className="block text-ink-soft">{r.note}</span> : null}

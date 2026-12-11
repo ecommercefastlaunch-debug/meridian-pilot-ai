@@ -140,6 +140,26 @@ describe("Meta OAuth", () => {
     expect(pages[0].n).toBe(1);
   });
 
+  it("reads Meta's list total for import progress, and imports without it when Meta refuses the total", async () => {
+    const asked: string[] = [];
+    const f = (async (u: URL | string) => {
+      const url = new URL(String(u));
+      asked.push(`${url.pathname.split("/").pop()}:${url.searchParams.get("summary") ?? "-"}`);
+      if (url.pathname.endsWith("/advideos") && url.searchParams.get("summary"))
+        return new Response(JSON.stringify({ error: { message: "(#100) Unknown summary field", type: "OAuthException", code: 100 } }), { status: 400 });
+      return new Response(JSON.stringify({ data: [{ id: "1", hash: "h1", name: "x" }], summary: { total_count: 159 } }), { status: 200 });
+    }) as typeof fetch;
+    const g = new GraphAdapter("TOKEN", undefined, f);
+    const images = await g.listAdImages("act_1", null);
+    expect([images.total, images.read]).toEqual([159, 1]);
+    const v1 = await g.listAdVideos("act_1", null);
+    expect(v1.items).toHaveLength(1);
+    expect(v1.total).toBe(159); // the retry without the summary still parses whatever Meta returned
+    await g.listAdVideos("act_1", "c2");
+    // refused once, then asked without the total from then on
+    expect(asked).toEqual(["adimages:total_count", "advideos:total_count", "advideos:-", "advideos:-"]);
+  });
+
   it("lists ad accounts without the owning business when business_management is missing", async () => {
     const asked: string[] = [];
     const f = (async (u: URL | string) => {
