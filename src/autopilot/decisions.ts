@@ -1,0 +1,101 @@
+import type { Db } from "@/lib/db";
+import { jsonSafe } from "@/lib/json";
+import { queueNotion } from "./notion-outbox";
+
+/**
+ * The decisions log: every decision (by the loop, a chat command or a person) with its evidence,
+ * old and new values, the money it moves, what was expected and when it will be looked at again.
+ * The later outcome is written to the same row. Each row is also queued for the Notion Brain under a
+ * stable key, so a retry or a replayed job updates the same Notion entry instead of adding another.
+ */
+export interface DecisionInput {
+  brandId: string;
+  key: string;
+  kind: "continue" | "pause" | "resume" | "reduce" | "increase" | "reverse" | "launch_test" | "stop_test" | "promote" | "hold" | "no_action" | "suppress_tests" | "resume_tests";
+  adAccountId?: string | null;
+  campaignMetaId?: string | null;
+  adsetMetaId?: string | null;
+  adMetaId?: string | null;
+  postId?: string | null;
+  testId?: string | null;
+  hypothesis?: string;
+  rationale: string;
+  evidence?: Record<string, unknown>;
+  baseline?: Record<string, unknown> | null;
+  oldValue?: unknown;
+  newValue?: unknown;
+  budgetChangeMinor?: bigint | null;
+  currency?: string | null;
+  expected?: string | null;
+  uncertainty?: string | null;
+  ruleRef: string;
+  policyVersion?: string | null;
+  lessonsUsed?: Array<{ id: string; text: string; source: string }>;
+  source?: "loop" | "chat" | "manual";
+  status?: "planned" | "rejected" | "queued" | "executed" | "failed" | "held";
+  statusReason?: string | null;
+  proposalId?: string | null;
+  nextEvaluationAt?: Date | null;
+}
+
+export interface DecisionRow {
+  id: string;
+  brand_id: string;
+  key: string;
+  kind: string;
+  rationale: string;
+  hypothesis: string;
+  evidence: Record<string, unknown>;
+  status: string;
+  status_reason: string | null;
+  budget_change_minor: bigint | null;
+  currency: string | null;
+  campaign_meta_id: string | null;
+  adset_meta_id: string | null;
+  ad_meta_id: string | null;
+  post_id: string | null;
+  test_id: string | null;
+  proposal_id: string | null;
+  next_evaluation_at: Date | null;
+  outcome: Record<string, unknown> | null;
+  outcome_label: string | null;
+  lessons_used: Array<{ id: string; text: string; source: string }>;
+  source: string;
+  created_at: Date;
+}
+
+/** Upsert by (brand, key): the same decision recorded twice stays one row. */
+export async function recordDecision(db: Db, d: DecisionInput): Promise<DecisionRow> {
+  const j = (v: unknown) => db.json(jsonSafe(v ?? null) as never);
+  const [row] = await db<DecisionRow[]>`
+    insert into autopilot_decisions (brand_id, key, kind, ad_account_meta_id, campaign_meta_id, adset_meta_id, ad_meta_id, post_id, test_id, hypothesis, rationale, evidence, baseline,
+      old_value, new_value, budget_change_minor, currency, expected, uncertainty, rule_ref, policy_version, lessons_used, source, status, status_reason, proposal_id, next_evaluation_at, outcome_label)
+    values (${d.brandId}, ${d.key}, ${d.kind}, ${d.adAccountId ?? null}, ${d.campaignMetaId ?? null}, ${d.adsetMetaId ?? null}, ${d.adMetaId ?? null}, ${d.postId ?? null}, ${d.testId ?? null},
+      ${d.hypothesis ?? ""}, ${d.rationale}, ${j(d.evidence ?? {})}, ${d.baseline ? j(d.baseline) : null}, ${d.oldValue === undefined ? null : j(d.oldValue)}, ${d.newValue === undefined ? null : j(d.newValue)},
+      ${d.budgetChangeMinor ?? null}, ${d.currency ?? null}, ${d.expected ?? null}, ${d.uncertainty ?? null}, ${d.ruleRef}, ${d.policyVersion ?? null}, ${j(d.lessonsUsed ?? [])}, ${d.source ?? "loop"},
+      ${d.status ?? "planned"}, ${d.statusReason ?? null}, ${d.proposalId ?? null}, ${d.nextEvaluationAt ?? null}, ${d.nextEvaluationAt ? "pending" : null})
+    on conflict (brand_id, key) do update set status = excluded.status, status_reason = excluded.status_reason, evidence = excluded.evidence, proposal_id = coalesce(excluded.proposal_id, autopilot_decisions.proposal_id)
+    returning *`;
+  await queueNotion(db, d.brandId, "decisions", `decision:${row.id}`, decisionPayload(row));
+  return row;
+}
+
+export async function recordOutcome(db: Db, brandId: string, decisionId: string, outcome: Record<string, unknown>, label: "supported" | "contradicted" | "inconclusive" | "observational" | "pending", nextEvaluationAt: Date | null = null): Promise<DecisionRow> {
+  const [row] = await db<DecisionRow[]>`update autopilot_decisions set outcome = ${db.json(jsonSafe(outcome) as never)}, outcome_label = ${label}, evaluated_at = now(), next_evaluation_at = ${nextEvaluationAt}
+    where id = ${decisionId} and brand_id = ${brandId} returning *`;
+  await queueNotion(db, brandId, "decisions", `decision:${row.id}`, decisionPayload(row));
+  return row;
+}
+
+export async function recentDecisions(db: Db, brandId: string, limit = 10): Promise<DecisionRow[]> {
+  return db<DecisionRow[]>`select * from autopilot_decisions where brand_id = ${brandId} order by created_at desc limit ${limit}`;
+}
+
+function decisionPayload(r: DecisionRow): Record<string, unknown> {
+  return jsonSafe({
+    title: `${r.kind.replace(/_/g, " ")}: ${r.rationale.slice(0, 80)}`,
+    kind: r.kind, status: r.status, rationale: r.rationale, hypothesis: r.hypothesis, campaign: r.campaign_meta_id, adset: r.adset_meta_id, ad: r.ad_meta_id, post: r.post_id,
+    budget_change: r.budget_change_minor, currency: r.currency, evidence: r.evidence, outcome: r.outcome, outcome_label: r.outcome_label, next_evaluation: r.next_evaluation_at,
+    lessons_used: r.lessons_used, source: r.source, created_at: r.created_at, ads_pilot_id: r.id,
+  }) as Record<string, unknown>;
+}

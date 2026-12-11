@@ -16,6 +16,8 @@ import { refreshState } from "@/domain/refresh";
 import { historyFrom } from "@/domain/sync";
 import { HistoryNote } from "@/ui/history-note";
 import { localToday } from "@/ui/range";
+import { loadAutopilot } from "@/ui/autopilot-data";
+import { AutopilotPanel } from "@/ui/autopilot";
 import { RefreshControl } from "@/ui/refresh-control";
 
 interface TopCampaign {
@@ -64,7 +66,8 @@ export default async function Home({ params, searchParams }: { params: Promise<{
       order by sum(d.spend_minor) desc nulls last limit 50`;
     const refresh = await refreshState(tx, scope.accountIds);
     const from = await historyFrom(tx, brandId, scope.accountIds);
-    return { tracking, cur, prior, queue, queued, refresh, from, top: sortTop([...top].sort(bySpend), topKey, topDir, goal).slice(0, 5) };
+    const autopilot = await loadAutopilot(tx, brandId, 6);
+    return { tracking, cur, prior, queue, queued, refresh, from, autopilot, top: sortTop([...top].sort(bySpend), topKey, topDir, goal).slice(0, 5) };
   });
 
   const synced = inScope.length > 0 && inScope.every((a) => a.lastSync && a.connection === "active");
@@ -145,6 +148,8 @@ export default async function Home({ params, searchParams }: { params: Promise<{
           ))
         )}
       </section>
+
+      <AutopilotPanel v={data.autopilot} brandId={brandId} />
 
       <section aria-labelledby="needs-review" className="mt-7">
         <div className="mb-1 flex flex-wrap items-baseline justify-between gap-3">

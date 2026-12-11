@@ -38,6 +38,8 @@ const schema = z.object({
   DRIVE_DESKTOP_ROOTS: z.string().optional(),
 
   ANTHROPIC_API_KEY: z.string().optional(),
+  /** Internal integration token of the Notion workspace that holds the Ads Pilot Brain (optional). */
+  NOTION_TOKEN: z.string().optional(),
   AGENT_MODEL: z.string().default("claude-opus-5-5"),
   // demo only: "fixture" runs scripted agents (labelled as simulated). Live deployments always use Claude.
   AGENT_PROVIDER: z.enum(["anthropic", "fixture", "deterministic"]).default("fixture"),

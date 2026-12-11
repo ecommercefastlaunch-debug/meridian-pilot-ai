@@ -1,0 +1,202 @@
+import { queueNotion } from "./notion-outbox";
+import type { Db } from "@/lib/db";
+import { bpOf, formatMoney, minorUnitDigits } from "@/lib/money";
+import { audit } from "@/domain/audit";
+
+/**
+ * Profit maths for the media buyer. Everything is in minor units of one currency; mixing currencies
+ * is refused, never converted silently.
+ *
+ *   contribution per order before ads = revenue - refunds - cost of goods - payment fees - fulfilment
+ *   max cost per purchase (CPP)       = contribution before ads - desired contribution per order
+ *   min ROAS                          = revenue / max CPP   (same revenue basis as the ROAS it is compared with)
+ *   contribution after ads            = purchases x contribution before ads - ad spend
+ *
+ * Example (the brief's acceptance case): PHP 600 before ads, PHP 200 desired -> max CPP PHP 400.
+ */
+
+export interface Economics {
+  offerId: string;
+  version: number;
+  currency: string;
+  revenueMinor: bigint;
+  refundBp: number;
+  cogsMinor: bigint;
+  paymentFeeMinor: bigint;
+  fulfillmentMinor: bigint;
+  desiredContributionMinor: bigint;
+  /** RD gave the per-order costs (any may be zero). Without this, revenue alone says nothing about profit. */
+  costsKnown: boolean;
+  targetCppMinor: bigint | null;
+  targetRoas: number | null;
+  revenueBasis: "collected" | "meta_attributed";
+  source: string;
+  effectiveDate: string;
+}
+
+export interface Thresholds {
+  currency: string;
+  /** Contribution per order before ad spend, when costs are known. */
+  contributionBeforeAdsMinor: bigint | null;
+  maxCppMinor: bigint | null;
+  minRoas: number | null;
+  /** "verified" when derived from the offer's costs; "targets" when only RD's CPP/ROAS targets exist. */
+  basis: "verified" | "targets" | "missing";
+  note: string;
+}
+
+export class CurrencyError extends Error {}
+
+export function contributionBeforeAds(e: Economics): bigint {
+  const refunds = bpOf(e.revenueMinor, e.refundBp);
+  return e.revenueMinor - refunds - e.cogsMinor - e.paymentFeeMinor - e.fulfillmentMinor;
+}
+
+/** Thresholds from economics, or from owner-approved targets when the costs are unknown. Never invented. */
+export function thresholds(e: Economics | null, currency: string): Thresholds {
+  if (!e) return { currency, contributionBeforeAdsMinor: null, maxCppMinor: null, minRoas: null, basis: "missing", note: "No economics or targets for this offer yet. Profitability unverified: tell Ads Pilot your revenue and costs per order, or a cost per purchase / ROAS target." };
+  if (e.currency !== currency) throw new CurrencyError(`The offer's economics are in ${e.currency}; this account reports in ${currency}. Add economics in ${currency}; no conversion is assumed.`);
+  if (e.costsKnown) {
+    const before = contributionBeforeAds(e);
+    const maxCpp = before - e.desiredContributionMinor;
+    if (maxCpp <= 0n) return { currency, contributionBeforeAdsMinor: before, maxCppMinor: 0n, minRoas: null, basis: "verified", note: `At ${formatMoney(before, currency)} per order before ads, the desired ${formatMoney(e.desiredContributionMinor, currency)} leaves no room for ad spend.` };
+    // owner targets can only make the bar stricter, never looser
+    const cpp = e.targetCppMinor !== null && e.targetCppMinor < maxCpp ? e.targetCppMinor : maxCpp;
+    const roasFromCpp = Number(e.revenueMinor) / Number(cpp);
+    const minRoas = e.targetRoas !== null ? Math.max(e.targetRoas, roasFromCpp) : roasFromCpp;
+    return { currency, contributionBeforeAdsMinor: before, maxCppMinor: cpp, minRoas: round2(minRoas), basis: "verified", note: `Max cost per purchase ${formatMoney(cpp, currency)} = ${formatMoney(before, currency)} per order before ads - ${formatMoney(e.desiredContributionMinor, currency)} desired contribution.` };
+  }
+  if (e.targetCppMinor === null && e.targetRoas === null) return { currency, contributionBeforeAdsMinor: null, maxCppMinor: null, minRoas: null, basis: "missing", note: "Revenue is known but no costs or targets: profitability unverified." };
+  const cpp = e.targetCppMinor ?? (e.targetRoas ? BigInt(Math.floor(Number(e.revenueMinor) / e.targetRoas)) : null);
+  const roas = e.targetRoas ?? (cpp ? round2(Number(e.revenueMinor) / Number(cpp)) : null);
+  return { currency, contributionBeforeAdsMinor: null, maxCppMinor: cpp, minRoas: roas, basis: "targets", note: "Using your approved targets; costs per order are not recorded, so profitability is unverified." };
+}
+
+const round2 = (n: number) => Math.round(n * 100) / 100;
+
+export interface Window {
+  spendMinor: bigint;
+  purchases: number;
+  valueMinor: bigint;
+  /** Hours since the window ended; conversions younger than the lag may still arrive. */
+  matured: boolean;
+}
+
+export interface Performance {
+  cppMinor: bigint | null;
+  roas: number | null;
+  contributionMinor: bigint | null;
+}
+
+export function performance(w: Window, t: Thresholds): Performance {
+  return {
+    cppMinor: w.purchases > 0 ? w.spendMinor / BigInt(w.purchases) : null,
+    roas: w.spendMinor > 0n ? round2(Number(w.valueMinor) / Number(w.spendMinor)) : null,
+    contributionMinor: t.contributionBeforeAdsMinor !== null ? BigInt(w.purchases) * t.contributionBeforeAdsMinor - w.spendMinor : null,
+  };
+}
+
+export interface MarginalResult {
+  verdict: "expand" | "hold" | "reverse" | "insufficient_evidence";
+  extraSpendMinor: bigint;
+  extraPurchases: number;
+  incrementalCppMinor: bigint | null;
+  incrementalContributionMinor: bigint | null;
+  explanation: string;
+}
+
+/**
+ * Did the latest spend increase pay for itself? Compares a matured window after the increase with a
+ * comparable matured window before it, scaled to the same number of days. Pooled ROAS can look fine
+ * while the extra spend loses money; this looks only at the extra.
+ */
+export function marginal(before: Window & { days: number }, after: Window & { days: number }, t: Thresholds, opts: { minExtraSpendMinor: bigint; allowReverse: boolean }): MarginalResult {
+  const c = t.currency;
+  if (!before.matured || !after.matured) return { verdict: "insufficient_evidence", extraSpendMinor: 0n, extraPurchases: 0, incrementalCppMinor: null, incrementalContributionMinor: null, explanation: "Conversions are still maturing in one of the windows; revisit after the conversion lag." };
+  if (before.days <= 0 || after.days <= 0) return { verdict: "insufficient_evidence", extraSpendMinor: 0n, extraPurchases: 0, incrementalCppMinor: null, incrementalContributionMinor: null, explanation: "Windows have no days." };
+  // scale "before" to the length of "after"
+  const scale = after.days / before.days;
+  const baseSpend = BigInt(Math.round(Number(before.spendMinor) * scale));
+  const basePurchases = before.purchases * scale;
+  const extraSpend = after.spendMinor - baseSpend;
+  const extraPurchases = round2(after.purchases - basePurchases);
+  if (extraSpend < opts.minExtraSpendMinor) return { verdict: "insufficient_evidence", extraSpendMinor: extraSpend, extraPurchases, incrementalCppMinor: null, incrementalContributionMinor: null, explanation: `Only ${formatMoney(extraSpend > 0n ? extraSpend : 0n, c)} of extra spend so far; need at least ${formatMoney(opts.minExtraSpendMinor, c)} to judge the increase.` };
+  const incCpp = extraPurchases > 0 ? BigInt(Math.round(Number(extraSpend) / extraPurchases)) : null;
+  const incContribution = t.contributionBeforeAdsMinor !== null ? BigInt(Math.round(extraPurchases * Number(t.contributionBeforeAdsMinor))) - extraSpend : null;
+  const cppText = incCpp !== null ? formatMoney(incCpp, c) : "no extra purchases";
+  if (incContribution !== null) {
+    if (incContribution < 0n) {
+      return { verdict: opts.allowReverse ? "reverse" : "hold", extraSpendMinor: extraSpend, extraPurchases, incrementalCppMinor: incCpp, incrementalContributionMinor: incContribution,
+        explanation: `The extra ${formatMoney(extraSpend, c)} brought ${extraPurchases} more purchase(s): incremental CPP ${cppText}, incremental contribution ${formatMoney(incContribution, c)}. ${opts.allowReverse ? "Reverse the increase." : "Hold: no further scaling."}` };
+    }
+    return { verdict: "expand", extraSpendMinor: extraSpend, extraPurchases, incrementalCppMinor: incCpp, incrementalContributionMinor: incContribution, explanation: `The extra ${formatMoney(extraSpend, c)} earned ${formatMoney(incContribution, c)} more contribution (incremental CPP ${cppText}).` };
+  }
+  // targets only: compare incremental CPP with the target
+  if (t.maxCppMinor === null) return { verdict: "insufficient_evidence", extraSpendMinor: extraSpend, extraPurchases, incrementalCppMinor: incCpp, incrementalContributionMinor: null, explanation: "No cost per purchase limit to compare with; profitability unverified." };
+  const ok = incCpp !== null && incCpp <= t.maxCppMinor;
+  return { verdict: ok ? "expand" : opts.allowReverse ? "reverse" : "hold", extraSpendMinor: extraSpend, extraPurchases, incrementalCppMinor: incCpp, incrementalContributionMinor: null, explanation: `Incremental CPP ${cppText} vs the ${formatMoney(t.maxCppMinor, c)} limit (targets only; profitability unverified).` };
+}
+
+// ------------------------------------------------------------------------------- storage
+
+interface EconRow {
+  offer_id: string; version: number; currency: string; revenue_minor: bigint; refund_bp: number; cogs_minor: bigint; payment_fee_minor: bigint;
+  fulfillment_minor: bigint; desired_contribution_minor: bigint; costs_known: boolean; target_cpp_minor: bigint | null; target_roas: string | null; revenue_basis: "collected" | "meta_attributed";
+  source: string; effective_date: string;
+}
+
+const toEcon = (r: EconRow): Economics => ({
+  offerId: r.offer_id, version: r.version, currency: r.currency, revenueMinor: BigInt(r.revenue_minor), refundBp: r.refund_bp, cogsMinor: BigInt(r.cogs_minor),
+  paymentFeeMinor: BigInt(r.payment_fee_minor), fulfillmentMinor: BigInt(r.fulfillment_minor), desiredContributionMinor: BigInt(r.desired_contribution_minor), costsKnown: r.costs_known,
+  targetCppMinor: r.target_cpp_minor === null ? null : BigInt(r.target_cpp_minor), targetRoas: r.target_roas === null ? null : Number(r.target_roas),
+  revenueBasis: r.revenue_basis, source: r.source, effectiveDate: String(r.effective_date),
+});
+
+export async function currentEconomics(db: Db, offerId: string): Promise<Economics | null> {
+  const [r] = await db<EconRow[]>`select *, effective_date::text from offer_economics where offer_id = ${offerId} and superseded_at is null`;
+  return r ? toEcon(r) : null;
+}
+
+export interface EconomicsInput {
+  currency: string;
+  market?: string | null;
+  revenueMinor: bigint;
+  refundBp?: number;
+  cogsMinor?: bigint;
+  paymentFeeMinor?: bigint;
+  fulfillmentMinor?: bigint;
+  desiredContributionMinor?: bigint;
+  costsKnown: boolean;
+  targetCppMinor?: bigint | null;
+  targetRoas?: number | null;
+  revenueBasis?: "collected" | "meta_attributed";
+  source: string;
+  effectiveDate?: string;
+}
+
+/** A new version; the previous one is kept (superseded) so past decisions stay explainable. */
+export async function saveEconomics(db: Db, brandId: string, offerId: string, i: EconomicsInput, approvedBy: string): Promise<Economics> {
+  minorUnitDigits(i.currency);
+  const [offer] = await db<{ id: string }[]>`select id from offers where id = ${offerId} and brand_id = ${brandId}`;
+  if (!offer) throw new Error("Offer not found for this brand");
+  const [{ next }] = await db<{ next: number }[]>`select coalesce(max(version), 0) + 1 as next from offer_economics where offer_id = ${offerId}`;
+  await db`update offer_economics set superseded_at = now() where offer_id = ${offerId} and superseded_at is null`;
+  const [r] = await db<EconRow[]>`
+    insert into offer_economics (brand_id, offer_id, version, currency, market, revenue_minor, refund_bp, cogs_minor, payment_fee_minor, fulfillment_minor,
+      desired_contribution_minor, costs_known, target_cpp_minor, target_roas, revenue_basis, source, effective_date, approved_by)
+    values (${brandId}, ${offerId}, ${next}, ${i.currency}, ${i.market ?? null}, ${i.revenueMinor}, ${i.refundBp ?? 0}, ${i.cogsMinor ?? 0n}, ${i.paymentFeeMinor ?? 0n},
+      ${i.fulfillmentMinor ?? 0n}, ${i.desiredContributionMinor ?? 0n}, ${i.costsKnown}, ${i.targetCppMinor ?? null}, ${i.targetRoas ?? null}, ${i.revenueBasis ?? "collected"}, ${i.source},
+      ${i.effectiveDate ?? new Date().toISOString().slice(0, 10)}, ${approvedBy})
+    returning *, effective_date::text`;
+  await audit(db, { brandId, actor: approvedBy, action: "economics.saved", target: offerId, detail: { version: next, currency: i.currency } });
+  const e = toEcon(r);
+  const [o] = await db<{ name: string }[]>`select name from offers where id = ${offerId}`;
+  let th: Thresholds | null = null;
+  try { th = thresholds(e, e.currency); } catch { th = null; }
+  const m = (v: bigint | null | undefined) => (v === null || v === undefined ? "" : formatMoney(v, e.currency));
+  await queueNotion(db, brandId, "offer_economics", `offer:${offerId}`, {
+    title: o?.name ?? "Offer", version: next, price: m(e.revenueMinor), before_ads: th ? m(th.contributionBeforeAdsMinor) : "", profit_wanted: m(e.desiredContributionMinor),
+    cpp_limit: th?.maxCppMinor != null ? m(th.maxCppMinor) : "not set", roas_floor: th?.minRoas ?? null, basis: th?.basis ?? "missing", source: e.source, effective_date: e.effectiveDate,
+  });
+  return e;
+}
