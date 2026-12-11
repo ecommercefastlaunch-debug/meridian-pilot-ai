@@ -103,7 +103,7 @@ export default async function Home({ params, searchParams }: { params: Promise<{
         {rows.length === 0 ? (
           <p className="rounded-[10px] border border-dashed border-rule px-5 py-6 text-[15px] text-ink-soft">
             {ctx.accounts.length === 0 ? (
-              <>No ad account is mapped to this brand yet. <Link className="text-steel underline" href={`${base}/settings/brand`}>Map an ad account</Link> to see spend and results.</>
+              <>This brand has no account yet. <Link className="text-steel underline" href={`/connections#brand-${brandId}`}>Add an account on Connections</Link> to see spend and results.</>
             ) : (
               <>No data yet. Numbers appear after the first successful sync of {inScope.map((a) => a.name ?? a.metaId).join(", ")}.</>
             )}

@@ -3,7 +3,7 @@ import { markTrackingAction, saveBrandSetupAction, saveOfferAction } from "@/app
 import { brandRead, loadBrand } from "@/ui/data";
 import { Button, Field, FlashMessages, inputCls, PageHead, Panel, Tag } from "@/ui/components";
 import { ago } from "@/ui/format";
-import { brandAssets, loadWorkspace } from "@/ui/asset-choices";
+import { brandSetup, loadWorkspace } from "@/ui/asset-choices";
 import { BrandAssetSetup } from "@/ui/brand-assets";
 
 interface Offer {
@@ -72,7 +72,7 @@ export default async function Setup({ params, searchParams }: { params: Promise<
     tracking: await tx<{ signal: string; status: string; detail: string | null; last_event_at: Date | null }[]>`select signal, status, detail, last_event_at from tracking_health where brand_id = ${brandId} order by signal`,
   }));
   // everything the workspace's live Meta connections can see that this brand has not mapped yet
-  const assets = brandAssets(await loadWorkspace(user.tenantId), brandId);
+  const assets = brandSetup(await loadWorkspace(user.tenantId), brandId);
   const canTrack = isOwner || ctx.role === "operator";
   return (
     <>
@@ -104,8 +104,8 @@ export default async function Setup({ params, searchParams }: { params: Promise<
         </Panel>
 
         <Panel title="Meta assets for this brand" aside={isOwner ? <a href={`/connections#brand-${brandId}`} className="text-sm underline underline-offset-2">Change on Connections</a> : undefined}>
-          <p className="mb-3 text-sm text-ink-soft">Business Managers, ad accounts, Facebook Pages and pixels are set up per brand on the Connections page.</p>
-          <BrandAssetSetup brandId={brandId} brandName={ctx.brand.name} data={assets} returnTo={`/b/${brandId}/settings/brand`} searching={false} canEdit={false} />
+          <p className="mb-3 text-sm text-ink-soft">Each account (one Business Manager, ad account, Facebook Page and pixel) is set up on the Connections page.</p>
+          <BrandAssetSetup brandId={brandId} brandName={ctx.brand.name} data={assets} base={`/b/${brandId}/settings/brand?b=${brandId}`} canEdit={false} />
         </Panel>
 
         <Panel title="Tracking">

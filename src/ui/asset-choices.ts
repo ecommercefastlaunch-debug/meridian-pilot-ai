@@ -1,41 +1,20 @@
 import { withSystem } from "@/lib/db";
+import type { BusinessChoice, Choice } from "@/ui/account-filter";
+export type { BusinessChoice, Choice } from "@/ui/account-filter";
 
 /**
- * What an owner can set up for each brand on the Connections page: every Business Manager, ad
- * account, Facebook Page and pixel the workspace's live Meta connections can see. A brand can have
- * several of each; an ad account belongs to one brand only.
+ * What an owner sees under "Set up each brand" on Connections: each brand's named accounts (one
+ * Business Manager, ad account, Facebook Page and pixel each) and the choices for adding another,
+ * taken from what the workspace's live Meta connections can see.
  */
-export type PickKind = "business" | "ad_account" | "page" | "dataset";
-export const PICK_KINDS: PickKind[] = ["business", "ad_account", "page", "dataset"];
-
-export interface PickItem {
-  id: string;
-  metaId: string;
-  name: string;
-  currency: string | null;
-  /** Meta account_status: 1 active, 2 disabled, 3 unsettled, 7/9 pending, 100/101 closing/closed */
-  accountStatus: number | null;
-  /** For a pixel: the ad account it was found on. */
-  seenOn: string | null;
-  /** The Business Manager that owns it, when Meta says. */
-  businessId: string | null;
-  businessName: string | null;
-  /** An ad account can belong to one brand only. */
-  usedElsewhere: boolean;
-}
-
-export interface PickGroup {
-  /** Business Manager id, or null when Meta did not say (no business permission, or a personal account). */
-  businessId: string | null;
-  label: string;
-  /** One of the Business Managers set up for this brand: listed first. */
-  ofBrand: boolean;
-  items: PickItem[];
-}
+export type AssetKind = "business" | "ad_account" | "page" | "dataset";
 
 export interface AssetRow {
-  id: string; kind: PickKind; meta_id: string; name: string; currency: string | null; account_status: number | null;
-  business_id: string | null; business_name: string | null; seen_on: string | null;
+  id: string; kind: AssetKind; meta_id: string; name: string; currency: string | null; account_status: number | null;
+  /** The owning Business Manager; for a pixel, the one that owns the ad account it was found on. */
+  business_id: string | null; business_name: string | null;
+  /** For a pixel: the ad account it was found on. */
+  parent_meta_id: string | null; seen_on: string | null;
 }
 
 export interface Grant {
@@ -43,54 +22,20 @@ export interface Grant {
   verification_status: string; verification_detail: string | null;
 }
 
+export interface AccountRow {
+  id: string; brand_id: string; name: string; business_meta_id: string | null;
+  ad_account_meta_id: string; page_meta_id: string; dataset_meta_id: string | null;
+}
+
 export const ACCOUNT_STATUS: Record<number, string> = { 1: "Active", 2: "Disabled", 3: "Unsettled", 7: "Pending review", 8: "Pending settlement", 9: "In grace period", 100: "Closing", 101: "Closed" };
 
 export function businessLabel(id: string | null, name: string | null): string {
   if (name) return name;
   if (id) return `Business Manager ${id}`;
-  return "Business Manager not shown by Meta";
+  return "No Business Manager shown by Meta";
 }
 
-const toItem = (r: AssetRow, usedElsewhere: boolean): PickItem => ({
-  id: r.id, metaId: r.meta_id, name: r.name, currency: r.currency, accountStatus: r.account_status, seenOn: r.seen_on,
-  businessId: r.business_id, businessName: r.business_name, usedElsewhere,
-});
-
-/**
- * Groups keep Meta's own names. The brand's own Business Managers come first, then other named
- * ones, then ones known only by id, then "not shown". Business Managers themselves form one group.
- */
-export function groupChoices(rows: (AssetRow & { used_elsewhere?: boolean })[], brandBusinessIds: string[] = []): Record<PickKind, PickGroup[]> {
-  const mine = new Set(brandBusinessIds);
-  const out: Record<PickKind, Map<string, PickGroup>> = { business: new Map(), ad_account: new Map(), page: new Map(), dataset: new Map() };
-  for (const r of rows) {
-    const key = r.kind === "business" ? "_bm" : (r.business_id ?? "");
-    const groups = out[r.kind];
-    if (!groups.has(key)) {
-      groups.set(key, r.kind === "business"
-        ? { businessId: null, label: "Business Managers you are in", ofBrand: false, items: [] }
-        : { businessId: r.business_id, label: businessLabel(r.business_id, r.business_name), ofBrand: !!r.business_id && mine.has(r.business_id), items: [] });
-    }
-    groups.get(key)!.items.push(toItem(r, !!r.used_elsewhere));
-  }
-  const rank = (g: PickGroup) => (g.ofBrand ? 0 : g.businessId === null ? 3 : g.label.startsWith("Business Manager ") ? 2 : 1);
-  const sorted = (m: Map<string, PickGroup>) => [...m.values()]
-    .map((g) => ({ ...g, items: g.items.sort((a, b) => (a.accountStatus === 1 ? 0 : 1) - (b.accountStatus === 1 ? 0 : 1) || a.name.localeCompare(b.name)) }))
-    .sort((a, b) => rank(a) - rank(b) || a.label.localeCompare(b.label));
-  return { business: sorted(out.business), ad_account: sorted(out.ad_account), page: sorted(out.page), dataset: sorted(out.dataset) };
-}
-
-/** Lower-case search over name, id, Business Manager and (for pixels) the ad account it is on. */
-export function matches(r: AssetRow, query: string): boolean {
-  const q = query.trim().toLowerCase();
-  if (!q) return true;
-  return [r.name, r.meta_id, r.business_name, r.business_id, r.seen_on].some((v) => v?.toLowerCase().includes(q));
-}
-
-export interface Workspace {
-  assets: AssetRow[];
-  grants: Grant[];
-}
+export interface Workspace { assets: AssetRow[]; grants: Grant[]; accounts: AccountRow[] }
 
 /**
  * Read with the system role: asset tables carry no brand, and "used by another brand" needs the
@@ -103,6 +48,7 @@ export async function loadWorkspace(tenantId: string): Promise<Workspace> {
         ma.id, ma.kind, ma.meta_id, ma.name, ma.currency, ma.account_status,
         case when ma.kind = 'business' then ma.meta_id else coalesce(ma.business_meta_id, pa.business_meta_id) end as business_id,
         case when ma.kind = 'business' then ma.name else b.name end as business_name,
+        case when ma.kind = 'dataset' then ma.parent_meta_id end as parent_meta_id,
         pa.name as seen_on
       from meta_assets ma
       join meta_connections mc on mc.id = ma.connection_id and mc.status = 'active'
@@ -115,40 +61,73 @@ export async function loadWorkspace(tenantId: string): Promise<Workspace> {
       from asset_grants ag join brands b on b.id = ag.brand_id
       where b.tenant_id = ${tenantId}
       order by ag.kind, ag.created_at`;
-    return { assets, grants };
+    const accounts = await tx<AccountRow[]>`
+      select ba.id, ba.brand_id, ba.name, ba.business_meta_id, ba.ad_account_meta_id, ba.page_meta_id, ba.dataset_meta_id
+      from brand_accounts ba join brands b on b.id = ba.brand_id
+      where b.tenant_id = ${tenantId}
+      order by ba.created_at, ba.name`;
+    return { assets, grants, accounts };
   });
 }
 
-export interface BrandAssets {
-  /** What the brand has, per kind, with names when Meta still lists the asset. */
-  assigned: Record<PickKind, (Grant & { name: string | null; businessId: string | null; businessName: string | null; seenOn: string | null })[]>;
-  /** What can still be added, per kind. */
-  choices: Record<PickKind, PickGroup[]>;
+export interface AccountView {
+  id: string; name: string; businessId: string | null; businessLabel: string;
+  adAccount: { metaId: string; name: string | null; currency: string | null; verification: string | null };
+  page: { metaId: string; name: string | null };
+  pixel: { metaId: string; name: string | null } | null;
 }
 
-export function brandAssets(ws: Workspace, brandId: string, query = ""): BrandAssets {
+export interface BrandSetup {
+  accounts: AccountView[];
+  /** Grants from before accounts existed that no account uses; they can be removed or left. */
+  loose: (Grant & { name: string | null })[];
+  businesses: BusinessChoice[];
+  adAccounts: Choice[];
+  pages: Choice[];
+  pixels: Choice[];
+}
+
+const statusText = (s: number | null) => (s === null || s === 1 ? null : (ACCOUNT_STATUS[s] ?? `status ${s}`));
+
+export function brandSetup(ws: Workspace, brandId: string, brandNames: Map<string, string> = new Map()): BrandSetup {
   const byMeta = new Map(ws.assets.map((a) => [`${a.kind}:${a.meta_id}`, a]));
-  const mineGrants = ws.grants.filter((g) => g.brand_id === brandId);
-  const mineIds = new Set(mineGrants.map((g) => g.asset_id));
-  const mineMeta = new Set(mineGrants.map((g) => `${g.kind}:${g.meta_id}`));
-  const takenAccounts = new Set(ws.grants.filter((g) => g.kind === "ad_account" && g.brand_id !== brandId).map((g) => g.meta_id));
-  const assigned = { business: [], ad_account: [], page: [], dataset: [] } as BrandAssets["assigned"];
-  for (const g of mineGrants) {
-    if (!(g.kind in assigned)) continue;
-    const a = byMeta.get(`${g.kind}:${g.meta_id}`);
-    assigned[g.kind as PickKind].push({ ...g, name: a?.name ?? null, businessId: a?.business_id ?? null, businessName: a?.business_name ?? null, seenOn: a?.seen_on ?? null });
-  }
-  const brandBms = assigned.business.map((g) => g.meta_id);
-  const open = ws.assets
-    .filter((a) => !mineIds.has(a.id) && !mineMeta.has(`${a.kind}:${a.meta_id}`) && matches(a, query))
-    .map((a) => ({ ...a, used_elsewhere: a.kind === "ad_account" && takenAccounts.has(a.meta_id) }));
-  return { assigned, choices: groupChoices(open, brandBms) };
-}
+  const bmName = new Map(ws.assets.filter((a) => a.kind === "business").map((a) => [a.meta_id, a.name]));
+  const mine = ws.accounts.filter((a) => a.brand_id === brandId);
+  const accounts: AccountView[] = mine.map((a) => {
+    const ad = byMeta.get(`ad_account:${a.ad_account_meta_id}`);
+    const grant = ws.grants.find((g) => g.brand_id === brandId && g.kind === "ad_account" && g.meta_id === a.ad_account_meta_id);
+    const pixel = a.dataset_meta_id ? byMeta.get(`dataset:${a.dataset_meta_id}`) : null;
+    return {
+      id: a.id, name: a.name, businessId: a.business_meta_id, businessLabel: businessLabel(a.business_meta_id, a.business_meta_id ? (bmName.get(a.business_meta_id) ?? null) : null),
+      adAccount: { metaId: a.ad_account_meta_id, name: ad?.name ?? null, currency: ad?.currency ?? null, verification: grant?.verification_status ?? null },
+      page: { metaId: a.page_meta_id, name: byMeta.get(`page:${a.page_meta_id}`)?.name ?? null },
+      pixel: a.dataset_meta_id ? { metaId: a.dataset_meta_id, name: pixel?.name ?? null } : null,
+    };
+  });
+  const used = new Set(mine.flatMap((a) => [`ad_account:${a.ad_account_meta_id}`, `page:${a.page_meta_id}`, a.dataset_meta_id ? `dataset:${a.dataset_meta_id}` : ""]));
+  const loose = ws.grants
+    .filter((g) => g.brand_id === brandId && ["ad_account", "page", "dataset"].includes(g.kind) && !used.has(`${g.kind}:${g.meta_id}`))
+    .map((g) => ({ ...g, name: byMeta.get(`${g.kind}:${g.meta_id}`)?.name ?? null }));
 
-/** Names for what a brand already has, so a list shows "OGIMI Main" rather than a bare id. */
-export async function assetNames(tenantId: string, metaIds: string[]): Promise<Map<string, string>> {
-  if (metaIds.length === 0) return new Map();
-  const rows = await withSystem((tx) => tx<{ meta_id: string; name: string }[]>`
-    select distinct on (meta_id) meta_id, name from meta_assets where tenant_id = ${tenantId} and meta_id = any(${metaIds}) order by meta_id, last_seen_at desc`);
-  return new Map(rows.map((r) => [r.meta_id, r.name]));
+  // who already has each ad account: an account of this brand, or another brand
+  const taken = new Map<string, string>();
+  for (const g of ws.grants) if (g.kind === "ad_account" && g.brand_id !== brandId) taken.set(g.meta_id, `brand ${brandNames.get(g.brand_id) ?? "another brand"}`);
+  for (const a of ws.accounts) taken.set(a.ad_account_meta_id, a.brand_id === brandId ? a.name : `brand ${brandNames.get(a.brand_id) ?? "another brand"}`);
+
+  const rows = (k: AssetKind) => ws.assets.filter((a) => a.kind === k).sort((x, y) => x.name.localeCompare(y.name));
+  const adAccounts: Choice[] = rows("ad_account").map((a) => ({
+    id: a.id, metaId: a.meta_id, name: a.name, businessId: a.business_id, currency: a.currency, status: statusText(a.account_status), takenBy: taken.get(a.meta_id) ?? null,
+  }));
+  const pages: Choice[] = rows("page").map((a) => ({ id: a.id, metaId: a.meta_id, name: a.name, businessId: a.business_id }));
+  const pixels: Choice[] = rows("dataset").map((a) => ({ id: a.id, metaId: a.meta_id, name: a.name, businessId: a.business_id, parent: a.parent_meta_id, seenOn: a.seen_on }));
+
+  // every Business Manager that owns an ad account, plus the ones the person is a member of
+  const counts = new Map<string | null, number>();
+  for (const a of adAccounts) counts.set(a.businessId, (counts.get(a.businessId) ?? 0) + 1);
+  const ids = new Set<string | null>([...counts.keys(), ...rows("business").map((b) => b.meta_id)]);
+  const businesses: BusinessChoice[] = [...ids].map((id) => ({
+    id: id ?? "_none", label: businessLabel(id, id ? (bmName.get(id) ?? null) : null), member: !!id && bmName.has(id), adAccounts: counts.get(id) ?? 0,
+  })).sort((a, b) => (a.id === "_none" ? 1 : 0) - (b.id === "_none" ? 1 : 0) || Number(b.member) - Number(a.member) || a.label.localeCompare(b.label));
+
+  return { accounts, loose, businesses, adAccounts, pages, pixels };
 }

@@ -85,7 +85,7 @@ export function ScopeBar({
 }: {
   brandId: string;
   brands: Array<{ id: string; name: string; is_demo: boolean }>;
-  accounts: Array<{ metaId: string; name: string | null; currency: string | null; timezone: string | null }>;
+  accounts: Array<{ metaId: string; name: string | null; label?: string | null; currency: string | null; timezone: string | null }>;
   saved: { days: number; acct: string | null };
   acctCookieName: string;
 }) {
@@ -129,13 +129,13 @@ export function ScopeBar({
           >
             <option value="">All accounts · read-only</option>
             {accounts.map((a) => (
-              <option key={a.metaId} value={a.metaId}>{a.name ?? a.metaId} · {a.currency ?? "?"} · {a.timezone ?? "UTC"}</option>
+              <option key={a.metaId} value={a.metaId}>{a.label ? `${a.label} · ` : ""}{a.name ?? a.metaId} · {a.currency ?? "?"} · {a.timezone ?? "UTC"}</option>
             ))}
           </select>
         </label>
       ) : accounts.length === 1 ? (
         <p className="order-last flex min-h-11 min-w-0 items-center whitespace-nowrap sm:order-none rounded-[10px] border border-rule px-3 text-[14px]" title={`${accounts[0].name ?? accounts[0].metaId} · ${accounts[0].currency ?? "?"} · ${accounts[0].timezone ?? "UTC"}`}>
-          <span className="min-w-0 max-w-[10rem] truncate sm:max-w-[16rem]">{accounts[0].name ?? accounts[0].metaId}</span>
+          <span className="min-w-0 max-w-[10rem] truncate sm:max-w-[16rem]">{accounts[0].label ? `${accounts[0].label} · ` : ""}{accounts[0].name ?? accounts[0].metaId}</span>
           <span className="ml-2 whitespace-nowrap text-ink-soft">{accounts[0].currency ?? "?"}<span className="hidden sm:inline"> · {accounts[0].timezone ?? "UTC"}</span></span>
         </p>
       ) : null}

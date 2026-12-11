@@ -25,16 +25,19 @@ export async function loadBrand(user: SessionUser, brandId: string): Promise<Bra
     if (!brand) throw new AuthError("Brand not found", 404);
     const policy = await effectivePolicy(tx, brandId);
     const maxAge = policy.brand?.max_data_age_minutes ?? 120;
-    const rows = await tx<{ meta_id: string; verification_status: string; name: string | null; currency: string | null; timezone_name: string | null; conn: string | null; last_success_at: Date | null; last_error: string | null }[]>`
-      select ag.meta_id, ag.verification_status, ma.name, ma.currency, ma.timezone_name, mc.status as conn, ss.last_success_at, ss.last_error
+    const rows = await tx<{ meta_id: string; verification_status: string; name: string | null; currency: string | null; timezone_name: string | null; conn: string | null; last_success_at: Date | null; label: string | null; last_error: string | null }[]>`
+      select ag.meta_id, ag.verification_status, ma.name, ma.currency, ma.timezone_name, mc.status as conn, ss.last_success_at, ss.last_error,
+        (select ba.name from brand_accounts ba where ba.brand_id = ag.brand_id and ba.ad_account_meta_id = ag.meta_id) as label
       from asset_grants ag
       left join meta_assets ma on ma.id = ag.asset_id
       left join meta_connections mc on mc.id = ma.connection_id
       left join sync_state ss on ss.brand_id = ag.brand_id and ss.ad_account_meta_id = ag.meta_id and ss.kind = 'insights'
-      where ag.brand_id = ${brandId} and ag.kind = 'ad_account' order by ma.name`;
+      where ag.brand_id = ${brandId} and ag.kind = 'ad_account' order by label nulls last, ma.name`;
     const accounts = rows.map((r) => ({
       metaId: r.meta_id,
       name: r.name,
+      /** The brand account's own name ("Account 1"), when the ad account is in one. */
+      label: r.label,
       currency: r.currency,
       timezone: r.timezone_name,
       connection: r.conn ?? "missing",

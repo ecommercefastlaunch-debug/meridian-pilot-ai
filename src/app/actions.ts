@@ -9,6 +9,7 @@ import { log } from "@/lib/log";
 import { parseDecimalToMinor } from "@/lib/money";
 import { audit } from "@/domain/audit";
 import { BrandError, createBrand } from "@/domain/brands";
+import { assertRemovable, BrandAccountError, deleteBrandAccount, saveBrandAccount } from "@/domain/brand-accounts";
 import { setTrackingStatus } from "@/domain/crm";
 import { resumeAutomation, startEmergencyPause, stopAutomation } from "@/domain/emergency";
 import { savePolicyVersion, type Action, type Mode } from "@/domain/policy";
@@ -221,44 +222,43 @@ export async function saveBrandSetupAction(fd: FormData) {
   });
 }
 
-export async function mapAssetAction(fd: FormData) {
+/**
+ * Create or edit one of a brand's named accounts: one Business Manager, ad account, Facebook Page and
+ * pixel. The brand's grants follow; a new ad account is checked with Meta before anything can be created in it.
+ */
+export async function saveBrandAccountAction(fd: FormData) {
   return run(fd, ["owner"], async (u, brandId) => {
-    const kind = await withSystem(async (tx) => {
-      const [a] = await tx<{ id: string; kind: string; meta_id: string; tenant_id: string }[]>`select id, kind, meta_id, tenant_id from meta_assets where id = ${s(fd, "assetId")}`;
-      if (!a || a.tenant_id !== u.tenantId) throw new AuthError("Asset not found", 404);
-      await tx`insert into asset_grants (brand_id, asset_id, kind, meta_id, created_by) values (${brandId}, ${a.id}, ${a.kind}, ${a.meta_id}, ${u.id})`;
-      await audit(tx, { brandId, actor: `user:${u.id}`, action: "asset.mapped", target: a.meta_id, detail: { kind: a.kind } });
-      if (a.kind === "ad_account")
-        await enqueue(tx, { kind: "verify_grant", lane: laneForAccount(a.meta_id), brandId, tenantId: u.tenantId, priority: 15, payload: { brandId, adAccountId: a.meta_id }, idempotencyKey: `verify:${brandId}:${a.meta_id}:${Date.now()}` });
-      return a.kind;
-    });
-    return kind === "ad_account" ? "Ad account added. It is checked against Meta before anything can be created in it."
-      : kind === "page" ? "Facebook Page added." : kind === "dataset" ? "Pixel added." : kind === "business" ? "Business Manager added." : "Added to this brand.";
+    const id = s(fd, "accountId") || null;
+    const bm = s(fd, "businessId");
+    const r = await withSystem((tx) => saveBrandAccount(tx, {
+      tenantId: u.tenantId, brandId, userId: u.id, id, name: s(fd, "name"),
+      businessMetaId: bm === "_none" ? null : bm || null,
+      adAccountAssetId: s(fd, "adAccountId"), pageAssetId: s(fd, "pageId"), datasetAssetId: s(fd, "pixelId") || null,
+    }));
+    return r.created ? "Account added. Its ad account is checked with Meta, then its reports start syncing." : "Account saved.";
+  });
+}
+
+export async function deleteBrandAccountAction(fd: FormData) {
+  return run(fd, ["owner"], async (u, brandId) => {
+    const name = await withSystem((tx) => deleteBrandAccount(tx, brandId, u.id, s(fd, "accountId")));
+    return `${name} deleted. Its past reports stay; its ad account is no longer synced.`;
   });
 }
 
 /**
- * Take a Business Manager, ad account, Page or pixel away from a brand. Its reports and history stay;
- * syncing for a removed ad account stops. Refused while something in progress still uses it.
+ * Take an asset that is in no account away from a brand. Its reports and history stay; syncing for a
+ * removed ad account stops. Refused while something in progress still uses it.
  */
 export async function removeAssetAction(fd: FormData) {
   return run(fd, ["owner"], async (u, brandId) => {
     return withSystem(async (tx) => {
       const [g] = await tx<{ id: string; kind: string; meta_id: string }[]>`select id, kind, meta_id from asset_grants where id = ${s(fd, "grantId")} and brand_id = ${brandId}`;
       if (!g) throw new AuthError("Not found for this brand", 404);
-      if (g.kind === "ad_account") {
-        const [busy] = await tx<{ why: string }[]>`
-          select 'it has campaigns this app manages' as why from meta_objects where brand_id = ${brandId} and ad_account_meta_id = ${g.meta_id} and management = 'managed'
-          union all
-          select 'a launch is in progress in it' from launches where brand_id = ${brandId} and ad_account_meta_id = ${g.meta_id} and status in ('checking','ready','creating','activating','active')
-          limit 1`;
-        if (busy) throw new Error(`This ad account can't be removed while ${busy.why}. Stop that first.`);
-      }
-      if (g.kind === "page" || g.kind === "dataset") {
-        const [busy] = await tx`select 1 from launches where brand_id = ${brandId} and status in ('checking','ready','creating','activating','active')
-          and ${g.kind === "page" ? tx`page_meta_id` : tx`dataset_meta_id`} = ${g.meta_id} limit 1`;
-        if (busy) throw new Error(`This ${g.kind === "page" ? "Page" : "pixel"} can't be removed while a launch that uses it is in progress.`);
-      }
+      const [acct] = await tx<{ name: string }[]>`select name from brand_accounts where brand_id = ${brandId}
+        and ${g.meta_id} in (ad_account_meta_id, page_meta_id, coalesce(dataset_meta_id, '')) limit 1`;
+      if (acct) throw new BrandAccountError(`${acct.name} uses this. Edit or delete that account instead.`);
+      await assertRemovable(tx, brandId, g.kind, g.meta_id);
       await tx`delete from asset_grants where id = ${g.id}`;
       await audit(tx, { brandId, actor: `user:${u.id}`, action: "asset.removed", target: g.meta_id, detail: { kind: g.kind } });
       const what = g.kind === "ad_account" ? "Ad account" : g.kind === "page" ? "Facebook Page" : g.kind === "dataset" ? "Pixel" : g.kind === "business" ? "Business Manager" : "Asset";
