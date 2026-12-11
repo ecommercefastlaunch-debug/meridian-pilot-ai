@@ -1,5 +1,5 @@
 import { beforeAll, describe, expect, it } from "vitest";
-import { filterFor, type Choice } from "@/ui/account-filter";
+import { filterFor, matchesSearch, type Choice } from "@/ui/account-filter";
 import { brandSetup, businessLabel, loadWorkspace } from "@/ui/asset-choices";
 import { deleteBrandAccount, saveBrandAccount } from "@/domain/brand-accounts";
 import { db, freshDemo, sys } from "./helpers";
@@ -30,6 +30,16 @@ describe("account form lists", () => {
     const f = filterFor(setup, "bm1", "act_1");
     expect(f.pixelsOnAccount.map((p) => p.metaId)).toEqual(["px_on"]);
     expect(f.pixelsOwn.map((p) => p.metaId)).toEqual(["px_bm"]);
+  });
+
+  it("finds an option by any words of its name, ID or Business Manager, in any case", () => {
+    const text = "jkerwere · act_1862391281849304 · PHP";
+    expect(matchesSearch(text, "")).toBe(true);
+    expect(matchesSearch(text, "JKER")).toBe(true);
+    expect(matchesSearch(text, "1862391")).toBe(true);
+    expect(matchesSearch(text, "php jker")).toBe(true);
+    expect(matchesSearch(text, "jker usd")).toBe(false);
+    expect(matchesSearch("Business Manager 1768422383745879 (1 ad account, you are not in it)", "17684")).toBe(true);
   });
 
   it("never invents a Business Manager name", () => {
