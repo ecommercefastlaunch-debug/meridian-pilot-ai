@@ -5,6 +5,8 @@
 const SECRET_KEYS = /(token|secret|password|authorization|cookie|signature|appsecret_proof|code_verifier|access_key|email|phone|full_name|first_name|last_name|field_data)/i;
 const SECRET_VALUE_PATTERNS: RegExp[] = [
   /EAA[A-Za-z0-9]{20,}/g, // Meta access tokens
+  /ya29\.[A-Za-z0-9_-]{20,}/g, // Google access tokens
+  /1\/\/0[A-Za-z0-9_-]{20,}/g, // Google refresh tokens
   /([?&](access_token|X-Amz-Signature|X-Amz-Credential|signature|sig|token)=)[^&\s"]+/gi, // signed URLs
   /sk-ant-[A-Za-z0-9_-]{10,}/g,
   /sk-[A-Za-z0-9]{20,}/g,

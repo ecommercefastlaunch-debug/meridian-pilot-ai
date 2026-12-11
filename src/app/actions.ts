@@ -20,6 +20,7 @@ import { laneForAccount } from "@/meta/lanes";
 import { brandKey, headObject, signedUploadUrl } from "@/media/storage";
 import { AuthError, cookieOptions, login, logout, requireRole, SESSION_COOKIE, type Role, type SessionUser } from "@/server/auth";
 import { disconnect, OAuthError } from "@/server/meta-oauth";
+import { disconnectGoogle, GoogleOAuthError } from "@/server/google-oauth";
 import { currentUser } from "@/server/session";
 
 /**
@@ -334,6 +335,19 @@ export async function disconnectAction(fd: FormData) {
     await disconnect(s(fd, "connectionId"), user);
   } catch (e) {
     target = `/connections?error=${encodeURIComponent(e instanceof OAuthError ? e.message : "Could not disconnect")}`;
+  }
+  redirect(target);
+}
+
+export async function disconnectGoogleAction(fd: FormData) {
+  const user = await currentUser();
+  if (!user) redirect("/login");
+  let target = "/connections?msg=Google+Drive+disconnected.+Files+already+in+your+Drive+stay+there.";
+  try {
+    if (!(user.isTenantAdmin || Object.values(user.roles).includes("owner"))) throw new GoogleOAuthError("Only owners can disconnect Google Drive");
+    await disconnectGoogle(s(fd, "connectionId"), user);
+  } catch (e) {
+    target = `/connections?error=${encodeURIComponent(e instanceof GoogleOAuthError ? e.message : "Could not disconnect Google Drive")}`;
   }
   redirect(target);
 }

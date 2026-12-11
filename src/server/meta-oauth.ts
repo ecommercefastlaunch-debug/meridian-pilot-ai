@@ -98,7 +98,7 @@ export async function completeOAuth(
   const st = await withSystem(async (tx) => {
     const [row] = await tx<{ user_id: string; tenant_id: string; environment: string; requested_scopes: string[] }[]>`
       update oauth_states set consumed_at = now()
-      where state_hash = ${sha256Hex(input.state!)} and consumed_at is null and expires_at > now()
+      where state_hash = ${sha256Hex(input.state!)} and provider = 'meta' and consumed_at is null and expires_at > now()
       returning user_id, tenant_id, environment, requested_scopes`;
     return row;
   });

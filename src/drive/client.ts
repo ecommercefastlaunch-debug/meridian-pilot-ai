@@ -72,6 +72,8 @@ export interface DriveClient {
   uploadChunk(sessionUri: string, chunk: Buffer, offset: number, total: number): Promise<UploadProgress>;
   uploadStatus(sessionUri: string, total: number): Promise<UploadProgress>;
   listPermissions(fileId: string): Promise<Array<{ type: string; role: string; emailAddress?: string; domain?: string }>>;
+  /** Create a private folder (inherits the parent's sharing; never shared publicly). */
+  createFolder(name: string, parentId: string | null, appProperties?: Record<string, string>): Promise<DriveFile>;
 }
 
 const API = "https://www.googleapis.com/drive/v3";
@@ -113,7 +115,10 @@ export function refreshTokenTokens(refreshToken: string, clientId: string, clien
       headers: { "Content-Type": "application/x-www-form-urlencoded" },
       body: new URLSearchParams({ grant_type: "refresh_token", refresh_token: refreshToken, client_id: clientId, client_secret: clientSecret }),
     });
-    if (!res.ok) throw new DriveError(`Google refused the stored sign-in (${res.status}); reconnect Google Drive`, res.status);
+    if (!res.ok) {
+      const reason = String(((await res.json().catch(() => ({}))) as { error?: string }).error ?? "");
+      throw new DriveError(`Google refused the stored sign-in (${res.status}${reason ? ` ${reason}` : ""}); reconnect Google Drive`, res.status);
+    }
     const j = (await res.json()) as { access_token: string; expires_in: number };
     cached = { token: j.access_token, exp: Date.now() + j.expires_in * 1000 };
     return j.access_token;
@@ -226,6 +231,15 @@ export class RestDriveClient implements DriveClient {
     const res = await fetch(sessionUri, { method: "PUT", headers: { "Content-Length": "0", "Content-Range": `bytes */${total}` }, signal: AbortSignal.timeout(30_000) });
     if (res.status === 308 || res.status === 200 || res.status === 201) return this.progress(res, total);
     throw new DriveError(`Could not read upload progress (${res.status})`, res.status);
+  }
+
+  async createFolder(name: string, parentId: string | null, appProperties?: Record<string, string>): Promise<DriveFile> {
+    const r = await this.req(`${API}/files?supportsAllDrives=true&fields=${FILE_FIELDS}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json; charset=UTF-8" },
+      body: JSON.stringify({ name, mimeType: "application/vnd.google-apps.folder", ...(parentId ? { parents: [parentId] } : {}), ...(appProperties ? { appProperties } : {}) }),
+    });
+    return (await r.json()) as DriveFile;
   }
 
   async listPermissions(fileId: string) {

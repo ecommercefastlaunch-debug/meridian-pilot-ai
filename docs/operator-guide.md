@@ -115,6 +115,14 @@ A brand has one or more **accounts**, each with a name the owner chooses ("Accou
 
 **Disconnect** revokes the token and deletes everything the app stored from that connection. Removing the app from Facebook settings does the same through Meta's deauthorize and data-deletion callbacks.
 
+## Connecting Google Drive
+
+Owners sign in once under **Connections → Google Drive**. Uploaded creatives go to the **Ads Pilot** folder in that Drive; Ads Pilot can see only the files it saved there and files you pick yourself. If the connection shows **Needs reconnecting**, press **Reconnect Google**. Setup steps for the Google Cloud side: [google-drive.md](google-drive.md).
+
+## The Mac worker
+
+A Mac does the background work: data refreshes, processing uploads and sending approved ads to Meta. The Account menu shows whether it is online. When it has been away for 2 minutes, every brand page shows a banner with the number of tasks waiting. Nothing is lost while it is off; the work starts again when it is back. Keep it plugged in and awake while ads are waiting to be sent.
+
 ## Refreshing data and Meta's limits
 
 Reports update on their own every hour. **Refresh now** on Home and Campaigns downloads the chosen accounts again straight away. It can be used once every 15 minutes per ad account, not while a download is already running, and not while Meta has paused calls for that account; the button says when it can be used again. Viewers cannot start a refresh.

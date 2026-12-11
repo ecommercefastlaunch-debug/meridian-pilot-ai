@@ -14,6 +14,8 @@ Nothing here has been deployed yet. The worker image was built and started local
 
 The Mac mini worker keeps working with the laptop closed, but it stops if the Mac mini sleeps, restarts without signing in, or loses internet. The service starts at sign-in, restarts if it crashes and keeps the Mac awake while it runs. Set the Mac mini to sign in automatically and to start after a power failure (System Settings → Energy). Log: `~/Library/Logs/meta-ads-autopilot-worker-staging.log`. Update it after each merge by running the same command again. Railway (below) remains an option if you want the worker off your own hardware.
 
+The worker checks in every 30 seconds. The dashboard shows "Mac online" in the Account menu and on **Connections → Mac worker**; when the Mac has not checked in for 2 minutes every brand page shows a banner with how many tasks are waiting. Its health check (`/healthz`) answers on 127.0.0.1 only; the container image sets `WORKER_HEALTH_HOST=0.0.0.0` for platforms that probe from outside.
+
 Settings live in the Vercel project (not marked sensitive, so the Mac mini can pull them). The install script copies them to `~/.config/meta-ads-autopilot/staging.env` with owner-only permissions.
 
 ## Pieces
