@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { sql, type Db } from "@/lib/db";
+import { sql, type Db, type Tx } from "@/lib/db";
 import { MetaApiError } from "./errors";
 import type { GraphClientHooks } from "./graph-client";
 import type {
@@ -297,14 +297,32 @@ export class DemoAdapter implements MetaAdapter {
     };
   }
 
-  /** An existing, unmanaged campaign so imports start monitor-only with known outside spend. */
+  /**
+   * An existing, unmanaged campaign so imports start monitor-only with known outside spend.
+   *
+   * The structure and insights syncs run in parallel and both get here first. The campaign, ad set
+   * and ad are written together under a lock, and the check looks for the ad (written last), so
+   * neither sync can see the campaign without its ad and report zero spend for the account.
+   */
   private async ensureLegacy(account: string) {
     if (account !== "act_demo_ph") return;
-    if (await this.byId("demo_campaign_legacy")) return;
-    const now = new Date().toISOString();
-    await this.put({ id: "demo_campaign_legacy", account, level: "campaign", name: "Evergreen Retargeting (DEMO)", objective: "OUTCOME_SALES", status: "ACTIVE", special_ad_categories: [], updated_time: now });
-    await this.put({ id: "demo_adset_legacy", account, level: "adset", name: "Retargeting 30d (DEMO)", campaign_id: "demo_campaign_legacy", status: "ACTIVE", daily_budget: "50000", optimization_goal: "OFFSITE_CONVERSIONS", promoted_object: { pixel_id: "demo_ds_1", custom_event_type: "COMPLETE_REGISTRATION" }, updated_time: now });
-    await this.put({ id: "demo_ad_legacy", account, level: "ad", name: "Legacy testimonial (DEMO)", campaign_id: "demo_campaign_legacy", adset_id: "demo_adset_legacy", status: "ACTIVE", review: "APPROVED", activated_on: addDays(todayIn("Asia/Manila"), -21), page_id: "demo_page_rd", updated_time: now });
+    if (await this.byId("demo_ad_legacy")) return;
+    const db = this.db();
+    const write = async (tx: Tx) => {
+      await tx`select pg_advisory_xact_lock(hashtext('demo_meta_state:legacy'))`;
+      const [done] = await tx`select 1 from demo_meta_state where kind = 'ad' and meta_id = 'demo_ad_legacy'`;
+      if (done) return;
+      const now = new Date().toISOString();
+      for (const o of [
+        { id: "demo_campaign_legacy", account, level: "campaign", name: "Evergreen Retargeting (DEMO)", objective: "OUTCOME_SALES", status: "ACTIVE", special_ad_categories: [], updated_time: now },
+        { id: "demo_adset_legacy", account, level: "adset", name: "Retargeting 30d (DEMO)", campaign_id: "demo_campaign_legacy", status: "ACTIVE", daily_budget: "50000", optimization_goal: "OFFSITE_CONVERSIONS", promoted_object: { pixel_id: "demo_ds_1", custom_event_type: "COMPLETE_REGISTRATION" }, updated_time: now },
+        { id: "demo_ad_legacy", account, level: "ad", name: "Legacy testimonial (DEMO)", campaign_id: "demo_campaign_legacy", adset_id: "demo_adset_legacy", status: "ACTIVE", review: "APPROVED", activated_on: addDays(todayIn("Asia/Manila"), -21), page_id: "demo_page_rd", updated_time: now },
+      ] as Obj[]) {
+        await tx`insert into demo_meta_state (account_meta_id, kind, meta_id, data) values (${o.account}, ${o.level}, ${o.id}, ${tx.json(o as never)})
+          on conflict (account_meta_id, kind, meta_id) do update set data = excluded.data`;
+      }
+    };
+    await ("begin" in db ? db.begin(write) : db.savepoint(write));
   }
 
   async findByClientRef(adAccountId: string, level: ObjectLevel | "video", clientRef: string): Promise<string | null> {

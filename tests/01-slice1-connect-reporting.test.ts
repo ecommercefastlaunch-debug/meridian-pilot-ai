@@ -33,7 +33,7 @@ describe("slice 1: read-only connect, discovery, mapping and reporting", () => {
 
   it("stores daily insights in account currency and reads snapshots without calling Meta", async () => {
     const m = await brandMetrics(db(), ids.brands.masterclass, "2000-01-01", "2100-01-01");
-    // seen failing once in ~25 runs and not reproduced since; on failure, show the sync jobs' state
+    // failed about 1 run in 25 until the demo's legacy campaign was written atomically (test 14); on failure, show the sync jobs' state
     const why = async () => JSON.stringify(await db()`select kind, status, error_class, left(last_error, 200) as err from jobs where kind like 'sync%' or kind in ('verify_grant','discover_assets')`);
     if ([...m.byCurrency.keys()].join() !== "PHP" || !(m.byCurrency.get("PHP")!.spendMinor > 0n)) throw new Error(`No PHP spend for masterclass. Jobs: ${await why()}`);
     expect([...m.byCurrency.keys()]).toEqual(["PHP"]);
