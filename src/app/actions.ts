@@ -26,12 +26,16 @@ import { currentUser } from "@/server/session";
  * page as a short message in the URL; nothing sensitive is put there.
  */
 const s = (fd: FormData, k: string) => String(fd.get(k) ?? "").trim();
-const back = (path: string, kind: "msg" | "error", text: string) => `${path}${path.includes("?") ? "&" : "?"}${kind}=${encodeURIComponent(text.slice(0, 300))}`;
+/** Adds the message to the query string, keeping any #section so the page returns to where the form was. */
+const back = (path: string, kind: "msg" | "error", text: string) => {
+  const [base, hash] = path.split("#", 2);
+  return `${base}${base.includes("?") ? "&" : "?"}${kind}=${encodeURIComponent(text.slice(0, 300))}${hash ? `#${hash}` : ""}`;
+};
 
 async function run(fd: FormData, roles: Role[], fn: (u: SessionUser, brandId: string) => Promise<string>): Promise<never> {
   const brandId = s(fd, "brandId");
   const path = s(fd, "returnTo") || `/b/${brandId}`;
-  if (!path.startsWith("/")) throw new Error("Bad return path");
+  if (!path.startsWith("/") || path.startsWith("//") || path.includes("\\")) throw new Error("Bad return path"); // same site only
   const user = await currentUser();
   if (!user) redirect("/login");
   let target: string;
@@ -229,7 +233,37 @@ export async function mapAssetAction(fd: FormData) {
       return a.kind;
     });
     return kind === "ad_account" ? "Ad account added. It is checked against Meta before anything can be created in it."
-      : kind === "page" ? "Facebook Page added." : kind === "dataset" ? "Pixel added." : "Added to this brand.";
+      : kind === "page" ? "Facebook Page added." : kind === "dataset" ? "Pixel added." : kind === "business" ? "Business Manager added." : "Added to this brand.";
+  });
+}
+
+/**
+ * Take a Business Manager, ad account, Page or pixel away from a brand. Its reports and history stay;
+ * syncing for a removed ad account stops. Refused while something in progress still uses it.
+ */
+export async function removeAssetAction(fd: FormData) {
+  return run(fd, ["owner"], async (u, brandId) => {
+    return withSystem(async (tx) => {
+      const [g] = await tx<{ id: string; kind: string; meta_id: string }[]>`select id, kind, meta_id from asset_grants where id = ${s(fd, "grantId")} and brand_id = ${brandId}`;
+      if (!g) throw new AuthError("Not found for this brand", 404);
+      if (g.kind === "ad_account") {
+        const [busy] = await tx<{ why: string }[]>`
+          select 'it has campaigns this app manages' as why from meta_objects where brand_id = ${brandId} and ad_account_meta_id = ${g.meta_id} and management = 'managed'
+          union all
+          select 'a launch is in progress in it' from launches where brand_id = ${brandId} and ad_account_meta_id = ${g.meta_id} and status in ('checking','ready','creating','activating','active')
+          limit 1`;
+        if (busy) throw new Error(`This ad account can't be removed while ${busy.why}. Stop that first.`);
+      }
+      if (g.kind === "page" || g.kind === "dataset") {
+        const [busy] = await tx`select 1 from launches where brand_id = ${brandId} and status in ('checking','ready','creating','activating','active')
+          and ${g.kind === "page" ? tx`page_meta_id` : tx`dataset_meta_id`} = ${g.meta_id} limit 1`;
+        if (busy) throw new Error(`This ${g.kind === "page" ? "Page" : "pixel"} can't be removed while a launch that uses it is in progress.`);
+      }
+      await tx`delete from asset_grants where id = ${g.id}`;
+      await audit(tx, { brandId, actor: `user:${u.id}`, action: "asset.removed", target: g.meta_id, detail: { kind: g.kind } });
+      const what = g.kind === "ad_account" ? "Ad account" : g.kind === "page" ? "Facebook Page" : g.kind === "dataset" ? "Pixel" : g.kind === "business" ? "Business Manager" : "Asset";
+      return `${what} removed from this brand.${g.kind === "ad_account" ? " Its past reports stay; it is no longer synced." : ""}`;
+    });
   });
 }
 

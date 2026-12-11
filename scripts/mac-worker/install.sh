@@ -16,7 +16,7 @@ case "$ENV_NAME" in
   production) PROJECT=meta-ads-autopilot; PORT=8788 ;;
   *) echo "usage: $0 staging|production [--remove]"; exit 1 ;;
 esac
-REPO=ecommercefastlaunch-debug/meta-ads-autopilot
+REPO=ecommercefastlaunch-debug/meridian-pilot-ai
 SCOPE=ecommercefastlaunch-2584s-projects
 APP_DIR="$HOME/.local/share/meta-ads-autopilot-worker/$ENV_NAME"
 CONF_DIR="$HOME/.config/meta-ads-autopilot"
@@ -40,6 +40,8 @@ node -e 'process.exit(+process.versions.node.split(".")[0] >= 22 ? 0 : 1)' || { 
 
 echo "1/5 Code: main branch into $APP_DIR"
 if [ -d "$APP_DIR/.git" ]; then
+  # follow the repo if it moved (meta-ads-autopilot became meridian-pilot-ai on 2026-12-11)
+  git -C "$APP_DIR" remote set-url origin "https://github.com/$REPO.git"
   git -C "$APP_DIR" fetch -q origin main
   git -C "$APP_DIR" reset -q --hard origin/main
 else

@@ -107,7 +107,9 @@ Send paid enrollments, purchases and qualified leads from your CRM or checkout s
 
 ## Connecting Meta
 
-**Connections** starts the Meta sign-in. The first connection asks only for read access. Owners can later add ad management (`ads_management`, `pages_manage_ads`) or lead retrieval. After sign-in the app lists every ad account, Page, Instagram account and dataset the connection can reach. Nothing is used until an owner maps it to a brand on **Brand setup**, and each ad account can belong to one brand only.
+**Connections** starts the Meta sign-in. The first connection asks only for read access. Owners can later add ad management (`ads_management`, `pages_manage_ads`) or lead retrieval. After sign-in the app lists every Business Manager, ad account, Page and pixel the connection can reach. Nothing is used until an owner sets it up for a brand under **Set up each brand** on the Connections page. A brand can have several Business Managers, ad accounts, Pages and pixels; each ad account belongs to one brand only. Adding an ad account is checked with Meta and starts its reporting sync.
+
+**Remove** takes an asset away from a brand. Past reports stay; a removed ad account stops syncing and nothing can be created in it. Removing an ad account is refused while the app manages campaigns in it or a launch is in progress, and removing a Page or pixel is refused while a launch in progress uses it. Every add and remove is recorded in Activity history. Brand setup shows the brand's assets read-only, with a link back to Connections.
 
 **Disconnect** revokes the token and deletes everything the app stored from that connection. Removing the app from Facebook settings does the same through Meta's deauthorize and data-deletion callbacks.
 
