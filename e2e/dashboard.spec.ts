@@ -23,6 +23,16 @@ async function masterclass(page: Page): Promise<string> {
   return `/b/${id}`;
 }
 
+test("privacy policy and terms are public and linked from sign-in", async ({ page }) => {
+  await page.goto("/login");
+  await page.getByRole("link", { name: "Privacy policy" }).click();
+  await expect(page).toHaveURL(/\/privacy$/);
+  await expect(page.getByRole("heading", { level: 1, name: "Privacy policy" })).toBeVisible();
+  await expect(page.getByText(/including the Limited Use requirements/)).toBeVisible();
+  await page.getByRole("link", { name: "Terms of use" }).click();
+  await expect(page.getByRole("heading", { level: 1, name: "Terms of use" })).toBeVisible();
+});
+
 test("sign-in is required and wrong passwords are refused", async ({ page }) => {
   await page.goto("/b/00000000-0000-0000-0000-000000000000");
   await expect(page).toHaveURL(/\/login/);
