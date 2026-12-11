@@ -26,6 +26,8 @@ export async function applyRetention(db: Db): Promise<Record<string, number>> {
   await db`delete from oauth_states where expires_at < now() - interval '1 day'`;
   await db`delete from sessions where expires_at < now() - interval '7 days'`;
   await db`delete from webhook_deliveries where received_at < now() - interval '30 days'`;
+  // the Meta call log only feeds hourly budgets and the Connections usage line
+  await db`delete from meta_calls where at < now() - interval '7 days'`;
   return out;
 }
 

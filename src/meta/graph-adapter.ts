@@ -267,12 +267,15 @@ export class GraphAdapter implements MetaAdapter {
   }
 
   private async collectAsync<T>(reportRunId: string): Promise<T[]> {
-    for (let i = 0; i < 120; i++) {
+    // Poll gently: wait first (reports rarely finish within seconds), then back off to every 20 s.
+    // 45 polls take about 13 minutes, inside the worker's 15-minute job lease.
+    const POLLS = 45;
+    for (let i = 0; i < POLLS; i++) {
+      await new Promise((r) => setTimeout(r, Math.min(20_000, 4_000 + i * 1_000)));
       const s = await this.client.get<{ async_status: string; async_percent_completion: number }>(reportRunId, { fields: "async_status,async_percent_completion" });
       if (s.async_status === "Job Completed") break;
       if (s.async_status === "Job Failed" || s.async_status === "Job Skipped") throw new MetaApiError("transient", `Async insights ${s.async_status}`);
-      await new Promise((r) => setTimeout(r, Math.min(15_000, 2_000 + i * 500)));
-      if (i === 119) throw new MetaApiError("transient", "Async insights did not complete in time");
+      if (i === POLLS - 1) throw new MetaApiError("transient", "Async insights did not complete in time");
     }
     const rows: T[] = [];
     let after: string | undefined;

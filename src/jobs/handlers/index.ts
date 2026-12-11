@@ -34,8 +34,9 @@ export const HANDLERS: Record<string, Handler> = {
   connection_check: (j, f) => checkConnection(p(j, "connectionId"), f),
   discover_assets: (j, f) => discoverPage(p(j, "connectionId"), p<AssetKind>(j, "kind"), p<string | null>(j, "cursor"), p<string | null>(j, "parent"), f, p<string | undefined>(j, "run") ?? null),
   verify_grant: (j, f) => verifyAccountGrant(p(j, "brandId"), p(j, "adAccountId"), f),
-  sync_structure: (j, f) => syncStructure(p(j, "brandId"), p(j, "adAccountId"), f),
-  sync_insights: (j, f) => syncInsights(p(j, "brandId"), p(j, "adAccountId"), {}, f),
+  // a scheduled sync right after a manual refresh would only download the same data again
+  sync_structure: async (j, f) => (await freshEnough(j, "structure")) ? { skipped: "synced in the last 10 minutes" } : syncStructure(p(j, "brandId"), p(j, "adAccountId"), f),
+  sync_insights: async (j, f) => (await freshEnough(j, "insights")) ? { skipped: "synced in the last 10 minutes" } : syncInsights(p(j, "brandId"), p(j, "adAccountId"), {}, f),
 
   tracking_health: async (j) =>
     withSystem(async (tx) => {
@@ -134,4 +135,14 @@ export async function runJob(job: JobRow, factory?: AdapterFactory): Promise<unk
   const h = HANDLERS[job.kind];
   if (!h) throw new NonRetryableError(`Unknown job kind ${job.kind}`);
   return h(job, factory);
+}
+
+const FRESH_ENOUGH_MS = 10 * 60_000;
+/** True for a scheduled (not manual) sync whose data was downloaded successfully in the last 10 minutes. */
+async function freshEnough(j: JobRow, kind: "structure" | "insights"): Promise<boolean> {
+  // only the hourly/15-minute schedule's own jobs (keys "insights:…" / "structure:…") are skipped
+  if (j.payload.reason === "manual" || !j.idempotency_key.startsWith(`${kind}:`)) return false;
+  const [r] = await withSystem((tx) => tx<{ last_success_at: Date | null }[]>`select last_success_at from sync_state
+    where brand_id = ${p<string>(j, "brandId")} and ad_account_meta_id = ${p<string>(j, "adAccountId")} and kind = ${kind}`);
+  return !!r?.last_success_at && Date.now() - r.last_success_at.getTime() < FRESH_ENOUGH_MS;
 }

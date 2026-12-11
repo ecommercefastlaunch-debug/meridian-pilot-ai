@@ -11,6 +11,11 @@ import type { UsageSnapshot } from "./usage";
  */
 export type PriorityClass = "read" | "write" | "critical";
 const MIN_HEADROOM_PCT: Record<PriorityClass, number> = { read: 25, write: 12, critical: 2 };
+// Meta's development tier has far lower limits: keep a bigger reserve so routine reads stop earlier.
+const MIN_HEADROOM_PCT_DEV: Record<PriorityClass, number> = { read: 40, write: 20, critical: 2 };
+export function minHeadroom(cls: PriorityClass, tier: string | null): number {
+  return (tier === "standard_access" ? MIN_HEADROOM_PCT : MIN_HEADROOM_PCT_DEV)[cls];
+}
 const USAGE_FRESH_MS = 5 * 60_000;
 
 export class LaneDeferred extends Error {
@@ -33,8 +38,8 @@ export function laneForConnection(connectionId: string): string {
 }
 
 export async function checkLane(db: Db, lane: string, cls: PriorityClass, now = new Date()): Promise<void> {
-  const [row] = await db<{ suspended_until: Date | null; suspend_reason: string | null; headroom_pct: number | null; updated_at: Date }[]>`
-    select suspended_until, suspend_reason, headroom_pct, updated_at from lane_state where lane = ${lane}`;
+  const [row] = await db<{ suspended_until: Date | null; suspend_reason: string | null; headroom_pct: number | null; access_tier: string | null; updated_at: Date }[]>`
+    select suspended_until, suspend_reason, headroom_pct, access_tier, updated_at from lane_state where lane = ${lane}`;
   if (!row) return;
   if (row.suspended_until && row.suspended_until > now) {
     // critical operations still respect a hard Meta suspension: calls would only fail and extend the block
@@ -43,9 +48,10 @@ export async function checkLane(db: Db, lane: string, cls: PriorityClass, now = 
   // A usage reading is only meaningful while it is fresh: Meta's windows roll, and a reading taken
   // before a suspension ended says nothing about now. Stale readings never block (no deadlock).
   const fresh = now.getTime() - row.updated_at.getTime() < USAGE_FRESH_MS && !(row.suspended_until && row.suspended_until <= now && row.suspended_until > row.updated_at);
-  if (fresh && row.headroom_pct !== null && row.headroom_pct < MIN_HEADROOM_PCT[cls]) {
+  const reserve = minHeadroom(cls, row.access_tier);
+  if (fresh && row.headroom_pct !== null && row.headroom_pct < reserve) {
     // soft defer: re-check in a minute; usage decays as Meta's rolling window moves
-    throw new LaneDeferred(lane, now.getTime() + 60_000, `headroom ${row.headroom_pct}% below ${MIN_HEADROOM_PCT[cls]}% reserved for ${cls}`);
+    throw new LaneDeferred(lane, now.getTime() + 60_000, `headroom ${row.headroom_pct}% below ${reserve}% reserved for ${cls}`);
   }
 }
 

@@ -95,10 +95,15 @@ export async function discoverPage(connectionId: string, kind: AssetKind, cursor
         await enqueue(tx, { kind: "discover_assets", lane: laneForConnection(connectionId), tenantId: c.tenant_id, payload: { connectionId, kind: nextKind, cursor: null, parent: null, run: runId }, idempotencyKey: `discover:${connectionId}:${nextKind}:-:${runId}:start` });
       }
       if (kind === "page") {
-        const pages = await tx<{ meta_id: string }[]>`select meta_id from meta_assets where connection_id = ${connectionId} and kind = 'page'`;
+        // One call per Page each, so only when the connection holds the permission Meta requires:
+        // without it Meta refuses every one of these calls, and refused calls count against the app.
+        const scopes = conn?.scopes ?? [];
+        const igOk = scopes.includes("instagram_basic");
+        const formsOk = scopes.includes("pages_manage_ads");
+        const pages = igOk || formsOk ? await tx<{ meta_id: string }[]>`select meta_id from meta_assets where connection_id = ${connectionId} and kind = 'page'` : [];
         for (const p of pages) {
-          await enqueue(tx, { kind: "discover_assets", lane: laneForConnection(connectionId), tenantId: c.tenant_id, payload: { connectionId, kind: "ig_account", cursor: null, parent: p.meta_id, run: runId }, idempotencyKey: `discover:${connectionId}:ig:${p.meta_id}:${runId}` });
-          await enqueue(tx, { kind: "discover_assets", lane: laneForConnection(connectionId), tenantId: c.tenant_id, payload: { connectionId, kind: "lead_form", cursor: null, parent: p.meta_id, run: runId }, idempotencyKey: `discover:${connectionId}:forms:${p.meta_id}:${runId}` });
+          if (igOk) await enqueue(tx, { kind: "discover_assets", lane: laneForConnection(connectionId), tenantId: c.tenant_id, payload: { connectionId, kind: "ig_account", cursor: null, parent: p.meta_id, run: runId }, idempotencyKey: `discover:${connectionId}:ig:${p.meta_id}:${runId}` });
+          if (formsOk) await enqueue(tx, { kind: "discover_assets", lane: laneForConnection(connectionId), tenantId: c.tenant_id, payload: { connectionId, kind: "lead_form", cursor: null, parent: p.meta_id, run: runId }, idempotencyKey: `discover:${connectionId}:forms:${p.meta_id}:${runId}` });
         }
       }
       if (kind === "ad_account") {
@@ -108,6 +113,27 @@ export async function discoverPage(connectionId: string, kind: AssetKind, cursor
     }
   });
   return { upserted: page.items.length, next: page.nextCursor };
+}
+
+export const DISCOVERY_COOLDOWN_MS = 10 * 60_000;
+
+/**
+ * Start a full asset scan for a connection, at most one at a time and at most one per 10 minutes:
+ * a scan costs a call per Business Manager, Page list page and ad account, so repeated reconnects must
+ * not stack scans. A reconnect that changed the granted permissions may scan again at once, since new
+ * permissions can show new assets.
+ */
+export async function startDiscovery(tx: Db, connectionId: string, tenantId: string, opts: { permissionsChanged?: boolean; now?: Date } = {}): Promise<"started" | "running" | "recent"> {
+  const now = opts.now ?? new Date();
+  const [busy] = await tx<{ n: number }[]>`select count(*)::int as n from jobs where kind = 'discover_assets' and status in ('queued','running') and payload->>'connectionId' = ${connectionId}`;
+  if (busy.n > 0) return "running";
+  if (!opts.permissionsChanged) {
+    const [recent] = await tx<{ n: number }[]>`select count(*)::int as n from jobs where kind = 'discover_assets' and payload->>'connectionId' = ${connectionId}
+      and created_at > ${new Date(now.getTime() - DISCOVERY_COOLDOWN_MS)}`;
+    if (recent.n > 0) return "recent";
+  }
+  await enqueue(tx, { kind: "discover_assets", lane: laneForConnection(connectionId), tenantId, priority: 20, payload: { connectionId, kind: "business", cursor: null, parent: null }, idempotencyKey: `discover:${connectionId}:${now.getTime()}` });
+  return "started";
 }
 
 // ------------------------------------------------------------------------------- brand mapping verification

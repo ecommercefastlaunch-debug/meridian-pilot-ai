@@ -76,3 +76,34 @@ export function statusOf(c: Pick<CampaignRow, "status" | "effective_status" | "p
   if (c.status === "ACTIVE" && (eff === "ACTIVE" || eff === "")) return { key: "active", label: "Active" };
   return { key: "paused", label: c.pause_reason === "emergency" ? "Paused (emergency)" : "Paused" };
 }
+
+export type SortKey = "spend" | "results" | "cpr" | "status";
+export type SortDir = "asc" | "desc";
+export const SORT_KEYS: SortKey[] = ["spend", "results", "cpr", "status"];
+/** The direction a column sorts in when first clicked: most spend, most results, cheapest result, active first. */
+export const FIRST_DIR: Record<SortKey, SortDir> = { spend: "desc", results: "desc", cpr: "asc", status: "asc" };
+const STATUS_ORDER: Record<StatusKey, number> = { active: 0, issues: 1, paused: 2 };
+
+/** Comparable value for a sort, or null when the row has nothing to compare (those always go last). */
+function sortValue(c: CampaignRow, key: SortKey, preset: Preset): bigint | number | null {
+  const php = (v: bigint) => (c.currency ? (toPhpMinor(v, c.currency) ?? v) : v);
+  if (key === "status") return STATUS_ORDER[statusOf(c).key];
+  if (key === "spend") return c.days ? php(c.spend ?? 0n) : null;
+  const r = resultOf(c, preset);
+  if (key === "results") return r.count;
+  // cost per result: only where there is at least one result
+  return r.count !== null && r.count > 0n && c.spend ? php(c.spend) * 1000n / r.count : null;
+}
+
+/** Sorts a copy. Ties keep spend order (highest first), then name. Results are only compared as counts. */
+export function sortCampaigns(rows: CampaignRow[], key: SortKey, dir: SortDir, preset: Preset): CampaignRow[] {
+  const base = [...rows].sort((a, b) => bySpend(a, b) || a.name.localeCompare(b.name));
+  const rank = new Map(base.map((r, i) => [r.meta_id, i]));
+  return base.sort((a, b) => {
+    const va = sortValue(a, key, preset);
+    const vb = sortValue(b, key, preset);
+    if (va === null || vb === null) return va === vb ? rank.get(a.meta_id)! - rank.get(b.meta_id)! : va === null ? 1 : -1;
+    const d = va < vb ? -1 : va > vb ? 1 : 0;
+    return (dir === "asc" ? d : -d) || rank.get(a.meta_id)! - rank.get(b.meta_id)!;
+  });
+}

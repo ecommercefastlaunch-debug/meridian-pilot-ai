@@ -174,7 +174,7 @@ export class DemoAdapter implements MetaAdapter {
       valid: revoked.length === 0,
       userId: "demo_user_1",
       userName: "Demo Operator (DEMO)",
-      scopes: ["ads_read", "ads_management", "business_management", "pages_show_list", "pages_read_engagement", "pages_manage_ads"],
+      scopes: ["ads_read", "ads_management", "business_management", "pages_show_list", "pages_read_engagement", "pages_manage_ads", "instagram_basic"],
       expiresAt: new Date(Date.now() + 55 * 86_400_000),
       dataAccessExpiresAt: new Date(Date.now() + 85 * 86_400_000),
       type: "user",

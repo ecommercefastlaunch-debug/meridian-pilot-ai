@@ -1,4 +1,5 @@
 import Link from "next/link";
+import { usageFor } from "@/meta/guard";
 import { sql } from "@/lib/db";
 import { env } from "@/lib/env";
 import { createBrandAction, disconnectAction, logoutAction } from "@/app/actions";
@@ -25,6 +26,7 @@ export default async function Connections({ searchParams }: { searchParams: Prom
       (select count(*) from meta_assets a where a.connection_id = c.id)::bigint as assets,
       (select count(*) from meta_assets a where a.connection_id = c.id and a.kind = 'ad_account')::bigint as ad_accounts
     from meta_connections c where c.tenant_id = ${user.tenantId} and c.status <> 'disconnected' order by c.created_at`;
+  const usage = new Map(await Promise.all(conns.map(async (c) => [c.id, await usageFor(sql(), c.id)] as const)));
   const appEnv = env().APP_ENV;
   const isOwner = user.isTenantAdmin || Object.values(user.roles).includes("owner");
   const writeScopes: readonly string[] = SCOPE_SETS.manage;
@@ -72,6 +74,24 @@ export default async function Connections({ searchParams }: { searchParams: Prom
                   <div><dt className="inline text-ink-soft">Data access until: </dt><dd className="inline">{when(c.data_access_expires_at)}</dd></div>
                   <div className="sm:col-span-2"><dt className="inline text-ink-soft">Permissions: </dt><dd className="inline">{c.scopes.join(", ") || "none"}{c.declined_scopes.length ? <span className="text-amber"> · declined {c.declined_scopes.join(", ")}</span> : null}</dd></div>
                   {c.access_tier ? <div><dt className="inline text-ink-soft">Marketing API tier: </dt><dd className="inline">{c.access_tier}</dd></div> : null}
+                  {(() => {
+                    const u = usage.get(c.id)!;
+                    const high = u.lastHour >= u.budget.connection * 0.8;
+                    return (
+                      <div className="sm:col-span-2">
+                        <dt className="inline text-ink-soft">Meta calls in the last hour: </dt>
+                        <dd className="inline">
+                          <span className={high ? "text-amber" : undefined}>{u.lastHour} of {u.budget.connection} we allow ourselves</span>
+                          {u.refused ? <span className="text-amber"> · {u.refused} refused by Meta</span> : null}
+                          {u.throttled ? <span className="text-stop"> · {u.throttled} throttled</span> : null}
+                          <span className="text-ink-soft"> · {u.tier === "standard_access" ? "standard" : "development"} tier limits</span>
+                        </dd>
+                        {u.paused.map((p) => (
+                          <p key={p.lane} className="text-amber">Paused until {when(p.until)} for {p.lane.replace(/^meta:(app:)?/, "")}: {p.reason}</p>
+                        ))}
+                      </div>
+                    );
+                  })()}
                 </dl>
                 <div className="mt-3 flex flex-wrap gap-3 border-t border-rule pt-3">
                   {c.adapter === "graph" && isOwner && c.status !== "active" ? <a className="underline underline-offset-2" href="/api/meta/oauth/start">Reconnect</a> : null}
