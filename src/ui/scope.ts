@@ -1,6 +1,7 @@
 import { cookies } from "next/headers";
 import type { BrandContext } from "./data";
 import { priorWindow, shortRange, windowFor } from "./period";
+import { chosenAccounts } from "./chosen-accounts";
 import { localToday, parseRange, rangeValue, spanDays, type Range } from "./range";
 export const DAYS_COOKIE = "ap_days";
 export const acctCookie = (brandId: string) => `ap_acct_${brandId.replace(/-/g, "")}`;
@@ -37,9 +38,9 @@ export function parseSaved(v: string | undefined | null): string | null {
  */
 export async function readScope(brandId: string, accounts: Account[], sp: { days?: string; acct?: string } = {}): Promise<Scope> {
   const jar = await cookies();
-  const wanted = sp.acct ?? jar.get(acctCookie(brandId))?.value ?? null;
-  const account = accounts.length === 1 ? accounts[0] : (accounts.find((a) => a.metaId === wanted) ?? null);
-  const tz = account?.timezone ?? accounts[0]?.timezone ?? null;
+  const chosen = chosenAccounts(accounts, sp.acct ?? jar.get(acctCookie(brandId))?.value ?? null);
+  const account = chosen.length === 1 ? chosen[0] : null;
+  const tz = chosen[0]?.timezone ?? null;
   const today = localToday(tz);
   const range: Range = parseRange(sp.days, today) ?? parseRange(jar.get(DAYS_COOKIE)?.value, today) ?? { kind: "preset", days: 7 };
   const w = range.kind === "preset"
@@ -52,8 +53,8 @@ export async function readScope(brandId: string, accounts: Account[], sp: { days
     range,
     rangeValue: rangeValue(range),
     account,
-    accountIds: account ? [account.metaId] : accounts.map((a) => a.metaId),
-    portfolio: !account && accounts.length > 1,
+    accountIds: chosen.map((a) => a.metaId),
+    portfolio: chosen.length > 1,
     tz,
     w,
     prev,

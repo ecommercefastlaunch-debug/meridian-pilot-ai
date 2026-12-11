@@ -75,7 +75,7 @@ export default async function Home({ params, searchParams }: { params: Promise<{
   const priorOk = synced && data.from !== null && data.from <= scope.prev.since;
   const prior = priorOk ? data.prior : { ...data.prior, byCurrency: new Map(), crm: data.prior.crm };
   const rows = buildKpis(preset, data.cur, prior, data.tracking, {
-    crmScopedToBrand: ctx.accounts.length > 1 && !scope.portfolio,
+    crmScopedToBrand: scope.accountIds.length < ctx.accounts.length,
     currencies: [...new Set(inScope.map((a) => a.currency).filter((c): c is string => !!c))],
     syncCovered: synced,
     priorCovered: priorOk,
@@ -114,7 +114,7 @@ export default async function Home({ params, searchParams }: { params: Promise<{
         </div>
         <div className="flex flex-col items-end gap-1">
           <RefreshControl brandId={brandId} accountIds={scope.accountIds} returnTo={`${base}${qs({})}`} state={data.refresh} canRefresh={ctx.role !== "viewer"} tz={scope.tz} />
-          {scope.portfolio ? <p className="text-[13px] text-ink-soft">All {inScope.length} accounts, read-only. Pick one account in the top bar to make changes.</p> : null}
+          {scope.portfolio ? <p className="text-[13px] text-ink-soft">{inScope.length === ctx.accounts.length ? `All ${inScope.length} accounts` : `${inScope.length} of ${ctx.accounts.length} accounts`} together, read-only. Tick one account in the top bar to make changes.</p> : null}
         </div>
       </header>
       <FlashMessages msg={sp.msg} error={sp.error} />

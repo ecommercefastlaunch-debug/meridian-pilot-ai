@@ -1,6 +1,8 @@
 "use client";
 
 import Link from "next/link";
+import { AccountPicker } from "./account-picker";
+import { chosenAccounts } from "./chosen-accounts";
 import { DateRangePicker } from "./date-range";
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import type { ReactNode } from "react";
@@ -95,7 +97,8 @@ export function ScopeBar({
   const sp = useSearchParams();
   const days = sp.get("days") ?? saved.days;
   const acctParam = sp.get("acct") ?? saved.acct;
-  const acct = accounts.length === 1 ? accounts[0].metaId : accounts.some((a) => a.metaId === acctParam) ? acctParam! : "";
+  const chosen = chosenAccounts(accounts, acctParam);
+  const acct = chosen.length === accounts.length ? "" : chosen.map((a) => a.metaId).join(",");
 
   const go = (patch: Record<string, string | null>) => {
     const next = new URLSearchParams(sp.toString());
@@ -118,22 +121,16 @@ export function ScopeBar({
         </select>
       </label>
       {accounts.length > 1 ? (
-        <label className="order-last shrink-0 sm:order-none">
-          <select
-            aria-label="Ad account"
-            className={sel}
+        <div className="order-last min-w-0 sm:order-none">
+          <AccountPicker
+            accounts={accounts}
             value={acct}
-            onChange={(e) => {
-              setCookie(acctCookieName, e.target.value);
-              go({ acct: e.target.value || null });
+            onChange={(v) => {
+              setCookie(acctCookieName, v);
+              go({ acct: v || null });
             }}
-          >
-            <option value="">All accounts · read-only</option>
-            {accounts.map((a) => (
-              <option key={a.metaId} value={a.metaId}>{a.label ? `${a.label} · ` : ""}{a.name ?? a.metaId} · {a.currency ?? "?"} · {a.timezone ?? "UTC"}</option>
-            ))}
-          </select>
-        </label>
+          />
+        </div>
       ) : accounts.length === 1 ? (
         <p className="order-last flex min-h-11 min-w-0 items-center whitespace-nowrap sm:order-none rounded-[10px] border border-rule px-3 text-[14px]" title={`${accounts[0].name ?? accounts[0].metaId} · ${accounts[0].currency ?? "?"} · ${accounts[0].timezone ?? "UTC"}`}>
           <span className="min-w-0 max-w-[10rem] truncate sm:max-w-[16rem]">{accounts[0].label ? `${accounts[0].label} · ` : ""}{accounts[0].name ?? accounts[0].metaId}</span>
@@ -142,7 +139,7 @@ export function ScopeBar({
       ) : null}
       <DateRangePicker
         value={days}
-        tz={(accounts.find((a) => a.metaId === acct) ?? accounts[0])?.timezone ?? null}
+        tz={chosen[0]?.timezone ?? null}
         onChange={(v) => {
           setCookie("ap_days", v);
           go({ days: v });
