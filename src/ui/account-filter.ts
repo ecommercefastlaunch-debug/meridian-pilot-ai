@@ -25,3 +25,11 @@ export function filterFor(setup: { adAccounts: Choice[]; pages: Choice[]; pixels
   const pixelsOwn = setup.pixels.filter((p) => !onIds.has(p.metaId) && bm !== null && p.businessId === bm);
   return { adAccounts, pagesOwn, pagesOther, pixelsOnAccount, pixelsOwn };
 }
+
+/** Type-to-search: every word must appear somewhere in the option's text (name, ID, Business Manager), any case. */
+export function matchesSearch(text: string, query: string): boolean {
+  const words = query.toLowerCase().split(/\s+/).filter(Boolean);
+  if (words.length === 0) return true;
+  const t = text.toLowerCase();
+  return words.every((w) => t.includes(w));
+}
