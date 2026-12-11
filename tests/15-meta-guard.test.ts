@@ -261,3 +261,18 @@ describe("quick ranges and older history", () => {
     expect(await sys((tx) => historyFrom(tx, brand, [ACCT, "act_never_synced"]))).toBeNull();
   });
 });
+
+describe("choosing ad accounts with checkboxes", () => {
+  const accts = [{ metaId: "act_1" }, { metaId: "act_2" }, { metaId: "act_3" }];
+  it("keeps only this brand's accounts and falls back to all", async () => {
+    const { chosenAccounts, chosenValue } = await import("@/ui/chosen-accounts");
+    expect(chosenAccounts(accts, "act_2").map((a) => a.metaId)).toEqual(["act_2"]);
+    expect(chosenAccounts(accts, "act_3,act_1").map((a) => a.metaId)).toEqual(["act_1", "act_3"]);
+    expect(chosenAccounts(accts, "act_1,act_other").map((a) => a.metaId)).toEqual(["act_1"]);
+    expect(chosenAccounts(accts, "act_other")).toHaveLength(3);
+    expect(chosenAccounts(accts, "")).toHaveLength(3);
+    expect(chosenAccounts(accts, null)).toHaveLength(3);
+    expect(chosenValue(["act_1", "act_2", "act_3"], ["act_3", "act_1"])).toBe("act_1,act_3");
+    expect(chosenValue(["act_1", "act_2", "act_3"], ["act_1", "act_2", "act_3"])).toBe("");
+  });
+});
