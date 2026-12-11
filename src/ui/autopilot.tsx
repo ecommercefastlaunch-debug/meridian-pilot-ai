@@ -103,37 +103,3 @@ export function DecisionLine({ d }: { d: DecisionRow }) {
     </li>
   );
 }
-
-/** The compact panel on Home. */
-export function AutopilotPanel({ v, brandId }: { v: AutopilotView; brandId: string }) {
-  const s = v.settings;
-  const href = `/b/${brandId}/autopilot`;
-  const maxCpp = v.offers.find((o) => s.offerIds.includes(o.id))?.thresholds?.maxCppMinor ?? null;
-  const open = v.tests.filter((t) => ["launching", "testing", "awaiting_attribution", "ready_to_scale", "scaling", "queued"].includes(t.state));
-  return (
-    <section aria-labelledby="autopilot" className="mt-7">
-      <div className="mb-2 flex flex-wrap items-baseline justify-between gap-3">
-        <h2 id="autopilot" className="flex flex-wrap items-baseline gap-3 text-[19px] font-semibold">Autopilot <AutopilotStatus v={v} /></h2>
-        <Link href={href} className="inline-flex min-h-11 items-center text-[14px] text-steel underline-offset-2 hover:underline">Open Autopilot</Link>
-      </div>
-      <div className="rounded-[10px] border border-rule bg-card px-5 py-4">
-        {s.status === "off" ? (
-          <p className="text-[15px]">
-            Off. It tests new creatives inside a testing budget, scales the ones that make money and holds the ones that stop paying for themselves.{" "}
-            <Link className="text-steel underline" href={href}>{v.problems.length ? "Agree the budget and limits" : "Review and start it"}</Link>
-          </p>
-        ) : (
-          <>
-            <BudgetSplit v={v} />
-            {open.length ? (
-              <ul className="mt-3">{open.slice(0, 3).map((t) => <TestLine key={t.id} t={t} maxCppMinor={maxCpp} compact />)}</ul>
-            ) : (
-              <p className="mt-3 text-[14px] text-ink-soft">{v.slots.constraint ?? (v.candidates.eligible ? `${v.candidates.eligible} creative(s) ready to test.` : "No approved creative is ready to test. Add files to Drive or approve copy.")}</p>
-            )}
-            {v.decisions[0] ? <p className="mt-2 border-t border-rule pt-2 text-[13px] text-ink-soft"><span className="font-medium text-ink">Latest:</span> {v.decisions[0].rationale}</p> : null}
-          </>
-        )}
-      </div>
-    </section>
-  );
-}

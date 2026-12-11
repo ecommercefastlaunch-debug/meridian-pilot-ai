@@ -92,6 +92,7 @@ export async function runCycle(brandId: string, holder: string): Promise<CycleRe
     // keep the testing slots full, unless testing is suppressed or nothing is eligible
     try {
       const r = await withSystem(async (tx) => {
+        if (s.discoveryStopped) return null; // "stop looking for new tests": running tests continue, nothing new starts
         const v = await slotView(tx, s);
         if (v.openSlots <= 0) return null;
         const now = await appNow(tx);

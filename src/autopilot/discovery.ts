@@ -226,13 +226,7 @@ export async function startTests(tx: Db, brandId: string, req: { count: number |
     const slots = await slotView(tx, s);
     return { started: prior.filter((t) => t.state !== "queued"), queued: prior.filter((t) => t.state === "queued"), skipped: [], slots, constraint: slots.constraint, duplicate: true };
   }
-  if (s.status !== "running") throw new DiscoveryError(`Autopilot is ${s.status}. Start or resume it on Home before tests can launch.`);
-  const now = await appNow(tx);
-  if (s.suppressTestsUntil && s.suppressTestsUntil > now) throw new DiscoveryError(`Testing is paused until ${s.suppressTestsUntil.toISOString()}${s.suppressReason ? ` (${s.suppressReason})` : ""}.`);
-  if (!s.testDailyMinor || !s.testAllocationMinor || !s.testMaxSpendMinor) throw new DiscoveryError("No testing budget agreed yet. Tell Ads Pilot how much to spend per test and on testing in total.");
-  const policy = await effectivePolicy(tx, brandId, s.accountIds[0]);
-  const auth = authorize(policy, "launch_test", { kind: "agent", id: "autopilot" }, false);
-  if (auth.decision !== "execute") throw new DiscoveryError(`The spending policy does not let Autopilot launch tests: ${auth.reason}`);
+  const { now, policy } = await preconditions(tx, s);
 
   await refreshCandidates(tx, brandId, s);
   const slots = await slotView(tx, s);
@@ -264,7 +258,50 @@ export async function startTests(tx: Db, brandId: string, req: { count: number |
   return { started, queued, skipped, slots: after, constraint, duplicate: false };
 }
 
-async function createTest(tx: Db, s: AutopilotSettings, c: Candidate, o: { key: string; actor: string; launch: boolean; policyKey: string; now: Date }): Promise<TestRow> {
+/** What every new test needs: Autopilot running, testing not stopped, a testing budget and the policy's launch_test authority. */
+async function preconditions(tx: Db, s: AutopilotSettings) {
+  if (s.status !== "running") throw new DiscoveryError(`Autopilot is ${s.status}. Start or resume it before tests can launch.`);
+  const now = await appNow(tx);
+  if (s.discoveryStopped) throw new DiscoveryError(`New tests are stopped${s.discoveryStoppedReason ? ` (${s.discoveryStoppedReason})` : ""}. Say "start looking for new tests again" to turn them back on.`);
+  if (s.suppressTestsUntil && s.suppressTestsUntil > now) throw new DiscoveryError(`Testing is paused until ${s.suppressTestsUntil.toISOString()}${s.suppressReason ? ` (${s.suppressReason})` : ""}.`);
+  if (!s.testDailyMinor || !s.testAllocationMinor || !s.testMaxSpendMinor) throw new DiscoveryError("No testing budget agreed yet. Tell Ads Pilot how much to spend per test and on testing in total.");
+  const policy = await effectivePolicy(tx, s.brandId, s.accountIds[0]);
+  const auth = authorize(policy, "launch_test", { kind: "agent", id: "autopilot" }, false);
+  if (auth.decision !== "execute") throw new DiscoveryError(`The spending policy does not let Autopilot launch tests: ${auth.reason}`);
+  return { now, policy };
+}
+
+export interface OneTestResult { test: TestRow; funded: boolean; constraint: string | null; duplicate: boolean }
+
+/**
+ * "Test this creative at PHP 300/day": one creative, one campaign, one ad set, one ad, through the same
+ * workflow as every discovery test. The daily amount may not exceed the saved per-test cap (the caller
+ * checks and explains); the test's total stays capped by the saved max spend and days. When the testing
+ * budget has no room for it the test is queued with the reason, never funded beyond the allocation.
+ */
+export async function testCreative(tx: Db, brandId: string, req: { assetId: string; dailyMinor: bigint; key: string; actor: string }): Promise<OneTestResult> {
+  await tx`select pg_advisory_xact_lock(hashtextextended(${`autopilot:tests:${brandId}`}, 0))`;
+  const s = await getSettings(tx, brandId);
+  const [prior] = await tx<TestRow[]>`select * from discovery_tests where brand_id = ${brandId} and idempotency_key = ${req.key}`;
+  if (prior) return { test: prior, funded: prior.state !== "queued", constraint: prior.state_reason, duplicate: true };
+  const { now, policy } = await preconditions(tx, s);
+  if (req.dailyMinor > s.testDailyMinor!) throw new DiscoveryError(`That is more than your per-test cap of ${formatMoney(s.testDailyMinor, s.currency)} a day`);
+  await refreshCandidates(tx, brandId, s);
+  const [c] = await tx<Candidate[]>`select id, key, source, asset_id, video_id, post_id, offer_id, hook, rank::float as rank, reasons, status, blocked_reason
+    from discovery_candidates where brand_id = ${brandId} and asset_id = ${req.assetId} order by (status = 'eligible') desc limit 1`;
+  if (!c) throw new DiscoveryError("This creative is not ready to test: it needs an approved file or post and copy for an offer Autopilot may advertise");
+  if (c.status === "testing") throw new DiscoveryError("This creative is already being tested");
+  if (c.status === "blocked") throw new DiscoveryError(c.blocked_reason ?? "This creative is blocked from testing");
+  if (c.status === "excluded") throw new DiscoveryError("You excluded this creative from testing");
+  const slots = await slotView(tx, s);
+  const fund = slots.allocationMinor - slots.committedMinor >= req.dailyMinor;
+  const t = await createTest(tx, s, c, { key: req.key, actor: req.actor, launch: fund, policyKey: policy.versionKey, now, dailyMinor: req.dailyMinor });
+  const constraint = fund ? null : `Queued: ${formatMoney(slots.committedMinor, s.currency)} of the ${formatMoney(slots.allocationMinor, s.currency)} testing budget is already committed, so it starts when a slot frees up`;
+  await audit(tx, { brandId, actor: req.actor, action: "autopilot.creative_test", target: t.id, detail: { asset: req.assetId, funded: fund, daily: req.dailyMinor.toString(), key: req.key } });
+  return { test: t, funded: fund, constraint, duplicate: false };
+}
+
+async function createTest(tx: Db, s: AutopilotSettings, c: Candidate, o: { key: string; actor: string; launch: boolean; policyKey: string; now: Date; dailyMinor?: bigint }): Promise<TestRow> {
   if (!c.offer_id) throw new DiscoveryError("No in-scope offer for this creative");
   const [offer] = await tx<{ id: string; name: string; approved_urls: string[]; markets: string[]; default_page_meta_id: string | null; default_ig_meta_id: string | null }[]>`
     select id, name, approved_urls, markets, default_page_meta_id, default_ig_meta_id from offers where id = ${c.offer_id}`;
@@ -294,7 +331,7 @@ async function createTest(tx: Db, s: AutopilotSettings, c: Candidate, o: { key: 
   const [t] = await tx<TestRow[]>`
     insert into discovery_tests (brand_id, candidate_id, offer_id, ad_account_meta_id, currency, source, source_ref, hypothesis, slot_reason, daily_budget_minor, max_spend_minor, max_days,
       state, state_reason, idempotency_key, created_by)
-    values (${s.brandId}, ${c.id}, ${offer.id}, ${account}, ${ctx.currency}, ${c.source}, ${sourceRef}, ${hypothesis}, ${c.reasons.join("; ")}, ${s.testDailyMinor!}, ${s.testMaxSpendMinor!}, ${s.testMaxDays},
+    values (${s.brandId}, ${c.id}, ${offer.id}, ${account}, ${ctx.currency}, ${c.source}, ${sourceRef}, ${hypothesis}, ${c.reasons.join("; ")}, ${o.dailyMinor ?? s.testDailyMinor!}, ${s.testMaxSpendMinor!}, ${s.testMaxDays},
       ${o.launch ? "launching" : "queued"}, ${o.launch ? "Creating the campaign, ad set and ad (paused until scheduled)" : "Waiting for a free test slot"}, ${o.key}, ${o.actor})
     returning *`;
   await tx`update discovery_candidates set status = 'testing' where id = ${c.id}`;
@@ -520,11 +557,11 @@ export async function advanceTests(tx: Db, brandId: string): Promise<{ approved:
     });
   }
   // fund queued tests from free slots, unless testing is suppressed
-  if (s.status === "running" && !(s.suppressTestsUntil && s.suppressTestsUntil > now)) {
+  if (s.status === "running" && !s.discoveryStopped && !(s.suppressTestsUntil && s.suppressTestsUntil > now)) {
     let slots = await slotView(tx, s);
     const queued = await tx<TestRow[]>`select * from discovery_tests where brand_id = ${brandId} and state = 'queued' order by created_at`;
     for (const q of queued) {
-      if (slots.openSlots <= 0) break;
+      if (slots.allocationMinor - slots.committedMinor < BigInt(q.daily_budget_minor)) break;
       const [offer] = await tx<{ default_page_meta_id: string | null; default_ig_meta_id: string | null; approved_urls: string[]; markets: string[] }[]>`select default_page_meta_id, default_ig_meta_id, approved_urls, markets from offers where id = ${q.offer_id}`;
       await tx`update discovery_tests set state = 'launching', state_reason = 'A slot opened: creating the campaign, ad set and ad', updated_at = now() where id = ${q.id}`;
       try {

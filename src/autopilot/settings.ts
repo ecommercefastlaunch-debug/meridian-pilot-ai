@@ -44,6 +44,9 @@ export interface AutopilotSettings {
   stopAt: Date | null;
   suppressTestsUntil: Date | null;
   suppressReason: string | null;
+  /** "Stop looking for new tests": no new launches or queued replacements; running tests keep delivering. */
+  discoveryStopped: boolean;
+  discoveryStoppedReason: string | null;
   policyVersionId: string | null;
   startedAt: Date | null;
   lastPlanAt: Date | null;
@@ -56,6 +59,7 @@ interface Row {
   currency: string | null; daily_budget_minor: bigint | null; reserve_minor: bigint; test_daily_minor: bigint | null; test_allocation_minor: bigint | null; test_max_days: number;
   test_max_spend_minor: bigint | null; min_purchases: number; conversion_lag_hours: number; review_horizon_days: number; scale_step_pct: number; scale_cooldown_hours: number;
   allow_reverse: boolean; markets: string[]; start_at: Date | null; stop_at: Date | null; suppress_tests_until: Date | null; suppress_reason: string | null;
+  discovery_stopped: boolean; discovery_stopped_reason: string | null;
   policy_version_id: string | null; started_at: Date | null; last_plan_at: Date | null; next_review_at: Date | null; version: number;
 }
 
@@ -67,7 +71,7 @@ function fromRow(r: Row): AutopilotSettings {
     currency: r.currency, dailyBudgetMinor: big(r.daily_budget_minor), reserveMinor: BigInt(r.reserve_minor), testDailyMinor: big(r.test_daily_minor), testAllocationMinor: big(r.test_allocation_minor),
     testMaxDays: r.test_max_days, testMaxSpendMinor: big(r.test_max_spend_minor), minPurchases: r.min_purchases, conversionLagHours: r.conversion_lag_hours, reviewHorizonDays: r.review_horizon_days,
     scaleStepPct: r.scale_step_pct, scaleCooldownHours: r.scale_cooldown_hours, allowReverse: r.allow_reverse, markets: r.markets, startAt: r.start_at, stopAt: r.stop_at,
-    suppressTestsUntil: r.suppress_tests_until, suppressReason: r.suppress_reason, policyVersionId: r.policy_version_id, startedAt: r.started_at, lastPlanAt: r.last_plan_at,
+    suppressTestsUntil: r.suppress_tests_until, suppressReason: r.suppress_reason, discoveryStopped: !!r.discovery_stopped, discoveryStoppedReason: r.discovery_stopped_reason ?? null, policyVersionId: r.policy_version_id, startedAt: r.started_at, lastPlanAt: r.last_plan_at,
     nextReviewAt: r.next_review_at, version: r.version,
   };
 }
@@ -78,7 +82,7 @@ export async function getSettings(db: Db, brandId: string): Promise<AutopilotSet
   return fromRow({
     brand_id: brandId, status: "off", account_ids: [], campaign_ids: [], offer_ids: [], creative_sources: ["drive", "posts"], goal_event: "PURCHASE", currency: null, daily_budget_minor: null,
     reserve_minor: 0n, test_daily_minor: null, test_allocation_minor: null, test_max_days: 7, test_max_spend_minor: null, min_purchases: 3, conversion_lag_hours: 72, review_horizon_days: 7,
-    scale_step_pct: 20, scale_cooldown_hours: 48, allow_reverse: false, markets: [], start_at: null, stop_at: null, suppress_tests_until: null, suppress_reason: null, policy_version_id: null,
+    scale_step_pct: 20, scale_cooldown_hours: 48, allow_reverse: false, markets: [], start_at: null, stop_at: null, suppress_tests_until: null, suppress_reason: null, discovery_stopped: false, discovery_stopped_reason: null, policy_version_id: null,
     started_at: null, last_plan_at: null, next_review_at: null, version: 0,
   });
 }
@@ -211,4 +215,26 @@ export async function suppressTests(db: Db, brandId: string, until: Date, reason
 export async function liftTestSuppression(db: Db, brandId: string, actor: string): Promise<void> {
   await db`update autopilot_settings set suppress_tests_until = null, suppress_reason = null where brand_id = ${brandId}`;
   await audit(db, { brandId, actor, action: "autopilot.tests_resumed" });
+}
+
+/**
+ * "Stop looking for new tests. Keep my current ads running." No new test launches, no queued test
+ * funded and no find-a-test routine runs; tests already delivering keep running and are still judged.
+ * Returns how many queued tests and routines it stopped.
+ */
+export async function stopDiscovery(db: Db, brandId: string, reason: string, actor: string): Promise<{ queuedCancelled: number; routinesStopped: number }> {
+  await db`insert into autopilot_settings (brand_id, discovery_stopped, discovery_stopped_reason, updated_by) values (${brandId}, true, ${reason}, ${actor})
+    on conflict (brand_id) do update set discovery_stopped = true, discovery_stopped_reason = excluded.discovery_stopped_reason, updated_at = now()`;
+  const q = await db<{ id: string; candidate_id: string | null }[]>`update discovery_tests set state = 'cancelled', state_reason = ${`Not started: new tests were stopped (${reason})`}, updated_at = now()
+    where brand_id = ${brandId} and state = 'queued' returning id, candidate_id`;
+  for (const t of q) if (t.candidate_id) await db`update discovery_candidates set status = 'eligible' where id = ${t.candidate_id} and status = 'testing'`;
+  const r = await db<{ id: string }[]>`update assistant_routines set status = 'stopped', status_reason = 'New tests were stopped', stopped_by = ${actor}, next_run_at = null, updated_at = now()
+    where brand_id = ${brandId} and kind = 'find_test' and status = 'active' returning id`;
+  await audit(db, { brandId, actor, action: "autopilot.discovery_stopped", detail: { reason, queued_cancelled: q.length, routines_stopped: r.length } });
+  return { queuedCancelled: q.length, routinesStopped: r.length };
+}
+
+export async function resumeDiscovery(db: Db, brandId: string, actor: string): Promise<void> {
+  await db`update autopilot_settings set discovery_stopped = false, discovery_stopped_reason = null, updated_at = now() where brand_id = ${brandId}`;
+  await audit(db, { brandId, actor, action: "autopilot.discovery_resumed" });
 }
