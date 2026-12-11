@@ -5,7 +5,18 @@
  *           use, so every link and the saved cookie carry it unchanged.
  * A custom range is limited to 92 days and to the last 400 days, and cannot end after today.
  */
-export const PRESETS = [1, 7, 14, 30] as const;
+export const PRESETS = [1, 7, 14, 30, 90] as const;
+/** The quick choices under the calendar. 14 days stays valid for old links but is not offered. */
+export const QUICK: { days: number; label: string; title: string }[] = [
+  { days: 1, label: "1D", title: "Today so far" },
+  { days: 7, label: "7D", title: "Last 7 days, today included" },
+  { days: 30, label: "1M", title: "Last 30 days, today included" },
+  { days: 90, label: "3M", title: "Last 90 days, today included" },
+];
+/** "Today", "Last 7 days", … for a preset. */
+export function presetLabel(days: number): string {
+  return days === 1 ? "Today" : `Last ${days} days`;
+}
 export const MAX_CUSTOM_DAYS = 92;
 export const MAX_LOOKBACK_DAYS = 400;
 

@@ -119,7 +119,9 @@ A brand has one or more **accounts**, each with a name the owner chooses ("Accou
 
 Reports update on their own every hour. **Refresh now** on Home and Campaigns downloads the chosen accounts again straight away. It can be used once every 15 minutes per ad account, not while a download is already running, and not while Meta has paused calls for that account; the button says when it can be used again. Viewers cannot start a refresh.
 
-The date bar offers 1, 7, 14 and 30 days, or **Custom** for any range of up to 92 days within the last 400. One day means today in the ad account's time zone, so it is always partial.
+The date button in the top bar opens a calendar of two months (one on a phone): click the first day, then the last, and **Show these dates**. **1D**, **7D**, **1M** and **3M** under the calendar pick today, the last 7, 30 or 90 days. A range can be up to 92 days within the last 400. Days are the ad account's own days, so 1D (today) is always partial.
+
+The first download of an ad account fetches its last 30 days. After that each hourly sync also fetches the next 30 older days, until 6 months are stored (3 months plus the 3 before them, for comparisons). Until then, a range that reaches back further says so, and a comparison is shown only when its whole period has been downloaded.
 
 The app keeps itself well inside Meta's rate limits and never retries around a refusal:
 
