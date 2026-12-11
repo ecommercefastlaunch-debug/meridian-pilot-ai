@@ -1,73 +1,214 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
-import { addDays, customRangeProblem, localToday, MAX_LOOKBACK_DAYS, parseRange, PRESETS, rangeValue, shortRange } from "./range";
+import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
+import { addDays, customRangeProblem, localToday, MAX_LOOKBACK_DAYS, parseRange, presetLabel, QUICK, rangeValue, shortRange, spanDays } from "./range";
+
+const WEEKDAYS = ["Su", "Mo", "Tu", "We", "Th", "Fr", "Sa"];
+const monthOf = (d: string) => d.slice(0, 7); // "2026-12"
+function shiftMonth(m: string, n: number): string {
+  const d = new Date(`${m}-01T00:00:00Z`);
+  d.setUTCMonth(d.getUTCMonth() + n);
+  return d.toISOString().slice(0, 7);
+}
+const monthTitle = (m: string) => new Date(`${m}-01T00:00:00Z`).toLocaleDateString("en-US", { month: "long", year: "numeric", timeZone: "UTC" });
+const longDate = (d: string) => new Date(`${d}T00:00:00Z`).toLocaleDateString("en-US", { weekday: "long", month: "long", day: "numeric", year: "numeric", timeZone: "UTC" });
+/** The month's days, padded with nulls so the first day sits under its weekday. */
+function monthCells(m: string): (string | null)[] {
+  const first = new Date(`${m}-01T00:00:00Z`);
+  const days = new Date(Date.UTC(first.getUTCFullYear(), first.getUTCMonth() + 1, 0)).getUTCDate();
+  return [...Array<null>(first.getUTCDay()).fill(null), ...Array.from({ length: days }, (_, i) => `${m}-${String(i + 1).padStart(2, "0")}`)];
+}
 
 /**
- * The top bar's date range: 1d (today), 7d, 14d, 30d, or Custom, which opens From and To date fields.
- * Dates are the ad account's local days, like Meta's. The chosen value is reported with onChange.
+ * The top bar's date range. One button shows the range; it opens two months (one on a phone) where a
+ * click picks the first day and a second click the last, with 1D, 7D, 1M and 3M underneath.
+ * Days are the ad account's local days, like Ads Manager. The chosen value is reported with onChange.
  */
 export function DateRangePicker({ value, tz, onChange }: { value: string; tz: string | null; onChange: (v: string) => void }) {
   const today = localToday(tz);
+  const oldest = addDays(today, -MAX_LOOKBACK_DAYS);
   const current = parseRange(value, today) ?? { kind: "preset" as const, days: 7 };
+  const curSince = current.kind === "custom" ? current.since : addDays(today, -(current.days - 1));
+  const curUntil = current.kind === "custom" ? current.until : today;
+
   const [open, setOpen] = useState(false);
-  const [from, setFrom] = useState(current.kind === "custom" ? current.since : addDays(today, -6));
-  const [to, setTo] = useState(current.kind === "custom" ? current.until : today);
-  const [tried, setTried] = useState(false);
+  const [start, setStart] = useState<string | null>(curSince);
+  const [end, setEnd] = useState<string | null>(curUntil);
+  const [hover, setHover] = useState<string | null>(null);
+  const [view, setView] = useState(monthOf(curUntil)); // the right-hand month
+  const [focus, setFocus] = useState(curUntil);
   const wrap = useRef<HTMLDivElement>(null);
-  const first = useRef<HTMLInputElement>(null);
-  const problem = customRangeProblem(from, to, today);
+  const grid = useRef<HTMLDivElement>(null);
+  const trigger = useRef<HTMLButtonElement>(null);
+  const pop = useRef<HTMLDivElement>(null);
+  const moved = useRef(false);
+  const [shift, setShift] = useState(0);
+
+  const reset = () => {
+    setStart(curSince); setEnd(curUntil); setHover(null); setView(monthOf(curUntil)); setFocus(curUntil);
+  };
+  const close = (refocus = true) => {
+    setOpen(false);
+    if (refocus) trigger.current?.focus();
+  };
 
   useEffect(() => {
     if (!open) return;
-    first.current?.focus();
     const onDown = (e: MouseEvent) => { if (!wrap.current?.contains(e.target as Node)) setOpen(false); };
-    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") setOpen(false); };
+    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") { setOpen(false); trigger.current?.focus(); } };
     document.addEventListener("mousedown", onDown);
     document.addEventListener("keydown", onKey);
     return () => { document.removeEventListener("mousedown", onDown); document.removeEventListener("keydown", onKey); };
   }, [open]);
 
-  const btn = (active: boolean) => `min-h-10 min-w-11 rounded-[8px] px-2.5 text-[14px] font-medium ${active ? "bg-steel/20 text-ink" : "text-ink-soft hover:text-ink"}`;
-  const apply = () => {
-    setTried(true);
-    if (problem) return;
-    onChange(rangeValue({ kind: "custom", since: from, until: to }));
-    setOpen(false);
+  // keep the open calendar clear of the side navigation and inside the window
+  useLayoutEffect(() => {
+    if (!open) { setShift(0); return; }
+    const el = pop.current;
+    if (!el || getComputedStyle(el).position === "fixed") return;
+    const r = el.getBoundingClientRect();
+    const nav = document.querySelector<HTMLElement>("nav[aria-label=Main]");
+    const navRight = nav && getComputedStyle(nav).display !== "none" ? nav.getBoundingClientRect().right : 0;
+    const minLeft = navRight + 8;
+    const maxRight = window.innerWidth - 8;
+    const left = r.left - shift;
+    const right = r.right - shift;
+    setShift(left < minLeft ? minLeft - left : right > maxRight ? maxRight - right : 0);
+  }, [open]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const focusDay = (d: string) => grid.current?.querySelector<HTMLButtonElement>(`[data-date="${d}"]`)?.focus();
+  // on opening, focus the range's last day; after an arrow key, the day moved to
+  useLayoutEffect(() => { if (open) focusDay(focus); }, [open]); // eslint-disable-line react-hooks/exhaustive-deps
+  useLayoutEffect(() => {
+    if (!moved.current) return;
+    moved.current = false;
+    focusDay(focus);
+  }, [focus, view]);
+
+  const pick = (d: string) => {
+    if (!start || end) { setStart(d); setEnd(null); }
+    else if (d < start) { setEnd(start); setStart(d); }
+    else setEnd(d);
+    setFocus(d);
   };
-  const field = "min-h-10 w-full rounded-md border border-rule bg-paper px-2 text-[14px] text-ink [color-scheme:dark] focus:border-steel";
+  // while choosing the last day, the band follows the pointer (or keyboard focus)
+  const lo = start && !end && hover ? (hover < start ? hover : start) : start;
+  const hi = start && !end && hover ? (hover < start ? start : hover) : end;
+  const since = start;
+  const until = end ?? start;
+  const problem = since && until ? customRangeProblem(since, until, today) : "Pick the first day.";
+  const apply = () => {
+    if (!since || !until || problem) return;
+    // a range ending today that matches a quick choice is saved as that choice, so it keeps rolling forward
+    const preset = until === today ? QUICK.find((q) => spanDays(since, until) === q.days) : undefined;
+    onChange(preset ? String(preset.days) : rangeValue({ kind: "custom", since, until }));
+    close();
+  };
+
+  const onGridKey = (e: ReactKeyboardEvent) => {
+    const step: Record<string, number> = { ArrowLeft: -1, ArrowRight: 1, ArrowUp: -7, ArrowDown: 7, PageUp: -30, PageDown: 30 };
+    if (!(e.key in step)) return;
+    e.preventDefault();
+    let next = addDays(focus, step[e.key]);
+    if (next > today) next = today;
+    if (next < oldest) next = oldest;
+    if (monthOf(next) > view) setView(monthOf(next));
+    else if (monthOf(next) < shiftMonth(view, -1)) setView(shiftMonth(monthOf(next), 1));
+    moved.current = true;
+    setFocus(next);
+    if (start && !end) setHover(next);
+  };
+
+  const label = current.kind === "preset" ? presetLabel(current.days) : shortRange(current.since, current.until);
+  const quickActive = (days: number) => current.kind === "preset" && current.days === days;
+
+  const month = (m: string, className = "") => (
+    <div key={m} className={className}>
+      <p className="mb-2 text-center text-[14px] font-semibold">{monthTitle(m)}</p>
+      <div className="grid grid-cols-7 text-center text-[12px] text-ink-soft" aria-hidden>
+        {WEEKDAYS.map((w) => <span key={w} className="py-1">{w}</span>)}
+      </div>
+      <div className="grid grid-cols-7 gap-y-0.5">
+        {monthCells(m).map((d, i) => {
+          if (!d) return <span key={`x${i}`} />;
+          const off = d > today || d < oldest;
+          const edge = d === lo || d === hi;
+          const inside = !!lo && !!hi && d > lo && d < hi;
+          const band = !!lo && !!hi && lo !== hi && (inside || edge);
+          return (
+            <div key={d} className={`flex h-9 items-center justify-center ${band ? "bg-steel/20" : ""} ${band && d === lo ? "rounded-l-full" : ""} ${band && d === hi ? "rounded-r-full" : ""}`}>
+              <button type="button" data-date={d} disabled={off} tabIndex={d === focus ? 0 : -1}
+                aria-label={`${longDate(d)}${d === today ? ", today" : ""}`} aria-pressed={edge}
+                onClick={() => pick(d)} onMouseEnter={() => setHover(d)}
+                className={`relative h-9 w-9 rounded-full text-[14px] tabular-nums focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-mint ${
+                  off ? "cursor-default text-ink-soft/30" : edge ? "bg-mint font-semibold text-navy" : "text-ink hover:bg-steel/30"}`}>
+                {Number(d.slice(8))}
+                {d === today && !edge ? <span aria-hidden className="absolute bottom-1 left-1/2 h-1 w-1 -translate-x-1/2 rounded-full bg-mint" /> : null}
+              </button>
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
+
+  const summary = since && until && !problem
+    ? `${shortRange(since, until)} · ${spanDays(since, until) === 1 ? "1 day" : `${spanDays(since, until)} days`} · ${tz ?? "UTC"}${!end ? ". Click another day to end the range, or show this one day." : ""}`
+    : null;
 
   return (
     <div ref={wrap} className="relative shrink-0">
-      <div className="flex rounded-[10px] border border-rule p-0.5" role="radiogroup" aria-label="Date range">
-        {PRESETS.map((d) => (
-          <button key={d} type="button" role="radio" aria-checked={current.kind === "preset" && current.days === d}
-            title={d === 1 ? "Today so far" : `Last ${d} days, today included`}
-            onClick={() => onChange(String(d))} className={btn(current.kind === "preset" && current.days === d)}>
-            {d}d
-          </button>
-        ))}
-        <button type="button" role="radio" aria-checked={current.kind === "custom"} aria-haspopup="dialog" aria-expanded={open}
-          onClick={() => { setTried(false); setOpen((o) => !o); }} className={`${btn(current.kind === "custom")} whitespace-nowrap`}>
-          {current.kind === "custom" ? shortRange(current.since, current.until) : "Custom"}
-        </button>
-      </div>
+      <button ref={trigger} type="button" aria-haspopup="dialog" aria-expanded={open}
+        aria-label={`Date range: ${label}. Change dates`}
+        onClick={() => { if (!open) reset(); setOpen((o) => !o); }}
+        className={`inline-flex min-h-10 items-center gap-2 rounded-[10px] border px-3 text-[14px] font-medium text-ink ${open ? "border-steel" : "border-rule hover:border-steel"}`}>
+        <svg aria-hidden viewBox="0 0 24 24" className="h-4 w-4 text-ink-soft" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round">
+          <rect x="3.5" y="5" width="17" height="15" rx="2" /><path d="M3.5 10h17M8 3v4M16 3v4" />
+        </svg>
+        <span className="whitespace-nowrap">{label}</span>
+        <svg aria-hidden viewBox="0 0 12 12" className={`h-3 w-3 text-ink-soft transition-transform ${open ? "rotate-180" : ""}`}><path d="M2.5 4.5 6 8l3.5-3.5" fill="none" stroke="currentColor" strokeWidth="1.6" /></svg>
+      </button>
+
       {open ? (
-        <div role="dialog" aria-label="Pick dates" className="absolute right-0 top-full z-40 mt-1 w-[17rem] rounded-[10px] border border-rule bg-card p-3 shadow-lg shadow-black/40">
-          <div className="grid grid-cols-2 gap-2">
-            <label className="grid gap-1 text-[13px] text-ink-soft">From
-              <input ref={first} type="date" value={from} min={addDays(today, -MAX_LOOKBACK_DAYS)} max={today} onChange={(e) => setFrom(e.target.value)} className={field} />
-            </label>
-            <label className="grid gap-1 text-[13px] text-ink-soft">To
-              <input type="date" value={to} min={addDays(today, -MAX_LOOKBACK_DAYS)} max={today} onChange={(e) => setTo(e.target.value)} className={field} />
-            </label>
+        <div ref={pop} role="dialog" aria-label="Choose dates" style={shift ? { transform: `translateX(${shift}px)` } : undefined}
+          className="fixed inset-x-2 top-24 z-50 rounded-[12px] border border-rule bg-card p-4 shadow-xl shadow-black/50 sm:absolute sm:inset-x-auto sm:right-0 sm:top-full sm:mt-2 sm:w-[21rem] lg:w-[38rem]">
+          <div className="relative">
+            <button type="button" aria-label="Previous month" onClick={() => setView(shiftMonth(view, -1))}
+              disabled={shiftMonth(view, -1) < monthOf(oldest)}
+              className="absolute -top-1.5 left-0 grid h-9 w-9 place-items-center rounded-full text-ink-soft hover:bg-steel/20 hover:text-ink disabled:opacity-30">
+              <svg aria-hidden viewBox="0 0 12 12" className="h-3.5 w-3.5"><path d="M7.5 2.5 4 6l3.5 3.5" fill="none" stroke="currentColor" strokeWidth="1.6" /></svg>
+            </button>
+            <button type="button" aria-label="Next month" onClick={() => setView(shiftMonth(view, 1))} disabled={view >= monthOf(today)}
+              className="absolute -top-1.5 right-0 grid h-9 w-9 place-items-center rounded-full text-ink-soft hover:bg-steel/20 hover:text-ink disabled:opacity-30">
+              <svg aria-hidden viewBox="0 0 12 12" className="h-3.5 w-3.5"><path d="M4.5 2.5 8 6 4.5 9.5" fill="none" stroke="currentColor" strokeWidth="1.6" /></svg>
+            </button>
+            <div ref={grid} onKeyDown={onGridKey} onMouseLeave={() => setHover(null)} className="grid gap-6 lg:grid-cols-2">
+              {month(shiftMonth(view, -1), "hidden lg:block")}
+              {month(view)}
+            </div>
           </div>
-          <p className="mt-2 min-h-5 text-[13px]" role={tried && problem ? "alert" : undefined}>
-            {tried && problem ? <span className="text-stop">{problem}</span> : <span className="text-ink-soft">Days in {tz ?? "UTC"}, like Ads Manager.</span>}
+
+          <p className="mt-3 min-h-5 text-[13px]" aria-live="polite">
+            {summary ? <span className="text-ink-soft">{summary}</span> : since && until && problem ? <span className="text-stop">{problem}</span> : <span className="text-ink-soft">Click the first day, then the last.</span>}
           </p>
-          <div className="mt-2 flex justify-end gap-2">
-            <button type="button" onClick={() => setOpen(false)} className="min-h-10 rounded-[8px] px-3 text-[14px] text-ink-soft hover:text-ink">Cancel</button>
-            <button type="button" onClick={apply} className="min-h-10 rounded-[8px] bg-mint px-3 text-[14px] font-semibold text-navy hover:bg-[#c3f9ea]">Show these dates</button>
+
+          <div className="mt-3 flex flex-wrap items-center justify-between gap-3 border-t border-rule pt-3">
+            <div className="flex rounded-[10px] border border-rule p-0.5" role="group" aria-label="Quick ranges">
+              {QUICK.map((q) => (
+                <button key={q.days} type="button" title={q.title} aria-pressed={quickActive(q.days)}
+                  onClick={() => { onChange(String(q.days)); close(); }}
+                  className={`min-h-9 min-w-11 rounded-[8px] px-2.5 text-[14px] font-medium ${quickActive(q.days) ? "bg-steel/20 text-ink" : "text-ink-soft hover:text-ink"}`}>
+                  {q.label}
+                </button>
+              ))}
+            </div>
+            <div className="flex items-center gap-2">
+              <button type="button" onClick={() => close()} className="min-h-9 rounded-[8px] px-3 text-[14px] text-ink-soft hover:text-ink">Cancel</button>
+              <button type="button" onClick={apply} disabled={!!problem}
+                className="min-h-9 rounded-[8px] bg-mint px-3 text-[14px] font-semibold text-navy hover:bg-[#c3f9ea] disabled:cursor-not-allowed disabled:opacity-40">
+                Show these dates
+              </button>
+            </div>
           </div>
         </div>
       ) : null}

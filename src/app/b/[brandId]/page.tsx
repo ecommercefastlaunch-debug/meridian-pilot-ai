@@ -13,6 +13,8 @@ import { bySpend, FIRST_DIR, SORT_KEYS, type SortDir, type SortKey } from "@/ui/
 import { SORT_WORDS, SortHeader } from "@/ui/sort-header";
 import { ago, money, num } from "@/ui/format";
 import { refreshState } from "@/domain/refresh";
+import { historyFrom } from "@/domain/sync";
+import { HistoryNote } from "@/ui/history-note";
 import { localToday } from "@/ui/range";
 import { RefreshControl } from "@/ui/refresh-control";
 
@@ -61,23 +63,27 @@ export default async function Home({ params, searchParams }: { params: Promise<{
       group by o.meta_id, o.name, o.status, o.effective_status, o.objective, ma.currency
       order by sum(d.spend_minor) desc nulls last limit 50`;
     const refresh = await refreshState(tx, scope.accountIds);
-    return { tracking, cur, prior, queue, queued, refresh, top: sortTop([...top].sort(bySpend), topKey, topDir, goal).slice(0, 5) };
+    const from = await historyFrom(tx, brandId, scope.accountIds);
+    return { tracking, cur, prior, queue, queued, refresh, from, top: sortTop([...top].sort(bySpend), topKey, topDir, goal).slice(0, 5) };
   });
 
   const synced = inScope.length > 0 && inScope.every((a) => a.lastSync && a.connection === "active");
   const fresh = synced && inScope.every((a) => !a.stale);
   const lastSync = inScope.reduce<Date | null>((m, a) => (a.lastSync && (!m || a.lastSync < m) ? a.lastSync : m), null);
   const failed = inScope.filter((a) => a.lastError);
-  const rows = buildKpis(preset, data.cur, data.prior, data.tracking, {
+  // compare only against days that were actually downloaded; a half-downloaded prior period would mislead
+  const priorOk = synced && data.from !== null && data.from <= scope.prev.since;
+  const prior = priorOk ? data.prior : { ...data.prior, byCurrency: new Map(), crm: data.prior.crm };
+  const rows = buildKpis(preset, data.cur, prior, data.tracking, {
     crmScopedToBrand: ctx.accounts.length > 1 && !scope.portfolio,
     currencies: [...new Set(inScope.map((a) => a.currency).filter((c): c is string => !!c))],
     syncCovered: synced,
-    priorCovered: synced,
+    priorCovered: priorOk,
   });
   // Mixed currencies: add one combined PHP row at the owner's fixed reporting rate (display only).
   const rowCurrencies = rows.map((r) => r.currency);
   const combined = canCombine(rowCurrencies)
-    ? buildKpis(preset, inPhp(data.cur), inPhp(data.prior), data.tracking, { crmScopedToBrand: false, currencies: [REPORTING_CURRENCY], syncCovered: synced, priorCovered: synced })[0]
+    ? buildKpis(preset, inPhp(data.cur), inPhp(prior), data.tracking, { crmScopedToBrand: false, currencies: [REPORTING_CURRENCY], syncCovered: synced, priorCovered: priorOk })[0]
     : null;
 
   const qs = (extra: Record<string, string | undefined>) => {
@@ -104,6 +110,7 @@ export default async function Home({ params, searchParams }: { params: Promise<{
             {scope.rangeLabel} <span className="text-ink-soft/70">vs</span> {scope.prevLabel} · {scope.tz ?? "UTC"}{scope.w.until === localToday(scope.tz) ? ", today is partial" : ""} · Meta-attributed with each ad set&rsquo;s attribution setting ·{" "}
             {lastSync ? <>synced {ago(lastSync)}</> : <span className="text-amber">not synced yet</span>}
           </p>
+          {synced ? <HistoryNote from={data.from} since={scope.w.since} prevSince={scope.prev.since} /> : null}
         </div>
         <div className="flex flex-col items-end gap-1">
           <RefreshControl brandId={brandId} accountIds={scope.accountIds} returnTo={`${base}${qs({})}`} state={data.refresh} canRefresh={ctx.role !== "viewer"} tz={scope.tz} />

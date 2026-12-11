@@ -128,3 +128,27 @@ test("account form dropdowns show a search box when opened", async ({ page }) =>
   // the ad account dropdown unlocks once a Business Manager is chosen
   await expect(form.locator("button[aria-haspopup=listbox]").nth(1)).toBeEnabled();
 });
+
+test("dates are picked on a two-month calendar, with 1D, 7D, 1M and 3M under it", async ({ page }) => {
+  await signIn(page, "owner");
+  const home = await masterclass(page);
+  const open = page.getByRole("button", { name: /^Date range:/ });
+  await open.click();
+  const dialog = page.getByRole("dialog", { name: "Choose dates" });
+  await expect(dialog.locator("[data-date]").first()).toBeVisible();
+  // the left month is last month: click its 10th, then its 20th
+  const first = dialog.locator('[data-date$="-10"]').first();
+  const day10 = await first.getAttribute("data-date");
+  await first.click();
+  await dialog.locator('[data-date$="-20"]').first().click();
+  await expect(dialog).toContainText("11 days");
+  await dialog.getByRole("button", { name: "Show these dates" }).click();
+  await expect(page).toHaveURL(new RegExp(`days=${day10}_${day10!.slice(0, 8)}20`));
+  await expect(open).toContainText(/\w{3} 10 – \w{3} 20/);
+  // a quick range applies straight away
+  await open.click();
+  await dialog.getByRole("button", { name: "3M" }).click();
+  await expect(page).toHaveURL(/days=90/);
+  await expect(open).toContainText("Last 90 days");
+  await expect(page).toHaveURL(new RegExp(home));
+});

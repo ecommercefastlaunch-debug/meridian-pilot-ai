@@ -1,5 +1,7 @@
 import Link from "next/link";
 import { refreshState } from "@/domain/refresh";
+import { historyFrom } from "@/domain/sync";
+import { HistoryNote } from "@/ui/history-note";
 import { RefreshControl } from "@/ui/refresh-control";
 import type { Preset } from "@/domain/measurement";
 import { requireUser } from "@/server/session";
@@ -38,7 +40,8 @@ export default async function Campaigns({ params, searchParams }: { params: Prom
   const status = (["active", "paused", "issues"] as const).find((s) => s === sp.status) ?? null;
   const cols = new Set((Array.isArray(sp.col) ? sp.col : sp.col ? sp.col.split(",") : []).filter((c): c is Extra => c in EXTRA));
 
-  const { rows, launches, refresh } = await brandRead(brandId, async (tx) => ({
+  const { rows, launches, refresh, from } = await brandRead(brandId, async (tx) => ({
+    from: await historyFrom(tx, brandId, scope.accountIds),
     rows: await loadCampaigns(tx, brandId, scope.accountIds, scope.w.since, scope.w.until),
     refresh: await refreshState(tx, scope.accountIds),
     launches: await tx<{ id: string; status: string; missing_input: string | null; daily_budget_minor: bigint | null; currency: string | null; created_at: Date; name: string | null; proposal_id: string | null; proposal_status: string | null }[]>`
@@ -74,6 +77,7 @@ export default async function Campaigns({ params, searchParams }: { params: Prom
           <p className="mt-1 text-[14px] text-ink-soft">
             {scope.rangeLabel} · {scope.tz ?? "UTC"} · stored data, Meta-attributed. Imported campaigns stay monitor-only until an owner opts them in.
           </p>
+          <HistoryNote from={from} since={scope.w.since} />
         </div>
         <div className="flex flex-wrap items-center gap-3">
           <RefreshControl brandId={brandId} accountIds={scope.accountIds} returnTo={`${base}${listQs}`} state={refresh} canRefresh={ctx.role !== "viewer"} tz={scope.tz} />

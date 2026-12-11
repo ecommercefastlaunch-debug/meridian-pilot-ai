@@ -205,12 +205,17 @@ export async function syncInsights(brandId: string, adAccountId: string, opts: {
   await markAttempt(brandId, adAccountId, "insights");
   const adapter = await factory(ctx.connectionId, "read");
   const today = accountLocalDate(ctx.timezone, await withSystem((tx) => appNow(tx))); // real time outside demo
-  const [state] = await withSystem((tx) => tx<{ last_success_at: Date | null }[]>`select last_success_at from sync_state where brand_id = ${brandId} and ad_account_meta_id = ${adAccountId} and kind = 'insights'`);
+  const [state] = await withSystem((tx) => tx<{ last_success_at: Date | null; history_since: string | null; oldest: string | null }[]>`
+    select s.last_success_at, s.cursor->>'historySince' as history_since,
+      (select min(date)::text from insights_daily d where d.brand_id = s.brand_id and d.ad_account_meta_id = s.ad_account_meta_id and d.level = 'account') as oldest
+    from sync_state s where s.brand_id = ${brandId} and s.ad_account_meta_id = ${adAccountId} and s.kind = 'insights'`);
   const since = addDays(today, -(state?.last_success_at ? (opts.refetchDays ?? 7) : (opts.backfillDays ?? 30)));
+  // Older days are added one chunk per run, so a long range fills in over a few hours without a burst of calls.
+  const plan = historyPlan(today, since, state?.last_success_at ? (state.history_since ?? state.oldest ?? since) : null);
   let rows = 0;
   try {
-    for (const level of ["account", "campaign", "adset", "ad"] as const) {
-      const data = await adapter.getInsightsDaily(adAccountId, level, since, today);
+    for (const [from, to] of [[since, today] as const, ...(plan.chunk ? [plan.chunk] : [])]) for (const level of ["account", "campaign", "adset", "ad"] as const) {
+      const data = await adapter.getInsightsDaily(adAccountId, level, from, to);
       await withSystem(async (tx) => {
         for (const r of data) {
           if (r.currency && r.currency !== ctx.currency) throw new MetaApiError("invalid", `Insights currency ${r.currency} differs from account currency ${ctx.currency}`);
@@ -243,11 +248,47 @@ export async function syncInsights(brandId: string, adAccountId: string, opts: {
       }
     }
     await markSuccess(brandId, adAccountId, "insights");
+    await withSystem((tx) => tx`update sync_state set cursor = coalesce(cursor, '{}'::jsonb) || ${tx.json({ historySince: plan.historySince })}
+      where brand_id = ${brandId} and ad_account_meta_id = ${adAccountId} and kind = 'insights'`);
   } catch (err) {
     await markError(brandId, adAccountId, "insights", err);
     throw err;
   }
   return { rows };
+}
+
+/** How far back daily insights are kept downloaded: 3 months plus the 3 months before them, for comparisons. */
+export const HISTORY_DAYS = 180;
+/** Older days fetched per insights run (one run an hour), so history fills in gently. */
+export const HISTORY_CHUNK_DAYS = 30;
+
+/**
+ * Which older days this run also fetches. `stored` is the oldest day already downloaded (null on the
+ * first run, which only fetches the recent window). Returns the chunk to fetch, if any, and the oldest
+ * day that will be stored once this run succeeds.
+ */
+export function historyPlan(today: string, since: string, stored: string | null): { chunk: readonly [string, string] | null; historySince: string } {
+  const goal = addDays(today, -(HISTORY_DAYS - 1));
+  const have = stored && stored < since ? stored : since;
+  if (stored === null || have <= goal) return { chunk: null, historySince: have };
+  const to = addDays(have, -1);
+  const from = addDays(have, -HISTORY_CHUNK_DAYS) < goal ? goal : addDays(have, -HISTORY_CHUNK_DAYS);
+  return { chunk: [from, to] as const, historySince: from };
+}
+
+/**
+ * The oldest day downloaded for every one of these ad accounts (the latest of their starts), or null if any has none.
+ * Accounts synced before this was recorded fall back to their oldest stored day, which can only be later.
+ */
+export async function historyFrom(tx: Db, brandId: string, adAccountIds: string[]): Promise<string | null> {
+  if (adAccountIds.length === 0) return null;
+  const rows = await tx<{ ad_account_meta_id: string; history_since: string | null }[]>`
+    select s.ad_account_meta_id, coalesce(s.cursor->>'historySince',
+        (select min(date)::text from insights_daily d where d.brand_id = s.brand_id and d.ad_account_meta_id = s.ad_account_meta_id and d.level = 'account')) as history_since
+    from sync_state s
+    where s.brand_id = ${brandId} and s.kind = 'insights' and s.ad_account_meta_id = any(${adAccountIds}) and s.last_success_at is not null`;
+  if (rows.length < new Set(adAccountIds).size || rows.some((r) => !r.history_since)) return null;
+  return rows.map((r) => r.history_since!).sort().at(-1)!;
 }
 
 async function markAttempt(brandId: string, adAccountId: string, kind: string) {
