@@ -25,6 +25,8 @@ export const INTERVALS = {
   driveChannels: 12 * 60 * MIN,
   scheduleMonitor: 15 * MIN,
   mediaBuyerReview: 24 * 60 * MIN,
+  autopilot: 30 * MIN,
+  notion: 15 * MIN,
 };
 
 export async function tick(now = new Date()): Promise<{ enqueued: number; reaped: number }> {
@@ -85,6 +87,13 @@ export async function tick(now = new Date()): Promise<{ enqueued: number; reaped
     const watched = await tx<{ brand_id: string; tenant_id: string }[]>`select distinct s.brand_id, b.tenant_id from launch_sources s join brands b on b.id = s.brand_id where s.remember and s.status <> 'stopped'`;
     for (const w of watched) await add(tx, { kind: "launch_watch", lane: "internal", brandId: w.brand_id, tenantId: w.tenant_id, priority: 90, payload: {}, idempotencyKey: `launch_watch:${w.brand_id}:${bucket(now, INTERVALS.watchedFolders)}` });
 
+    // Autopilot: only brands whose owner started it; the cycle itself re-checks status and stop state
+    const auto = await tx<{ brand_id: string; tenant_id: string }[]>`select a.brand_id, b.tenant_id from autopilot_settings a join brands b on b.id = a.brand_id where a.status = 'running'`;
+    for (const a of auto) await add(tx, { kind: "autopilot_cycle", lane: "agent", brandId: a.brand_id, tenantId: a.tenant_id, priority: 35, payload: { brandId: a.brand_id }, idempotencyKey: `autopilot:${a.brand_id}:${bucket(now, INTERVALS.autopilot)}` });
+    // Notion Brain: copy queued entries for brands that linked a page
+    const notion = await tx<{ brand_id: string; tenant_id: string }[]>`select l.brand_id, b.tenant_id from notion_links l join brands b on b.id = l.brand_id
+      where exists (select 1 from notion_outbox o where o.brand_id = l.brand_id and o.status = 'pending' and o.next_attempt_at <= ${now})`;
+    for (const n of notion) await add(tx, { kind: "notion_sync", lane: "internal", brandId: n.brand_id, tenantId: n.tenant_id, priority: 150, payload: { brandId: n.brand_id }, idempotencyKey: `notion:${n.brand_id}:${bucket(now, INTERVALS.notion)}` });
     await add(tx, { kind: "retention", lane: "internal", priority: 200, idempotencyKey: `retention:${bucket(now, INTERVALS.retention)}` });
     return { enqueued, reaped };
   });

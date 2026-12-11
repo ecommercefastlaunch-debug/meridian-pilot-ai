@@ -1,0 +1,548 @@
+import type { Db } from "@/lib/db";
+import { formatMoney } from "@/lib/money";
+import { appNow } from "@/lib/clock";
+import { audit } from "@/domain/audit";
+import { accountContext } from "@/domain/guards";
+import { effectivePolicy, authorize } from "@/domain/policy";
+import { localDate, localTime, addDaysLocal } from "@/domain/slots";
+import { EVENT_ACTION_TYPE } from "@/domain/measurement";
+import { approvalSummary, approveDiscoveryBatch, getFolderBatch, prepareItem, refreshReadiness, saveFolderSettings, LaunchError } from "@/launch/batch";
+import { postSource } from "@/reuse/post";
+import { currentEconomics, performance, thresholds, type Thresholds } from "./economics";
+import { getSettings, type AutopilotSettings } from "./settings";
+import { proposeChange } from "./act";
+import { recordDecision } from "./decisions";
+
+/**
+ * Discovery tests: always looking for the next ad worth scaling.
+ *
+ * Each test is ONE campaign with ONE ad set and ONE ad (a one-row launch batch), with its own daily
+ * budget, linked by its test id to the source creative, the hypothesis and the results. Every test of
+ * a brand uses the same settings (market, broad audience, objective, conversion event, placements),
+ * so creatives are compared on equal terms. Money: tests share the testing allocation, which the
+ * budget ledger enforces when each batch is sent (reserveBudget with isExperiment); here we only
+ * decide how many slots to try, under a per-brand lock so a chat command and a background tick can
+ * never start the same slot twice.
+ */
+
+export const OPEN_STATES = ["launching", "testing", "awaiting_attribution", "ready_to_scale", "scaling"] as const;
+/** States whose daily budget still counts against the testing allocation. */
+const FUNDED_STATES = ["launching", "testing", "ready_to_scale"];
+
+export interface SlotView {
+  currency: string | null;
+  allocationMinor: bigint;
+  perTestMinor: bigint;
+  committedMinor: bigint;
+  funded: number;
+  openSlots: number;
+  unassignedMinor: bigint;
+  queued: number;
+  constraint: string | null;
+}
+
+export async function slotView(db: Db, s: AutopilotSettings): Promise<SlotView> {
+  const allocation = s.testAllocationMinor ?? 0n;
+  const per = s.testDailyMinor ?? 0n;
+  const [c] = await db<{ committed: bigint; funded: number; queued: number }[]>`
+    select coalesce(sum(daily_budget_minor) filter (where state = any(${FUNDED_STATES})), 0)::bigint as committed,
+      count(*) filter (where state = any(${FUNDED_STATES}))::int as funded, count(*) filter (where state = 'queued')::int as queued
+    from discovery_tests where brand_id = ${s.brandId}`;
+  const committed = BigInt(c.committed);
+  const free = allocation - committed;
+  const open = per > 0n && free > 0n ? Number(free / per) : 0;
+  const unassigned = free - BigInt(open) * per;
+  let constraint: string | null = null;
+  if (!s.testAllocationMinor || !per) constraint = "No testing budget agreed yet";
+  else if (open === 0) constraint = `All ${c.funded} test slot(s) are funded: ${formatMoney(committed, s.currency)} of the ${formatMoney(allocation, s.currency)} testing budget is committed and ${formatMoney(free > 0n ? free : 0n, s.currency)} is less than one ${formatMoney(per, s.currency)} test`;
+  return { currency: s.currency, allocationMinor: allocation, perTestMinor: per, committedMinor: committed, funded: c.funded, openSlots: open, unassignedMinor: unassigned > 0n ? unassigned : 0n, queued: c.queued, constraint };
+}
+
+// ------------------------------------------------------------------------------- candidates
+
+export interface Candidate {
+  id: string;
+  key: string;
+  source: "drive" | "post";
+  asset_id: string | null;
+  video_id: string | null;
+  post_id: string | null;
+  offer_id: string | null;
+  hook: string | null;
+  rank: number;
+  reasons: string[];
+  status: string;
+  blocked_reason: string | null;
+}
+
+const hookOf = (t: string | null | undefined) => (t ? t.replace(/\s+/g, " ").trim().slice(0, 80).toLowerCase() : null);
+const norm = (u: string | null) => (u ? u.replace(/[?#].*$/, "").replace(/\/+$/, "").toLowerCase() : null);
+
+/**
+ * Re-rank on every sync: approved Drive creatives (file processed, copy for an in-scope offer passed the
+ * claims check) and existing Page posts that link to an approved page of an in-scope offer. Deduped by
+ * creative version / post and offer; anything already tested keeps its row with its status.
+ */
+export async function refreshCandidates(db: Db, brandId: string, s?: AutopilotSettings): Promise<{ eligible: number; blocked: number }> {
+  s = s ?? (await getSettings(db, brandId));
+  if (!s.offerIds.length) return { eligible: 0, blocked: 0 };
+  const offers = await db<{ id: string; approved_urls: string[] }[]>`select id, approved_urls from offers where id = any(${s.offerIds}) and brand_id = ${brandId} and archived_at is null`;
+  const seen = new Set<string>();
+  const hooks = new Map<string, number>();
+  const rows: Array<Omit<Candidate, "id" | "status"> & { status: "eligible" | "blocked" }> = [];
+
+  if (s.creativeSources.includes("drive")) {
+    const drive = await db<{ video_id: string; variant_id: string; offer_id: string; primary_text: string | null; headline: string | null; asset_id: string | null; ads: number; created_at: Date }[]>`
+      select v.id as video_id, va.id as variant_id, va.offer_id, va.primary_text, va.headline,
+        (select la.id from library_assets la where la.video_id = v.id and la.brand_id = ${brandId} and la.merged_into is null limit 1) as asset_id,
+        (select count(*)::int from schedule_items si where si.video_id = v.id and si.ad_meta_id is not null) as ads, v.created_at
+      from videos v join variants va on va.video_id = v.id
+      where v.brand_id = ${brandId} and v.status = 'ready' and va.offer_id = any(${s.offerIds}) and va.superseded_by is null and va.internal_screening = 'passed'
+      order by v.created_at desc limit 200`;
+    for (const d of drive) {
+      const key = `drive:${d.video_id}:${d.variant_id}:${d.offer_id}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const hook = hookOf(d.primary_text ?? d.headline);
+      const reasons: string[] = ["Approved file and copy from Drive"];
+      let rank = 50;
+      if (d.ads === 0) { rank += 30; reasons.push("Never run as an ad"); }
+      else { rank -= Math.min(30, d.ads * 5); reasons.push(`Already ran in ${d.ads} ad(s)`); }
+      if (hook) {
+        const n = hooks.get(hook) ?? 0;
+        hooks.set(hook, n + 1);
+        if (n > 0) { rank -= 25; reasons.push("Same opening line as a higher-ranked creative"); } else { rank += 10; reasons.push("Distinct opening line"); }
+      }
+      rows.push({ key, source: "drive", asset_id: d.asset_id, video_id: d.video_id, post_id: null, offer_id: d.offer_id, hook, rank, reasons, status: "eligible", blocked_reason: null });
+    }
+  }
+
+  if (s.creativeSources.includes("posts")) {
+    const posts = await db<{ asset_id: string; post_id: string; message: string | null; cta_link: string | null; page_id: string | null; purchases: number; spend: bigint | null }[]>`
+      select a.id as asset_id, k.meta_key as post_id, a.details->>'message' as message, a.details->>'cta_link' as cta_link, a.details->>'page_id' as page_id,
+        coalesce((select sum(coalesce((d.actions->>'purchase')::numeric, 0)) from library_ads la join library_creatives lc on lc.creative_meta_id = la.creative_meta_id
+          join insights_daily d on d.level = 'ad' and d.object_meta_id = la.ad_meta_id
+          where lc.brand_id = ${brandId} and (lc.effective_object_story_id = k.meta_key or lc.object_story_id = k.meta_key)), 0)::int as purchases,
+        (select sum(d.spend_minor) from library_ads la join library_creatives lc on lc.creative_meta_id = la.creative_meta_id
+          join insights_daily d on d.level = 'ad' and d.object_meta_id = la.ad_meta_id
+          where lc.brand_id = ${brandId} and (lc.effective_object_story_id = k.meta_key or lc.object_story_id = k.meta_key)) as spend
+      from library_assets a join library_asset_keys k on k.asset_id = a.id and k.key_kind = 'story'
+      where a.brand_id = ${brandId} and a.merged_into is null and a.details ? 'page_id' and coalesce(a.availability, 'available') <> 'unavailable'
+      order by a.meta_created_at desc nulls last limit 200`;
+    for (const p of posts) {
+      const offer = offers.find((o) => p.cta_link && o.approved_urls.some((u) => norm(u) === norm(p.cta_link)));
+      const key = `post:${p.post_id}:${offer?.id ?? "none"}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const hook = hookOf(p.message);
+      const reasons: string[] = ["Existing Page post: reusing it keeps its likes and comments"];
+      let rank = 40;
+      if (p.purchases > 0 && p.spend) {
+        const cpp = Number(p.spend) / p.purchases;
+        reasons.push(`Earlier ads with this post: ${p.purchases} purchase(s) at about ${formatMoney(BigInt(Math.round(cpp)), s.currency)} each`);
+        rank += Math.min(40, p.purchases * 4);
+      } else if (p.spend && BigInt(p.spend) > 0n) { rank -= 10; reasons.push("Earlier ads with this post had no purchases"); }
+      else { rank += 15; reasons.push("Never promoted"); }
+      if (hook) {
+        const n = hooks.get(hook) ?? 0;
+        hooks.set(hook, n + 1);
+        if (n > 0) { rank -= 25; reasons.push("Same opening line as a higher-ranked creative"); }
+      }
+      const blocked = !offer ? (p.cta_link ? `The post links to ${p.cta_link}, which is not an approved link of the offers in scope` : "The post has no link button to send people to the offer") : null;
+      rows.push({ key, source: "post", asset_id: p.asset_id, video_id: null, post_id: p.post_id, offer_id: offer?.id ?? null, hook, rank, reasons, status: blocked ? "blocked" : "eligible", blocked_reason: blocked });
+    }
+  }
+
+  for (const r of rows) {
+    await db`insert into discovery_candidates (brand_id, key, source, asset_id, video_id, post_id, offer_id, hook, rank, reasons, status, blocked_reason, updated_at)
+      values (${brandId}, ${r.key}, ${r.source}, ${r.asset_id}, ${r.video_id}, ${r.post_id}, ${r.offer_id}, ${r.hook}, ${r.rank}, ${db.json(r.reasons as never)}, ${r.status}, ${r.blocked_reason}, now())
+      on conflict (brand_id, key) do update set rank = excluded.rank, reasons = excluded.reasons, hook = excluded.hook, updated_at = now(),
+        -- a candidate already being tested, tested or excluded keeps that status
+        status = case when discovery_candidates.status in ('testing', 'tested', 'excluded') then discovery_candidates.status else excluded.status end,
+        blocked_reason = case when discovery_candidates.status in ('testing', 'tested', 'excluded') then discovery_candidates.blocked_reason else excluded.blocked_reason end`;
+  }
+  return { eligible: rows.filter((r) => r.status === "eligible").length, blocked: rows.filter((r) => r.status === "blocked").length };
+}
+
+export async function rankedCandidates(db: Db, brandId: string, limit = 20): Promise<Candidate[]> {
+  return db<Candidate[]>`select id, key, source, asset_id, video_id, post_id, offer_id, hook, rank::float as rank, reasons, status, blocked_reason
+    from discovery_candidates where brand_id = ${brandId} and status in ('eligible', 'blocked') order by (status = 'eligible') desc, rank desc, updated_at desc limit ${limit}`;
+}
+
+// ------------------------------------------------------------------------------- starting tests
+
+export interface TestRow {
+  id: string;
+  brand_id: string;
+  candidate_id: string | null;
+  offer_id: string | null;
+  ad_account_meta_id: string;
+  currency: string;
+  source: "drive" | "post";
+  source_ref: string;
+  hypothesis: string;
+  slot_reason: string;
+  daily_budget_minor: bigint;
+  max_spend_minor: bigint;
+  max_days: number;
+  batch_id: string | null;
+  proposal_id: string | null;
+  campaign_meta_id: string | null;
+  adset_meta_id: string | null;
+  ad_meta_id: string | null;
+  state: string;
+  state_reason: string | null;
+  evidence: Record<string, unknown>;
+  spend_minor: bigint;
+  started_at: Date | null;
+  paused_at: Date | null;
+  next_review_at: Date | null;
+  idempotency_key: string;
+  created_at: Date;
+}
+
+export interface StartResult {
+  started: TestRow[];
+  queued: TestRow[];
+  skipped: Array<{ candidate: string; reason: string }>;
+  slots: SlotView;
+  constraint: string | null;
+  duplicate: boolean;
+}
+
+export class DiscoveryError extends Error {}
+
+/**
+ * Start up to `count` tests (null: fill every open slot). Must run inside a transaction: it takes a
+ * per-brand lock, so a chat command and a background tick cannot both take the last slot.
+ * Requests beyond the open slots are queued with the reason. The same idempotency key returns the
+ * tests it already made (a duplicated message or a retried job).
+ */
+export async function startTests(tx: Db, brandId: string, req: { count: number | null; key: string; actor: string }): Promise<StartResult> {
+  await tx`select pg_advisory_xact_lock(hashtextextended(${`autopilot:tests:${brandId}`}, 0))`;
+  const s = await getSettings(tx, brandId);
+  const prior = await tx<TestRow[]>`select * from discovery_tests where brand_id = ${brandId} and idempotency_key like ${`${req.key}:%`} order by created_at`;
+  if (prior.length) {
+    const slots = await slotView(tx, s);
+    return { started: prior.filter((t) => t.state !== "queued"), queued: prior.filter((t) => t.state === "queued"), skipped: [], slots, constraint: slots.constraint, duplicate: true };
+  }
+  if (s.status !== "running") throw new DiscoveryError(`Autopilot is ${s.status}. Start or resume it on Home before tests can launch.`);
+  const now = await appNow(tx);
+  if (s.suppressTestsUntil && s.suppressTestsUntil > now) throw new DiscoveryError(`Testing is paused until ${s.suppressTestsUntil.toISOString()}${s.suppressReason ? ` (${s.suppressReason})` : ""}.`);
+  if (!s.testDailyMinor || !s.testAllocationMinor || !s.testMaxSpendMinor) throw new DiscoveryError("No testing budget agreed yet. Tell Ads Pilot how much to spend per test and on testing in total.");
+  const policy = await effectivePolicy(tx, brandId, s.accountIds[0]);
+  const auth = authorize(policy, "launch_test", { kind: "agent", id: "autopilot" }, false);
+  if (auth.decision !== "execute") throw new DiscoveryError(`The spending policy does not let Autopilot launch tests: ${auth.reason}`);
+
+  await refreshCandidates(tx, brandId, s);
+  const slots = await slotView(tx, s);
+  const want = req.count ?? slots.openSlots;
+  const cands = (await rankedCandidates(tx, brandId, 50)).filter((c) => c.status === "eligible");
+  const started: TestRow[] = [];
+  const queued: TestRow[] = [];
+  const skipped: StartResult["skipped"] = [];
+  let free = slots.openSlots;
+  let n = 0;
+  for (const c of cands) {
+    if (started.length + queued.length >= want) break;
+    const fund = free > 0;
+    try {
+      const t = await createTest(tx, s, c, { key: `${req.key}:${n++}`, actor: req.actor, launch: fund, policyKey: policy.versionKey, now });
+      if (fund) { started.push(t); free--; } else queued.push(t);
+    } catch (e) {
+      // a candidate that lacks a prerequisite is skipped; the next eligible one gets the slot
+      const reason = (e as Error).message.slice(0, 300);
+      skipped.push({ candidate: c.key, reason });
+      await tx`update discovery_candidates set status = 'blocked', blocked_reason = ${reason} where id = ${c.id}`;
+    }
+  }
+  const after = await slotView(tx, s);
+  let constraint = after.constraint;
+  if (started.length + queued.length < want) constraint = `${constraint ? `${constraint}. ` : ""}Only ${started.length + queued.length} eligible creative(s) were available for the ${want} test(s) asked for`;
+  if (queued.length) constraint = `${queued.length} test(s) queued for the next free slot. ${after.constraint ?? ""}`.trim();
+  await audit(tx, { brandId, actor: req.actor, action: "autopilot.tests_started", detail: { started: started.length, queued: queued.length, skipped: skipped.length, key: req.key } });
+  return { started, queued, skipped, slots: after, constraint, duplicate: false };
+}
+
+async function createTest(tx: Db, s: AutopilotSettings, c: Candidate, o: { key: string; actor: string; launch: boolean; policyKey: string; now: Date }): Promise<TestRow> {
+  if (!c.offer_id) throw new DiscoveryError("No in-scope offer for this creative");
+  const [offer] = await tx<{ id: string; name: string; approved_urls: string[]; markets: string[]; default_page_meta_id: string | null; default_ig_meta_id: string | null }[]>`
+    select id, name, approved_urls, markets, default_page_meta_id, default_ig_meta_id from offers where id = ${c.offer_id}`;
+  const account = s.accountIds[0];
+  const ctx = await accountContext(tx, s.brandId, account);
+  if (!ctx?.currency || !ctx.timezone) throw new DiscoveryError("The ad account's currency or time zone is unknown: sync it first");
+  if (ctx.currency !== s.currency) throw new DiscoveryError(`The ad account reports in ${ctx.currency} but the testing budget is in ${s.currency}. Set a ${ctx.currency} amount.`);
+  let pageId = offer.default_page_meta_id;
+  let destination: string | null = offer.approved_urls[0] ?? null;
+  let sourceRef = c.video_id ?? "";
+  let hypothesis = "";
+  if (c.source === "post") {
+    const src = await postSource(tx, s.brandId, c.asset_id!);
+    if (!src) throw new DiscoveryError("The post behind this creative can no longer be found");
+    pageId = src.pageId;
+    destination = offer.approved_urls.find((u) => norm(u) === norm(src.ctaLink)) ?? null;
+    sourceRef = src.postId;
+    hypothesis = `Existing post ${src.postId} ("${(src.message ?? "").replace(/\s+/g, " ").slice(0, 60)}") can sell ${offer.name} at or below the cost per purchase limit when run on its own to a broad audience.`;
+  } else {
+    hypothesis = `Drive creative ${c.video_id} with the hook "${c.hook ?? "(no text)"}" can sell ${offer.name} at or below the cost per purchase limit when run on its own to a broad audience.`;
+  }
+  if (!pageId) throw new DiscoveryError(`The offer "${offer.name}" has no default Facebook Page`);
+  if (!destination) throw new DiscoveryError(`No approved landing page of "${offer.name}" matches this creative`);
+  const markets = s.markets.length ? s.markets : offer.markets;
+  if (!markets.length) throw new DiscoveryError("No market chosen: add the countries Autopilot may target");
+
+  const [t] = await tx<TestRow[]>`
+    insert into discovery_tests (brand_id, candidate_id, offer_id, ad_account_meta_id, currency, source, source_ref, hypothesis, slot_reason, daily_budget_minor, max_spend_minor, max_days,
+      state, state_reason, idempotency_key, created_by)
+    values (${s.brandId}, ${c.id}, ${offer.id}, ${account}, ${ctx.currency}, ${c.source}, ${sourceRef}, ${hypothesis}, ${c.reasons.join("; ")}, ${s.testDailyMinor!}, ${s.testMaxSpendMinor!}, ${s.testMaxDays},
+      ${o.launch ? "launching" : "queued"}, ${o.launch ? "Creating the campaign, ad set and ad (paused until scheduled)" : "Waiting for a free test slot"}, ${o.key}, ${o.actor})
+    returning *`;
+  await tx`update discovery_candidates set status = 'testing' where id = ${c.id}`;
+  if (o.launch) await launchTest(tx, s, t, { pageId, igId: offer.default_ig_meta_id, destination, markets, policyKey: o.policyKey, now: o.now });
+  return (await tx<TestRow[]>`select * from discovery_tests where id = ${t.id}`)[0];
+}
+
+/** Build the one-row batch for a test and approve it under the Autopilot policy when it is ready. */
+async function launchTest(tx: Db, s: AutopilotSettings, t: TestRow, o: { pageId: string; igId: string | null; destination: string; markets: string[]; policyKey: string; now: Date }) {
+  const [cand] = await tx<Candidate[]>`select * from discovery_candidates where id = ${t.candidate_id}`;
+  const label = `Test ${t.id.slice(0, 8)}`;
+  let batchId: string;
+  if (t.source === "post") {
+    const src = await postSource(tx, s.brandId, cand.asset_id!);
+    const [b] = await tx<{ id: string }[]>`insert into schedule_batches (brand_id, kind, source, requested_by, idempotency_key, name, offer_id, status, source_asset_id, purpose)
+      values (${s.brandId}, 'reuse', 'folder', 'agent:autopilot', ${`discovery:${t.id}`}, ${label}, ${t.offer_id}, 'awaiting_approval', ${cand.asset_id}, 'discovery') returning id`;
+    batchId = b.id;
+    await tx`insert into schedule_items (batch_id, brand_id, template_id, video_id, timezone, daily_budget_minor, currency, max_commitment_minor, status, status_reason, source_post_id, source_creative_id)
+      values (${b.id}, ${s.brandId}, null, null, 'UTC', 0, '', 0, 'draft', 'Checking the post', ${src!.postId}, ${src!.creatives.find((x) => x.adAccountId === t.ad_account_meta_id)?.creativeId ?? null})`;
+  } else {
+    const [b] = await tx<{ id: string }[]>`insert into schedule_batches (brand_id, kind, template_id, template_version, source, requested_by, idempotency_key, name, offer_id, status, purpose)
+      values (${s.brandId}, 'folder', null, null, 'folder', 'agent:autopilot', ${`discovery:${t.id}`}, ${label}, ${t.offer_id}, 'awaiting_approval', 'discovery') returning id`;
+    batchId = b.id;
+    await prepareItem(tx, b.id, cand.video_id!, "Autopilot discovery test");
+  }
+  await tx`update discovery_tests set batch_id = ${batchId}, updated_at = now() where id = ${t.id}`;
+  await saveTestSettings(tx, s, t, batchId, o);
+  await tryApprove(tx, s, t.id, o.policyKey);
+}
+
+async function saveTestSettings(tx: Db, s: AutopilotSettings, t: TestRow, batchId: string, o: { pageId: string; igId: string | null; destination: string; markets: string[]; now: Date }) {
+  const ctx = await accountContext(tx, s.brandId, t.ad_account_meta_id);
+  const tz = ctx!.timezone!;
+  // start 30 minutes from now (account-local), so Meta can review the ad; run for the test's max days
+  const start = new Date(o.now.getTime() + 30 * 60_000);
+  const startDate = localDate(tz, start);
+  const startTime = localTime(tz, start);
+  await saveFolderSettings(tx, s.brandId, batchId, {
+    adAccountId: t.ad_account_meta_id, pageId: o.pageId, igId: o.igId, destinationUrl: o.destination, countries: o.markets, ageMin: 18, ageMax: 65, placements: "advantage",
+    budgetBasis: "daily", budgetMinor: BigInt(t.daily_budget_minor), startDate, startTime, endDate: addDaysLocal(startDate, t.max_days), endTime: startTime,
+    campaignMode: "new", namingPattern: `{offer} · Discovery ${t.id.slice(0, 8)} · {date}`,
+  }, (await ownerId(tx, s))!);
+}
+
+async function ownerId(tx: Db, s: AutopilotSettings): Promise<string | null> {
+  const [r] = await tx<{ started_by: string | null }[]>`select started_by from autopilot_settings where brand_id = ${s.brandId}`;
+  return r?.started_by ?? null;
+}
+
+/** Approve a test's batch when its row is ready (file processed / post checked live). Safe to call repeatedly. */
+export async function tryApprove(tx: Db, s: AutopilotSettings, testId: string, policyKey: string): Promise<"approved" | "waiting" | "failed"> {
+  const [t] = await tx<TestRow[]>`select * from discovery_tests where id = ${testId} for update`;
+  if (!t?.batch_id || t.state !== "launching") return "waiting";
+  const b = await getFolderBatch(tx, t.batch_id);
+  if (b.status !== "awaiting_approval") return b.status === "approved" ? "approved" : "waiting";
+  const items = await tx<{ id: string; status: string; status_reason: string | null }[]>`select id, status, status_reason from schedule_items where batch_id = ${t.batch_id}`;
+  for (const it of items) await refreshReadiness(tx, it.id);
+  const sum = await approvalSummary(tx, t.batch_id);
+  if (sum.blockers.some((x) => x.startsWith("The start time is too close"))) {
+    // the row took longer to get ready than the start allowed: move the start, then try again next tick
+    const [offer] = await tx<{ default_page_meta_id: string | null; default_ig_meta_id: string | null; markets: string[] }[]>`select default_page_meta_id, default_ig_meta_id, markets from offers where id = ${t.offer_id}`;
+    const [tmpl] = await tx<{ page_meta_id: string; ig_meta_id: string | null; destination_url: string; countries: string[] }[]>`select page_meta_id, ig_meta_id, destination_url, countries from launch_templates where id = ${b.template_id}`;
+    await saveTestSettings(tx, s, t, t.batch_id, { pageId: tmpl?.page_meta_id ?? offer.default_page_meta_id!, igId: tmpl?.ig_meta_id ?? offer.default_ig_meta_id, destination: tmpl.destination_url, markets: tmpl.countries, now: await appNow(tx) });
+    return "waiting";
+  }
+  if (sum.blockers.length) {
+    const hard = items.find((i) => i.status === "draft" && /can't be used|failed the claims|not eligible|no longer/i.test(i.status_reason ?? ""));
+    if (hard) {
+      await tx`update discovery_tests set state = 'failed', state_reason = ${hard.status_reason}, updated_at = now() where id = ${t.id}`;
+      await tx`update discovery_candidates set status = 'blocked', blocked_reason = ${hard.status_reason} where id = ${t.candidate_id}`;
+      return "failed";
+    }
+    await tx`update discovery_tests set state_reason = ${`Waiting: ${sum.blockers[0]}`}, updated_at = now() where id = ${t.id}`;
+    return "waiting";
+  }
+  try {
+    const r = await approveDiscoveryBatch(tx, s.brandId, t.batch_id, (await getFolderBatch(tx, t.batch_id)).version, policyKey);
+    await tx`update discovery_tests set proposal_id = ${r.proposalId}, state_reason = 'Approved under the Autopilot policy; being sent to Meta', updated_at = now() where id = ${t.id}`;
+    return "approved";
+  } catch (e) {
+    if (e instanceof LaunchError) {
+      await tx`update discovery_tests set state_reason = ${`Waiting: ${e.message.slice(0, 300)}`}, updated_at = now() where id = ${t.id}`;
+      return "waiting";
+    }
+    throw e;
+  }
+}
+
+// ------------------------------------------------------------------------------- evaluating tests
+
+export interface TestEvidence {
+  spendMinor: bigint;
+  purchases: number;
+  valueMinor: bigint;
+  impressions: number;
+  linkClicks: number;
+  days: number;
+  lastDate: string | null;
+  fetchedAt: Date | null;
+}
+
+export async function testEvidence(db: Db, t: TestRow, goalEvent: string): Promise<TestEvidence> {
+  const action = EVENT_ACTION_TYPE[goalEvent.toLowerCase()] ?? "purchase";
+  const [r] = await db<{ spend: bigint | null; purchases: string | null; value: string | null; impressions: string | null; clicks: string | null; days: number; last: string | null; fetched: Date | null }[]>`
+    select sum(spend_minor)::bigint as spend, sum(coalesce((actions->>${action})::numeric, 0))::text as purchases, sum(coalesce((action_values->>${action})::numeric, 0))::text as value,
+      sum(impressions)::text as impressions, sum(link_clicks)::text as clicks, count(*)::int as days, max(date)::text as last, max(fetched_at) as fetched
+    from insights_daily where ad_account_meta_id = ${t.ad_account_meta_id} and level = 'adset' and object_meta_id = ${t.adset_meta_id ?? ""}`;
+  return {
+    spendMinor: BigInt(r.spend ?? 0), purchases: Number(r.purchases ?? 0), valueMinor: BigInt(Math.round(Number(r.value ?? 0))), impressions: Number(r.impressions ?? 0),
+    linkClicks: Number(r.clicks ?? 0), days: r.days, lastDate: r.last, fetchedAt: r.fetched,
+  };
+}
+
+export interface Verdict {
+  state: TestRow["state"];
+  reason: string;
+  pause: boolean;
+}
+
+/**
+ * Deterministic test rules. Never judged on a few hours of zero purchases; never past its approved
+ * exposure; promotion needs enough purchases, CPP within the limit and ROAS above the floor, on
+ * conversions that had time to arrive.
+ */
+export function judge(t: Pick<TestRow, "state" | "started_at" | "max_spend_minor" | "max_days" | "paused_at">, e: TestEvidence, th: Thresholds, s: Pick<AutopilotSettings, "minPurchases" | "conversionLagHours">, now: Date, maxDataAgeMinutes = 180): Verdict | null {
+  if (!t.started_at) return null;
+  if (!e.fetchedAt || now.getTime() - e.fetchedAt.getTime() > maxDataAgeMinutes * 60_000) return null; // stale or no data: missing reporting is never read as zero
+  const c = th.currency;
+  const hours = (now.getTime() - t.started_at.getTime()) / 3_600_000;
+  const perf = performance({ spendMinor: e.spendMinor, purchases: e.purchases, valueMinor: e.valueMinor, matured: true }, th);
+  const atLimit = e.spendMinor >= BigInt(t.max_spend_minor) || hours >= t.max_days * 24;
+  const pausedFor = t.paused_at ? (now.getTime() - t.paused_at.getTime()) / 3_600_000 : 0;
+  const matured = t.state === "awaiting_attribution" ? pausedFor >= s.conversionLagHours : hours >= s.conversionLagHours;
+  const cppOk = perf.cppMinor !== null && th.maxCppMinor !== null && perf.cppMinor <= th.maxCppMinor;
+  const roasOk = th.minRoas === null || (perf.roas !== null && perf.roas >= th.minRoas);
+  const figures = `${formatMoney(e.spendMinor, c)} spent, ${e.purchases} purchase(s)${perf.cppMinor !== null ? `, CPP ${formatMoney(perf.cppMinor, c)}` : ""}${perf.roas !== null ? `, ROAS ${perf.roas}` : ""}`;
+  const limits = `limit CPP ${th.maxCppMinor !== null ? formatMoney(th.maxCppMinor, c) : "not set"}${th.minRoas !== null ? `, ROAS floor ${th.minRoas}` : ""}`;
+
+  if (th.maxCppMinor === null) {
+    if (atLimit && t.state === "testing") return { state: "awaiting_attribution", reason: `Reached its approved limit (${figures}). Profitability unverified: no cost per purchase limit is set.`, pause: true };
+    return null;
+  }
+  if (t.state === "testing" || t.state === "ready_to_scale") {
+    if (e.purchases >= s.minPurchases && cppOk && roasOk && hours >= s.conversionLagHours) return { state: "ready_to_scale", reason: `Ready to scale: ${figures} (${limits}), after ${Math.round(hours)} h.`, pause: false };
+    // a clear loser: twice the CPP limit spent with no purchase, after a full day and the conversion lag
+    if (e.purchases === 0 && e.spendMinor >= th.maxCppMinor * 2n && hours >= Math.max(24, s.conversionLagHours)) return { state: "stopped", reason: `Stopped: ${figures} with no purchase, more than twice the ${formatMoney(th.maxCppMinor, c)} CPP limit.`, pause: true };
+    if (atLimit) return { state: "awaiting_attribution", reason: `Reached its approved limit (${figures}); paused while late purchases are counted for ${s.conversionLagHours} h.`, pause: true };
+    return null;
+  }
+  if (t.state === "awaiting_attribution" && matured) {
+    if (e.purchases >= s.minPurchases && cppOk && roasOk) return { state: "ready_to_scale", reason: `Ready to scale after attribution: ${figures} (${limits}).`, pause: false };
+    if (e.purchases === 0 || (perf.cppMinor !== null && perf.cppMinor > th.maxCppMinor * 2n)) return { state: "stopped", reason: `Did not earn its keep: ${figures} (${limits}).`, pause: false };
+    return { state: "inconclusive", reason: `Inconclusive: ${figures} (${limits}); not enough purchases to tell.`, pause: false };
+  }
+  return null;
+}
+
+/**
+ * One pass over a brand's tests: send ready batches, pick up Meta ids and delivery, judge each test,
+ * pause the ones that hit their limit, and fund queued tests from freed slots (never refunding money
+ * already spent: a closed test frees its daily budget from tomorrow's commitments, not today's spend).
+ */
+export async function advanceTests(tx: Db, brandId: string): Promise<{ approved: number; judged: number; paused: number; filled: number }> {
+  await tx`select pg_advisory_xact_lock(hashtextextended(${`autopilot:tests:${brandId}`}, 0))`;
+  const s = await getSettings(tx, brandId);
+  const policy = await effectivePolicy(tx, brandId, s.accountIds[0] ?? null);
+  const now = await appNow(tx);
+  let approved = 0, judged = 0, paused = 0, filled = 0;
+  const suppressed = !!(s.suppressTestsUntil && s.suppressTestsUntil > now);
+  const tests = await tx<TestRow[]>`select * from discovery_tests where brand_id = ${brandId} and state = any(${[...OPEN_STATES]}) order by created_at`;
+  for (const t of tests) {
+    // "stop all testing until ...": tests in flight stop spending now; late purchases are still counted
+    if (suppressed && (t.state === "testing" || (t.state === "launching" && !t.proposal_id))) {
+      const why = `Testing stopped by the owner until ${s.suppressTestsUntil!.toISOString()}${s.suppressReason ? ` (${s.suppressReason})` : ""}`;
+      if (t.state === "launching") {
+        await tx`update discovery_tests set state = 'cancelled', state_reason = ${why}, updated_at = now() where id = ${t.id}`;
+        if (t.batch_id) await tx`update schedule_batches set status = 'cancelled', updated_at = now() where id = ${t.batch_id} and status = 'awaiting_approval'`;
+        await tx`update discovery_candidates set status = 'eligible' where id = ${t.candidate_id} and status = 'testing'`;
+      } else if (t.adset_meta_id) {
+        await proposeChange(tx, { brandId, action: "pause", level: "adset", metaId: t.adset_meta_id, adAccountId: t.ad_account_meta_id, params: { test_id: t.id }, rationale: why, evidence: { test: t.id }, spendAtRiskMinor: 0n, currency: t.currency, ruleRef: "autopilot.tests_suppressed" });
+        await tx`update discovery_tests set state = 'awaiting_attribution', state_reason = ${why}, paused_at = now(), next_review_at = ${new Date(now.getTime() + s.conversionLagHours * 3_600_000)}, updated_at = now() where id = ${t.id}`;
+        paused++;
+      }
+      continue;
+    }
+    if (t.state === "launching") {
+      if (s.status === "running" && (await tryApprove(tx, s, t.id, policy.versionKey)) === "approved") approved++;
+      const [it] = await tx<{ campaign_meta_id: string | null; adset_meta_id: string | null; ad_meta_id: string | null; status: string; status_reason: string | null; slot_start: Date | null }[]>`
+        select campaign_meta_id, adset_meta_id, ad_meta_id, status, status_reason, slot_start from schedule_items where batch_id = ${t.batch_id} order by created_at limit 1`;
+      if (it?.adset_meta_id && ["meta_scheduled", "eligible", "delivering"].includes(it.status)) {
+        await tx`update discovery_tests set campaign_meta_id = ${it.campaign_meta_id}, adset_meta_id = ${it.adset_meta_id}, ad_meta_id = ${it.ad_meta_id}, state = 'testing',
+          state_reason = ${`On Meta: campaign ${it.campaign_meta_id}, ad set ${it.adset_meta_id}, ad ${it.ad_meta_id}`}, started_at = ${it.slot_start ?? now}, next_review_at = ${new Date(now.getTime() + 3_600_000)}, updated_at = now() where id = ${t.id}`;
+      } else if (it && ["failed", "cancelled", "missed"].includes(it.status)) {
+        await tx`update discovery_tests set state = 'failed', state_reason = ${it.status_reason}, updated_at = now() where id = ${t.id}`;
+      }
+      continue;
+    }
+    const econ = t.offer_id ? await currentEconomics(tx, t.offer_id) : null;
+    let th: Thresholds;
+    try { th = thresholds(econ, t.currency); } catch (e) {
+      await tx`update discovery_tests set state_reason = ${(e as Error).message}, updated_at = now() where id = ${t.id}`;
+      continue;
+    }
+    const ev = await testEvidence(tx, t, s.goalEvent);
+    await tx`update discovery_tests set spend_minor = ${ev.spendMinor}, evidence = ${tx.json({ ...ev, spendMinor: ev.spendMinor.toString(), valueMinor: ev.valueMinor.toString(), thresholds: { maxCpp: th.maxCppMinor?.toString() ?? null, minRoas: th.minRoas, basis: th.basis } } as never)} where id = ${t.id}`;
+    if (t.state === "scaling") continue;
+    const v = judge(t, ev, th, s, now, policy.brand?.max_data_age_minutes ?? 180);
+    if (!v || v.state === t.state) continue;
+    judged++;
+    if (v.pause && t.adset_meta_id) {
+      await proposeChange(tx, { brandId, action: "pause", level: "adset", metaId: t.adset_meta_id, adAccountId: t.ad_account_meta_id, params: { test_id: t.id }, rationale: v.reason, evidence: { test: t.id, ...ev, spendMinor: ev.spendMinor.toString(), valueMinor: ev.valueMinor.toString() }, spendAtRiskMinor: 0n, currency: t.currency, ruleRef: "autopilot.test_limit" });
+      paused++;
+    }
+    await tx`update discovery_tests set state = ${v.state}, state_reason = ${v.reason}, paused_at = case when ${v.pause} then now() else paused_at end,
+      decided_at = case when ${["ready_to_scale", "inconclusive", "stopped"].includes(v.state)} then now() else decided_at end,
+      next_review_at = ${new Date(now.getTime() + (v.state === "awaiting_attribution" ? s.conversionLagHours : 6) * 3_600_000)}, updated_at = now() where id = ${t.id}`;
+    if (["inconclusive", "stopped"].includes(v.state)) await tx`update discovery_candidates set status = 'tested' where id = ${t.candidate_id}`;
+    await recordDecision(tx, {
+      brandId, key: `test:${t.id}:${v.state}`, kind: v.state === "stopped" ? "stop_test" : v.state === "ready_to_scale" ? "promote" : v.pause ? "pause" : "continue",
+      adAccountId: t.ad_account_meta_id, campaignMetaId: t.campaign_meta_id, adsetMetaId: t.adset_meta_id, adMetaId: t.ad_meta_id, postId: t.source === "post" ? t.source_ref : null, testId: t.id,
+      hypothesis: t.hypothesis, rationale: v.reason, evidence: { spend: ev.spendMinor.toString(), purchases: ev.purchases, value: ev.valueMinor.toString(), days: ev.days, basis: th.basis },
+      currency: t.currency, ruleRef: "autopilot.discovery_judge", policyVersion: policy.versionKey, status: "executed",
+    });
+  }
+  // fund queued tests from free slots, unless testing is suppressed
+  if (s.status === "running" && !(s.suppressTestsUntil && s.suppressTestsUntil > now)) {
+    let slots = await slotView(tx, s);
+    const queued = await tx<TestRow[]>`select * from discovery_tests where brand_id = ${brandId} and state = 'queued' order by created_at`;
+    for (const q of queued) {
+      if (slots.openSlots <= 0) break;
+      const [offer] = await tx<{ default_page_meta_id: string | null; default_ig_meta_id: string | null; approved_urls: string[]; markets: string[] }[]>`select default_page_meta_id, default_ig_meta_id, approved_urls, markets from offers where id = ${q.offer_id}`;
+      await tx`update discovery_tests set state = 'launching', state_reason = 'A slot opened: creating the campaign, ad set and ad', updated_at = now() where id = ${q.id}`;
+      try {
+        let pageId = offer.default_page_meta_id!;
+        let dest = offer.approved_urls[0];
+        if (q.source === "post") {
+          const [cand] = await tx<Candidate[]>`select * from discovery_candidates where id = ${q.candidate_id}`;
+          const src = await postSource(tx, brandId, cand.asset_id!);
+          pageId = src!.pageId;
+          dest = offer.approved_urls.find((u) => norm(u) === norm(src!.ctaLink)) ?? dest;
+        }
+        await launchTest(tx, s, { ...q, state: "launching" }, { pageId, igId: offer.default_ig_meta_id, destination: dest, markets: s.markets.length ? s.markets : offer.markets, policyKey: policy.versionKey, now });
+        filled++;
+      } catch (e) {
+        await tx`update discovery_tests set state = 'failed', state_reason = ${(e as Error).message.slice(0, 300)}, updated_at = now() where id = ${q.id}`;
+      }
+      slots = await slotView(tx, s);
+    }
+  }
+  return { approved, judged, paused, filled };
+}

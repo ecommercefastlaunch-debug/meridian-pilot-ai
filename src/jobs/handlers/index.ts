@@ -139,6 +139,9 @@ export const HANDLERS: Record<string, Handler> = {
   launch_watch: (j) => withSystem((tx) => rescanRemembered(tx, j.brand_id!)),
   reuse_check: async (j, f) => (await import("@/audience/research")).checkReusePost(p(j, "batchId"), f),
   audience_propose: async (j, f) => (await import("@/audience/research")).proposeAudiences(p(j, "batchId"), f, { fresh: (j.payload as { fresh?: boolean }).fresh === true }),
+  study_video: async (j) => (await import("@/study/study")).runStudy(p(j, "videoId"), `worker:${(j as { locked_by?: string | null }).locked_by ?? "unknown"}`),
+  notion_sync: async (j) => (await import("@/autopilot/notion-sync")).syncNotion(p(j, "brandId")),
+  autopilot_cycle: async (j) => (await import("@/autopilot/loop")).runCycle(p(j, "brandId"), `worker:${(j as { locked_by?: string | null }).locked_by ?? "unknown"}`),
   rules_evaluate: async (j) => {
     const { evaluateRules } = await import("@/domain/rules");
     const { appNow } = await import("@/lib/clock");

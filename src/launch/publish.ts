@@ -14,7 +14,7 @@ import type { AdapterFactory } from "@/domain/executor";
 import { accountContext, preflight } from "@/domain/guards";
 import { buildTargeting, ensureVideo, markStep, prepareLaunch, runStep, VideoNotReadyError, type LaunchPlan, type LaunchRow } from "@/domain/launch";
 import { applySnapshot } from "@/domain/objects";
-import { effectivePolicy } from "@/domain/policy";
+import { authorize, effectivePolicy } from "@/domain/policy";
 import { currentInputHash, hasValidApproval, type ProposalRow } from "@/domain/proposals";
 import { localDate } from "@/domain/slots";
 
@@ -45,7 +45,7 @@ export interface FolderPlan extends LaunchPlan {
 type Outcome = { status: string; detail: string };
 
 interface BatchCtx {
-  batch: { id: string; brand_id: string; name: string | null; version: number; template_id: string; proposal_id: string; offer_id: string };
+  batch: { id: string; brand_id: string; name: string | null; version: number; template_id: string; proposal_id: string; offer_id: string; purpose: string | null };
   t: { id: string; version: number; ad_account_meta_id: string; page_meta_id: string; ig_meta_id: string | null; dataset_meta_id: string | null; conversion_event: string; destination_url: string;
     objective: string; optimization_goal: string; custom_event_type: string; countries: string[]; age_min: number; age_max: number; placements: LaunchPlan["placements"]; naming_pattern: string;
     test_daily_budget_minor: bigint; lifetime_budget_minor: bigint | null; budget_basis: "daily" | "lifetime"; currency: string; timezone: string; start_at: Date; end_at: Date;
@@ -95,7 +95,10 @@ export async function executeFolderBatch(batchId: string, version: number, facto
     }
     const current = await currentInputHash(tx, p, t.ad_account_meta_id);
     if (current.hash !== p.input_hash) return block("The brand's policy changed since approval; approvals do not carry over");
-    if (!(await hasValidApproval(tx, p))) return block("The approval expired before the batch was sent");
+    // an Autopilot discovery test is covered by the owner's Autopilot policy, checked again now; anything else needs a person's approval
+    const autopilotCovered = batch.purpose === "discovery" && p.proposed_by === "agent:autopilot"
+      && authorize(await effectivePolicy(tx, batch.brand_id, t.ad_account_meta_id), "launch_test", { kind: "agent", id: "autopilot" }, false).decision === "execute";
+    if (!autopilotCovered && !(await hasValidApproval(tx, p))) return block(batch.purpose === "discovery" ? "Autopilot no longer covers this test (paused, stopped or the policy changed)" : "The approval expired before the batch was sent");
     const ctx = await accountContext(tx, batch.brand_id, t.ad_account_meta_id);
     if (!ctx) return block("The ad account is no longer mapped to this brand");
     if (ctx.currency !== t.currency) return block("The account currency changed since approval");

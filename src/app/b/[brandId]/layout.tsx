@@ -1,4 +1,5 @@
 import Link from "next/link";
+import { AskAdsPilot } from "@/ui/ask-ads-pilot";
 import { cookies } from "next/headers";
 import { notFound } from "next/navigation";
 import { Suspense } from "react";
@@ -114,8 +115,9 @@ export default async function BrandLayout({ children, params }: { children: Reac
               <ScopeBar brandId={brandId} brands={brands} accounts={ctx.accounts} saved={saved} acctCookieName={acctCookie(brandId)} />
             </Suspense>
           </div>
+          <div className="ml-auto lg:ml-0"><AskAdsPilot brandId={brandId} /></div>
           {canLaunch ? (
-            <Link href={`${base}/campaigns/new`} className="ml-auto inline-flex min-h-11 shrink-0 items-center gap-1.5 rounded-[10px] bg-mint px-4 text-[15px] font-semibold text-navy hover:bg-[#c3f9ea] lg:ml-0">
+            <Link href={`${base}/campaigns/new`} className="inline-flex min-h-11 shrink-0 items-center gap-1.5 rounded-[10px] bg-mint px-4 text-[15px] font-semibold text-navy hover:bg-[#c3f9ea] lg:ml-0">
               <span aria-hidden className="text-lg leading-none">+</span><span>New<span className="hidden sm:inline"> campaign</span></span>
             </Link>
           ) : null}

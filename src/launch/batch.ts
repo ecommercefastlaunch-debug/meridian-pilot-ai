@@ -36,7 +36,8 @@ export interface FolderBatchRow {
   id: string;
   brand_id: string;
   kind: string;
-  purpose: "reuse_post" | "audience_test" | null;
+  purpose: "reuse_post" | "audience_test" | "discovery" | null;
+  requested_by: string;
   source_asset_id: string | null;
   name: string | null;
   status: string;
@@ -508,11 +509,32 @@ async function budgetDryRun(tx: Db, brandId: string, templateId: string, dailyOv
  */
 export async function approveFolderBatch(tx: Db, brandId: string, batchId: string, seenVersion: number, user: { id: string; role: string }, note = ""): Promise<{ proposalId: string; ads: number }> {
   if (!["owner", "approver"].includes(user.role)) throw new LaunchError("Only owners and approvers can approve paid delivery");
+  return approveFolderBatchAs(tx, brandId, batchId, seenVersion, { kind: "user", user }, note);
+}
+
+/**
+ * Autopilot discovery tests only: the owner's Autopilot policy stands in for the click, for a batch
+ * Autopilot itself prepared. Copy the claims check flagged for a person's reading is never approved
+ * this way. The send step checks the policy again before anything reaches Meta.
+ */
+export async function approveDiscoveryBatch(tx: Db, brandId: string, batchId: string, seenVersion: number, policyVersionKey: string): Promise<{ proposalId: string; ads: number }> {
+  return approveFolderBatchAs(tx, brandId, batchId, seenVersion, { kind: "autopilot", policyVersionKey }, "Autopilot discovery test");
+}
+
+type Approver = { kind: "user"; user: { id: string; role: string } } | { kind: "autopilot"; policyVersionKey: string };
+
+async function approveFolderBatchAs(tx: Db, brandId: string, batchId: string, seenVersion: number, who: Approver, note: string): Promise<{ proposalId: string; ads: number }> {
   const [locked] = await tx<FolderBatchRow[]>`select * from schedule_batches where id = ${batchId} and brand_id = ${brandId} and kind in ('folder', 'reuse') for update`;
   if (!locked) throw new LaunchError("Launch batch not found");
   if (locked.version !== seenVersion) throw new LaunchError("This batch changed after you opened it. Review it again before approving.");
+  if (who.kind === "autopilot" && (locked.purpose !== "discovery" || locked.requested_by !== "agent:autopilot")) throw new LaunchError("Autopilot can only approve its own discovery tests");
   const sum = await approvalSummary(tx, batchId);
   if (sum.blockers.length) throw new LaunchError(sum.blockers.join(". "));
+  if (who.kind === "autopilot") {
+    const flagged = await tx`select 1 from schedule_items i join variants v on v.id = i.variant_id where i.batch_id = ${batchId} and v.internal_screening = 'needs_review'`;
+    if (flagged.length) throw new LaunchError("The claims check asked a person to read this copy; Autopilot does not approve it");
+  }
+  const actor = who.kind === "user" ? `user:${who.user.id}` : "agent:autopilot";
   const [t] = await tx<{ id: string; version: number; ad_account_meta_id: string; currency: string; timezone: string; start_at: Date; end_at: Date; budget_basis: string; test_daily_budget_minor: bigint; lifetime_budget_minor: bigint | null; existing_adset_meta_id: string | null; parent_campaign_meta_id: string | null }[]>`
     select * from launch_templates where id = ${locked.template_id}`;
   const audSets = sum.audiences.filter((a) => sum.ready.some((r) => r.audience_row_id === a.id));
@@ -539,23 +561,27 @@ export async function approveFolderBatch(tx: Db, brandId: string, batchId: strin
     dataWindow: {},
     spendAtRiskMinor: sum.maxCommitmentMinor,
     currency: t.currency,
-    ruleRef: "launch.folder_batch",
-    proposedBy: "system:launch",
+    ruleRef: who.kind === "user" ? "launch.folder_batch" : "autopilot.discovery_test",
+    proposedBy: who.kind === "user" ? "system:launch" : "agent:autopilot",
   });
-  // a person who approves copy the claims check flagged takes that decision on record
-  for (const r of sum.ready) {
-    if (r.variant_id) await tx`update variants set internal_screening = 'passed', screening = screening || ${tx.json({ reviewed_by: user.id, reviewed_at: new Date().toISOString() } as never)} where id = ${r.variant_id} and internal_screening = 'needs_review'`;
+  if (who.kind === "user") {
+    // a person who approves copy the claims check flagged takes that decision on record
+    for (const r of sum.ready) {
+      if (r.variant_id) await tx`update variants set internal_screening = 'passed', screening = screening || ${tx.json({ reviewed_by: who.user.id, reviewed_at: new Date().toISOString() } as never)} where id = ${r.variant_id} and internal_screening = 'needs_review'`;
+    }
+    const ttl = Math.max(24, Math.ceil((t.start_at.getTime() - Date.now()) / 3_600_000) + 24);
+    await decideProposal(tx, proposal.id, who.user, "approve", (proposal as ProposalRow).input_hash, note, ttl);
+  } else {
+    await tx`update proposals set status = 'approved', decided_at = now(), status_reason = ${`Covered by the owner's Autopilot policy ${who.policyVersionKey}`} where id = ${proposal.id} and status = 'pending'`;
   }
-  const ttl = Math.max(24, Math.ceil((t.start_at.getTime() - Date.now()) / 3_600_000) + 24);
-  await decideProposal(tx, proposal.id, user, "approve", (proposal as ProposalRow).input_hash, note, ttl);
   for (const r of sum.ready) {
     await tx`update schedule_items set status = 'queued', status_reason = 'Approved: waiting to be sent to Meta', proposal_id = ${proposal.id}, updated_at = now() where id = ${r.id}`;
-    await tx`insert into schedule_events (item_id, brand_id, from_status, to_status, version, reason, actor) values (${r.id}, ${brandId}, 'review_pending', 'queued', ${r.version}, 'Approved', ${`user:${user.id}`})`;
+    await tx`insert into schedule_events (item_id, brand_id, from_status, to_status, version, reason, actor) values (${r.id}, ${brandId}, 'review_pending', 'queued', ${r.version}, 'Approved', ${actor})`;
   }
-  await tx`update schedule_batches set status = 'approved', proposal_id = ${proposal.id}, approved_by = ${user.id}, approved_at = now(), approval_note = ${note}, updated_at = now() where id = ${batchId}`;
+  await tx`update schedule_batches set status = 'approved', proposal_id = ${proposal.id}, approved_by = ${who.kind === "user" ? who.user.id : null}, approved_at = now(), approval_note = ${note}, updated_at = now() where id = ${batchId}`;
   await enqueue(tx, { kind: "launch_batch_execute", lane: laneForAccount(t.ad_account_meta_id), brandId, isWrite: true, priority: 45, payload: { batchId, version: locked.version }, idempotencyKey: `launch_exec:${batchId}:v${locked.version}`, maxAttempts: 8 });
   await resolveAlert(tx, brandId, `launch_review:${batchId}`);
-  await audit(tx, { brandId, actor: `user:${user.id}`, action: "launch.batch_approved", target: batchId, proposalId: proposal.id, detail: { ads: sum.ready.length, version: locked.version, max: formatMoney(sum.maxCommitmentMinor, t.currency) } });
+  await audit(tx, { brandId, actor, action: "launch.batch_approved", target: batchId, proposalId: proposal.id, detail: { ads: sum.ready.length, version: locked.version, max: formatMoney(sum.maxCommitmentMinor, t.currency), by: who.kind } });
   return { proposalId: proposal.id, ads: sum.ready.length };
 }
 

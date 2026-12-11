@@ -21,7 +21,6 @@ export const MOVED_ROUTES: Array<[from: string, to: string]> = [
   ["drive", "creatives/drive"],
   ["creative", "creatives/performance"],
   ["setup", "settings/brand"],
-  ["autopilot", "settings/automation"],
   ["rules", "settings/rules"],
   ["history", "settings/activity"],
   ["agents", "settings/agents"],

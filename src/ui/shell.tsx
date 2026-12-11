@@ -16,6 +16,13 @@ const ICONS: Record<string, ReactNode> = {
       <path d="m4 16 4.5-4.5 3.5 3.5 2.5-2.5L20 18" />
     </>
   ),
+  autopilot: (
+    <>
+      <circle cx="12" cy="12" r="7.5" />
+      <path d="M12 7.5V12l3 2" />
+      <path d="M3.5 12h1.5M19 12h1.5" />
+    </>
+  ),
   account: (
     <>
       <circle cx="12" cy="9" r="3.5" />
@@ -38,10 +45,11 @@ function sections(brandId: string) {
     { key: "home", label: "Home", href: base, match: (p: string) => p === base || p.startsWith(`${base}/review`) },
     { key: "campaigns", label: "Campaigns", href: `${base}/campaigns`, match: (p: string) => p.startsWith(`${base}/campaigns`) },
     { key: "creatives", label: "Creatives", href: `${base}/creatives`, match: (p: string) => p.startsWith(`${base}/creatives`) },
+    { key: "autopilot", label: "Autopilot", href: `${base}/autopilot`, match: (p: string) => p.startsWith(`${base}/autopilot`) },
   ];
 }
 
-/** Desktop rail and mobile bottom bar share the same three destinations. */
+/** Desktop rail and mobile bottom bar share the same destinations. */
 export function NavLinks({ brandId, badge, variant }: { brandId: string; badge: number; variant: "rail" | "bottom" }) {
   const path = usePathname();
   return (
