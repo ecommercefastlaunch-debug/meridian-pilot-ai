@@ -103,18 +103,41 @@ describe("Meta OAuth", () => {
     expect(r2).toMatchObject({ connectionId: r.connectionId, reconnected: true });
   });
 
-  it("discovers ad accounts without listing businesses when business_management is not granted", async () => {
+  it("discovers ad accounts without listing businesses when business_management is declined", async () => {
     const s = await startOAuth(db(), owner());
-    expect(new URL(s.url).searchParams.get("scope")!.split(",")).not.toContain("business_management");
+    // asked for, so Business Managers can be shown; the person may still decline it
+    expect(new URL(s.url).searchParams.get("scope")!.split(",")).toContain("business_management");
     const readOnly = async () => ({ ...(await inspect()), userId: "meta-user-readonly", scopes: ["ads_read", "pages_show_list", "pages_read_engagement"] });
     const r = await completeOAuth({ code: "c", state: s.state, cookieState: s.state }, owner(), { fetch: fakeFetch, inspect: readOnly });
-    expect(r.declined).toEqual(["instagram_basic"]);
+    expect(r.declined).toEqual(["instagram_basic", "business_management"]);
     const asked: string[] = [];
     const factory = async () => ({ discoverAssets: async (kind: string) => { asked.push(kind); throw new Error("me/businesses needs business_management"); } }) as unknown as MetaAdapter;
     await expect(discoverPage(r.connectionId, "business", null, null, factory)).resolves.toEqual({ upserted: 0, next: null });
     expect(asked).toEqual([]);
     const next = await db()<{ kind: string }[]>`select payload->>'kind' as kind from jobs where kind = 'discover_assets' and payload->>'connectionId' = ${r.connectionId} and payload->>'kind' = 'ad_account'`;
     expect(next.length).toBe(1);
+  });
+
+  it("reads every page again when the same lists are discovered a second time", async () => {
+    const s = await startOAuth(db(), owner());
+    const other = async () => ({ ...(await inspect()), userId: "meta-user-rescan", scopes: ["ads_read", "pages_show_list", "pages_read_engagement"] });
+    const r = await completeOAuth({ code: "c", state: s.state, cookieState: s.state }, owner(), { fetch: fakeFetch, inspect: other });
+    // Meta hands back the same cursor each time an unchanged list is read
+    const factory = async () => ({
+      discoverAssets: async (kind: string, cursor: string | null) => cursor
+        ? { items: [{ kind, metaId: "act_rescan_2", name: "Second page" }], nextCursor: null }
+        : { items: [{ kind, metaId: "act_rescan_1", name: "First page" }], nextCursor: "SAME-CURSOR" },
+    }) as unknown as MetaAdapter;
+    const nextPages = async () => (await db()`select 1 from jobs where kind = 'discover_assets' and payload->>'connectionId' = ${r.connectionId} and payload->>'kind' = 'ad_account' and payload->>'cursor' = 'SAME-CURSOR'`).length;
+    await discoverPage(r.connectionId, "ad_account", null, null, factory);
+    expect(await nextPages()).toBe(1);
+    await discoverPage(r.connectionId, "ad_account", null, null, factory);
+    expect(await nextPages()).toBe(2);
+    // the follow-up job keeps its run, so its own follow-ups stay in that run
+    const [job] = await db()<{ payload: { run: string } }[]>`select payload from jobs where kind = 'discover_assets' and payload->>'connectionId' = ${r.connectionId} and payload->>'cursor' = 'SAME-CURSOR' order by created_at desc limit 1`;
+    await discoverPage(r.connectionId, "ad_account", "SAME-CURSOR", null, factory, job.payload.run);
+    const pages = await db()<{ n: number }[]>`select count(*)::int as n from jobs where kind = 'discover_assets' and payload->>'connectionId' = ${r.connectionId} and payload->>'kind' = 'page' and payload->>'run' = ${job.payload.run}`;
+    expect(pages[0].n).toBe(1);
   });
 
   it("lists ad accounts without the owning business when business_management is missing", async () => {

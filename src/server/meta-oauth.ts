@@ -19,8 +19,10 @@ import type { TokenInfo } from "@/meta/types";
  * feature that needs them (docs/meta-capabilities.md section 3).
  */
 export const SCOPE_SETS = {
-  // business_management is not read-only: it lets an app manage a whole business portfolio
-  read: ["ads_read", "pages_show_list", "pages_read_engagement", "instagram_basic"],
+  // business_management is the only way Meta shows which Business Manager owns each ad account,
+  // Page and pixel, so owners can pick a brand's assets by portfolio. Meta words it as "Manage your
+  // business"; this app only reads with it (no write path uses it without ads_management).
+  read: ["ads_read", "pages_show_list", "pages_read_engagement", "instagram_basic", "business_management"],
   manage: ["ads_management", "pages_manage_ads", "business_management"],
   leads: ["leads_retrieval"],
 } as const;

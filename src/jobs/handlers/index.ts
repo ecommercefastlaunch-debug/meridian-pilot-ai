@@ -32,7 +32,7 @@ function settle(o: ExecOutcome): ExecOutcome {
 
 export const HANDLERS: Record<string, Handler> = {
   connection_check: (j, f) => checkConnection(p(j, "connectionId"), f),
-  discover_assets: (j, f) => discoverPage(p(j, "connectionId"), p<AssetKind>(j, "kind"), p<string | null>(j, "cursor"), p<string | null>(j, "parent"), f),
+  discover_assets: (j, f) => discoverPage(p(j, "connectionId"), p<AssetKind>(j, "kind"), p<string | null>(j, "cursor"), p<string | null>(j, "parent"), f, p<string | undefined>(j, "run") ?? null),
   verify_grant: (j, f) => verifyAccountGrant(p(j, "brandId"), p(j, "adAccountId"), f),
   sync_structure: (j, f) => syncStructure(p(j, "brandId"), p(j, "adAccountId"), f),
   sync_insights: (j, f) => syncInsights(p(j, "brandId"), p(j, "adAccountId"), {}, f),

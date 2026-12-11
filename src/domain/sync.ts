@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { withSystem, type Db } from "@/lib/db";
 import { appNow } from "@/lib/clock";
 import { adapterForConnection } from "@/meta";
@@ -57,11 +58,15 @@ const DISCOVERY_ORDER: AssetKind[] = ["business", "ad_account", "page"];
 /**
  * Paginated discovery with checkpoints: each page is upserted, then the next page is enqueued as
  * its own job (carrying the cursor), so a crash resumes from the last completed page.
+ *
+ * Every follow-up job carries the discovery run's id in its idempotency key. Meta returns the same
+ * cursors each time an unchanged list is read, so a key built from the cursor alone matched the
+ * previous run's job, was dropped as a duplicate, and a re-scan stopped after the first page.
  */
-export async function discoverPage(connectionId: string, kind: AssetKind, cursor: string | null, parent: string | null, factory: AdapterFactory = defaultFactory): Promise<{ upserted: number; next: string | null }> {
-  // Listing business portfolios needs business_management, which a read-only connection does not
-  // ask for (it also lets an app manage the portfolio). Without it, skip straight to ad accounts and
-  // Pages the person is assigned to.
+export async function discoverPage(connectionId: string, kind: AssetKind, cursor: string | null, parent: string | null, factory: AdapterFactory = defaultFactory, run: string | null = null): Promise<{ upserted: number; next: string | null }> {
+  const runId = run ?? randomUUID();
+  // Listing business portfolios needs business_management. When the person declined it, skip straight
+  // to the ad accounts and Pages they are assigned to; their Business Manager then stays unknown.
   const [conn] = await withSystem((tx) => tx<{ scopes: string[] }[]>`select scopes from meta_connections where id = ${connectionId}`);
   const skipBusinesses = kind === "business" && !(conn?.scopes ?? []).includes("business_management");
   const page = skipBusinesses
@@ -81,24 +86,24 @@ export async function discoverPage(connectionId: string, kind: AssetKind, cursor
           details = excluded.details, last_seen_at = now()`;
     }
     if (page.nextCursor) {
-      await enqueue(tx, { kind: "discover_assets", lane: laneForConnection(connectionId), tenantId: c.tenant_id, payload: { connectionId, kind, cursor: page.nextCursor, parent }, idempotencyKey: `discover:${connectionId}:${kind}:${parent ?? "-"}:${page.nextCursor}` });
+      await enqueue(tx, { kind: "discover_assets", lane: laneForConnection(connectionId), tenantId: c.tenant_id, payload: { connectionId, kind, cursor: page.nextCursor, parent, run: runId }, idempotencyKey: `discover:${connectionId}:${kind}:${parent ?? "-"}:${runId}:${page.nextCursor}` });
     } else {
       // after the last page of a kind, discover the dependent kinds
       const i = DISCOVERY_ORDER.indexOf(kind);
       if (i >= 0 && i < DISCOVERY_ORDER.length - 1 && !parent) {
         const nextKind = DISCOVERY_ORDER[i + 1];
-        await enqueue(tx, { kind: "discover_assets", lane: laneForConnection(connectionId), tenantId: c.tenant_id, payload: { connectionId, kind: nextKind, cursor: null, parent: null }, idempotencyKey: `discover:${connectionId}:${nextKind}:-:start:${Date.now()}` });
+        await enqueue(tx, { kind: "discover_assets", lane: laneForConnection(connectionId), tenantId: c.tenant_id, payload: { connectionId, kind: nextKind, cursor: null, parent: null, run: runId }, idempotencyKey: `discover:${connectionId}:${nextKind}:-:${runId}:start` });
       }
       if (kind === "page") {
         const pages = await tx<{ meta_id: string }[]>`select meta_id from meta_assets where connection_id = ${connectionId} and kind = 'page'`;
         for (const p of pages) {
-          await enqueue(tx, { kind: "discover_assets", lane: laneForConnection(connectionId), tenantId: c.tenant_id, payload: { connectionId, kind: "ig_account", cursor: null, parent: p.meta_id }, idempotencyKey: `discover:${connectionId}:ig:${p.meta_id}:${Date.now()}` });
-          await enqueue(tx, { kind: "discover_assets", lane: laneForConnection(connectionId), tenantId: c.tenant_id, payload: { connectionId, kind: "lead_form", cursor: null, parent: p.meta_id }, idempotencyKey: `discover:${connectionId}:forms:${p.meta_id}:${Date.now()}` });
+          await enqueue(tx, { kind: "discover_assets", lane: laneForConnection(connectionId), tenantId: c.tenant_id, payload: { connectionId, kind: "ig_account", cursor: null, parent: p.meta_id, run: runId }, idempotencyKey: `discover:${connectionId}:ig:${p.meta_id}:${runId}` });
+          await enqueue(tx, { kind: "discover_assets", lane: laneForConnection(connectionId), tenantId: c.tenant_id, payload: { connectionId, kind: "lead_form", cursor: null, parent: p.meta_id, run: runId }, idempotencyKey: `discover:${connectionId}:forms:${p.meta_id}:${runId}` });
         }
       }
       if (kind === "ad_account") {
         const accts = await tx<{ meta_id: string }[]>`select meta_id from meta_assets where connection_id = ${connectionId} and kind = 'ad_account'`;
-        for (const a of accts) await enqueue(tx, { kind: "discover_assets", lane: laneForConnection(connectionId), tenantId: c.tenant_id, payload: { connectionId, kind: "dataset", cursor: null, parent: a.meta_id }, idempotencyKey: `discover:${connectionId}:ds:${a.meta_id}:${Date.now()}` });
+        for (const a of accts) await enqueue(tx, { kind: "discover_assets", lane: laneForConnection(connectionId), tenantId: c.tenant_id, payload: { connectionId, kind: "dataset", cursor: null, parent: a.meta_id, run: runId }, idempotencyKey: `discover:${connectionId}:ds:${a.meta_id}:${runId}` });
       }
     }
   });

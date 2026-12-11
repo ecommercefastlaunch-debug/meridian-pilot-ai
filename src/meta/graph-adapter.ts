@@ -116,8 +116,15 @@ export class GraphAdapter implements MetaAdapter {
       }
       case "page": {
         if (!parentMetaId) {
-          const r = await this.client.get<Paged<{ id: string; name: string; tasks?: string[] }>>("me/accounts", { ...params, fields: "id,name,tasks" });
-          return page(r, (p) => ({ kind, metaId: p.id, name: p.name, relationship: "personal", tasks: p.tasks ?? [] }));
+          // The owning business, like an ad account's, is visible only with business_management.
+          try {
+            const r = await this.client.get<Paged<{ id: string; name: string; tasks?: string[]; business?: { id: string } }>>("me/accounts", { ...params, fields: "id,name,tasks,business{id}" });
+            return page(r, (p) => ({ kind, metaId: p.id, name: p.name, businessMetaId: p.business?.id ?? null, relationship: p.business ? "shared" : "personal", tasks: p.tasks ?? [] }));
+          } catch (e) {
+            if (!(e instanceof MetaApiError) || !/business_management/.test(e.message)) throw e;
+            const r = await this.client.get<Paged<{ id: string; name: string; tasks?: string[] }>>("me/accounts", { ...params, fields: "id,name,tasks" });
+            return page(r, (p) => ({ kind, metaId: p.id, name: p.name, relationship: "personal", tasks: p.tasks ?? [] }));
+          }
         }
         const [edge, after] = decodeCursor(cursor, "owned_pages");
         const r = await this.client.get<Paged<{ id: string; name: string }>>(`${parentMetaId}/${edge}`, { limit: 100, after: after ?? undefined, fields: "id,name" });

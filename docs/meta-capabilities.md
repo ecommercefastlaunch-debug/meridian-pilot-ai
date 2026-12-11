@@ -44,7 +44,7 @@ The app starts with read access and asks for more only when an owner turns on a 
 
 | Feature (setting) | Permissions | Notes |
 |---|---|---|
-| Connect and report (always) | `ads_read`, `pages_show_list`, `pages_read_engagement` | `business_management` is left out: it lets the app manage a whole portfolio. Discovery then skips `me/businesses` |
+| Connect and report (always) | `ads_read`, `pages_show_list`, `pages_read_engagement`, `business_management` | `business_management` (Meta: "Manage your business") is the only way to see which Business Manager owns each ad account, Page and pixel, so Brand setup can group them. The owner chose to include it on 2026-12-11; the app only reads with it. If it is declined, discovery skips `me/businesses` and the owner shows as "not shown by Meta" |
 | Manage campaigns (Approval or Autopilot mode) | + `ads_management`, `pages_manage_ads`, `pages_read_engagement` | |
 | Lead form outcomes (lead-gen preset) | + `leads_retrieval` | The app stores lead **counts** only, never field data |
 | Comment summaries (off by default) | + `pages_read_user_content` | Aggregated into creative feedback; comments are treated as untrusted text |

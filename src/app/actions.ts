@@ -219,15 +219,17 @@ export async function saveBrandSetupAction(fd: FormData) {
 
 export async function mapAssetAction(fd: FormData) {
   return run(fd, ["owner"], async (u, brandId) => {
-    await withSystem(async (tx) => {
+    const kind = await withSystem(async (tx) => {
       const [a] = await tx<{ id: string; kind: string; meta_id: string; tenant_id: string }[]>`select id, kind, meta_id, tenant_id from meta_assets where id = ${s(fd, "assetId")}`;
       if (!a || a.tenant_id !== u.tenantId) throw new AuthError("Asset not found", 404);
       await tx`insert into asset_grants (brand_id, asset_id, kind, meta_id, created_by) values (${brandId}, ${a.id}, ${a.kind}, ${a.meta_id}, ${u.id})`;
       await audit(tx, { brandId, actor: `user:${u.id}`, action: "asset.mapped", target: a.meta_id, detail: { kind: a.kind } });
       if (a.kind === "ad_account")
         await enqueue(tx, { kind: "verify_grant", lane: laneForAccount(a.meta_id), brandId, tenantId: u.tenantId, priority: 15, payload: { brandId, adAccountId: a.meta_id }, idempotencyKey: `verify:${brandId}:${a.meta_id}:${Date.now()}` });
+      return a.kind;
     });
-    return "Mapped. The ad account is checked against Meta before anything can be created in it.";
+    return kind === "ad_account" ? "Ad account added. It is checked against Meta before anything can be created in it."
+      : kind === "page" ? "Facebook Page added." : kind === "dataset" ? "Pixel added." : "Added to this brand.";
   });
 }
 

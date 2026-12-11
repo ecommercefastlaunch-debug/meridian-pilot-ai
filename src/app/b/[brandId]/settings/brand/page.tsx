@@ -1,9 +1,9 @@
 import { requireUser } from "@/server/session";
 import { mapAssetAction, markTrackingAction, saveBrandSetupAction, saveOfferAction } from "@/app/actions";
-import { sql } from "@/lib/db";
 import { brandRead, loadBrand } from "@/ui/data";
 import { Button, Field, FlashMessages, inputCls, PageHead, Panel, Tag } from "@/ui/components";
 import { ago } from "@/ui/format";
+import { ACCOUNT_STATUS, assetChoices, assetNames, type PickGroup, type PickKind } from "@/ui/asset-choices";
 
 interface Offer {
   id: string; name: string; description: string; offer_type: string; markets: string[]; approved_urls: string[]; language: string; price_minor: bigint | null; currency: string | null;
@@ -58,7 +58,50 @@ function OfferForm({ brandId, o, disabled }: { brandId: string; o?: Offer; disab
   );
 }
 
-export default async function Setup({ params, searchParams }: { params: Promise<{ brandId: string }>; searchParams: Promise<{ msg?: string; error?: string }> }) {
+const KIND_LABEL: Record<string, string> = { ad_account: "Ad account", page: "Facebook Page", dataset: "Pixel", ig_account: "Instagram account" };
+const PICKERS: { kind: PickKind; title: string }[] = [
+  { kind: "ad_account", title: "Ad account" },
+  { kind: "page", title: "Facebook Page" },
+  { kind: "dataset", title: "Pixel" },
+];
+
+function optionText(kind: PickKind, a: PickGroup["items"][number]): string {
+  const bits = [a.name, a.metaId];
+  if (kind === "ad_account") {
+    if (a.currency) bits.push(a.currency);
+    if (a.accountStatus !== null && a.accountStatus !== 1) bits.push(ACCOUNT_STATUS[a.accountStatus] ?? `status ${a.accountStatus}`);
+    if (a.usedElsewhere) bits.push("used by another brand");
+  }
+  if (kind === "dataset" && a.seenOn) bits.push(`on ${a.seenOn}`);
+  return bits.join(" · ");
+}
+
+function AssetPicker({ brandId, kind, title, groups, searching }: { brandId: string; kind: PickKind; title: string; groups: PickGroup[]; searching: boolean }) {
+  const count = groups.reduce((n, g) => n + g.items.length, 0);
+  const id = `pick-${kind}`;
+  return (
+    <form action={mapAssetAction} className="flex flex-col gap-2 rounded border border-rule p-3">
+      <input type="hidden" name="brandId" value={brandId} />
+      <input type="hidden" name="returnTo" value={`/b/${brandId}/settings/brand`} />
+      <label htmlFor={id} className="text-sm font-medium">{title} <span className="font-normal text-ink-soft">({count}{groups.length > 1 ? ` in ${groups.length} groups` : ""})</span></label>
+      {count === 0 ? <p className="text-sm text-ink-soft">{searching ? "Nothing matches the search." : "None found yet."}</p> : (
+        <>
+          <select id={id} name="assetId" required defaultValue="" className={inputCls}>
+            <option value="" disabled>Choose…</option>
+            {groups.map((g) => (
+              <optgroup key={g.businessId ?? "none"} label={`${g.label} (${g.items.length})`}>
+                {g.items.map((a) => <option key={a.id} value={a.id} disabled={a.usedElsewhere}>{optionText(kind, a)}</option>)}
+              </optgroup>
+            ))}
+          </select>
+          <div><Button tone="quiet">Map to this brand</Button></div>
+        </>
+      )}
+    </form>
+  );
+}
+
+export default async function Setup({ params, searchParams }: { params: Promise<{ brandId: string }>; searchParams: Promise<{ msg?: string; error?: string; q?: string }> }) {
   const { brandId } = await params;
   const sp = await searchParams;
   const user = await requireUser();
@@ -71,14 +114,10 @@ export default async function Setup({ params, searchParams }: { params: Promise<
     grants: await tx<{ meta_id: string; kind: string; verification_status: string; verification_detail: string | null }[]>`select meta_id, kind, verification_status, verification_detail from asset_grants where brand_id = ${brandId} order by kind, meta_id`,
     tracking: await tx<{ signal: string; status: string; detail: string | null; last_event_at: Date | null }[]>`select signal, status, detail, last_event_at from tracking_health where brand_id = ${brandId} order by signal`,
   }));
-  // discovered assets in this workspace that no brand has mapped yet (asset tables carry no brand)
-  const unmapped = isOwner
-    ? await sql()<{ id: string; kind: string; meta_id: string; name: string; currency: string | null }[]>`
-        select ma.id, ma.kind, ma.meta_id, ma.name, ma.currency from meta_assets ma join meta_connections mc on mc.id = ma.connection_id
-        where ma.tenant_id = ${user.tenantId} and mc.status = 'active' and ma.kind in ('ad_account','page','ig_account','dataset')
-          and not exists (select 1 from asset_grants ag where ag.asset_id = ma.id and ag.brand_id = ${brandId})
-        order by ma.kind, ma.name limit 100`
-    : [];
+  // everything the workspace's live Meta connections can see that this brand has not mapped yet
+  const q = (sp.q ?? "").trim();
+  const choices = isOwner ? await assetChoices(user.tenantId, brandId, q) : null;
+  const names = await assetNames(user.tenantId, grants.map((g) => g.meta_id));
   const canTrack = isOwner || ctx.role === "operator";
   return (
     <>
@@ -113,33 +152,27 @@ export default async function Setup({ params, searchParams }: { params: Promise<
           <ul className="space-y-1 text-sm">
             {grants.map((g) => (
               <li key={g.meta_id} className="flex flex-wrap items-center gap-2">
-                <span>{g.kind.replace("_", " ")} {g.meta_id}</span>
+                <span>{KIND_LABEL[g.kind] ?? g.kind.replace("_", " ")}: {names.get(g.meta_id) ?? g.meta_id} <span className="text-ink-soft">{g.meta_id}</span></span>
                 <Tag tone={g.verification_status === "verified" ? "ok" : g.verification_status === "failed" ? "stop" : "warn"}>{g.verification_status}</Tag>
                 {g.verification_detail && g.verification_status !== "verified" ? <span className="text-xs text-ink-soft">{g.verification_detail}</span> : null}
               </li>
             ))}
             {grants.length === 0 ? <li className="text-ink-soft">Nothing mapped yet.</li> : null}
           </ul>
-          {isOwner ? (
-            unmapped.length ? (
-              <div className="mt-4 border-t border-rule pt-3">
-                <p className="mb-2 text-sm font-medium">Available from your Meta connections</p>
-                <ul className="space-y-1 text-sm">
-                  {unmapped.map((a) => (
-                    <li key={a.id}>
-                      <form action={mapAssetAction} className="flex flex-wrap items-center gap-2">
-                        <input type="hidden" name="brandId" value={brandId} />
-                        <input type="hidden" name="returnTo" value={`/b/${brandId}/settings/brand`} />
-                        <input type="hidden" name="assetId" value={a.id} />
-                        <span>{a.kind.replace("_", " ")}: {a.name} <span className="text-ink-soft">{a.meta_id}{a.currency ? ` · ${a.currency}` : ""}</span></span>
-                        <button className="text-xs underline underline-offset-2">Map to this brand</button>
-                      </form>
-                    </li>
-                  ))}
-                </ul>
-                <p className="mt-2 text-xs text-ink-soft">An ad account can belong to one brand only. Mapping is checked against Meta before anything is created.</p>
+          {choices ? (
+            <div className="mt-4 border-t border-rule pt-4">
+              <p className="text-sm font-medium">Add from your Meta connections</p>
+              <p className="mb-3 text-xs text-ink-soft">Everything your Meta login can see, grouped by Business Manager. Each brand needs its ad account, its Facebook Page and its pixel.</p>
+              <form method="get" className="mb-4 flex max-w-xl items-center gap-2">
+                <input name="q" defaultValue={q} placeholder="Search by name, ID or Business Manager" aria-label="Search Meta assets" className={inputCls} />
+                <button className="shrink-0 rounded border border-rule px-3 py-1.5 text-sm">Search</button>
+                {q ? <a href={`/b/${brandId}/settings/brand`} className="shrink-0 text-sm underline underline-offset-2">Clear</a> : null}
+              </form>
+              <div className="grid gap-4 lg:grid-cols-3">
+                {PICKERS.map((pk) => <AssetPicker key={pk.kind} brandId={brandId} kind={pk.kind} title={pk.title} groups={choices[pk.kind]} searching={q !== ""} />)}
               </div>
-            ) : <p className="mt-3 text-sm text-ink-soft">No unmapped assets. Connect Meta or refresh discovery on the Connections page.</p>
+              <p className="mt-3 text-xs text-ink-soft">An ad account can belong to one brand only. Each choice is checked against Meta before anything is created in it. Missing something? Reconnect on the Connections page and it is looked up again.</p>
+            </div>
           ) : null}
         </Panel>
 
