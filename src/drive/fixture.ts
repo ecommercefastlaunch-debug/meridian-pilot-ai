@@ -132,6 +132,12 @@ export class FixtureDriveClient implements DriveClient {
     return (r?.visible_to ?? []).map((e) => ({ type: e === "*" ? "anyone" : "user", role: "reader", emailAddress: e === "*" ? undefined : e }));
   }
 
+  async createFolder(name: string, parentId: string | null): Promise<DriveFile> {
+    const id = `fx-folder-${randomUUID()}`;
+    await FixtureDriveClient.folder(this.db(), id, name, parentId, [this.identity]);
+    return (await this.getFile(id))!;
+  }
+
   // ------------------------------------------------------------------ simulation controls (demo / tests)
   static async folder(db: Db, folderId: string, name: string, parentId: string | null, visibleTo: string[], driveId: string | null = null) {
     await db`insert into demo_drive_state (file_id, parent_id, drive_id, name, mime_type, owner_email, visible_to, is_folder)

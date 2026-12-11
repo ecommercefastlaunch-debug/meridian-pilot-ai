@@ -46,8 +46,12 @@ test("owner sees every screen with demo data clearly marked", async ({ page }) =
     await page.screenshot({ path: `${SHOTS}/${(path || "/home").slice(1).replace(/\//g, "-")}.png`, fullPage: true });
   }
   await page.goto("/connections");
-  await expect(page.getByRole("heading", { level: 1, name: "Meta connections" })).toBeVisible();
-  await expect(page.getByText(/demo mode/)).toBeVisible();
+  await expect(page.getByRole("heading", { level: 1, name: "Connections" })).toBeVisible();
+  await expect(page.getByText(/runs in demo mode/)).toBeVisible();
+  // Google Drive and the Mac worker are shown, and live Google sign-in is off in demo mode
+  await expect(page.getByRole("heading", { level: 2, name: "Google Drive" })).toBeVisible();
+  await expect(page.getByText("Live Google connections are switched off in demo mode.")).toBeVisible();
+  await expect(page.getByRole("heading", { level: 2, name: "Mac worker" })).toBeVisible();
   await page.screenshot({ path: `${SHOTS}/connections.png`, fullPage: true });
 });
 

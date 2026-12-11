@@ -10,6 +10,9 @@ import { Button, Empty, Field, FlashMessages, inputCls, PageHead, Panel, Tag } f
 import { ago, when } from "@/ui/format";
 import { brandSetup, loadWorkspace } from "@/ui/asset-choices";
 import { BrandAssetSetup } from "@/ui/brand-assets";
+import { GoogleDrivePanel, MacWorkerPanel, type GoogleConnRow } from "@/ui/google-mac-panels";
+import { googleSignInAvailable } from "@/server/google-oauth";
+import { workerStatus } from "@/ui/worker-status";
 
 interface Conn {
   id: string; environment: string; adapter: string; meta_user_name: string | null; scopes: string[]; declined_scopes: string[]; token_type: string | null; access_tier: string | null;
@@ -34,13 +37,17 @@ export default async function Connections({ searchParams }: { searchParams: Prom
   const editable = brands.filter((b) => user.roles[b.id] === "owner");
   const brandNames = new Map(brands.map((b) => [b.id, b.name]));
   const ws = editable.length && conns.length ? await loadWorkspace(user.tenantId) : null;
+  const googleConns = await sql()<GoogleConnRow[]>`select id, kind, identity_email, status, status_detail, root_folder_id, last_checked_at, created_at
+    from google_connections where tenant_id = ${user.tenantId} and environment = ${appEnv} and status <> 'revoked' order by created_at`;
+  const google = googleSignInAvailable();
+  const mac = await workerStatus(sql(), appEnv);
   return (
     <div className="mx-auto max-w-5xl px-4 py-6">
       <div className="mb-6 flex items-center justify-between text-sm">
         <Link href={brands[0] ? `/b/${brands[0].id}` : "/"} className="underline underline-offset-2">Back to brands</Link>
         <form action={logoutAction}><button className="underline underline-offset-2">Sign out</button></form>
       </div>
-      <PageHead title="Meta connections" intro="Connections start read-only. Write permissions are asked for only when an owner turns on campaign management, and every brand must still be mapped to its own ad account." />
+      <PageHead title="Connections" intro="Meta connections start read-only. Write permissions are asked for only when an owner turns on campaign management, and every brand must still be mapped to its own ad account." />
       <FlashMessages msg={(sp.b ? undefined : sp.msg) ?? (sp.connected ? "Connected. Your Business Managers, ad accounts, Pages and pixels are being looked up; set them up for each brand below." : undefined)} error={sp.b ? undefined : sp.error} />
       {sp.declined ? <p className="mb-4 text-sm text-amber">Not granted: {sp.declined.split(",").join(", ")}. Features that need them stay off.</p> : null}
 
@@ -108,6 +115,9 @@ export default async function Connections({ searchParams }: { searchParams: Prom
           })}
         </ul>
       )}
+
+      <GoogleDrivePanel conns={googleConns} isOwner={isOwner} unavailable={google.ok ? null : google.reason} />
+      <MacWorkerPanel status={mac} appEnv={appEnv} />
 
       {ws ? (
         <section aria-labelledby="brand-assets" className="mt-10">

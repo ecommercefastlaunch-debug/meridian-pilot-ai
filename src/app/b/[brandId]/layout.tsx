@@ -10,6 +10,9 @@ import { BrandMark } from "@/ui/brand-mark";
 import { Icon, NavLinks, ScopeBar } from "@/ui/shell";
 import { acctCookie, DAYS_COOKIE, parseSaved } from "@/ui/scope";
 import { ago } from "@/ui/format";
+import { sql } from "@/lib/db";
+import { env } from "@/lib/env";
+import { waitingJobs, workerStatus } from "@/ui/worker-status";
 
 const ROLE_LABEL: Record<string, string> = { owner: "Owner", operator: "Operator", approver: "Approver", viewer: "Viewer" };
 
@@ -30,6 +33,10 @@ export default async function BrandLayout({ children, params }: { children: Reac
   const canLaunch = canStop && !ctx.disconnected;
   const base = `/b/${brandId}`;
   const badge = ctx.pendingDecisions + ctx.openAlerts.critical;
+  const mac = await workerStatus(sql(), env().APP_ENV);
+  const waiting = mac.state === "online" ? 0 : await waitingJobs(sql(), brandId);
+  // a Mac that has checked in before and stopped is always worth saying; one that never has, only when work waits
+  const macBanner = mac.state === "offline" || (mac.state === "never" && waiting > 0);
 
   const menuItem = "flex min-h-11 w-full items-center rounded-lg px-3 text-left text-[14px] hover:bg-raised";
   const AccountMenu = ({ placement }: { placement: "rail" | "sheet" }) => (
@@ -49,6 +56,10 @@ export default async function BrandLayout({ children, params }: { children: Reac
         <p className="px-3 pb-2 pt-1 text-[14px]">
           <span className="block font-medium">{user.name}</span>
           <span className="text-ink-soft">{ROLE_LABEL[ctx.role] ?? ctx.role} · {ctx.brand.name}</span>
+          <span className="mt-1 flex items-center gap-1.5 text-[13px] text-ink-soft">
+            <span aria-hidden className={`inline-block h-2 w-2 rounded-full ${mac.state === "online" ? "bg-ledger" : "bg-stop"}`} />
+            {mac.state === "online" ? `Mac online, seen ${ago(mac.lastSeen)}` : mac.state === "offline" ? `Mac offline since ${ago(mac.lastSeen)}` : "No Mac has checked in yet"}
+          </span>
         </p>
         <ul className="border-t border-rule pt-1">
           <li><Link className={menuItem} href={`${base}/settings`}>Settings</Link></li>
@@ -115,6 +126,12 @@ export default async function BrandLayout({ children, params }: { children: Reac
         {ctx.automationStopped ? (
           <p role="status" className="mt-4 rounded-r-[10px] border-l-4 border-stop bg-card px-4 py-2.5 text-[14px]">
             <strong>Automation is stopped for this brand.</strong> No changes are sent to Meta. Ads keep delivering as they are. <Link className="text-steel underline" href={`${base}/settings/automation`}>Review automation settings</Link>
+          </p>
+        ) : null}
+        {macBanner ? (
+          <p role="status" className="mt-4 rounded-r-[10px] border-l-4 border-amber bg-card px-4 py-2.5 text-[14px]">
+            <strong>{mac.state === "offline" ? `The Mac that runs Ads Pilot is offline (last seen ${ago(mac.lastSeen)}).` : "No Mac is running Ads Pilot yet."}</strong>{" "}
+            Data refreshes, uploads and sending to Meta wait until it is back{waiting ? ` (${waiting} waiting)` : ""}. Keep it on and awake. <Link className="text-steel underline" href="/connections#mac-worker">Details</Link>
           </p>
         ) : null}
         {ctx.disconnected ? (

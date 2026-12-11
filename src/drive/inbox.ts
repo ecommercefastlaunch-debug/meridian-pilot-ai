@@ -14,6 +14,7 @@ import { processVideo } from "@/media/process";
 import { brandKey, putFile, putObject } from "@/media/storage";
 import { DriveError, RestDriveClient, refreshTokenTokens, serviceAccountTokens, SUPPORTED_VIDEO, type DriveClient, type DriveFile } from "./client";
 import { FixtureDriveClient } from "./fixture";
+import { markGoogleBroken } from "@/server/google-oauth";
 
 /**
  * The Drive inbox: a private folder per offer that teammates drop videos into.
@@ -80,7 +81,16 @@ export async function driveClientFor(db: Db, connectionId: string): Promise<Driv
   }
   const e = env();
   if (!e.GOOGLE_OAUTH_CLIENT_ID || !e.GOOGLE_OAUTH_CLIENT_SECRET) throw new DriveError("GOOGLE_OAUTH_CLIENT_ID / GOOGLE_OAUTH_CLIENT_SECRET are not set");
-  return new RestDriveClient(c.identity_email, refreshTokenTokens(secret, e.GOOGLE_OAUTH_CLIENT_ID, e.GOOGLE_OAUTH_CLIENT_SECRET));
+  const tokens = refreshTokenTokens(secret, e.GOOGLE_OAUTH_CLIENT_ID, e.GOOGLE_OAUTH_CLIENT_SECRET);
+  return new RestDriveClient(c.identity_email, async () => {
+    try {
+      return await tokens();
+    } catch (err) {
+      // 400 invalid_grant: revoked, expired or password reset; 401: the OAuth client changed
+      if (err instanceof DriveError && (err.status === 400 || err.status === 401)) await markGoogleBroken(connectionId, err.message);
+      throw err;
+    }
+  });
 }
 
 const driveKeyOf = (driveId: string | null) => driveId ?? "user";

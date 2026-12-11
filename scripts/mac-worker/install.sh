@@ -71,6 +71,8 @@ umask 077
   echo "WORKER_ID=\"$(scutil --get LocalHostName 2>/dev/null || hostname -s)-$ENV_NAME\""
   echo "WORKER_CONCURRENCY=2"
   echo "PORT=$PORT"
+  echo "WORKER_HEALTH_HOST=127.0.0.1"   # health check reachable from this Mac only
+  echo "APP_VERSION=$(git -C "$APP_DIR" rev-parse --short HEAD 2>/dev/null || echo unknown)"
 } > "$ENV_FILE"
 chmod 600 "$ENV_FILE"
 

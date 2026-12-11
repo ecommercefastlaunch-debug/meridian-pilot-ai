@@ -11,6 +11,8 @@ COPY src ./src
 COPY scripts ./scripts
 COPY migrations ./migrations
 ENV NODE_ENV=production
+# a container platform probes /healthz from outside the container
+ENV WORKER_HEALTH_HOST=0.0.0.0
 USER node
 EXPOSE 8080
 CMD ["npx", "tsx", "src/worker/main.ts"]

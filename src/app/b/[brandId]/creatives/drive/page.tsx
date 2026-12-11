@@ -37,7 +37,7 @@ export default async function DriveInbox({ params, searchParams }: { params: Pro
     <>
       <PageHead title="Drive inbox" intro="Editors drop finished videos into a private Google Drive folder for each offer. New files are copied into private storage, checked, and grouped into a batch of scheduled tests for your approval. Files are never made public and Drive links are never sent to Meta." />
       <FlashMessages msg={sp.msg} error={sp.error} />
-      {conns.length === 0 ? <Notice tone="warn" title="Google Drive is not connected">{demo ? "In demo mode you can use the simulated Drive below." : "Connect a service account (recommended) or a Google account with read access to the inbox folders. See docs/google-drive-setup.md."}</Notice> : null}
+      {conns.length === 0 ? <Notice tone="warn" title="Google Drive is not connected">{demo ? "In demo mode you can use the simulated Drive below." : "Sign in with Google under Connections → Google Drive, or connect a service account below. See docs/google-drive.md."}</Notice> : null}
       {conns.some((c) => c.kind === "fixture") ? <Notice tone="warn" title="Simulated Drive">This connection is the built-in simulation used in demo mode and tests. It is not your Google Drive.</Notice> : null}
 
       {data.mappings.length ? (

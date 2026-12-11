@@ -4,16 +4,21 @@ import { env } from "@/lib/env";
 import { log } from "@/lib/log";
 import { tick } from "@/jobs/scheduler";
 import { runOnce } from "./run";
+import { beat, HEARTBEAT_MS } from "./heartbeat";
 
 /**
  * Long-running worker (Railway). Claims jobs, runs ffmpeg and Meta calls, and reaps dead leases.
  * Set WORKER_RUN_TICK=1 to also run the scheduler every minute (useful when the Vercel cron is not
- * available, e.g. on the Hobby plan). A small HTTP server answers health checks on $PORT.
+ * available, e.g. on the Hobby plan). A small HTTP server answers health checks on $PORT, on
+ * 127.0.0.1 only unless WORKER_HEALTH_HOST says otherwise (the container image sets 0.0.0.0).
+ * Every 30 s it records a heartbeat so the dashboard can show whether this machine is online.
  */
 const e = env();
 let stopping = false;
 let lastTick = 0;
 let lastLoopAt = Date.now();
+let lastBeat = 0;
+const startedAt = new Date();
 
 async function loop() {
   while (!stopping) {
@@ -22,6 +27,10 @@ async function loop() {
         lastTick = Date.now();
         const t = await tick();
         if (t.enqueued || t.reaped) log.info("tick", t);
+      }
+      if (Date.now() - lastBeat > HEARTBEAT_MS) {
+        lastBeat = Date.now();
+        await beat(sql(), { workerId: e.WORKER_ID, environment: e.APP_ENV, startedAt, version: process.env.APP_VERSION ?? null });
       }
       const r = await runOnce(e.WORKER_ID, e.WORKER_CONCURRENCY);
       lastLoopAt = Date.now();
@@ -34,6 +43,7 @@ async function loop() {
 }
 
 const port = Number(process.env.PORT ?? 8080);
+const host = process.env.WORKER_HEALTH_HOST ?? "127.0.0.1";
 createServer(async (req, res) => {
   if (req.url === "/healthz") {
     try {
@@ -46,7 +56,7 @@ createServer(async (req, res) => {
     return;
   }
   res.writeHead(404).end();
-}).listen(port, () => log.info("worker started", { worker: e.WORKER_ID, concurrency: e.WORKER_CONCURRENCY, app_env: e.APP_ENV }));
+}).listen(port, host, () => log.info("worker started", { host, port, worker: e.WORKER_ID, concurrency: e.WORKER_CONCURRENCY, app_env: e.APP_ENV }));
 
 for (const sig of ["SIGTERM", "SIGINT"] as const) {
   process.on(sig, async () => {
