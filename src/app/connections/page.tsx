@@ -7,7 +7,7 @@ import { SCOPE_SETS } from "@/server/meta-oauth";
 import { brandsForUser } from "@/ui/data";
 import { Button, Empty, Field, FlashMessages, inputCls, PageHead, Panel, Tag } from "@/ui/components";
 import { ago, when } from "@/ui/format";
-import { brandAssets, loadWorkspace } from "@/ui/asset-choices";
+import { brandSetup, loadWorkspace } from "@/ui/asset-choices";
 import { BrandAssetSetup } from "@/ui/brand-assets";
 
 interface Conn {
@@ -16,7 +16,7 @@ interface Conn {
   assets: bigint; ad_accounts: bigint;
 }
 
-export default async function Connections({ searchParams }: { searchParams: Promise<{ msg?: string; error?: string; connected?: string; declined?: string; q?: string; b?: string }> }) {
+export default async function Connections({ searchParams }: { searchParams: Promise<{ msg?: string; error?: string; connected?: string; declined?: string; b?: string; edit?: string }> }) {
   const sp = await searchParams;
   const user = await requireUser();
   const brands = await brandsForUser(user);
@@ -29,8 +29,8 @@ export default async function Connections({ searchParams }: { searchParams: Prom
   const isOwner = user.isTenantAdmin || Object.values(user.roles).includes("owner");
   const writeScopes: readonly string[] = SCOPE_SETS.manage;
   // brands this person can set up: only a brand's owners may change its Meta assets
-  const q = (sp.q ?? "").trim().slice(0, 80);
   const editable = brands.filter((b) => user.roles[b.id] === "owner");
+  const brandNames = new Map(brands.map((b) => [b.id, b.name]));
   const ws = editable.length && conns.length ? await loadWorkspace(user.tenantId) : null;
   return (
     <div className="mx-auto max-w-5xl px-4 py-6">
@@ -92,20 +92,15 @@ export default async function Connections({ searchParams }: { searchParams: Prom
       {ws ? (
         <section aria-labelledby="brand-assets" className="mt-10">
           <h2 id="brand-assets" className="text-lg font-semibold">Set up each brand</h2>
-          <p className="mt-1 text-sm text-ink-soft">Choose the Business Managers, ad accounts, Facebook Pages and pixels that belong to each brand. A brand can have several of each; an ad account belongs to one brand only. Adding an ad account is checked with Meta, and its reports start syncing.</p>
-          <form method="get" className="mb-4 mt-3 flex max-w-xl items-center gap-2">
-            <input name="q" defaultValue={q} placeholder="Search by name, ID or Business Manager" aria-label="Search Meta assets" className={inputCls} />
-            <button className="shrink-0 rounded border border-rule px-3 py-1.5 text-sm">Search</button>
-            {q ? <a href="/connections" className="shrink-0 text-sm underline underline-offset-2">Clear</a> : null}
-          </form>
-          <div className="space-y-4">
+          <p className="mt-1 max-w-3xl text-sm text-ink-soft">A brand can have several accounts. Each account is one Business Manager, one ad account, one Facebook Page and one pixel, under a name you choose. Pick the Business Manager first; only its ad accounts are listed. An ad account belongs to one account only. A new ad account is checked with Meta, then its reports start syncing, and reports can be viewed per account.</p>
+          <div className="mt-4 space-y-4">
             {editable.map((b) => (
-              <BrandAssetSetup key={b.id} brandId={b.id} brandName={b.name} data={brandAssets(ws, b.id, q)} searching={q !== ""} canEdit
-                returnTo={`/connections?b=${b.id}${q ? `&q=${encodeURIComponent(q)}` : ""}#brand-${b.id}`}
+              <BrandAssetSetup key={b.id} brandId={b.id} brandName={b.name} data={brandSetup(ws, b.id, brandNames)} canEdit base={`/connections?b=${b.id}`}
+                editId={sp.b === b.id ? sp.edit : undefined}
                 msg={sp.b === b.id ? sp.msg : undefined} error={sp.b === b.id ? sp.error : undefined} />
             ))}
           </div>
-          <p className="mt-3 text-xs text-ink-soft">Business Managers you are not a member of cannot be added, but their ad accounts, Pages and pixels are listed under their ID. Missing something? Reconnect Meta above and it is looked up again.</p>
+          <p className="mt-3 text-xs text-ink-soft">Business Managers you are not in still appear when they own an ad account you can use, under their ID. Missing something? Reconnect Meta above and it is looked up again.</p>
         </section>
       ) : null}
 

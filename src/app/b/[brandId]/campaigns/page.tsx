@@ -135,7 +135,7 @@ export default async function Campaigns({ params, searchParams }: { params: Prom
 
       {rows.length === 0 ? (
         <p className="rounded-[10px] border border-dashed border-rule px-5 py-8 text-center text-[15px] text-ink-soft">
-          {ctx.accounts.length === 0 ? <>No ad account is mapped yet. <Link className="text-steel underline" href={`/b/${brandId}/settings/brand`}>Map one in Settings</Link>.</> : <>No campaigns synced for the accounts in scope. They appear after the first structure sync, or after you <Link className="text-steel underline" href={`${base}/new`}>create one</Link>.</>}
+          {ctx.accounts.length === 0 ? <>This brand has no account yet. <Link className="text-steel underline" href={`/connections#brand-${brandId}`}>Add one on Connections</Link>.</> : <>No campaigns synced for the accounts in scope. They appear after the first structure sync, or after you <Link className="text-steel underline" href={`${base}/new`}>create one</Link>.</>}
         </p>
       ) : shown.length === 0 ? (
         <p className="rounded-[10px] border border-dashed border-rule px-5 py-8 text-center text-[15px] text-ink-soft">No campaign matches these filters. <Link className="text-steel underline" href={`${base}${keep({ q: null, status: null })}`}>Clear filters</Link></p>

@@ -148,6 +148,16 @@ export async function seedDemo(opts: { withVideos?: boolean } = {}): Promise<Dem
     await grant(ids.brands.sidehustle, "ad_account", "act_demo_ash", true);
     await grant(ids.brands.sidehustle, "page", "demo_page_ash");
     await grant(ids.brands.sidehustle, "dataset", "demo_ds_1");
+    // each brand's setup as one named account: one Business Manager, ad account, Page and pixel
+    const account = async (brandId: string, adAccount: string, page: string, pixel: string | null) => {
+      await tx`insert into brand_accounts (brand_id, name, business_meta_id, ad_account_meta_id, page_meta_id, dataset_meta_id, created_by)
+        select ${brandId}, 'Account 1', business_meta_id, meta_id, ${page}, ${pixel}, ${ids.users.owner} from meta_assets
+        where connection_id = ${ids.connectionId} and kind = 'ad_account' and meta_id = ${adAccount}`;
+    };
+    await account(ids.brands.masterclass, "act_demo_ph", "demo_page_rd", "demo_ds_1");
+    await account(ids.brands.shop, "act_demo_us", "demo_page_shop", "demo_ds_1");
+    await account(ids.brands.client, "act_demo_client", "demo_page_client", null);
+    await account(ids.brands.sidehustle, "act_demo_ash", "demo_page_ash", "demo_ds_1");
 
     // fictional limits. Masterclass: PHP 1,000/day test envelope for hook experiments.
     await savePolicyVersion(tx, ids.brands.masterclass, "brand", null, policy({
