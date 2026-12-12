@@ -179,7 +179,7 @@ create table if not exists skill_versions (
   -- path -> file text
   files jsonb not null default '{}',
   sha256 text not null,
-  status text not null default 'proposed' check (status in ('proposed', 'promoted', 'rolled_back', 'rejected')),
+  status text not null default 'proposed' check (status in ('proposed', 'promoted', 'rolled_back', 'rejected', 'superseded')),
   parent_id uuid references skill_versions(id) on delete set null,
   gate jsonb,
   proposed_by text,

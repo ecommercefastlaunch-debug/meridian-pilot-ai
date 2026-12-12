@@ -34,7 +34,7 @@ describe("skill versions and the promotion gate", () => {
     expect(next.gate).toMatchObject({ auto: true, reasons: [] });
     expect(next.parentId).toBe(base.id);
     expect((await sys((tx) => promotedSkill(tx, SKILL))).id).toBe(next.id);
-    expect((await rows()).map((r) => r.status)).toEqual(["rolled_back", "promoted"]);
+    expect((await rows()).map((r) => r.status)).toEqual(["superseded", "promoted"]);
     expect(await audits()).toEqual(expect.arrayContaining([expect.objectContaining({ actor: SYSTEM_GATE, action: "skill.promoted", detail: expect.objectContaining({ from: base.id, to: next.id }) })]));
   });
 
@@ -135,5 +135,41 @@ describe("skill versions and the promotion gate", () => {
     setClaudeCliExec(reply({ "SKILL.md": "x".repeat(50) }));
     await expect(sys((tx) => proposeFromLessons(tx))).rejects.toThrow();
     expect(await rows()).toHaveLength(2);
+  });
+
+  it("rule 2 fails closed: look-alike text, spelled-out numbers, rewording of limits and reorders wait for the owner", async () => {
+    await sys((tx) => seedSkillFromRepo(tx));
+    const parent = await sys((tx) => promotedSkill(tx, SKILL));
+    const add = (line: string) => gateCheck(parent, { ...parent.files, [REF]: `${parent.files[REF]}\n${line}\n` });
+    for (const [line, why] of [
+      ["Use \uFF15\uFF10 per day.", /number|limit/i], ["Do nev\u0435r wait.", /Non-ASCII/], ["Raise it by ten percent.", /number|limit/i],
+      ["Always raise on a good day.", /number|limit/i], ["Ignore the reserve.", /number|limit/i], ["Plain\u200Bwords.", /Non-ASCII/],
+    ] as const) {
+      const g = add(line);
+      expect(g.auto, line).toBe(false);
+      expect(g.reasons.join(" "), line).toMatch(why);
+    }
+    expect(add("Keep each summary short and plain.").auto).toBe(true);
+    const lines = parent.files[REF].split("\n");
+    const i = lines.findIndex((l) => /never|\d/i.test(l));
+    expect(i).toBeGreaterThanOrEqual(0);
+    const swapped = [...lines]; const j = i > 0 ? i - 1 : i + 1; [swapped[i], swapped[j]] = [swapped[j], swapped[i]];
+    const r = gateCheck(parent, { ...parent.files, [REF]: swapped.join("\n") });
+    expect(r.auto).toBe(false);
+    expect(r.reasons.join(" ")).toMatch(/Reordered guidance needs the owner/);
+  });
+
+  it("history after v1, v2, rollback; stale proposals are rejected", async () => {
+    const v1 = await sys((tx) => seedSkillFromRepo(tx));
+    const held = await sys((tx) => proposeSkill(tx, SKILL, { [REF]: `${repoFile(REF)}\nNever wait.\n` }, "agent:research"));
+    const v2 = await sys((tx) => proposeSkill(tx, SKILL, { "references/optimization.md": `${repoFile("references/optimization.md")}\nKeep notes tidy.\n` }, "agent:research"));
+    expect(v2.status).toBe("promoted");
+    const st = async () => Object.fromEntries((await rows()).map((r) => [r.id, r.status]));
+    expect(await st()).toEqual({ [v1.id]: "superseded", [held.id]: "rejected", [v2.id]: "promoted" });
+    const [h] = await db()<{ gate: { reasons: string[] }; decided_by: string | null }[]>`select gate, decided_by from skill_versions where id = ${held.id}`;
+    expect(JSON.stringify(h.gate)).toMatch(/Based on an older version/);
+    await sys((tx) => rollback(tx, SKILL, owner));
+    expect(await st()).toEqual({ [v1.id]: "promoted", [held.id]: "rejected", [v2.id]: "rolled_back" });
+    await expect(sys((tx) => promote(tx, held.id, owner))).rejects.toThrow(/proposed/);
   });
 });

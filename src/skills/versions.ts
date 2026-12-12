@@ -40,7 +40,20 @@ const toVersion = (r: Row): SkillVersion => ({
 
 const REFERENCE_PATH = /^references\/[\w-]+\.md$/;
 /** Lines that touch numbers, limits, approvals or safety wording. */
-const SENSITIVE = /\d|budget|limit|approv|authori|permission|never|must not|spend|cap|stop/i;
+const SENSITIVE = /[\d%]|budget|limit|approv|authori|permission|never|must not|do not|don't|should not|spend|cap\b|stop|scale|raise|increase|decrease|double|triple|halve|always|ignore|disregard|skip|bypass|override|reserve|risk|percent|exceed|threshold|minimum|maximum|only|pause|\b(one|two|three|four|five|six|seven|eight|nine|ten|twenty|fifty|hundred|thousand|half|twice)\b/iu;
+const NON_ASCII = /[^\x00-\x7F]/u;
+const sensitive = (line: string) => SENSITIVE.test(line.normalize("NFKC"));
+
+/** The lines both versions keep, in each version's own order: they differ only when something was moved. */
+function keptOrder(a: string, b: string): [string[], string[]] {
+  const count = (s: string) => { const m = new Map<string, number>(); for (const l of s.split("\n")) m.set(l, (m.get(l) ?? 0) + 1); return m; };
+  const ca = count(a), cb = count(b);
+  const keep = (text: string, mine: Map<string, number>, other: Map<string, number>) => {
+    const left = new Map<string, number>([...mine].map(([l, n]) => [l, Math.min(n, other.get(l) ?? 0)]));
+    return text.split("\n").filter((l) => { const n = left.get(l) ?? 0; if (n > 0) { left.set(l, n - 1); return true; } return false; });
+  };
+  return [keep(a, ca, cb), keep(b, cb, ca)];
+}
 
 // ---- decision scenarios (gate rule 3)
 
@@ -91,8 +104,16 @@ export function gateCheck(parent: SkillVersion, next: Record<string, string>): S
   for (const p of changed) {
     const { added, removed } = lineDiff(parent.files[p] ?? "", next[p] ?? "");
     for (const [what, lines] of [["added", added], ["removed", removed]] as const) {
-      for (const l of lines) if (SENSITIVE.test(l)) reasons.push(`${p}: ${what} line mentions a number, limit, approval or safety wording: "${clip(l)}"`);
+      for (const l of lines) if (NON_ASCII.test(l)) reasons.push(`${p}: Non-ASCII text needs the owner: "${clip(l)}"`);
+      for (const l of lines) if (sensitive(l)) reasons.push(`${p}: ${what} line mentions a number, limit, approval or safety wording: "${clip(l)}"`);
     }
+  }
+
+  // a moved line can change what a rule means: any reordering of a file that has a sensitive line needs the owner
+  for (const p of changed) {
+    const a = parent.files[p] ?? "", b = next[p] ?? "";
+    const [ka, kb] = keptOrder(a, b);
+    if (ka.join("\n") !== kb.join("\n") && [...a.split("\n"), ...b.split("\n")].some(sensitive)) reasons.push(`${p}: Reordered guidance needs the owner`);
   }
 
   // 3. allowedMoves is identical for every scenario with the parent and the next guidance. Guidance is not an input, so any difference is a bug.
@@ -172,14 +193,22 @@ export async function proposeSkill(tx: Db, name: string, files: Record<string, s
   return gate.auto ? promote(tx, v.id, SYSTEM_GATE) : v;
 }
 
+/** Proposals made on a version that is no longer the promoted one cannot be promoted any more. */
+async function rejectStale(tx: Db, name: string, promotedId: string): Promise<void> {
+  await tx`update skill_versions set status = 'rejected', gate = coalesce(gate, '{}'::jsonb) || ${tx.json({ rejected: "Based on an older version" } as never)}
+    where name = ${name} and status = 'proposed' and parent_id is distinct from ${promotedId}`;
+}
+
 /**
- * Makes a proposal the promoted version (the old one becomes 'rolled_back': no longer served). Only the owner can promote
+ * Makes a proposal the promoted version (the old one becomes 'superseded'). Only the owner can promote
  * a proposal that failed the gate; the gate itself may promote one that passes, and that is re-checked here.
  */
 export async function promote(tx: Db, id: string, by: SkillUser | typeof SYSTEM_GATE): Promise<SkillVersion> {
+  const [named] = await tx<{ name: string }[]>`select name from skill_versions where id = ${id}`;
+  if (!named) throw new Error("Skill version not found");
+  await tx`select pg_advisory_xact_lock(hashtext(${`skill:${named.name}`}))`;
   const v = await byId(tx, id);
   if (!v) throw new Error("Skill version not found");
-  await tx`select pg_advisory_xact_lock(hashtext(${`skill:${v.name}`}))`;
   if (v.status !== "proposed") throw new Error(`Only a proposed version can be promoted (this one is ${v.status})`);
   const current = await promotedSkill(tx, v.name);
   if (v.parentId !== current.id) throw new Error("This proposal was made on an older version; propose it again on the promoted one");
@@ -191,8 +220,9 @@ export async function promote(tx: Db, id: string, by: SkillUser | typeof SYSTEM_
     if (by.role !== "owner") throw new Error("Only the owner can promote a skill change");
     actor = `user:${by.id}`;
   }
-  await tx`update skill_versions set status = 'rolled_back', decided_by = ${actor}, decided_at = now() where id = ${current.id}`;
+  await tx`update skill_versions set status = 'superseded' where id = ${current.id}`;
   const [r] = await tx<Row[]>`update skill_versions set status = 'promoted', decided_by = ${actor}, decided_at = now() where id = ${v.id} returning *`;
+  await rejectStale(tx, v.name, v.id);
   await audit(tx, { brandId: null, actor, action: "skill.promoted", target: `skill:${v.name}`, detail: { from: current.id, to: v.id, sha256: v.sha256, auto: actor === SYSTEM_GATE } });
   return toVersion(r);
 }
@@ -207,6 +237,7 @@ export async function rollback(tx: Db, name: string, by: SkillUser): Promise<Ski
   const actor = `user:${by.id}`;
   await tx`update skill_versions set status = 'rolled_back', decided_by = ${actor}, decided_at = now() where id = ${current.id}`;
   const [r] = await tx<Row[]>`update skill_versions set status = 'promoted', decided_by = ${actor}, decided_at = now() where id = ${parent.id} returning *`;
+  await rejectStale(tx, name, parent.id);
   await audit(tx, { brandId: null, actor, action: "skill.rolled_back", target: `skill:${name}`, detail: { from: current.id, to: parent.id } });
   return toVersion(r);
 }
