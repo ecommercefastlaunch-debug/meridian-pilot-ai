@@ -12,7 +12,7 @@ import { advanceTests, judge, refreshCandidates, rankedCandidates, slotView, sta
 import { runCycle, acquireLease } from "@/autopilot/loop";
 import { thresholds } from "@/autopilot/economics";
 import { advanceSimClock, appNow } from "@/lib/clock";
-import { localDate, addDaysLocal } from "@/domain/slots";
+import { localDate, localTime, addDaysLocal } from "@/domain/slots";
 
 /**
  * Discovery tests on the simulated Meta adapter (APP_ENV=demo): no money moves. The brief's case:
@@ -195,6 +195,9 @@ describe("the Autopilot cycle over simulated days (no money moves)", () => {
     const [a, b, c] = await tests();
     winner = a.adset_meta_id!; loser = b.adset_meta_id!; weak = c.adset_meta_id!;
     await advanceSimClock(db(), 73 * H);
+    // I9: keep the promotion out of the last hour before Manila midnight, so the review five days later
+    // lands on the same simulated date whatever time of day the suite runs
+    if (localTime("Asia/Manila", await now()) >= "23:00") await advanceSimClock(db(), 2 * H);
     const t0 = await today();
     for (const d of [3, 2, 1]) {
       const date = addDaysLocal(t0, -d);
@@ -234,7 +237,11 @@ describe("the Autopilot cycle over simulated days (no money moves)", () => {
     // 5 days later the increase is due for review; the two matured days after it spent PHP 1,600 for 5 purchases
     const [inc] = await db()<{ id: string }[]>`select id from autopilot_decisions where brand_id = ${brand} and kind = 'promote'`;
     const incDay = await today(); // the promotion ran on this simulated day
-    await advanceSimClock(db(), 121 * H);
+    // advance to the moment the review falls due (cooldown plus conversion lag after the promotion), not a fixed
+    // number of hours from "now": the review must land on incDay + 5 whatever time of day the suite runs (I9)
+    const [due] = await db()<{ at: Date }[]>`select next_evaluation_at as at from autopilot_decisions where id = ${inc.id}`;
+    await advanceSimClock(db(), due.at.getTime() - (await now()).getTime() + 60_000);
+    expect(await today()).toBe(addDaysLocal(incDay, 5));
     await day(winner, addDaysLocal(incDay, 1), 800, 3, 1800);
     await day(winner, addDaysLocal(incDay, 2), 800, 2, 1200);
     for (const d of [3, 4]) await day(winner, addDaysLocal(incDay, d), 360, 2, 1200);

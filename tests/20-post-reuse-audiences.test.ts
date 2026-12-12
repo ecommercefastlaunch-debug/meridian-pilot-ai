@@ -77,6 +77,14 @@ describe("existing posts", () => {
     expect(by.has(`${PAGE}_deleted_1`)).toBe(false);
   });
 
+  it("one library row per post: the creative that shows the dark post and the Page's post list share it (I9)", async () => {
+    const rowsFor = await db()<{ asset_id: string; ad_account_meta_id: string }[]>`select k.asset_id, k.ad_account_meta_id from library_asset_keys k join library_assets a on a.id = k.asset_id
+      where k.key_kind = 'story' and k.meta_key = ${DARK} and a.merged_into is null`;
+    expect(rowsFor).toEqual([{ asset_id: expect.any(String), ad_account_meta_id: PAGE }]);
+    const [c] = await db()<{ asset_id: string }[]>`select asset_id from library_creatives where creative_meta_id = 'lib_cr_dark_1'`;
+    expect(c.asset_id).toBe(rowsFor[0].asset_id);
+  });
+
   it("dark post reuse: the earlier creative is reused, the ad points at the same post, no new post is made", async () => {
     const postsBefore = (await demoObjs("post")).length;
     const batchId = await reuseBatch(DARK, "reuse_post");

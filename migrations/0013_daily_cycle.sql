@@ -134,8 +134,10 @@ begin
   raise exception 'plan_review_events is append-only';
 end $$;
 drop trigger if exists plan_review_events_no_change on plan_review_events;
+-- only direct changes are refused: a cascade from deleting a brand, plan or action (or the user id set to null when a
+-- user is deleted) runs inside the foreign key's own trigger, at depth 1 or more, and goes through
 create trigger plan_review_events_no_change before update or delete on plan_review_events
-  for each row execute function plan_review_events_immutable();
+  for each row when (pg_trigger_depth() < 1) execute function plan_review_events_immutable();
 
 create table if not exists cycle_summaries (
   id uuid primary key default gen_random_uuid(),

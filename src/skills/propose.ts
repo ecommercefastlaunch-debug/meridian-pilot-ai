@@ -1,5 +1,5 @@
 import { z } from "zod";
-import type { Db } from "@/lib/db";
+import { withSystem, type Db } from "@/lib/db";
 import { runClaudeCli } from "@/agents/runtime/claude-cli";
 import { promotedSkill, proposeSkill, seedSkillFromRepo, type SkillVersion } from "@/skills/versions";
 
@@ -31,10 +31,16 @@ async function latestLessons(tx: Db): Promise<Array<{ topic: string; claim: stri
   return tx`select topic, claim, conditions from study_tactics where status = 'supported' order by updated_at desc, key limit ${LESSONS}`;
 }
 
-export async function proposeFromLessons(tx: Db, name = "media-buyer"): Promise<{ proposal: SkillVersion | null; note: string }> {
-  await seedSkillFromRepo(tx, name);
-  const parent = await promotedSkill(tx, name);
-  const lessons = await latestLessons(tx);
+/**
+ * Three steps so nothing is held while Claude works (up to four minutes): read the promoted version and the lessons
+ * (one short transaction), ask the CLI (no transaction, no lock), then store the proposal (a new transaction, which
+ * takes the skill lock itself). If the guidance changed meanwhile, nothing is stored and the owner runs it again.
+ */
+export async function proposeFromLessons(name = "media-buyer"): Promise<{ proposal: SkillVersion | null; note: string }> {
+  const { parent, lessons } = await withSystem(async (tx) => {
+    await seedSkillFromRepo(tx, name);
+    return { parent: await promotedSkill(tx, name), lessons: await latestLessons(tx) };
+  });
   if (lessons.length === 0) return { proposal: null, note: "No supported lessons yet, so nothing to propose" };
   const refs = Object.entries(parent.files).filter(([p]) => p !== "SKILL.md");
   const prompt = [
@@ -44,6 +50,10 @@ export async function proposeFromLessons(tx: Db, name = "media-buyer"): Promise<
   const files = ProposalFiles.parse(jsonObject(await runClaudeCli(prompt, { system: SYSTEM, timeoutMs: TIMEOUT_MS })));
   const changed = Object.fromEntries(Object.entries(files).filter(([p, t]) => parent.files[p] !== t));
   if (Object.keys(changed).length === 0) return { proposal: null, note: "Claude suggested no change" };
-  const proposal = await proposeSkill(tx, name, changed, "agent:skill-proposal");
-  return { proposal, note: proposal.status === "promoted" ? "Passed the gate and promoted" : `Waiting for the owner: ${(proposal.gate?.reasons ?? []).join("; ")}` };
+  return withSystem(async (tx) => {
+    await tx`select pg_advisory_xact_lock(hashtext(${`skill:${name}`}))`;
+    if ((await promotedSkill(tx, name)).id !== parent.id) return { proposal: null, note: "The guidance changed while Claude was working; nothing was stored. Run it again." };
+    const proposal = await proposeSkill(tx, name, changed, "agent:skill-proposal");
+    return { proposal, note: proposal.status === "promoted" ? "Passed the gate and promoted" : `Waiting for the owner: ${(proposal.gate?.reasons ?? []).join("; ")}` };
+  });
 }

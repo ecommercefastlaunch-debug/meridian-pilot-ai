@@ -69,6 +69,25 @@ describe("migration 0013", () => {
     await expect(db()`delete from plan_review_events`).rejects.toThrow(/append-only/);
   });
 
+  it("still lets a brand, a plan or a user be deleted: cascades skip the append-only check (M1)", async () => {
+    const brand2 = ids.brands.shop;
+    const [p] = await db()<{ id: string }[]>`insert into daily_plans (brand_id, ad_account_meta_id, cycle_date) values (${brand2}, 'act_demo_us', '2026-12-13') returning id`;
+    await db()`insert into plan_review_events (brand_id, plan_id, plan_version, user_id, choice, via) values (${brand2}, ${p.id}, 1, ${ids.users.owner}, 'approved', 'app')`;
+    // a user who reviewed a plan can be removed: the event keeps no user id
+    const [u] = await db()<{ id: string }[]>`insert into users (tenant_id, email, name, password_hash) values (${ids.tenantId}, 'reviewer-m1@demo.local', 'Reviewer', 'scrypt$AAAAAAAAAAAAAAAAAAAAAA==$AAAA') returning id`;
+    const [p2] = await db()<{ id: string }[]>`insert into daily_plans (brand_id, ad_account_meta_id, cycle_date) values (${brand2}, 'act_demo_us', '2026-12-14') returning id`;
+    await db()`insert into plan_review_events (brand_id, plan_id, plan_version, user_id, choice, via) values (${brand2}, ${p2.id}, 1, ${u.id}, 'approved', 'app')`;
+    await db()`delete from users where id = ${u.id}`;
+    expect((await db()<{ user_id: string | null }[]>`select user_id from plan_review_events where plan_id = ${p2.id}`)[0].user_id).toBeNull();
+    // a plan, then the whole demo brand
+    await db()`delete from daily_plans where id = ${p2.id}`;
+    expect(await one(`select count(*)::int n from plan_review_events where plan_id = '${p2.id}'`)).toBe(0);
+    await db()`delete from brands where id = ${brand2}`;
+    expect(await one(`select count(*)::int n from plan_review_events where brand_id = '${brand2}'`)).toBe(0);
+    // a direct change is still refused
+    await expect(db()`delete from plan_review_events where plan_id in (select id from daily_plans where brand_id = ${brand})`).rejects.toThrow(/append-only/);
+  });
+
   it("rollback drops every 0013 table", async () => {
     expect(await one("select count(to_regclass('public.daily_plans'))::int n")).toBe(1);
     const down = (await readFile(path.join(MIGRATIONS, "rollback", "0013_down.sql"), "utf8")).replace(/^\s*(begin|commit);\s*$/gim, "");

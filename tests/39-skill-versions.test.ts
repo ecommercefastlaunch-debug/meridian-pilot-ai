@@ -126,15 +126,32 @@ describe("skill versions and the promotion gate", () => {
     let seen: { args: string[]; input: string } | null = null;
     const reply = (o: unknown) => async (args: string[], input: string) => { seen = { args, input }; return { code: 0, stdout: JSON.stringify({ is_error: false, result: JSON.stringify(o) }) }; };
     setClaudeCliExec(reply({ [REF]: `${repoFile(REF)}\nKeep each summary short and plain.\n` }));
-    const r = await sys((tx) => proposeFromLessons(tx));
+    const r = await proposeFromLessons();
     expect(r.proposal?.status).toBe("promoted");
     expect(seen!.args.slice(0, CLAUDE_CLI_FLAGS.length)).toEqual([...CLAUDE_CLI_FLAGS]);
     expect(seen!.input).toMatch(/<untrusted_content source="research_lessons">/);
     expect(repoFile(REF)).not.toMatch(/short and plain/);
     // a path outside references/ in Claude's answer is rejected before anything is stored
     setClaudeCliExec(reply({ "SKILL.md": "x".repeat(50) }));
-    await expect(sys((tx) => proposeFromLessons(tx))).rejects.toThrow();
+    await expect(proposeFromLessons()).rejects.toThrow();
     expect(await rows()).toHaveLength(2);
+  });
+
+  it("--propose-skill holds no transaction or skill lock while Claude works (M2)", async () => {
+    const { brand } = await cycleBrand();
+    await db()`insert into study_tactics (brand_id, key, topic, claim, status) values (${brand}, 'k-m2', 'testing', 'Name the winning hook in the summary', 'supported')`;
+    let lockFree: boolean | null = null;
+    let openTx: number | null = null;
+    setClaudeCliExec(async () => {
+      // while the CLI runs, another session can take the skill lock, and this process holds no open transaction
+      lockFree = (await sys((tx) => tx<{ ok: boolean }[]>`select pg_try_advisory_xact_lock(hashtext(${`skill:${SKILL}`})) as ok`))[0].ok;
+      openTx = (await db()<{ n: number }[]>`select count(*)::int as n from pg_stat_activity where datname = current_database() and pid <> pg_backend_pid() and state like 'idle in transaction%'`)[0].n;
+      return { code: 0, stdout: JSON.stringify({ is_error: false, result: JSON.stringify({ [REF]: `${repoFile(REF)}\nName the winning hook.\n` }) }) };
+    });
+    const r = await proposeFromLessons();
+    expect(r.proposal).not.toBeNull();
+    expect(lockFree).toBe(true);
+    expect(openTx).toBe(0);
   });
 
   it("rule 2 fails closed: look-alike text, spelled-out numbers, rewording of limits and reorders wait for the owner", async () => {

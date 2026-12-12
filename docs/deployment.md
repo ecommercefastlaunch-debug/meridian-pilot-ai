@@ -52,11 +52,11 @@ Create a private bucket with no public access. Allow CORS `PUT` and `GET` from t
 Generate each one separately per environment and store it only in Vercel and the worker's env file:
 
 ```bash
-openssl rand -hex 32     # SESSION_SECRET, CRON_SECRET, CRM_WEBHOOK_SECRET, CUSTOMER_HASH_SALT, META_WEBHOOK_VERIFY_TOKEN
+openssl rand -hex 32     # SESSION_SECRET, CRM_WEBHOOK_SECRET, CUSTOMER_HASH_SALT, META_WEBHOOK_VERIFY_TOKEN
 openssl rand -base64 32  # TOKEN_ENCRYPTION_KEYS value, as 1:<base64>
 ```
 
-Preview and production refuse to start without `SESSION_SECRET`, `TOKEN_ENCRYPTION_KEYS`, `CRON_SECRET`, `CUSTOMER_HASH_SALT`, `META_APP_ID` and `META_APP_SECRET`. The full list with comments is in `.env.example`. The web app and the worker need the same values.
+Preview and production refuse to start without `SESSION_SECRET`, `TOKEN_ENCRYPTION_KEYS`, `CUSTOMER_HASH_SALT`, `META_APP_ID` and `META_APP_SECRET`. `CRON_SECRET` is no longer used (the cron route answers 410); an old value in Vercel can be removed. The full list with comments is in `.env.example`. The web app and the worker need the same values.
 
 ## 4. Vercel (web app)
 
@@ -117,7 +117,7 @@ Same names in Vercel and the worker's env file; different values per environment
 |---|---|---|
 | `APP_ENV`, `APP_URL` | always | `preview` or `production`; public https URL without trailing slash |
 | `DATABASE_URL` | always | pooled URL on Vercel, direct on the worker |
-| `SESSION_SECRET`, `CRON_SECRET`, `CRM_WEBHOOK_SECRET`, `CUSTOMER_HASH_SALT`, `META_WEBHOOK_VERIFY_TOKEN` | always | `openssl rand -hex 32` each |
+| `SESSION_SECRET`, `CRM_WEBHOOK_SECRET`, `CUSTOMER_HASH_SALT`, `META_WEBHOOK_VERIFY_TOKEN` | always | `openssl rand -hex 32` each |
 | `TOKEN_ENCRYPTION_KEYS`, `TOKEN_ENCRYPTION_ACTIVE_VERSION` | always | also encrypts the Google key and Drive upload sessions |
 | `META_APP_ID`, `META_APP_SECRET`, `META_LOGIN_CONFIG_ID` | always | one Meta app per environment |
 | `STORAGE_DRIVER=s3`, `S3_ENDPOINT`, `S3_REGION`, `S3_BUCKET`, `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY` | always | private bucket |

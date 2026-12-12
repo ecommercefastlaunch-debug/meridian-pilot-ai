@@ -314,3 +314,6 @@ account, no spend.
   just read; the checks themselves are unchanged.
 - For the same reason, in the demo a budget increase's reservation is dated by the real clock's Manila
   date. A test launch is dated by its start in the account's time zone.
+- The media-buyer guidance (`skill_versions`) is one set for the whole installation, not one per tenant: a
+  version promoted by one workspace admin is used by every brand's noon plan. With a single tenant (RD's
+  setup) this changes nothing; a second tenant would share it.

@@ -10,7 +10,7 @@ import { completeOAuth, handleDataDeletion, handleDeauthorize, OAuthError, parse
 import { discoverPage } from "@/domain/sync";
 import { GraphAdapter } from "@/meta/graph-adapter";
 import type { MetaAdapter } from "@/meta/types";
-import { assertCron, handleCrmImport, handleMetaWebhook, InboundError, signCrmPayload, verifyWebhookSubscription } from "@/server/inbound";
+import { handleCrmImport, handleMetaWebhook, InboundError, signCrmPayload, verifyWebhookSubscription } from "@/server/inbound";
 
 let ids: DemoIds;
 const APP_SECRET = "test-app-secret";
@@ -221,10 +221,17 @@ describe("inbound webhooks, CRM and cron", () => {
     expect(again).toMatchObject({ inserted: 0, duplicates: 1 });
   });
 
-  it("requires the cron secret", () => {
-    expect(() => assertCron(null)).toThrow(InboundError);
-    expect(() => assertCron("Bearer wrong")).toThrow(InboundError);
-    expect(() => assertCron("Bearer test-cron-secret")).not.toThrow();
+  // M5: the cron route answers 410 (scheduling moved to the daily cycle), so its secret and checks are gone; the old
+  // "requires the cron secret" case tested a route that no longer runs anything
+  it("no cron secret is needed: a live deployment starts without CRON_SECRET, and the route is gone", async () => {
+    const inbound = await import("@/server/inbound");
+    expect("assertCron" in inbound).toBe(false);
+    expect("runCronTick" in inbound).toBe(false);
+    const { liveConfigProblems, env: readEnv } = await import("@/lib/env");
+    const live = { ...readEnv(), APP_ENV: "production" as const, NODE_ENV: "production" as const, STORAGE_DRIVER: "s3" as const, SESSION_SECRET: "x".repeat(32), TOKEN_ENCRYPTION_KEYS: "k", CUSTOMER_HASH_SALT: "s", META_APP_ID: "1", META_APP_SECRET: "s" };
+    expect(liveConfigProblems(live)).toEqual([]);
+    const { GET } = await import("@/app/api/cron/tick/route");
+    expect((await GET()).status).toBe(410);
   });
 });
 

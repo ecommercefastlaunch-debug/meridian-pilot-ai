@@ -14,7 +14,6 @@ const schema = z.object({
   // base64 32-byte keys, keyed by version: TOKEN_ENCRYPTION_KEYS="1:BASE64,2:BASE64"
   TOKEN_ENCRYPTION_KEYS: z.string().optional(),
   TOKEN_ENCRYPTION_ACTIVE_VERSION: z.coerce.number().default(1),
-  CRON_SECRET: z.string().optional(),
   CRM_WEBHOOK_SECRET: z.string().optional(),
   CUSTOMER_HASH_SALT: z.string().optional(),
 
@@ -68,7 +67,7 @@ export type Env = z.infer<typeof schema>;
 let cached: Env | null = null;
 
 /** Live deployments (preview, production) refuse to start on dev fallbacks. */
-const LIVE_REQUIRED = ["SESSION_SECRET", "TOKEN_ENCRYPTION_KEYS", "CRON_SECRET", "CUSTOMER_HASH_SALT", "META_APP_ID", "META_APP_SECRET"] as const;
+const LIVE_REQUIRED = ["SESSION_SECRET", "TOKEN_ENCRYPTION_KEYS", "CUSTOMER_HASH_SALT", "META_APP_ID", "META_APP_SECRET"] as const;
 
 export function liveConfigProblems(e: Env): string[] {
   if (e.APP_ENV === "demo") return [];

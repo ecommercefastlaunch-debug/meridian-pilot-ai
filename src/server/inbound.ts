@@ -5,7 +5,6 @@ import { env, requireEnv } from "@/lib/env";
 import { CrmBatchSchema, importCrmEvents } from "@/domain/crm";
 import { enqueue } from "@/jobs/queue";
 import { laneForAccount } from "@/meta/lanes";
-import { tick } from "@/jobs/scheduler";
 
 /**
  * Inbound calls from other systems. Each one authenticates with a shared secret or signature,
@@ -21,17 +20,6 @@ function safeEq(a: string, b: string): boolean {
   const ab = Buffer.from(a);
   const bb = Buffer.from(b);
   return ab.length === bb.length && ab.length > 0 && timingSafeEqual(ab, bb);
-}
-
-// ---------------------------------------------------------------- Vercel cron
-export function assertCron(authorization: string | null): void {
-  const secret = env().CRON_SECRET;
-  if (!secret) throw new InboundError("CRON_SECRET is not configured", 503);
-  if (!authorization || !safeEq(authorization, `Bearer ${secret}`)) throw new InboundError("Unauthorized");
-}
-
-export async function runCronTick() {
-  return tick(new Date());
 }
 
 // ---------------------------------------------------------------- Meta webhooks

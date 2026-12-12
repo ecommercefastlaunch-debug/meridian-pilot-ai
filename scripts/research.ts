@@ -16,7 +16,7 @@ async function main() {
   const a = process.argv.slice(2);
   if (a.includes("--propose-skill")) {
     // owner-run; never writes repo files and never edits SKILL.md. A wording change may pass the gate; anything else waits for the owner.
-    const r = await withSystem((tx) => proposeFromLessons(tx));
+    const r = await proposeFromLessons(); // holds no transaction while Claude works
     console.log(`Skill proposal: ${r.note}${r.proposal ? ` (version ${r.proposal.versionLabel}, ${r.proposal.status})` : ""}`);
     await closeDb();
     return;
