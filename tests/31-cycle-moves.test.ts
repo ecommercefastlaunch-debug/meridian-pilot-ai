@@ -1,0 +1,156 @@
+import { describe, expect, it } from "vitest";
+import { thresholds, type Economics } from "@/autopilot/economics";
+import { allowedMoves, type CandidateLine, type MovesInput, type ScalingLine, type TestLine } from "@/cycle/moves";
+import type { CycleAction } from "@/cycle/authorization";
+
+/** Major units (PHP, USD) to minor units. */
+const m = (n: number) => BigInt(n) * 100n;
+const NOW = new Date("2026-12-12T04:00:00Z"); // noon Manila
+const daysAgo = (d: number) => new Date(NOW.getTime() - d * 24 * 3_600_000);
+const ALL: CycleAction[] = ["pause", "resume", "budget_decrease", "budget_increase", "launch_test", "schedule_test"];
+
+const econ = (currency: string, revenue: number, desired: number): Economics => ({
+  offerId: "o1", version: 1, currency, revenueMinor: m(revenue), refundBp: 0, cogsMinor: 0n, paymentFeeMinor: 0n, fulfillmentMinor: 0n,
+  desiredContributionMinor: m(desired), costsKnown: true, targetCppMinor: null, targetRoas: null, revenueBasis: "collected", source: "test", effectiveDate: "2026-12-11",
+});
+
+interface W { spend: number; purchases: number; days?: number; matured?: boolean }
+const win = (w: W, revenue: number) => ({ spendMinor: m(w.spend), purchases: w.purchases, valueMinor: m(revenue) * BigInt(w.purchases), days: w.days ?? 3, matured: w.matured ?? true });
+
+function line(o: { id?: string; budget?: number; before?: W; after?: W; recent?: W; matured?: boolean; previous?: number | null; lastChange?: Date | null; revenue?: number } = {}): ScalingLine {
+  const revenue = o.revenue ?? 600;
+  return {
+    adsetMetaId: o.id ?? "as_win", campaignMetaId: "c_win", name: `Ad set ${o.id ?? "as_win"}`, dailyBudgetMinor: m(o.budget ?? 1200),
+    previousBudgetMinor: o.previous === undefined ? m(1000) : o.previous === null ? null : m(o.previous), lastChangeAt: o.lastChange === undefined ? daysAgo(5) : o.lastChange,
+    before: win(o.before ?? { spend: 3000, purchases: 10 }, revenue), after: win(o.after ?? { spend: 4000, purchases: 15 }, revenue),
+    recent: win(o.recent ?? o.after ?? { spend: 4000, purchases: 15 }, revenue), matured: o.matured ?? true,
+  };
+}
+
+function input(o: {
+  currency?: string; revenue?: number; desired?: number; before?: W; after?: W; matured?: boolean; scaling?: ScalingLine[]; tests?: TestLine[]; candidates?: CandidateLine[];
+  authorized?: CycleAction[]; dailyBudget?: number; reserve?: number; testDaily?: number | null; committed?: number; allowReverse?: boolean;
+} = {}): MovesInput {
+  const currency = o.currency ?? "PHP";
+  const revenue = o.revenue ?? 600;
+  return {
+    currency, authorized: o.authorized ?? ALL, dailyBudgetMinor: m(o.dailyBudget ?? 5000), reserveMinor: m(o.reserve ?? 0),
+    testDailyMinor: o.testDaily === null ? null : m(o.testDaily ?? 300), thresholds: thresholds(econ(currency, revenue, o.desired ?? 200), currency),
+    scaling: o.scaling ?? (o.before || o.after || o.matured !== undefined ? [line({ before: o.before, after: o.after, matured: o.matured, revenue })] : []),
+    tests: o.tests ?? [], candidates: o.candidates ?? [], committedTestMinor: m(o.committed ?? 0), scaleStepPct: 20, scaleCooldownHours: 48,
+    allowReverse: o.allowReverse ?? false, now: NOW,
+  };
+}
+
+const cands = (n: number): CandidateLine[] => Array.from({ length: n }, (_, k) => ({ assetId: `asset_${k + 1}`, postId: null, name: `Creative ${k + 1}`, rank: k + 1, why: "Approved Drive creative, not tested yet" }));
+
+function test(o: Partial<TestLine> = {}): TestLine {
+  return {
+    testId: "t1", adsetMetaId: "as_test", campaignMetaId: "c_test", name: "Test 1", state: "testing", startedAt: daysAgo(1), spendMinor: m(250), dailyBudgetMinor: m(300),
+    maxSpendMinor: m(900), maxDays: 3, evidence: { spendMinor: m(250), purchases: 0, valueMinor: 0n, impressions: 2000, linkClicks: 30, days: 1, lastDate: "2026-12-11", fetchedAt: NOW },
+    verdict: null, ...o,
+  };
+}
+
+describe("allowed moves and the profit rule", () => {
+  it("RD's acceptance case holds scaling: PHP 600 before ads, PHP 200 wanted, +PHP 1,000 for 1 purchase", () => {
+    const r = allowedMoves(input({ revenue: 600, desired: 200, before: { spend: 3000, purchases: 10 }, after: { spend: 4000, purchases: 11 } }));
+    expect(r.moves.find((x) => x.kind === "budget_increase")).toBeUndefined();
+    expect(r.holds[0].reason).toMatch(/incremental cost per purchase PHP 1,000.*above PHP 400/i);
+  });
+
+  it("offers a profitable expansion within the step and envelope", () => {
+    const r = allowedMoves(input({ before: { spend: 3000, purchases: 10 }, after: { spend: 4000, purchases: 15 } }));
+    const inc = r.moves.filter((x) => x.kind === "budget_increase");
+    expect(inc).toHaveLength(1);
+    const prev = BigInt(inc[0].previous.dailyBudgetMinor as string);
+    const next = BigInt(inc[0].proposed.dailyBudgetMinor as string);
+    expect(prev).toBe(m(1200));
+    expect(next).toBeGreaterThan(prev);
+    expect(next * 100n).toBeLessThanOrEqual(prev * 120n);
+    expect(inc[0].spendImpactMinor).toBe(next - prev);
+    expect(inc[0]).toMatchObject({ moveId: "budget_increase:as_win", level: "adset", metaId: "as_win", fundedBy: [], priority: 30 });
+    expect(inc[0].metrics.incrementalCppMinor).toBe("20000"); // PHP 1,000 extra / 5 extra purchases
+    expect(r.holds).toEqual([]);
+  });
+
+  it("insufficient evidence holds", () => {
+    const r = allowedMoves(input({ before: { spend: 3000, purchases: 10 }, after: { spend: 4000, purchases: 15 }, matured: false }));
+    expect(r.moves.find((x) => x.kind === "budget_increase")).toBeUndefined();
+    expect(r.holds[0].reason).toMatch(/Waiting for conversions to mature/);
+  });
+
+  it("funds exactly three PHP 300 tests at PHP 5,000/day and leaves PHP 100", () => {
+    const r = allowedMoves(input({ dailyBudget: 5000, committed: 0, candidates: cands(5) }));
+    const launches = r.moves.filter((x) => x.kind === "launch_test");
+    expect(launches).toHaveLength(3);
+    expect(launches.map((x) => x.assetId)).toEqual(["asset_1", "asset_2", "asset_3"]);
+    expect(launches.map((x) => x.moveId)).toEqual(["launch_test:asset_1", "launch_test:asset_2", "launch_test:asset_3"]);
+    expect(launches.map((x) => x.priority)).toEqual([41, 42, 43]);
+    expect(launches.every((x) => x.spendImpactMinor === m(300))).toBe(true);
+    expect(BigInt(launches[0].metrics.unassignedMinor as string)).toBe(10000n);
+    expect(BigInt(launches[0].metrics.allocationMinor as string)).toBe(m(1000));
+  });
+
+  it("wrong currency gives no tests", () => {
+    const r = allowedMoves(input({ currency: "USD", testDaily: null, candidates: cands(3) }));
+    expect(r.moves.find((x) => x.kind === "launch_test")).toBeUndefined();
+    expect(r.holds.map((h) => h.reason)).toContain("Set a test amount in USD first");
+  });
+
+  it("a pause that funds an increase is linked", () => {
+    // PHP 5,000 a day - PHP 1,000 testing = PHP 4,000 scaling, all committed to the two ad sets
+    const loser = line({ id: "as_lose", budget: 2000, recent: { spend: 3000, purchases: 0 } });
+    const winner = line({ id: "as_win", budget: 2000, previous: 1700 });
+    const r = allowedMoves(input({ scaling: [loser, winner] }));
+    const pause = r.moves.find((x) => x.kind === "pause");
+    const inc = r.moves.find((x) => x.kind === "budget_increase");
+    expect(pause?.moveId).toBe("pause:as_lose");
+    expect(pause?.priority).toBe(10);
+    expect(inc?.fundedBy).toEqual([pause!.moveId]);
+    expect(BigInt(inc!.proposed.dailyBudgetMinor as string)).toBe(m(2400));
+    // previous/proposed/metrics are jsonb-safe (bigints as strings)
+    expect(() => JSON.stringify(r.moves.map(({ spendImpactMinor: _s, ...rest }) => rest))).not.toThrow();
+  });
+
+  it("unauthorized kinds become holds", () => {
+    const r = allowedMoves(input({ before: { spend: 3000, purchases: 10 }, after: { spend: 4000, purchases: 15 }, authorized: ["pause", "budget_decrease", "launch_test"] }));
+    expect(r.moves.find((x) => x.kind === "budget_increase")).toBeUndefined();
+    expect(r.holds.some((h) => /Not in your standing authorization/.test(h.reason))).toBe(true);
+  });
+
+  it("a test at its approved exposure limit is paused; zero purchases early is not a reason", () => {
+    const atDays = test({ testId: "t_days", adsetMetaId: "as_days", startedAt: daysAgo(3.1) });
+    const atSpend = test({ testId: "t_spend", adsetMetaId: "as_spend", spendMinor: m(900), evidence: { ...test().evidence, spendMinor: m(900) } });
+    const early = test({ testId: "t_early", adsetMetaId: "as_early", startedAt: new Date(NOW.getTime() - 3 * 3_600_000), spendMinor: m(40), evidence: { ...test().evidence, spendMinor: m(40) } });
+    const r = allowedMoves(input({ tests: [atDays, atSpend, early] }));
+    const pauses = r.moves.filter((x) => x.kind === "pause");
+    expect(pauses.map((x) => x.moveId).sort()).toEqual(["pause:as_days", "pause:as_spend"]);
+    expect(pauses.every((x) => /Reached its approved test limit/.test(x.reason))).toBe(true);
+    expect(pauses[0]).toMatchObject({ level: "adset", priority: 10, previous: { status: "ACTIVE" }, proposed: { status: "PAUSED" } });
+    expect(pauses[0].spendImpactMinor).toBe(-m(300));
+  });
+
+  it("holds when each extra purchase costs more than the limit, even if contribution is still positive", () => {
+    // +PHP 1,000 for 2 purchases: incremental CPP PHP 500 > PHP 400 limit, contribution +PHP 200 (marginal alone says expand)
+    const r = allowedMoves(input({ before: { spend: 3000, purchases: 10 }, after: { spend: 4000, purchases: 12 } }));
+    expect(r.moves.find((x) => x.kind === "budget_increase")).toBeUndefined();
+    expect(r.holds[0].reason).toMatch(/incremental cost per purchase PHP 500\.00 is above PHP 400\.00/);
+  });
+
+  it("reverses a losing increase only when reversing is allowed", () => {
+    const losing = { before: { spend: 3000, purchases: 10 }, after: { spend: 4000, purchases: 11 } };
+    const r = allowedMoves(input({ ...losing, allowReverse: true }));
+    const dec = r.moves.find((x) => x.kind === "budget_decrease");
+    expect(dec).toMatchObject({ moveId: "budget_decrease:as_win", priority: 20, previous: { dailyBudgetMinor: "120000" }, proposed: { dailyBudgetMinor: "100000" } });
+    expect(dec!.spendImpactMinor).toBe(-m(200));
+    expect(allowedMoves(input(losing)).moves.find((x) => x.kind === "budget_decrease")).toBeUndefined();
+  });
+
+  it("an increase that would exceed the scaling envelope is held", () => {
+    // PHP 4,000 scaling envelope already fully used by this ad set: a 20% step has nowhere to come from
+    const r = allowedMoves(input({ scaling: [line({ budget: 4000, previous: 3400 })] }));
+    expect(r.moves.find((x) => x.kind === "budget_increase")).toBeUndefined();
+    expect(r.holds[0].reason).toMatch(/scaling budget has PHP 0\.00 free/);
+  });
+});
