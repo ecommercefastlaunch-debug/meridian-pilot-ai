@@ -1,7 +1,14 @@
-import { beforeAll, describe, expect, it } from "vitest";
+import { beforeAll, describe, expect, it, vi } from "vitest";
 import { db, DemoAdapter, sys } from "./helpers";
 import { at, countingFactory, cycleBrand, setNow } from "./cycle-helpers";
 import { refreshData, recheckPlans } from "@/cycle/refresh";
+import { LaneDeferred } from "@/meta/lanes";
+import * as schedule from "@/domain/schedule";
+
+vi.mock("@/domain/schedule", async (orig) => {
+  const real = await orig<typeof import("@/domain/schedule")>();
+  return { ...real, monitorSchedules: vi.fn(real.monitorSchedules) };
+});
 
 /** Read-only refresh and the 6 PM recheck. Demo adapter only; nothing here touches a real Meta account. */
 const D = "2026-12-12";
@@ -25,13 +32,13 @@ describe("refresh", () => {
     expect(await count("select count(*)::int n from meta_objects")).toBeGreaterThan(0);
   });
 
-  it("returns the stored result for a finished slot without syncing again", async () => {
+  it("returns the stored result for a finished slot without reading Meta again", async () => {
     const c = countingFactory();
-    const before = await count("select count(*)::int n from sync_state where kind = 'structure' and last_attempt_at is not null");
     const r = await refreshData(brand, at(D, "18:30"), { caller: "test", factory: c.factory });
     expect(r.partial).toBe(false);
     expect(r.slot).toBe(at(D, "18:00").toISOString());
-    expect(before).toBeGreaterThan(0);
+    expect(c.reads).toEqual([]);
+    expect(c.writes).toEqual([]);
   });
 
   it("a cut-short refresh reports partial and the next call resumes", async () => {
@@ -46,9 +53,50 @@ describe("refresh", () => {
 
   it("runs the housekeeping tick and the schedule monitor inline", async () => {
     await setNow(at(D, "12:00"));
+    const jobs = () => count("select count(*)::int n from jobs where kind = 'tracking_health'");
+    const before = await jobs();
+    const calls = vi.mocked(schedule.monitorSchedules).mock.calls.length;
     const r = await refreshData(brand, at(D, "12:00"), { caller: "test" });
     expect(r.partial).toBe(false);
-    expect(await count("select count(*)::int n from jobs where kind = 'tracking_health'")).toBeGreaterThan(0);
+    expect(await jobs()).toBeGreaterThan(before);
+    expect(vi.mocked(schedule.monitorSchedules).mock.calls.length).toBe(calls + 1);
+    expect(vi.mocked(schedule.monitorSchedules).mock.calls.at(-1)![0]).toBe(brand);
+  });
+});
+
+describe("one account failing", () => {
+  const D3 = "2026-12-16";
+  beforeAll(async () => {
+    // a second granted account on the same connection, so one can fail while the other syncs
+    await db()`update asset_grants set brand_id = ${brand}, is_default = false where kind = 'ad_account' and meta_id = 'act_demo_us'`;
+  });
+  const housekeeping = async (slotTime: string, fail: Record<string, () => Error>) => {
+    await setNow(at(D3, slotTime));
+    const jobs = () => count("select count(*)::int n from jobs where kind = 'tracking_health'");
+    const before = await jobs();
+    const calls = vi.mocked(schedule.monitorSchedules).mock.calls.length;
+    const c = countingFactory({ fail });
+    const r = await refreshData(brand, at(D3, slotTime), { caller: "test", factory: c.factory });
+    expect(c.writes).toEqual([]);
+    expect(await jobs()).toBeGreaterThan(before);
+    expect(vi.mocked(schedule.monitorSchedules).mock.calls.length).toBe(calls + 1);
+    return { r, c };
+  };
+
+  it("marks a deferred account, still syncs the other, and still runs housekeeping", async () => {
+    const { r, c } = await housekeeping("00:00", { [acct]: () => new LaneDeferred(`acct:${acct}`, Date.now() + 60_000, "rate limited") });
+    expect(r.partial).toBe(true);
+    expect(r.accounts.find((a) => a.id === acct)!.status).toBe("deferred");
+    expect(r.accounts.find((a) => a.id === "act_demo_us")!.status).toBe("done");
+    expect(c.reads.some((x) => x.endsWith(":act_demo_us"))).toBe(true);
+  });
+
+  it("marks a failing account with its message, still syncs the other, and still runs housekeeping", async () => {
+    const { r } = await housekeeping("06:00", { [acct]: () => new Error("Boom from upstream") });
+    expect(r.partial).toBe(true);
+    expect(r.accounts.find((a) => a.id === acct)).toEqual({ id: acct, status: "failed", error: "Boom from upstream" });
+    expect(r.accounts.find((a) => a.id === "act_demo_us")!.status).toBe("done");
+    expect(await count(`select count(*)::int n from cycle_runs where routine = 'refresh' and status = 'partial'`)).toBeGreaterThan(0);
   });
 });
 

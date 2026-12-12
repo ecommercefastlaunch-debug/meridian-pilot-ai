@@ -63,8 +63,9 @@ export async function refreshData(brandId: string, now: Date, opts: { caller: Ca
   }
 
   const allDone = accounts.every((a) => a.status === "done");
-  if (allDone && !outOfTime()) {
-    await withSystem((tx) => refreshCandidates(tx, brandId)).catch(() => undefined); // no Autopilot settings yet is fine
+  // One account that keeps failing must not starve the housekeeping (its connection checks are what alert on that failure).
+  if (!outOfTime()) {
+    if (accounts.some((a) => a.status === "done")) await withSystem((tx) => refreshCandidates(tx, brandId)).catch(() => undefined); // no Autopilot settings yet is fine
     await tick(now).catch(() => undefined);
     await monitorSchedules(brandId, factory).catch(() => undefined);
   }

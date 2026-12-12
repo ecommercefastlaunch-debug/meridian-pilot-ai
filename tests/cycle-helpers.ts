@@ -13,8 +13,9 @@ const PHP = (n: number) => BigInt(n * 100);
 const WRITE = /^(set|create|update|upload|delete|cancel|archive|remove|add)/;
 
 /** Wraps the demo adapter and records every write call as "op:metaId". Reads pass straight through. */
-export function countingFactory(): { factory: AdapterFactory; writes: string[] } {
+export function countingFactory(opts: { fail?: Record<string, () => Error> } = {}): { factory: AdapterFactory; writes: string[]; reads: string[] } {
   const writes: string[] = [];
+  const reads: string[] = [];
   const factory: AdapterFactory = async (connectionId, priority) => {
     const inner = await adapterForConnection(connectionId, priority);
     return new Proxy(inner, {
@@ -22,6 +23,11 @@ export function countingFactory(): { factory: AdapterFactory; writes: string[] }
         const v = Reflect.get(target, prop, receiver);
         if (typeof prop !== "string" || typeof v !== "function") return v;
         return (...args: unknown[]) => {
+          const first = args.find((a) => typeof a === "string") as string | undefined;
+          if (!WRITE.test(prop)) {
+            reads.push(`${prop}:${String(first)}`);
+            if (first && opts.fail?.[first]) throw opts.fail[first]();
+          }
           if (WRITE.test(prop)) {
             const id = prop === "setStatus" || prop === "setDailyBudget" ? args[1] : args.find((a) => typeof a === "string");
             writes.push(`${prop}:${String(id)}`);
@@ -31,7 +37,7 @@ export function countingFactory(): { factory: AdapterFactory; writes: string[] }
       },
     }) as MetaAdapter;
   };
-  return { factory, writes };
+  return { factory, writes, reads };
 }
 
 /** A fresh demo brand ready for the daily cycle: economics, limits, settings, cycle enabled and authorized on act_demo_ph. */
