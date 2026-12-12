@@ -1,12 +1,13 @@
-import { chmodSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { db, drain, sys } from "./helpers";
 import { at, cycleBrand, cycleSeed, setNow } from "./cycle-helpers";
 import { ask, confirmAction, threadState, type ChatContext } from "@/autopilot/chat";
-import { runClaudeCli, setClaudeCliExec, type CliExec } from "@/agents/runtime/claude-cli";
-import { currentPlans, publishPlans, reviewAction, editAction, submitPlan, type PlanActionRow } from "@/cycle/plans";
+import { CLAUDE_CLI_FLAGS, runClaudeCli, setClaudeCliExec, spawnExec, type CliExec } from "@/agents/runtime/claude-cli";
+import type { CutoffReport } from "@/cycle/cutoff";
+import { currentPlans, publishPlans, reviewAction, reviewAll, editAction, submitPlan, type PlanActionRow } from "@/cycle/plans";
 import { pauseCycle } from "@/cycle/authorization";
 import { resetEnvCache } from "@/lib/env";
 import type { DemoIds } from "@/demo/seed";
@@ -103,6 +104,7 @@ beforeEach(async () => {
   await db()`delete from daily_plans where brand_id = ${brand}`;
   await db()`delete from cycle_summaries where brand_id = ${brand}`;
   await db()`delete from jobs where kind = 'chat_turn'`;
+  await db()`delete from cycle_runs where brand_id = ${brand}`;
   calls.length = 0;
   await online();
 });
@@ -126,6 +128,10 @@ describe("chat through the Claude CLI on the Mac", () => {
     // a Mac seen 10 minutes ago is offline too
     await db()`insert into worker_heartbeats (worker_id, environment, host, pid, started_at, last_seen_at) values ('mac-old', 'demo', 'mac', 1, now() - interval '1 hour', now() - interval '10 minutes')`;
     expect((await say("Still there?")).reply).toBe(OFFLINE);
+    expect(await count(`select count(*)::int as n from jobs where kind = 'chat_turn'`)).toBe(0);
+    // a YouTube link is still added to Videos to study; the offline notice comes first, unprefixed
+    const yt = await say("Study this one https://youtu.be/GGGGGGGGGGG");
+    expect(yt.reply.startsWith(`${OFFLINE} Added 1 video(s) to study.`)).toBe(true);
     expect(await count(`select count(*)::int as n from jobs where kind = 'chat_turn'`)).toBe(0);
   });
 
@@ -158,8 +164,11 @@ describe("chat through the Claude CLI on the Mac", () => {
     // the CLI call: no shell, fixed flags, prompt on stdin only, a minimal environment
     expect(calls).toHaveLength(1);
     const c = calls[0];
-    expect(c.args.slice(0, 5)).toEqual(["-p", "--output-format", "json", "--max-turns", "1"]);
-    expect(c.args.slice(-2)).toEqual(["--disallowedTools", "*"]);
+    expect(CLAUDE_CLI_FLAGS).toEqual(["-p", "--output-format", "json", "--tools", "", "--no-session-persistence", "--strict-mcp-config", "--setting-sources", ""]);
+    expect(c.args).toHaveLength(CLAUDE_CLI_FLAGS.length + 2);
+    expect(c.args.slice(0, CLAUDE_CLI_FLAGS.length)).toEqual([...CLAUDE_CLI_FLAGS]);
+    expect(c.args[CLAUDE_CLI_FLAGS.length]).toBe("--system-prompt");
+    expect(c.args.join(" ")).not.toMatch(/--max-turns|--disallowedTools|--bare/);
     expect(c.input).toContain("How are we doing today?");
     expect(c.args.join(" ")).not.toContain("How are we doing today?");
     expect(Object.keys(c.env).every((k) => ["PATH", "HOME", "USER", "LANG", "TMPDIR"].includes(k))).toBe(true);
@@ -217,7 +226,14 @@ describe("chat through the Claude CLI on the Mac", () => {
     expect(ev).toEqual([{ action_id: test.id, choice: "disapprove", via: "chat", user_id: owner.id }]);
     // the chat facts list today's plan, so the model can name actions by id
     expect(calls[0].input).toContain(test.id);
-    expect(calls[0].input).toContain("Morning routine hook");
+    // names come from Meta, Drive or the plan author: they are data in the untrusted block, never in the trusted facts
+    const [trusted, untrusted] = calls[0].input.split("<untrusted_content");
+    expect(untrusted).toContain("Morning routine hook");
+    expect(untrusted).toContain("Masterclass test 1");
+    expect(untrusted).toContain("Pause what lost money");
+    expect(trusted).not.toContain("Morning routine hook");
+    expect(trusted).not.toContain("Masterclass test 1");
+    expect(trusted).not.toContain("Pause what lost money");
   });
 
   it("a question does not change anything; a command is bound to the selected account", async () => {
@@ -236,10 +252,26 @@ describe("chat through the Claude CLI on the Mac", () => {
     const other = await turn("approve the pause", owner, { account: "act_demo_other" });
     expect(other.actions).toMatchObject([{ kind: "approve_action", status: "refused", status_reason: "That action isn't in today's plan", ad_account_meta_id: "act_demo_other" }]);
     expect(await reviewOf(pause.id)).toBe("pending");
-    // the same command on the right account works
+    // the same command on the right account waits for a Confirm, then applies
     const ok = await turn("approve the pause", owner, { account: acct });
-    expect(ok.actions).toMatchObject([{ kind: "approve_action", status: "done", ad_account_meta_id: acct }]);
+    expect(ok.actions).toMatchObject([{ kind: "approve_action", status: "needs_confirmation", ad_account_meta_id: acct }]);
+    expect(await reviewOf(pause.id)).toBe("pending");
+    expect((await confirmAction(brand, owner, ok.actions[0].id)).status).toBe("done");
     expect(await reviewOf(pause.id)).toBe("approved");
+  });
+
+  it("an approve the model emits for a plain question changes nothing until Confirm", async () => {
+    const p = await publishedPlan();
+    const inc = byMove(p.actions, `budget_increase:${READY}`);
+    reply({ reply: "The increase looks good.", question: null, actions: [{ type: "approve_action", actionId: inc.id }] });
+    const { actions } = await turn("is the budget increase a good idea?");
+    expect(actions).toMatchObject([{ kind: "approve_action", status: "needs_confirmation" }]);
+    expect(await reviewOf(inc.id)).toBe("pending");
+    expect(await count(`select count(*)::int as n from plan_review_events`)).toBe(0);
+    const r = await confirmAction(brand, owner, actions[0].id);
+    expect(r.status).toBe("done");
+    expect(await reviewOf(inc.id)).toBe("approved");
+    expect(await db()<{ choice: string; via: string }[]>`select choice, via from plan_review_events where action_id = ${inc.id}`).toEqual([{ choice: "approve", via: "chat" }]);
   });
 });
 
@@ -256,7 +288,7 @@ describe("the CLI child process", () => {
     const envOut = path.join(dir, "env.txt");
     const inOut = path.join(dir, "stdin.txt");
     const argsOut = path.join(dir, "args.txt");
-    const cli = script("claude-ok", `cat > "${inOut}"\nenv > "${envOut}"\nprintf '%s\\n' "$@" > "${argsOut}"\nprintf '%s' '${envelope("hello from the Mac")}'`);
+    const cli = script("claude-ok", `cat > "${inOut}"\nenv > "${envOut}"\nfor a in "$@"; do printf '[%s]\\n' "$a"; done > "${argsOut}"\nprintf '%s' '${envelope("hello from the Mac")}'`);
     const saved = { ...process.env };
     Object.assign(process.env, { NOTION_TOKEN: "notion-secret-value", META_APP_SECRET: "meta-secret-value", ANTHROPIC_API_KEY: "sk-ant-test" });
     try {
@@ -266,9 +298,8 @@ describe("the CLI child process", () => {
       for (const k of ["NOTION_TOKEN", "META_APP_SECRET", "ANTHROPIC_API_KEY"]) if (saved[k] === undefined) delete process.env[k]; else process.env[k] = saved[k];
     }
     expect(readFileSync(inOut, "utf8")).toBe("the secret prompt text");
-    const args = readFileSync(argsOut, "utf8").trim().split("\n");
-    expect(args).not.toContain("the secret prompt text");
-    expect(args.slice(-2)).toEqual(["--disallowedTools", "*"]);
+    const args = readFileSync(argsOut, "utf8").trim().split("\n").map((l) => l.slice(1, -1));
+    expect(args).toEqual([...CLAUDE_CLI_FLAGS, "--system-prompt", "Answer briefly."]);
     const keys = readFileSync(envOut, "utf8").trim().split("\n").map((l) => l.split("=")[0]);
     const shellAdded = ["PWD", "SHLVL", "_", "OLDPWD"]; // set by /bin/sh itself
     expect(keys.filter((k) => !shellAdded.includes(k)).sort()).toEqual(expect.arrayContaining(["HOME", "PATH"]));
@@ -294,8 +325,27 @@ describe("the CLI child process", () => {
     expect(aborted).toBe(true);
   });
 
+  it("each call gets its own empty folder, removed afterwards", async () => {
+    const dirs: string[] = [];
+    const exec: CliExec = async (_a, _i, o) => { dirs.push(o.cwd); expect(existsSync(o.cwd)).toBe(true); return { code: 0, stdout: envelope("ok") }; };
+    await runClaudeCli("a", { system: "x", timeoutMs: 2_000, exec });
+    await expect(runClaudeCli("b", { system: "x", timeoutMs: 2_000, exec: async (a, i, o) => { await exec(a, i, o); throw new Error("boom"); } })).rejects.toThrow();
+    expect(dirs).toHaveLength(2);
+    expect(dirs[0]).not.toBe(dirs[1]);
+    expect(dirs.some((d) => existsSync(d))).toBe(false);
+  });
+
+  it("a missing working folder is not reported as a missing CLI", async () => {
+    const cli = script("claude-fine", `printf '%s' '${envelope("ok")}'`);
+    const ac = new AbortController();
+    const err = await spawnExec([], "hi", { env: { PATH: process.env.PATH ?? "" }, signal: ac.signal, cwd: path.join(dir, "gone-folder"), cliPath: cli }).catch((e: Error) => e);
+    expect(err).toBeInstanceOf(Error);
+    expect((err as Error).message).not.toBe("Claude CLI is not installed on this Mac");
+  });
+
   it("a Mac without the CLI says so", async () => {
     await expect(runClaudeCli("hi", { system: "x", timeoutMs: 2_000, cliPath: path.join(dir, "no-such-claude") })).rejects.toThrow("Claude CLI is not installed on this Mac");
+    await expect(runClaudeCli("hi", { system: "x", timeoutMs: 2_000, cliPath: "no-such-claude-on-path" })).rejects.toThrow("Claude CLI is not installed on this Mac");
   });
 });
 
@@ -350,6 +400,73 @@ describe("plan review by chat", () => {
     const [v2] = await sys((tx) => currentPlans(tx, brand, D));
     expect(v2.version).toBe(2);
     expect((await db()<{ choice: string; via: string }[]>`select choice, via from plan_review_events where plan_id = ${v2.id}`)).toEqual([{ choice: "edit", via: "chat" }]);
+  });
+
+  const report = (actions: Array<[string, string | null]>, result = "Ran"): CutoffReport => ({
+    slot: at(D, "22:00").toISOString(),
+    plans: [{ planId: "p1", account: "act_demo_ph", version: 1, result, actions: actions.map(([exec_status, reason], i) => ({ id: `a${i}`, kind: "pause", exec_status, reason })) }],
+  });
+  async function runNowAction() {
+    reply({ reply: "Running the approved actions now needs your Confirm.", question: null, actions: [{ type: "run_approved_now" }] });
+    const { actions } = await turn("run the approved ones now");
+    expect(actions[0].status).toBe("needs_confirmation");
+    return actions[0].id;
+  }
+
+  it("run approved now says what was really sent", async () => {
+    await publishedPlan();
+    const [{ summary }] = await db()<{ summary: string }[]>`select receipt->>'summary' as summary from chat_actions where id = ${await runNowAction()}`;
+    expect(summary).toMatch(/all accounts/);
+    const sent = await confirmAction(brand, owner, await runNowAction(), { runNow: async () => report([["executed", null], ["executed", null], ["skipped", "Its funding action was not included"]]) });
+    expect(sent).toMatchObject({ status: "done", statusReason: "Sent 2, skipped 1 (Its funding action was not included)." });
+    const none = await confirmAction(brand, owner, await runNowAction(), { runNow: async () => report([["skipped", "Disapproved"], ["skipped", "Disapproved"]], "Nothing to run") });
+    expect(none.status).toBe("refused");
+    expect(none.statusReason).toBe("Nothing was sent: Disapproved.");
+    expect(none.statusReason).not.toMatch(/were sent/);
+    const empty = await confirmAction(brand, owner, await runNowAction(), { runNow: async () => ({ slot: "x", plans: [{ planId: "p", account: "a", version: 1, result: "Plan expired", actions: [] }] }) });
+    expect(empty.statusReason).toBe("Nothing was sent: Plan expired.");
+    const failed = await confirmAction(brand, owner, await runNowAction(), { runNow: async () => report([["executed", null], ["failed", "Meta refused the change"]]) });
+    expect(failed).toMatchObject({ status: "failed", statusReason: "Sent 1, failed 1 (Meta refused the change)." });
+  });
+
+  it("run approved now with everything disapproved says nothing was sent (the real cutoff, simulated Meta)", async () => {
+    const p = await publishedPlan();
+    await sys((tx) => reviewAll(tx, brand, owner, p.id, "disapprove", "app", at(D, "20:40")));
+    await setNow(at(D, "22:30"));
+    const id = await runNowAction();
+    const r = await confirmAction(brand, owner, id);
+    expect(r.status).toBe("refused");
+    expect(r.statusReason).toMatch(/^Nothing was sent: /);
+    const [row] = await db()<{ status: string; receipt: { slot: string } }[]>`select status, receipt from chat_actions where id = ${id}`;
+    expect(row.status).toBe("refused");
+    expect(row.receipt.slot).toBe(at(D, "22:00").toISOString());
+    await db()`delete from cycle_runs where brand_id = ${brand}`;
+  });
+
+  it("an error after run approved now was claimed is reported as possibly sent", async () => {
+    await publishedPlan();
+    const id = await runNowAction();
+    await expect(confirmAction(brand, owner, id, { runNow: async () => { throw new Error("connection reset"); } })).resolves.toMatchObject({ status: "failed", statusReason: "Some actions may have been sent; check the Autopilot page" });
+    const [row] = await db()<{ status: string; status_reason: string }[]>`select status, status_reason from chat_actions where id = ${id}`;
+    expect(row).toEqual({ status: "failed", status_reason: "Some actions may have been sent; check the Autopilot page" });
+    expect((await confirmAction(brand, owner, id)).statusReason).toBe("Already handled");
+  });
+
+  it("a run approved now stuck in queued shows the cutoff run's real state", async () => {
+    await publishedPlan();
+    const id = await runNowAction();
+    const slot = at(D, "22:00");
+    const [t] = await db()<{ thread_id: string }[]>`select thread_id from chat_actions where id = ${id}`;
+    const live = async () => (await sys((tx) => threadState(tx, brand, t.thread_id))).actions.find((a) => a.id === id)!.live;
+    await db()`update chat_actions set status = 'queued', receipt = receipt || ${db().json({ slot: slot.toISOString() })}, updated_at = now() - interval '1 minute' where id = ${id}`;
+    expect(await live()).toBeNull(); // still running: the chat keeps following it
+    await db()`update chat_actions set updated_at = now() - interval '7 minutes' where id = ${id}`;
+    expect(await live()).toMatchObject({ state: "failed", detail: "Some actions may have been sent; check the Autopilot page" });
+    await db()`insert into cycle_runs (brand_id, routine, slot, caller, status, finished_at) values (${brand}, 'cutoff', ${slot}, 'owner_manual', 'done', now())`;
+    expect(await live()).toMatchObject({ state: "done" });
+    await db()`update cycle_runs set status = 'partial' where brand_id = ${brand} and routine = 'cutoff' and slot = ${slot}`;
+    expect(await live()).toMatchObject({ state: "failed" });
+    await db()`delete from cycle_runs where brand_id = ${brand} and routine = 'cutoff'`;
   });
 
   it("run approved now needs a Confirm and is the owner's only", async () => {

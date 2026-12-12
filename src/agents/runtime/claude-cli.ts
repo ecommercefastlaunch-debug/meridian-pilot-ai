@@ -1,13 +1,13 @@
 import { spawn } from "node:child_process";
-import { mkdtempSync } from "node:fs";
+import { accessSync, constants, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { env } from "@/lib/env";
 
 /**
  * Ask Ads Pilot on RD's subscription: the `claude` CLI on his Mac, run by the worker. The child gets no
- * shell, the prompt only on stdin (never in its arguments, so it never shows in `ps`), no tools, one turn,
- * and a minimal environment: never the database URL, Meta/Google/Notion/Vercel tokens, API keys or
+ * shell, the prompt only on stdin (never in its arguments, so it never shows in `ps`), no tools, no MCP
+ * servers, no settings files, no saved session, its own empty folder, and a minimal environment: never the database URL, Meta/Google/Notion/Vercel tokens, API keys or
  * session secrets. It is killed when it takes too long. What it prints is untrusted: this returns only the
  * `result` text of its JSON envelope, and the caller validates that with its own schema.
  * Nothing here logs the prompt, the answer or the environment.
@@ -31,6 +31,13 @@ export class ClaudeCliError extends Error {
 }
 
 export const NOT_INSTALLED = "Claude CLI is not installed on this Mac";
+
+/**
+ * The CLI's flags, checked against `claude --help` (2.1.325): print mode with a JSON envelope, no tools at all
+ * (`--tools ""`), no saved session, only MCP servers from --mcp-config (none), no settings sources. Not `--bare`:
+ * it skips the keychain login the subscription needs. The system text follows as `--system-prompt <text>`.
+ */
+export const CLAUDE_CLI_FLAGS = ["-p", "--output-format", "json", "--tools", "", "--no-session-persistence", "--strict-mcp-config", "--setting-sources", ""] as const;
 /** Only these reach the child; everything else in the worker's environment stays behind. */
 const CHILD_ENV = ["PATH", "HOME", "USER", "LANG", "TMPDIR"] as const;
 
@@ -62,9 +69,10 @@ export const spawnExec: CliExec = (args, input, o) =>
     const onAbort = () => { child.kill("SIGKILL"); done(() => reject(new ClaudeCliError("aborted", "timeout"))); };
     if (o.signal.aborted) onAbort();
     o.signal.addEventListener("abort", onAbort, { once: true });
-    child.on("error", (e: NodeJS.ErrnoException) => {
+    child.on("error", () => {
+      // a missing binary is found before spawning (findCli); here ENOENT can also mean a missing working folder
       o.signal.removeEventListener("abort", onAbort);
-      done(() => reject(e.code === "ENOENT" || e.code === "EACCES" ? new ClaudeCliError(NOT_INSTALLED, "missing") : new ClaudeCliError("Claude CLI could not start", "failed")));
+      done(() => reject(new ClaudeCliError("Claude CLI could not start", "failed")));
     });
     child.on("close", (code) => {
       o.signal.removeEventListener("abort", onAbort);
@@ -80,19 +88,28 @@ export function setClaudeCliExec(e: CliExec | null) {
   execOverride = e;
 }
 
-/** A working folder with no project files, so the CLI loads no CLAUDE.md or project settings. */
-let workDir: string | null = null;
-function cwd(): string {
-  if (!workDir) workDir = mkdtempSync(path.join(tmpdir(), "ads-pilot-chat-"));
-  return workDir;
+/** The executable, as an absolute path or looked up on the child's PATH; null when it is not there. */
+export function findCli(cliPath: string, pathVar = process.env.PATH ?? ""): string | null {
+  const ok = (f: string) => { try { accessSync(f, constants.X_OK); return true; } catch { return false; } };
+  if (cliPath.includes("/")) return ok(cliPath) ? cliPath : null;
+  for (const d of pathVar.split(":").filter(Boolean)) {
+    const f = path.join(d, cliPath);
+    if (ok(f)) return f;
+  }
+  return null;
 }
 
 export async function runClaudeCli(prompt: string, opts: { system: string; timeoutMs: number; model?: string; exec?: CliExec; cliPath?: string }): Promise<string> {
-  const args = ["-p", "--output-format", "json", "--max-turns", "1", "--system-prompt", opts.system];
+  const args: string[] = [...CLAUDE_CLI_FLAGS, "--system-prompt", opts.system];
   if (opts.model) args.push("--model", opts.model);
-  // variadic flag last, so nothing after it is read as a tool name
-  args.push("--disallowedTools", "*");
   const exec = opts.exec ?? execOverride ?? spawnExec;
+  const childVars = childEnv();
+  let cliPath = opts.cliPath ?? env().CLAUDE_CLI_PATH;
+  if (exec === spawnExec) {
+    const found = findCli(cliPath, childVars.PATH);
+    if (!found) throw new ClaudeCliError(NOT_INSTALLED, "missing");
+    cliPath = found;
+  }
   const ac = new AbortController();
   const secs = Math.round(opts.timeoutMs / 1000);
   const timeoutError = new ClaudeCliError(`Claude on your Mac did not answer within ${secs >= 1 ? `${secs} seconds` : `${opts.timeoutMs} ms`} and was stopped`, "timeout");
@@ -100,14 +117,17 @@ export async function runClaudeCli(prompt: string, opts: { system: string; timeo
   const timeout = new Promise<never>((_res, rej) => {
     timer = setTimeout(() => { ac.abort(); rej(timeoutError); }, opts.timeoutMs);
   });
+  // a fresh, empty working folder per call (no project files, so no CLAUDE.md or project settings), removed after
+  const cwd = mkdtempSync(path.join(tmpdir(), "ads-pilot-chat-"));
   let r: { code: number; stdout: string };
   try {
-    r = await Promise.race([exec(args, prompt, { env: childEnv(), signal: ac.signal, cwd: cwd(), cliPath: opts.cliPath ?? env().CLAUDE_CLI_PATH }), timeout]);
+    r = await Promise.race([exec(args, prompt, { env: childVars, signal: ac.signal, cwd, cliPath }), timeout]);
   } catch (e) {
     if (ac.signal.aborted) throw timeoutError;
     throw e;
   } finally {
     clearTimeout(timer);
+    rmSync(cwd, { recursive: true, force: true });
   }
   let parsed: unknown;
   try {

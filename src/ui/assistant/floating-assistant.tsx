@@ -168,7 +168,8 @@ export function FloatingAssistant({ brandId, userId, accounts, acctCookieName }:
   // reopening shows what finished while it was closed
   useEffect(() => { if (open) void load(); }, [open, load]);
   // while open, follow unfinished work until it settles
-  const unfinished = msgs.some((m) => m.actions?.some((a) => (a.live && UNFINISHED.has(a.live.state)) || a.status === "queued"));
+  // the live state, when the server has one, decides (a stale "queued" run-now is mapped to its real outcome)
+  const unfinished = msgs.some((m) => m.actions?.some((a) => (a.live ? UNFINISHED.has(a.live.state) : a.status === "queued")));
   useEffect(() => {
     if (!open || !unfinished) return;
     const t = setInterval(() => { if (!sending.current) void load(); }, 5000);
