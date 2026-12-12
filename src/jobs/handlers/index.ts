@@ -2,7 +2,6 @@ import { withSystem } from "@/lib/db";
 import { MetaApiError } from "@/meta/errors";
 import type { AssetKind } from "@/meta/types";
 import { draftVariants } from "@/agents/copywriter";
-import { runMediaBuyer } from "@/agents/media-buyer";
 import { runEmergencyPause } from "@/domain/emergency";
 import { executeProposal, type AdapterFactory, type ExecOutcome } from "@/domain/executor";
 import { evaluateAndRecord } from "@/domain/experiments";
@@ -13,7 +12,7 @@ import { applyRetention } from "@/domain/retention";
 import { checkConnection, discoverPage, syncInsights, syncStructure, verifyAccountGrant } from "@/domain/sync";
 import { requestLaunchActivation } from "@/domain/workflow";
 import { ensureCoverFrames, processVideo } from "@/media/process";
-import { prepareBatch, runMediaBuyerReview } from "@/agents/pipeline";
+import { prepareBatch } from "@/agents/pipeline";
 import { executeCancel, executeItem, monitorSchedules } from "@/domain/schedule";
 import { autoBatch, ensureChannels, importVersion, processChanges, reconcileMapping } from "@/drive/inbox";
 import { DriveError } from "@/drive/client";
@@ -34,6 +33,8 @@ function settle(o: ExecOutcome): ExecOutcome {
   if (o.status === "ambiguous") throw new MetaApiError("ambiguous", o.detail);
   return o;
 }
+
+const retired: Handler = async () => ({ skipped: "Replaced by the daily cycle" });
 
 export const HANDLERS: Record<string, Handler> = {
   connection_check: (j, f) => checkConnection(p(j, "connectionId"), f),
@@ -87,7 +88,6 @@ export const HANDLERS: Record<string, Handler> = {
   execute_proposal: async (j, f) => settle(await executeProposal(p(j, "proposalId"), p<Actor>(j, "actor"), f)),
   emergency_pause: (j, f) => runEmergencyPause(p(j, "runId"), f),
 
-  media_buyer: (j) => withSystem((tx) => runMediaBuyer(tx, p(j, "brandId"))),
   evaluate_experiments: (j) =>
     withSystem(async (tx) => {
       const exps = await tx<{ id: string }[]>`select id from experiments where brand_id = ${p<string>(j, "brandId")} and status in ('running','evaluating')`;
@@ -109,7 +109,6 @@ export const HANDLERS: Record<string, Handler> = {
   schedule_item_execute: (j, f) => executeItem(p(j, "itemId"), Number(j.payload.version), f),
   schedule_item_cancel: (j, f) => executeCancel(p(j, "itemId"), p(j, "reason"), p(j, "actor"), f),
   schedule_monitor: (j, f) => monitorSchedules(p(j, "brandId"), f),
-  media_buyer_review: (j) => runMediaBuyerReview(p(j, "brandId")),
 
   // Drive inbox. Quota and 5xx errors from Drive are retried by the queue; a permanent refusal is not.
   drive_reconcile: (j) => driveSettled(() => reconcileMapping(p(j, "mappingId"))),
@@ -141,17 +140,14 @@ export const HANDLERS: Record<string, Handler> = {
   audience_propose: async (j, f) => (await import("@/audience/research")).proposeAudiences(p(j, "batchId"), f, { fresh: (j.payload as { fresh?: boolean }).fresh === true }),
   study_video: async (j) => (await import("@/study/study")).runStudy(p(j, "videoId"), `worker:${(j as { locked_by?: string | null }).locked_by ?? "unknown"}`),
   notion_sync: async (j) => (await import("@/autopilot/notion-sync")).syncNotion(p(j, "brandId")),
-  routine_run: async (j) => (await import("@/autopilot/routines")).runRoutine(p(j, "routineId")),
-  autopilot_cycle: async (j) => (await import("@/autopilot/loop")).runCycle(p(j, "brandId"), `worker:${(j as { locked_by?: string | null }).locked_by ?? "unknown"}`),
-  rules_evaluate: async (j) => {
-    const { evaluateRules } = await import("@/domain/rules");
-    const { appNow } = await import("@/lib/clock");
-    return withSystem(async (tx) => {
-      const today = (await appNow(tx)).toISOString().slice(0, 10);
-      const r = await evaluateRules(tx, p(j, "brandId"), today, { dryRun: false, actor: "system:rules" });
-      return { matched: r.filter((e) => e.matched).length, applied: r.filter((e) => e.applied).length };
-    });
-  },
+  // Ask Ads Pilot on RD's Mac: needs the local claude CLI (fails with "Claude CLI is not installed on this Mac" elsewhere). Never a Meta write.
+  chat_turn: async (j) => (await import("@/autopilot/chat")).chatTurn(p(j, "messageId")),
+  // Retired: the daily cycle replaces these. Jobs already queued complete without running anything.
+  autopilot_cycle: retired,
+  media_buyer: retired,
+  rules_evaluate: retired,
+  media_buyer_review: retired,
+  routine_run: retired,
 };
 
 async function driveSettled<T>(fn: () => Promise<T>): Promise<T> {

@@ -9,14 +9,21 @@ import { audit } from "@/domain/audit";
 import { createBatch, getTemplate, listSlotsForTemplate, matchingStandingAuthorization, startOfNextWeek, TERMINAL, DELIVERY_NOTES } from "@/domain/schedule";
 import { formatLocal, maxCommitmentMinor } from "@/domain/slots";
 import { baseUrl, type McpPrincipal } from "./oauth";
+import { callCycleTool, cycleToolList, isCycleTool } from "./cycle-tools";
 
 /**
- * Remote MCP server (Streamable HTTP, JSON responses). Five tools, all bound to the token's user,
- * tenant and consented brands; the user's current role is re-checked on every call. Nothing here
- * can approve spend, change limits or reach Meta: submit_schedule_request only creates a batch that
- * the normal pipeline prepares and a person (or a standing authorization) approves. Arguments from
- * chat are data; they never widen what the token can do. Work continues in the durable worker if
- * the chat disconnects.
+ * Remote MCP server (Streamable HTTP, JSON responses). Five scheduling tools plus eight daily cycle tools
+ * (./cycle-tools), all bound to the token's user, tenant and consented brands; the user's current role is
+ * re-checked on every call. submit_schedule_request only creates a batch that the normal pipeline prepares
+ * and a person (or a standing authorization) approves.
+ *
+ * With the cycle:operate scope and the owner role, the connector can trigger the daily cycle's routines,
+ * including the 10 PM run (run_cutoff). That run writes to Meta only within the owner's standing
+ * authorization and only for actions the owner didn't disapprove; refresh_data reads from Meta and never
+ * writes. The connector still cannot approve or disapprove, change limits, authorizations or settings, or
+ * reach Meta any other way. Arguments from chat are data; they never widen what the token can do. Work that
+ * submit_schedule_request starts continues in the durable worker if the chat disconnects. The cycle tools run
+ * inline in the request; if one is cut short, a repeat call for the same slot resumes it rather than replaying it.
  */
 
 export const PROTOCOL_VERSION = "2025-06-18";
@@ -187,17 +194,20 @@ const TOOLS = {
 type ToolName = keyof typeof TOOLS;
 
 export function toolList() {
-  return Object.entries(TOOLS).map(([name, t]) => ({
-    name,
-    description: t.description,
-    inputSchema: z.toJSONSchema(t.input, { target: "draft-7", io: "input" }),
-    annotations: { readOnlyHint: t.scope === "schedule:read", destructiveHint: false, idempotentHint: true, openWorldHint: false },
-  }));
+  return [
+    ...Object.entries(TOOLS).map(([name, t]) => ({
+      name,
+      description: t.description,
+      inputSchema: z.toJSONSchema(t.input, { target: "draft-7", io: "input" }),
+      annotations: { readOnlyHint: t.scope === "schedule:read", destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    })),
+    ...cycleToolList(),
+  ];
 }
 
 type Rpc = { jsonrpc: "2.0"; id?: string | number | null; method: string; params?: Record<string, unknown> };
 
-export async function handleRpc(msg: Rpc, p: McpPrincipal): Promise<Record<string, unknown> | null> {
+export async function handleRpc(msg: Rpc, p: McpPrincipal, startedAtMs: number = Date.now()): Promise<Record<string, unknown> | null> {
   const ok = (result: unknown) => ({ jsonrpc: "2.0", id: msg.id ?? null, result });
   const fail = (code: number, message: string) => ({ jsonrpc: "2.0", id: msg.id ?? null, error: { code, message } });
   if (msg.id === undefined) return null; // notification: nothing to answer
@@ -208,7 +218,7 @@ export async function handleRpc(msg: Rpc, p: McpPrincipal): Promise<Record<strin
         protocolVersion: SUPPORTED_VERSIONS.includes(asked) ? asked : PROTOCOL_VERSION,
         capabilities: { tools: { listChanged: false } },
         serverInfo: { name: "ads-autopilot", version: "1.0.0" },
-        instructions: "Schedules paid Meta test ads for the brands this connection was granted. Use preview_schedule first, then submit_schedule_request; approval happens in the dashboard. Always give the owner the dashboard link.",
+        instructions: "Schedules paid Meta test ads for the brands this connection was granted. Use preview_schedule first, then submit_schedule_request; approval happens in the dashboard. Always give the owner the dashboard link. The daily cycle tools (refresh_data, publish_morning_summary, get_decision_evidence, submit_plan, publish_evening_review, run_cutoff, run_daily_learning) are called at their Manila slots; cycle_status shows where the day stands. Review of the plan belongs to the owner in the app.",
       });
     }
     case "ping":
@@ -217,8 +227,9 @@ export async function handleRpc(msg: Rpc, p: McpPrincipal): Promise<Record<strin
       return ok({ tools: toolList() });
     case "tools/call": {
       const name = String(msg.params?.name ?? "") as ToolName;
+      if (isCycleTool(name)) return ok(await callCycleTool(name, p, msg.params?.arguments ?? {}, startedAtMs));
+      if (!Object.hasOwn(TOOLS, name)) return fail(-32602, `Unknown tool ${name}`);
       const tool = TOOLS[name];
-      if (!tool) return fail(-32602, `Unknown tool ${name}`);
       if (!p.scopes.has(tool.scope)) return ok({ isError: true, content: [{ type: "text", text: `This connection was not granted ${tool.scope}. Reconnect and allow it.` }] });
       const parsed = tool.input.safeParse(msg.params?.arguments ?? {});
       if (!parsed.success) return ok({ isError: true, content: [{ type: "text", text: `Invalid arguments: ${parsed.error.issues.map((x) => `${x.path.join(".")}: ${x.message}`).join("; ")}` }] });

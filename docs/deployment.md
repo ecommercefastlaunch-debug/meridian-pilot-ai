@@ -1,6 +1,6 @@
 # Deployment
 
-Nothing here has been deployed yet. The worker image was built and started locally with Docker. Vercel, Railway and the real Meta API are untested until the owner steps in [owner-checklist.md](owner-checklist.md) are done.
+Nothing here has been deployed yet. The worker runs only on the owner's Mac. Vercel and the real Meta API are untested until the owner steps in [owner-checklist.md](owner-checklist.md) are done.
 
 ## Where things run now
 
@@ -10,11 +10,11 @@ Nothing here has been deployed yet. The worker image was built and started local
 | Database | Neon (free, Singapore), created through the Vercel Marketplace; `DATABASE_URL` pooled on Vercel, `DATABASE_URL_UNPOOLED` for the worker | Its own Neon database |
 | Storage | Neon storage (S3-compatible), private bucket `mab-staging-media`, CORS for the staging domain | Its own bucket |
 | Worker | The Mac mini, as a launchd service: `bash scripts/mac-worker/install.sh staging` | Same script with `production` |
-| Scheduler | The worker runs it every minute (`WORKER_RUN_TICK=1`); the Vercel cron is a once-a-day backup because Hobby allows nothing more frequent | Same |
+| Scheduler | None on a timer. The daily cycle's refresh runs the scheduler; there is no Vercel cron and the worker runs no scheduler | Same |
 
-The Mac mini worker keeps working with the laptop closed, but it stops if the Mac mini sleeps, restarts without signing in, or loses internet. The service starts at sign-in, restarts if it crashes and keeps the Mac awake while it runs. Set the Mac mini to sign in automatically and to start after a power failure (System Settings → Energy). Log: `~/Library/Logs/meta-ads-autopilot-worker-staging.log`. Update it after each merge by running the same command again. Railway (below) remains an option if you want the worker off your own hardware.
+The Mac mini worker keeps working with the laptop closed, but it stops if the Mac mini sleeps, restarts without signing in, or loses internet. The service starts at sign-in, restarts if it crashes and keeps the Mac awake while it runs. Set the Mac mini to sign in automatically and to start after a power failure (System Settings → Energy). Log: `~/Library/Logs/meta-ads-autopilot-worker-staging.log`. Update it after each merge by running the same command again.
 
-The worker checks in every 30 seconds. The dashboard shows "Mac online" in the Account menu and on **Connections → Mac worker**; when the Mac has not checked in for 2 minutes every brand page shows a banner with how many tasks are waiting. Its health check (`/healthz`) answers on 127.0.0.1 only; the container image sets `WORKER_HEALTH_HOST=0.0.0.0` for platforms that probe from outside.
+The worker checks in every 30 seconds. The dashboard shows "Mac online" in the Account menu and on **Connections → Mac worker**; when the Mac has not checked in for 2 minutes every brand page shows a banner with how many tasks are waiting. Its health check (`/healthz`) answers on 127.0.0.1 only.
 
 Settings live in the Vercel project (not marked sensitive, so the Mac mini can pull them). The install script copies them to `~/.config/meta-ads-autopilot/staging.env` with owner-only permissions.
 
@@ -23,17 +23,17 @@ Settings live in the Vercel project (not marked sensitive, so the Mac mini can p
 | Piece | Runs on | Does |
 |---|---|---|
 | Web app | Vercel (Next.js) | Pages, sign-in, OAuth, webhooks, CRM import, signed upload URLs. Reads stored snapshots; never waits on Meta to render. |
-| Cron | Vercel Cron, every 5 minutes | `GET /api/cron/tick` with `Authorization: Bearer $CRON_SECRET`. Only enqueues jobs. |
-| Worker | Railway (`Dockerfile.worker`, ffmpeg included) | Claims jobs from Postgres: Meta reads and writes, video processing, agents, retention. Health check on `/healthz`. |
-| Database | Managed Postgres 15+ (Neon, Supabase, Railway Postgres) | All data, the job queue, audit log. Brand isolation with row-level security. |
+| Cron | None | `/api/cron/tick` answers 410: scheduling moved to the daily cycle. |
+| Worker | The owner's Mac (launchd service, ffmpeg installed there) | Claims jobs from Postgres: Meta reads and writes, video processing, agents, retention. Health check on `/healthz`. |
+| Database | Managed Postgres 15+ (Neon, Supabase) | All data, the job queue, audit log. Brand isolation with row-level security. |
 | Storage | S3-compatible private bucket (Cloudflare R2 recommended) | Videos and thumbnails, uploaded directly from the browser with signed URLs. |
 
 Run **two separate environments**: `preview` and `production`, each with its own database, bucket, Meta app, encryption keys and secrets. The app refuses to use a Meta connection created in the other environment, and demo connections never run in production.
 
 ## 1. Database
 
-1. Create the database and copy its connection string (use the pooled URL on Vercel, direct URL on Railway).
-2. Apply the schema: `DATABASE_URL=... npm run db:migrate`. Railway also runs this before each worker deploy (`railway.json`).
+1. Create the database and copy its connection string (use the pooled URL on Vercel, direct URL on the worker).
+2. Apply the schema: `DATABASE_URL=... npm run db:migrate`.
 3. Row-level security uses a role called `mab_app`. The migration creates it. The database user the app connects as must be a member of it:
 
    ```sql
@@ -49,27 +49,26 @@ Create a private bucket with no public access. Allow CORS `PUT` and `GET` from t
 
 ## 3. Secrets
 
-Generate each one separately per environment and store it only in Vercel and Railway settings:
+Generate each one separately per environment and store it only in Vercel and the worker's env file:
 
 ```bash
-openssl rand -hex 32     # SESSION_SECRET, CRON_SECRET, CRM_WEBHOOK_SECRET, CUSTOMER_HASH_SALT, META_WEBHOOK_VERIFY_TOKEN
+openssl rand -hex 32     # SESSION_SECRET, CRM_WEBHOOK_SECRET, CUSTOMER_HASH_SALT, META_WEBHOOK_VERIFY_TOKEN
 openssl rand -base64 32  # TOKEN_ENCRYPTION_KEYS value, as 1:<base64>
 ```
 
-Preview and production refuse to start without `SESSION_SECRET`, `TOKEN_ENCRYPTION_KEYS`, `CRON_SECRET`, `CUSTOMER_HASH_SALT`, `META_APP_ID` and `META_APP_SECRET`. The full list with comments is in `.env.example`. The web app and the worker need the same values.
+Preview and production refuse to start without `SESSION_SECRET`, `TOKEN_ENCRYPTION_KEYS`, `CUSTOMER_HASH_SALT`, `META_APP_ID` and `META_APP_SECRET`. `CRON_SECRET` is no longer used (the cron route answers 410); an old value in Vercel can be removed. The full list with comments is in `.env.example`. The web app and the worker need the same values.
 
 ## 4. Vercel (web app)
 
 1. Import the repository. Framework: Next.js. Node 22.
 2. Set every variable from `.env.example` for the matching environment, including `APP_ENV` (`preview` or `production`) and `APP_URL` (the public URL, no trailing slash).
-3. `vercel.json` registers the 5-minute cron. Vercel sends `CRON_SECRET` automatically when that variable is set. On the Hobby plan crons run at most once a day; there, set `WORKER_RUN_TICK=1` on the worker instead.
+3. `vercel.json` registers no cron. Scheduling moved to the daily cycle.
 4. After deploying, open `/api/healthz`.
 
-## 5. Railway (worker)
+## 5. Mac worker
 
-1. New service from the repository; Railway reads `railway.json` and builds `Dockerfile.worker`.
-2. Set the same variables as Vercel, plus `WORKER_CONCURRENCY` (4 is fine to start).
-3. Run exactly one worker per environment to start. More replicas are safe (jobs are claimed with leases and idempotency keys) but not needed.
+1. On the Mac, run `bash scripts/mac-worker/install.sh <staging|production>`. It pulls the Vercel variables and sets `WORKER_CONCURRENCY`.
+2. Run exactly one worker per environment. More are safe (jobs are claimed with leases and idempotency keys) but not needed.
 
 ## 6. Meta app
 
@@ -101,7 +100,7 @@ Additive migration `0003_claude_drive_scheduling.sql`: new tables only, new null
 Order:
 
 1. Take a restore point (point-in-time recovery or `pg_dump`).
-2. `DATABASE_URL=... npm run db:migrate` (Railway also runs it before the worker deploy).
+2. `DATABASE_URL=... npm run db:migrate`.
 3. Deploy the worker, then the web app. Both need the same new variables (table below).
 4. Run `npm run setup:claude` for that environment.
 5. On staging, run `npm run staging:verify -- --confirm` ([first-run.md](first-run.md)).
@@ -112,13 +111,13 @@ The worker does all the work (Drive changes, imports, Claude runs, Meta writes, 
 
 ### Variables and secrets
 
-Same names in Vercel and Railway; different values per environment. Never commit them.
+Same names in Vercel and the worker's env file; different values per environment. Never commit them.
 
 | Name | Needed | Notes |
 |---|---|---|
 | `APP_ENV`, `APP_URL` | always | `preview` or `production`; public https URL without trailing slash |
-| `DATABASE_URL` | always | pooled URL on Vercel, direct on Railway |
-| `SESSION_SECRET`, `CRON_SECRET`, `CRM_WEBHOOK_SECRET`, `CUSTOMER_HASH_SALT`, `META_WEBHOOK_VERIFY_TOKEN` | always | `openssl rand -hex 32` each |
+| `DATABASE_URL` | always | pooled URL on Vercel, direct on the worker |
+| `SESSION_SECRET`, `CRM_WEBHOOK_SECRET`, `CUSTOMER_HASH_SALT`, `META_WEBHOOK_VERIFY_TOKEN` | always | `openssl rand -hex 32` each |
 | `TOKEN_ENCRYPTION_KEYS`, `TOKEN_ENCRYPTION_ACTIVE_VERSION` | always | also encrypts the Google key and Drive upload sessions |
 | `META_APP_ID`, `META_APP_SECRET`, `META_LOGIN_CONFIG_ID` | always | one Meta app per environment |
 | `STORAGE_DRIVER=s3`, `S3_ENDPOINT`, `S3_REGION`, `S3_BUCKET`, `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY` | always | private bucket |
@@ -156,7 +155,7 @@ Live spend is never enabled by installing: a new brand starts in Observe, stagin
 ## Rollback
 
 - **Web:** promote the previous deployment in Vercel (Instant Rollback).
-- **Worker:** redeploy the previous Railway deployment.
+- **Worker:** check out the previous commit on the Mac and run the install script again.
 - **Database:** migrations only add; a rolled-back build runs against the newer schema. If a migration must be undone, restore from point-in-time recovery into a new database and switch `DATABASE_URL`.
 - Rolling back code never turns paused ads back on.
 
@@ -164,8 +163,7 @@ Live spend is never enabled by installing: a new brand starts in Observe, stagin
 
 | Item | Likely cost |
 |---|---|
-| Vercel Pro (needed for 5-minute cron) | about USD 20/month per member |
-| Railway worker (small, always on) | about USD 5–20/month by usage |
+| Vercel Pro | about USD 20/month per member |
 | Postgres (Neon or Supabase starter paid tier) | about USD 19–25/month |
 | Cloudflare R2 | storage about USD 0.015/GB-month, no egress fees |
 | Anthropic API | by tokens used: a few calls per new video and per batch, one review per brand per day; capped per brand on the Agents screen (default USD 25/month) and by the Console workspace limit |

@@ -12,5 +12,4 @@ process.env.STORAGE_LOCAL_DIR = mkdtempSync(path.join(tmpdir(), "mab-test-storag
 process.env.SESSION_SECRET = "test-session-secret-0123456789abcdef";
 process.env.CRM_WEBHOOK_SECRET = "test-crm-secret";
 process.env.CUSTOMER_HASH_SALT = "test-salt";
-process.env.CRON_SECRET = "test-cron-secret";
 process.env.TOKEN_ENCRYPTION_KEYS = `1:${Buffer.alloc(32, 7).toString("base64")}`;

@@ -1,0 +1,415 @@
+import type { Db } from "@/lib/db";
+import { UserError } from "@/lib/errors";
+import { formatMoney } from "@/lib/money";
+import { effectivePolicy } from "@/domain/policy";
+import { addDaysLocal, localDate } from "@/domain/slots";
+import { adsetWindow, type Window } from "@/autopilot/loop";
+import { FUNDED_STATES, judge, OPEN_STATES, rankedCandidates, testEvidence, type TestEvidence, type TestRow, type Verdict } from "@/autopilot/discovery";
+import { CurrencyError, currentEconomics, thresholds, type Thresholds } from "@/autopilot/economics";
+import { recentDecisions } from "@/autopilot/decisions";
+import { getSettings, type AutopilotSettings } from "@/autopilot/settings";
+import { loadPromotedMediaBuyerSkill } from "@/audience/skill";
+import { activeAuthorization, type CycleAction, type CycleAuthorization } from "./authorization";
+import { allowedMoves, OTHER_OFFER, PHP_TEST_DAILY_MINOR, TEST_ALLOCATION_PCT, type AllowedMove, type CandidateLine, type Hold, type MovesInput, type ScalingLine, type StopInput, type TestLine } from "./moves";
+import { manilaDate } from "./clock";
+import { EVENT_ACTION_TYPE } from "@/domain/measurement";
+
+/**
+ * The noon evidence bundle for one ad account: what Duet reads before it picks moves, and what
+ * submitPlan (Task 8) recomputes to check them. Read-only (database only, never Meta) and deterministic:
+ * the same database state and `now` give the same bundle, because every query is ordered and every
+ * time comparison uses `now`, never the wall clock.
+ *
+ * Scope is only what Autopilot manages in this account: its discovery tests and the ad sets it is scaling
+ * (discovery_tests in state 'scaling', as loop.ts defines them). Unmanaged campaigns never appear. When the
+ * standing authorization names campaigns, scaling ad sets outside them are left out with a hold.
+ *
+ * Everything returned survives JSON.stringify: bigints are decimal strings (`*Minor`) next to a
+ * formatted amount ("PHP 1,000.00"), dates are ISO strings. No customer-level fields are read.
+ */
+
+export interface MoneyWindow {
+  from: string;
+  to: string;
+  /** Days with reported data in [from, to]. */
+  days: number;
+  spendMinor: string;
+  spend: string;
+  purchases: number;
+  valueMinor: string;
+  value: string;
+  /** The window ends on or before the last day the conversion lag has passed, so late purchases are counted. */
+  matured: boolean;
+}
+
+export interface EvidenceThresholds {
+  currency: string;
+  offerId: string | null;
+  contributionBeforeAdsMinor: string | null;
+  contributionBeforeAds: string | null;
+  maxCppMinor: string | null;
+  maxCpp: string | null;
+  minRoas: number | null;
+  basis: Thresholds["basis"];
+  note: string;
+}
+
+/** AllowedMove with its bigint as a string (and formatted), so it can go over MCP. */
+export type EvidenceMove = Omit<AllowedMove, "spendImpactMinor"> & { spendImpactMinor: string; spendImpact: string };
+
+export interface DecisionEvidence {
+  account: { id: string; name: string; currency: string; timezone: string };
+  cycleDate: string;
+  authorization: {
+    id: string;
+    actions: string[];
+    campaignIds: string[] | null;
+    dailyBudgetMinor: string | null;
+    dailyBudget: string | null;
+    currency: string | null;
+    stopCppMinor: string | null;
+    stopCppDays: number | null;
+    stopRoasBp: number | null;
+    expiresAt: string | null;
+  } | null;
+  economics: EvidenceThresholds;
+  settings: {
+    reserveMinor: string;
+    reserve: string;
+    testDailyMinor: string | null;
+    testDaily: string | null;
+    scaleStepPct: number;
+    scaleCooldownHours: number;
+    conversionLagHours: number;
+    minPurchases: number;
+    allowReverse: boolean;
+    goalEvent: string;
+  };
+  /** Complete account-local days, ending yesterday. sinceChange starts the day after the last change (or on the start day). */
+  windows: Array<{ level: "adset"; metaId: string; name: string; role: "scaling" | "test"; yesterday: MoneyWindow; last3: MoneyWindow; last7: MoneyWindow; sinceChange: MoneyWindow; lastChangeAt: string | null; matured: boolean }>;
+  tests: Array<{ id: string; name: string; state: string; adsetMetaId: string | null; startedAt: string | null; pausedAt: string | null; dailyBudgetMinor: string; dailyBudget: string;
+    spendMinor: string; spend: string; purchases: number; maxSpend: string; maxDays: number; hypothesis: string; verdict: Verdict | null }>;
+  ledger: { allocationMinor: string; allocation: string; committedMinor: string; committed: string; testDailyMinor: string | null; openSlots: number; unassignedMinor: string; unassigned: string };
+  candidates: Array<{ assetId: string | null; postId: string | null; name: string; rank: number; why: string }>;
+  priorLessons: Array<{ kind: string; when: string; outcome: string; lesson: string }>;
+  skill: { version: string; guidance: string };
+  allowedMoves: EvidenceMove[];
+  holds: Hold[];
+}
+
+const LESSON_MAX = 300;
+const GUIDANCE_MAX = 6000;
+/** Inconclusive and stopped tests stay in the ledger this long after they were decided. */
+const DECIDED_SHOWN_DAYS = 7;
+
+const iso = (d: Date | null | undefined) => (d ? new Date(d).toISOString() : null);
+const big = (v: bigint | string | number | null | undefined) => (v === null || v === undefined ? null : BigInt(v));
+const clip = (t: string, n: number) => (t.length <= n ? t : `${t.slice(0, n - 1)}…`);
+/** Free text (names, hooks, lessons) is copy, not customer data; still, drop anything shaped like a handle, address or phone number. */
+const clean = (t: string) => t.replace(/\S*@\S*/g, "[removed]").replace(/\+?\d{2,4}[\s-]\d{3,4}[\s-]\d{3,4}/g, "[removed]").replace(/\s+/g, " ").trim();
+
+const daysInclusive = (from: string, to: string) => Math.round((Date.parse(`${to}T00:00:00Z`) - Date.parse(`${from}T00:00:00Z`)) / 86_400_000) + 1;
+
+interface AdsetRow { meta_id: string; campaign_meta_id: string | null; name: string; status: string | null; daily_budget_minor: bigint | null }
+interface ChangeRow { id: string; target_meta_id: string; action: string; executed_at: Date }
+
+/** The deterministic inputs for allowedMoves, plus what the bundle shows around them. */
+async function collect(tx: Db, brandId: string, adAccountId: string, now: Date) {
+  const [acct] = await tx<{ name: string; currency: string | null; timezone_name: string | null }[]>`
+    select ma.name, ma.currency, ma.timezone_name from asset_grants g join meta_assets ma on ma.id = g.asset_id
+    where g.brand_id = ${brandId} and g.kind = 'ad_account' and g.meta_id = ${adAccountId}`;
+  if (!acct) throw new UserError("That ad account is not connected to this brand");
+  const s = await getSettings(tx, brandId);
+  // no fallbacks: money and days are only meaningful in the account's own currency and time zone (Ruling R10)
+  if (!acct.currency || !acct.timezone_name) throw new UserError("Sync this ad account first");
+  const currency = acct.currency;
+  const tz = acct.timezone_name;
+  const fmt = (v: bigint) => formatMoney(v, currency);
+  const auth = await activeAuthorization(tx, brandId, adAccountId, now);
+  const [ctl] = await tx<{ stopped: boolean }[]>`select automation_stopped as stopped from automation_controls where brand_id = ${brandId}`;
+  const holds: Hold[] = [];
+
+  // days, as loop.ts counts them: complete account-local days, matured through today - ceil(lag / 24)
+  const today = localDate(tz, now);
+  const yesterday = addDaysLocal(today, -1);
+  const maturedBy = addDaysLocal(today, -Math.ceil(s.conversionLagHours / 24));
+  const win = (adset: string, from: string, to: string) => adsetWindow(tx, adAccountId, adset, s.goalEvent, from, to, maturedBy);
+  const money = (w: Window): MoneyWindow => ({ from: w.from, to: w.to, days: w.days, spendMinor: w.spendMinor.toString(), spend: fmt(w.spendMinor), purchases: w.purchases,
+    valueMinor: w.valueMinor.toString(), value: fmt(w.valueMinor), matured: w.matured });
+
+  // economics of the first offer in scope (one cost per purchase limit per account plan)
+  const offerId = s.offerIds[0] ?? null;
+  const econ = offerId ? await currentEconomics(tx, offerId) : null;
+  let th: Thresholds;
+  try { th = thresholds(econ, currency); } catch (e) {
+    if (!(e instanceof CurrencyError) || !econ) throw e;
+    th = thresholds(econ, econ.currency); // allowedMoves sees the mismatch and holds every scaling move
+  }
+  const policy = await effectivePolicy(tx, brandId, adAccountId, null, now);
+  const maxDataAge = policy.brand?.max_data_age_minutes ?? 180;
+
+  // managed objects: this account's discovery tests (open, or decided in the last week for the ledger)
+  const shownSince = new Date(now.getTime() - DECIDED_SHOWN_DAYS * 86_400_000);
+  const tests = await tx<TestRow[]>`
+    select * from discovery_tests where brand_id = ${brandId} and ad_account_meta_id = ${adAccountId}
+      and (state = any(${[...OPEN_STATES]}) or (state in ('inconclusive', 'stopped') and decided_at >= ${shownSince}))
+    order by created_at, id`;
+  const adsetIds = [...new Set(tests.map((t) => t.adset_meta_id).filter((x): x is string => !!x))];
+  const adsets = new Map((await tx<AdsetRow[]>`
+    select meta_id, campaign_meta_id, name, status, daily_budget_minor from meta_objects
+    where brand_id = ${brandId} and ad_account_meta_id = ${adAccountId} and level = 'adset' and meta_id = any(${adsetIds})`).map((r) => [r.meta_id, r]));
+  // the last change on each ad set: the latest executed proposal that reached Meta by `now`
+  const changes = new Map((await tx<ChangeRow[]>`
+    select distinct on (target_meta_id) id, target_meta_id, action, executed_at from proposals
+    where brand_id = ${brandId} and target_meta_id = any(${adsetIds}) and status = 'executed' and executed_at is not null and executed_at <= ${now}
+    order by target_meta_id, executed_at desc, id desc`).map((r) => [r.target_meta_id, r]));
+  const oldBudgets = new Map((await tx<{ proposal_id: string; old_value: unknown }[]>`
+    select distinct on (proposal_id) proposal_id, old_value from autopilot_decisions
+    where brand_id = ${brandId} and proposal_id = any(${[...changes.values()].map((c) => c.id)}) and old_value is not null
+    order by proposal_id, created_at desc, id desc`).map((r) => [r.proposal_id, r.old_value]));
+
+  const nameOf = (t: TestRow) => clean(adsets.get(t.adset_meta_id ?? "")?.name ?? `Test ${t.id.slice(0, 8)}`);
+  const windows: DecisionEvidence["windows"] = [];
+  const addWindows = async (adset: string, name: string, role: "scaling" | "test", sinceFrom: string, lastChangeAt: Date | null) => {
+    const y = await win(adset, yesterday, yesterday);
+    windows.push({ level: "adset", metaId: adset, name, role, yesterday: money(y), last3: money(await win(adset, addDaysLocal(yesterday, -2), yesterday)),
+      last7: money(await win(adset, addDaysLocal(yesterday, -6), yesterday)), sinceChange: money(await win(adset, sinceFrom, yesterday)), lastChangeAt: iso(lastChangeAt), matured: y.matured });
+  };
+
+  // ---------------------------------------------------------------- scaling ad sets
+  const scaling: ScalingLine[] = [];
+  const scalingIds = new Set<string>();
+  const scalingTests = tests.filter((x) => x.state === "scaling" && x.adset_meta_id);
+  const campaignIds = [...new Set(scalingTests.map((t) => adsets.get(t.adset_meta_id!)?.campaign_meta_id ?? t.campaign_meta_id).filter((x): x is string => !!x))];
+  const campaigns = new Map((await tx<AdsetRow[]>`
+    select meta_id, campaign_meta_id, name, status, daily_budget_minor from meta_objects
+    where brand_id = ${brandId} and ad_account_meta_id = ${adAccountId} and level = 'campaign' and meta_id = any(${campaignIds})`).map((r) => [r.meta_id, r]));
+  // managed scaling ad sets that are not lines still spend from the scaling envelope
+  let otherScaling = 0n;
+  let exposureUnknown = false;
+  const countedCampaigns = new Set<string>();
+  const stillSpends = (o: AdsetRow | undefined, campaign: string | null) => {
+    if (o && o.status !== "ACTIVE") return; // a paused ad set spends nothing
+    if (o && o.daily_budget_minor !== null) { otherScaling += BigInt(o.daily_budget_minor); return; }
+    const c = campaign ? campaigns.get(campaign) : undefined;
+    if (c && c.status !== "ACTIVE") return;
+    if (c && c.daily_budget_minor !== null) {
+      if (!countedCampaigns.has(c.meta_id)) { countedCampaigns.add(c.meta_id); otherScaling += BigInt(c.daily_budget_minor); }
+      return;
+    }
+    exposureUnknown = true; // not synced, or no daily budget we can see
+  };
+  for (const t of scalingTests) {
+    const id = t.adset_meta_id!;
+    const name = nameOf(t);
+    if (scalingIds.has(id)) continue;
+    scalingIds.add(id); // claimed by scaling even when held below, so it never shows up as a test
+    const o = adsets.get(id);
+    const campaign = o?.campaign_meta_id ?? t.campaign_meta_id;
+    if (auth?.campaign_ids && !(campaign && auth.campaign_ids.includes(campaign))) {
+      holds.push({ subject: name, reason: `Not in the campaigns your standing authorization covers, so Autopilot leaves ${name} alone.` });
+      stillSpends(o, campaign);
+      continue;
+    }
+    if (!o) { holds.push({ subject: name, reason: `${name} was not found in the last sync of this account; nothing changes until it is.` }); stillSpends(o, campaign); continue; }
+    if (o.status !== "ACTIVE") { holds.push({ subject: name, reason: `${name} is ${String(o.status ?? "not active").toLowerCase()} on Meta, so it is left as it is.` }); continue; }
+    if (o.daily_budget_minor === null) { holds.push({ subject: name, reason: `${name} has no ad set daily budget, so its budget is not managed here.` }); stillSpends(o, campaign); continue; }
+    if ((t.offer_id ?? null) !== offerId) {
+      holds.push({ subject: name, reason: OTHER_OFFER });
+      stillSpends(o, campaign);
+      continue;
+    }
+    const change = changes.get(id) ?? null;
+    const startDay = t.started_at ? localDate(tz, t.started_at) : today;
+    // the change day mixes the old and new budgets, so both windows leave it out (loop.ts does the same)
+    const pivot = change ? localDate(tz, change.executed_at) : startDay;
+    const afterFrom = change ? addDaysLocal(pivot, 1) : startDay;
+    const n = Math.max(1, daysInclusive(afterFrom, maturedBy));
+    const after = await win(id, afterFrom, maturedBy);
+    const before = await win(id, addDaysLocal(pivot, -n), addDaysLocal(pivot, -1));
+    const recent = await win(id, addDaysLocal(maturedBy, -2), maturedBy);
+    const old = change?.action === "change_budget" ? oldBudgets.get(change.id) : undefined;
+    const previous = old === undefined || old === null || !/^-?\d+$/.test(String(old)) ? null : BigInt(String(old));
+    scaling.push({
+      adsetMetaId: id, campaignMetaId: campaign ?? "", name, dailyBudgetMinor: BigInt(o.daily_budget_minor), previousBudgetMinor: previous,
+      lastChangeAt: change ? new Date(change.executed_at) : null, before, after, recent, matured: after.matured,
+    });
+    await addWindows(id, name, "scaling", afterFrom, change ? new Date(change.executed_at) : null);
+  }
+
+  // ---------------------------------------------------------------- tests
+  const testLines: TestLine[] = [];
+  const shownTests: DecisionEvidence["tests"] = [];
+  for (const t of tests) {
+    const name = nameOf(t);
+    const ev: TestEvidence = await testEvidence(tx, t, s.goalEvent);
+    const open = (OPEN_STATES as readonly string[]).includes(t.state) && t.state !== "scaling";
+    let verdict: Verdict | null = null;
+    if (open && t.adset_meta_id) {
+      try {
+        const tth = thresholds(t.offer_id ? await currentEconomics(tx, t.offer_id) : null, t.currency);
+        verdict = judge(t, ev, tth, s, now, maxDataAge);
+      } catch (e) {
+        if (!(e instanceof CurrencyError)) throw e;
+        holds.push({ subject: name, reason: e.message });
+      }
+    }
+    const spent = BigInt(t.spend_minor) > ev.spendMinor ? BigInt(t.spend_minor) : ev.spendMinor;
+    shownTests.push({
+      id: t.id, name, state: t.state, adsetMetaId: t.adset_meta_id, startedAt: iso(t.started_at), pausedAt: iso(t.paused_at), dailyBudgetMinor: String(t.daily_budget_minor),
+      dailyBudget: formatMoney(BigInt(t.daily_budget_minor), t.currency), spendMinor: spent.toString(), spend: formatMoney(spent, t.currency), purchases: ev.purchases,
+      maxSpend: formatMoney(BigInt(t.max_spend_minor), t.currency), maxDays: t.max_days, hypothesis: clip(clean(t.hypothesis), LESSON_MAX), verdict,
+    });
+    if (!open || (t.adset_meta_id && scalingIds.has(t.adset_meta_id))) continue;
+    testLines.push({
+      testId: t.id, adsetMetaId: t.adset_meta_id, campaignMetaId: t.campaign_meta_id, name, state: t.state, startedAt: t.started_at ? new Date(t.started_at) : null,
+      pausedAt: t.paused_at ? new Date(t.paused_at) : null, spendMinor: BigInt(t.spend_minor), dailyBudgetMinor: BigInt(t.daily_budget_minor), maxSpendMinor: BigInt(t.max_spend_minor),
+      maxDays: t.max_days, evidence: ev, verdict, otherOffer: (t.offer_id ?? null) !== offerId,
+    });
+    if (t.adset_meta_id && !windows.some((w) => w.metaId === t.adset_meta_id)) {
+      const change = changes.get(t.adset_meta_id);
+      const from = change ? addDaysLocal(localDate(tz, change.executed_at), 1) : t.started_at ? localDate(tz, t.started_at) : today;
+      await addWindows(t.adset_meta_id, name, "test", from, change ? new Date(change.executed_at) : null);
+    }
+  }
+
+  // ---------------------------------------------------------------- candidates (best first; ties broken by key so the order never depends on the database)
+  const ranked = (await rankedCandidates(tx, brandId, 200)).filter((c) => c.status === "eligible")
+    .sort((a, b) => b.rank - a.rank || a.key.localeCompare(b.key)).slice(0, 20);
+  const assetNames = new Map((await tx<{ id: string; name: string }[]>`
+    select id, name from library_assets where id = any(${ranked.map((c) => c.asset_id).filter((x): x is string => !!x)})`).map((r) => [r.id, r.name]));
+  const candidates: CandidateLine[] = ranked.map((c, k) => ({
+    assetId: c.source === "drive" ? c.asset_id : null, postId: c.source === "post" ? c.post_id : null,
+    name: clip(clean((c.asset_id && assetNames.get(c.asset_id)) || c.hook || c.key), 120), rank: k + 1, why: clip(clean((c.reasons ?? []).join("; ")), LESSON_MAX),
+  }));
+
+  // ---------------------------------------------------------------- authority
+  let authorized: CycleAction[] = [];
+  if (!auth) holds.unshift({ subject: acct.name, reason: "No standing authorization for this account, so nothing changes. The owner can approve one in Settings." });
+  else if (ctl?.stopped) holds.unshift({ subject: acct.name, reason: "Automation is stopped for this brand, so nothing changes." });
+  else if (auth.currency && auth.currency !== currency) holds.unshift({ subject: acct.name, reason: `The standing authorization is in ${auth.currency}; this account reports in ${currency}. Nothing changes until they match.` });
+  else authorized = auth.actions as CycleAction[];
+  const testsStopped = s.discoveryStopped || (s.suppressTestsUntil !== null && s.suppressTestsUntil > now);
+  if (testsStopped && candidates.length) holds.push({ subject: "Testing", reason: `New tests are stopped${s.discoveryStoppedReason || s.suppressReason ? ` (${s.discoveryStoppedReason ?? s.suppressReason})` : ""}, so no test is launched.` });
+
+  // this account's funded tests in its currency (slotView is brand-wide)
+  const [{ committed }] = await tx<{ committed: bigint }[]>`
+    select coalesce(sum(daily_budget_minor), 0)::bigint as committed from discovery_tests
+    where brand_id = ${brandId} and ad_account_meta_id = ${adAccountId} and currency = ${currency} and state = any(${FUNDED_STATES})`;
+  const stop = auth ? await stopInput(tx, auth, adAccountId, tz, maturedBy, s.goalEvent) : null;
+  const input: MovesInput = {
+    currency, authorized, dailyBudgetMinor: auth?.daily_budget_minor != null ? BigInt(auth.daily_budget_minor) : 0n, reserveMinor: s.reserveMinor, testDailyMinor: s.testDailyMinor,
+    thresholds: th, scaling, tests: testLines, candidates: testsStopped ? [] : candidates, committedTestMinor: BigInt(committed),
+    otherScalingCommittedMinor: otherScaling, scalingExposureUnknown: exposureUnknown, scaleStepPct: s.scaleStepPct,
+    scaleCooldownHours: s.scaleCooldownHours, allowReverse: s.allowReverse, minPurchases: s.minPurchases, now, stop,
+  };
+  return { acct: { id: adAccountId, name: acct.name, currency, timezone: tz }, s, auth, th, offerId, input, holds, windows, shownTests, candidates, fmt };
+}
+
+/**
+ * The results the authorization's stop conditions are judged on (I5): this account's managed ad sets (every
+ * discovery test that reached Meta, scaling ones included) combined, matured account-local days only. Null when the
+ * authorization sets no stop. A cost per purchase stop without a number of days counts one day.
+ */
+async function stopInput(tx: Db, auth: CycleAuthorization, adAccountId: string, tz: string, maturedBy: string, goalEvent: string): Promise<StopInput | null> {
+  const cppMinor = big(auth.stop_cpp_minor);
+  const roasBp = auth.stop_roas_bp ?? null;
+  if (cppMinor === null && roasBp === null) return null;
+  const cppDays = Math.max(1, auth.stop_cpp_days ?? 1);
+  const start = localDate(tz, new Date(auth.created_at));
+  const from = cppMinor !== null ? [addDaysLocal(maturedBy, -(cppDays - 1)), start].sort()[0] : start;
+  const action = EVENT_ACTION_TYPE[goalEvent.toLowerCase()] ?? "purchase";
+  const rows = maturedBy < from ? [] : await tx<{ date: string; spend: bigint; purchases: string; value: string }[]>`
+    select to_char(i.date, 'YYYY-MM-DD') as date, sum(i.spend_minor)::bigint as spend, sum(coalesce((i.actions->>${action})::numeric, 0))::text as purchases,
+      sum(coalesce((i.action_values->>${action})::numeric, 0))::text as value
+    from insights_daily i
+    where i.ad_account_meta_id = ${adAccountId} and i.level = 'adset' and i.date between ${from}::date and ${maturedBy}::date
+      and i.object_meta_id in (select adset_meta_id from discovery_tests where brand_id = ${auth.brand_id} and ad_account_meta_id = ${adAccountId} and adset_meta_id is not null)
+    group by i.date order by i.date`;
+  const byDate = new Map(rows.map((r) => [r.date, r]));
+  const days: StopInput["days"] = [];
+  if (cppMinor !== null) {
+    for (let k = cppDays - 1; k >= 0; k--) {
+      const date = addDaysLocal(maturedBy, -k);
+      const r = byDate.get(date);
+      days.push({ date, spendMinor: BigInt(r?.spend ?? 0), purchases: Number(r?.purchases ?? 0) });
+    }
+  }
+  let window: StopInput["window"] = null;
+  if (roasBp !== null && start <= maturedBy) {
+    const inWindow = rows.filter((r) => r.date >= start);
+    window = { from: start, to: maturedBy, spendMinor: inWindow.reduce((a, r) => a + BigInt(r.spend), 0n), valueMinor: BigInt(Math.round(inWindow.reduce((a, r) => a + Number(r.value), 0))) };
+  }
+  return { cppMinor, cppDays, roasBp, days, window };
+}
+
+/** What allowedMoves sees for this account today. submitPlan can call allowedMoves(await movesInputFor(...)) to get the bigint moves. */
+export async function movesInputFor(tx: Db, brandId: string, adAccountId: string, now: Date): Promise<MovesInput> {
+  return (await collect(tx, brandId, adAccountId, now)).input;
+}
+
+export async function decisionEvidence(tx: Db, brandId: string, adAccountId: string, now: Date): Promise<DecisionEvidence> {
+  const c = await collect(tx, brandId, adAccountId, now);
+  const { input, fmt, s } = c;
+  const r = allowedMoves(input);
+
+  // the ledger uses the same numbers as the launch rule in allowedMoves
+  const allocation = (input.dailyBudgetMinor * TEST_ALLOCATION_PCT) / 100n;
+  const testDaily = input.testDailyMinor ?? (input.currency === "PHP" ? PHP_TEST_DAILY_MINOR : null);
+  const free = allocation - input.committedTestMinor;
+  const open = testDaily && testDaily > 0n && free > 0n ? free / testDaily : 0n;
+  const unassigned = free > 0n ? free - open * (testDaily ?? 0n) : 0n;
+
+  const decisions = await recentDecisions(tx, brandId, 10);
+  const tactics = await tx<{ topic: string; claim: string; updated_at: Date }[]>`
+    select topic, claim, updated_at from study_tactics where brand_id = ${brandId} and status = 'supported' order by updated_at desc, key limit 10`;
+  const outcomeText = (o: Record<string, unknown> | null) => (o && typeof o.explanation === "string" ? ` Outcome: ${o.explanation}` : "");
+  const priorLessons = [
+    ...decisions.map((d) => ({ kind: d.kind, when: iso(d.created_at)!, outcome: d.outcome_label ?? d.status, lesson: clip(clean(`${d.rationale}${outcomeText(d.outcome)}`), LESSON_MAX) })),
+    ...tactics.map((t) => ({ kind: "tactic", when: iso(t.updated_at)!, outcome: "supported", lesson: clip(clean(`${t.topic}: ${t.claim}`), LESSON_MAX) })),
+  ];
+
+  const skill = await loadPromotedMediaBuyerSkill(tx);
+  const body = skill.text.split(/\n--- references\//)[0].replace(/^--- SKILL\.md ---\n/, "").trim();
+
+  const th = c.th;
+  const cur = th.currency;
+  return {
+    account: c.acct,
+    cycleDate: manilaDate(now),
+    authorization: c.auth ? authorizationOut(c.auth) : null,
+    economics: {
+      currency: cur, offerId: c.offerId, contributionBeforeAdsMinor: th.contributionBeforeAdsMinor?.toString() ?? null,
+      contributionBeforeAds: th.contributionBeforeAdsMinor !== null ? formatMoney(th.contributionBeforeAdsMinor, cur) : null,
+      maxCppMinor: th.maxCppMinor?.toString() ?? null, maxCpp: th.maxCppMinor !== null ? formatMoney(th.maxCppMinor, cur) : null, minRoas: th.minRoas, basis: th.basis, note: th.note,
+    },
+    settings: settingsOut(s, fmt),
+    windows: c.windows,
+    tests: c.shownTests,
+    ledger: {
+      allocationMinor: allocation.toString(), allocation: fmt(allocation), committedMinor: input.committedTestMinor.toString(), committed: fmt(input.committedTestMinor),
+      testDailyMinor: testDaily?.toString() ?? null, openSlots: Number(open), unassignedMinor: unassigned.toString(), unassigned: fmt(unassigned),
+    },
+    candidates: c.candidates.map((x) => ({ assetId: x.assetId, postId: x.postId, name: x.name, rank: x.rank, why: x.why })),
+    priorLessons,
+    skill: { version: skill.version, guidance: clip(body, GUIDANCE_MAX) },
+    allowedMoves: r.moves.map((m) => ({ ...m, spendImpactMinor: m.spendImpactMinor.toString(), spendImpact: fmt(m.spendImpactMinor) })),
+    holds: [...c.holds, ...r.holds],
+  };
+}
+
+function authorizationOut(a: CycleAuthorization): NonNullable<DecisionEvidence["authorization"]> {
+  const daily = big(a.daily_budget_minor);
+  return {
+    id: a.id, actions: [...a.actions], campaignIds: a.campaign_ids ? [...a.campaign_ids] : null, dailyBudgetMinor: daily?.toString() ?? null,
+    dailyBudget: daily !== null && a.currency ? formatMoney(daily, a.currency) : null, currency: a.currency, stopCppMinor: big(a.stop_cpp_minor)?.toString() ?? null,
+    stopCppDays: a.stop_cpp_days, stopRoasBp: a.stop_roas_bp, expiresAt: iso(a.expires_at),
+  };
+}
+
+function settingsOut(s: AutopilotSettings, fmt: (v: bigint) => string): DecisionEvidence["settings"] {
+  return {
+    reserveMinor: s.reserveMinor.toString(), reserve: fmt(s.reserveMinor), testDailyMinor: s.testDailyMinor?.toString() ?? null, testDaily: s.testDailyMinor !== null ? fmt(s.testDailyMinor) : null,
+    scaleStepPct: s.scaleStepPct, scaleCooldownHours: s.scaleCooldownHours, conversionLagHours: s.conversionLagHours, minPurchases: s.minPurchases, allowReverse: s.allowReverse, goalEvent: s.goalEvent,
+  };
+}

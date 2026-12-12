@@ -13,7 +13,7 @@ import { assertRemovable, BrandAccountError, deleteBrandAccount, saveBrandAccoun
 import { setTrackingStatus } from "@/domain/crm";
 import { refreshMessage, requestRefresh } from "@/domain/refresh";
 import { resumeAutomation, startEmergencyPause, stopAutomation } from "@/domain/emergency";
-import { savePolicyVersion, type Action, type Mode } from "@/domain/policy";
+import { BRAND_AUTOPILOT_REFUSED, savePolicyVersion, type Action, type Mode } from "@/domain/policy";
 import { decideAndQueue, manualAction, optInManagement, optOutManagement, reviewScreening } from "@/domain/workflow";
 import { enqueue } from "@/jobs/queue";
 import { laneForAccount } from "@/meta/lanes";
@@ -176,11 +176,13 @@ export async function savePolicyAction(fd: FormData) {
   return run(fd, ["owner"], async (u, brandId) => {
     const cur = s(fd, "currency").toUpperCase();
     const mode = s(fd, "mode") as Mode;
-    if (!["observe", "approval", "autopilot"].includes(mode)) throw new AuthError("Choose a mode", 400);
+    // brand-wide Autopilot is retired: the daily cycle runs under each account's authorization (I1)
+    if (mode === "autopilot") throw new AuthError(BRAND_AUTOPILOT_REFUSED, 400);
+    if (!["observe", "approval"].includes(mode)) throw new AuthError("Choose a mode", 400);
     const v = await withSystem((tx) =>
       savePolicyVersion(tx, brandId, "brand", null, {
         mode,
-        autopilotActions: fd.getAll("autopilotActions").map(String),
+        autopilotActions: [],
         currency: cur || null,
         targetCostMinor: bigOrNull(fd, "targetCost", cur),
         dailyEnvelopeMinor: bigOrNull(fd, "dailyEnvelope", cur),

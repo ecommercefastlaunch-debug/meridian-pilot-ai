@@ -1,17 +1,18 @@
 import { beforeAll, describe, expect, it } from "vitest";
-import { db, drain, freshDemo, sys } from "./helpers";
+import { db, drain, freshDemo, seedLegacyBrandAutopilot, sys } from "./helpers";
 import type { DemoIds } from "@/demo/seed";
 import { makeDemoVideo } from "@/demo/seed";
 import { FixtureDriveClient } from "@/drive/fixture";
 import { createGoogleConnection } from "@/drive/inbox";
 import { createFolderBatch } from "@/launch/batch";
 import { saveEconomics } from "@/autopilot/economics";
-import { getSettings, saveSettings, startAutopilot, pauseAutopilot, resumeAutopilot, suppressTests } from "@/autopilot/settings";
+import { getSettings, saveSettings, suppressTests } from "@/autopilot/settings";
+import { enableCycle, pauseCycle } from "@/cycle/authorization";
 import { advanceTests, judge, refreshCandidates, rankedCandidates, slotView, startTests, DiscoveryError } from "@/autopilot/discovery";
 import { runCycle, acquireLease } from "@/autopilot/loop";
 import { thresholds } from "@/autopilot/economics";
 import { advanceSimClock, appNow } from "@/lib/clock";
-import { localDate, addDaysLocal } from "@/domain/slots";
+import { localDate, localTime, addDaysLocal } from "@/domain/slots";
 
 /**
  * Discovery tests on the simulated Meta adapter (APP_ENV=demo): no money moves. The brief's case:
@@ -44,17 +45,18 @@ beforeAll(async () => {
   await db()`insert into portfolio_limits (tenant_id, currency, daily_limit_minor) values (${ids.tenantId}, 'PHP', ${PHP(50_000)}) on conflict (tenant_id, currency) do update set daily_limit_minor = excluded.daily_limit_minor`;
 });
 
+/**
+ * Brand-wide Autopilot can no longer be started (I1: savePolicyVersion refuses it; startAutopilot is deleted).
+ * The cases below exercise the discovery machinery the daily cycle still reuses (createTest, slots, the ledger,
+ * judge), so they run on the pre-0013 state seeded directly. The cycle's own launch path is covered in tests 34 and 41.
+ */
 describe("Autopilot settings", () => {
-  it("cannot start without the limits a person must agree: budget, test size and the most one test may spend", async () => {
+  it("the legacy start path needs the seeded pre-0013 brand-wide policy; nothing in the app can create it", async () => {
     await sys((tx) => saveSettings(tx, brand, { accountIds: ["act_demo_ph"], offerIds: [ids.offers.masterclass], currency: "PHP", markets: ["PH"] }, "test"));
-    await expect(sys((tx) => startAutopilot(tx, brand, { id: ids.users.owner, role: "owner" }))).rejects.toThrow(/Agree the total daily budget/);
     await sys((tx) => saveSettings(tx, brand, { dailyBudgetMinor: PHP(5000), reserveMinor: PHP(500), testAllocationMinor: PHP(1000), testDailyMinor: PHP(300) }, "test"));
-    await expect(sys((tx) => startAutopilot(tx, brand, { id: ids.users.owner, role: "owner" }))).rejects.toThrow(/most one test may spend/);
     await sys((tx) => saveSettings(tx, brand, { testMaxSpendMinor: PHP(1200), testMaxDays: 5 }, "test"));
-    await expect(sys((tx) => startAutopilot(tx, brand, { id: ids.users.operator ?? ids.users.owner, role: "operator" }))).rejects.toThrow(/Only the owner/);
-    const r = await sys((tx) => startAutopilot(tx, brand, { id: ids.users.owner, role: "owner" }));
-    expect(r.policy.mode).toBe("autopilot");
-    expect(BigInt(r.policy.experiment_allocation_minor!)).toBe(PHP(1000));
+    await expect(sys((tx) => startTests(tx, brand, { count: 1, key: "chat:not-started", actor: "test" }))).rejects.toThrow(DiscoveryError);
+    await seedLegacyBrandAutopilot(brand, ids.users.owner);
     expect((await sys((tx) => getSettings(tx, brand))).status).toBe("running");
   });
 
@@ -120,10 +122,10 @@ describe("discovery tests: 1 campaign, 1 ad set, 1 ad each, inside the testing b
     expect(v.queued).toBe(1);
   });
 
-  it("pausing Autopilot blocks new tests; resuming allows them again", async () => {
-    await sys((tx) => pauseAutopilot(tx, brand, ids.users.owner));
+  it("pausing the daily cycle blocks new tests; turning it back on allows them again", async () => {
+    await sys((tx) => pauseCycle(tx, brand, ids.users.owner, "test"));
     await expect(sys((tx) => startTests(tx, brand, { count: 1, key: "chat:msg-3", actor: "test" }))).rejects.toThrow(DiscoveryError);
-    await sys((tx) => resumeAutopilot(tx, brand, { id: ids.users.owner, role: "owner" }));
+    await sys((tx) => enableCycle(tx, brand, { id: ids.users.owner, role: "owner" }));
     expect((await sys((tx) => getSettings(tx, brand))).status).toBe("running");
   });
 
@@ -193,6 +195,9 @@ describe("the Autopilot cycle over simulated days (no money moves)", () => {
     const [a, b, c] = await tests();
     winner = a.adset_meta_id!; loser = b.adset_meta_id!; weak = c.adset_meta_id!;
     await advanceSimClock(db(), 73 * H);
+    // I9: keep the promotion out of the last hour before Manila midnight, so the review five days later
+    // lands on the same simulated date whatever time of day the suite runs
+    if (localTime("Asia/Manila", await now()) >= "23:00") await advanceSimClock(db(), 2 * H);
     const t0 = await today();
     for (const d of [3, 2, 1]) {
       const date = addDaysLocal(t0, -d);
@@ -230,9 +235,13 @@ describe("the Autopilot cycle over simulated days (no money moves)", () => {
 
   it("the brief's case: an extra PHP 1,000 for 1 extra purchase holds, even though the pooled CPP is under PHP 400", async () => {
     // 5 days later the increase is due for review; the two matured days after it spent PHP 1,600 for 5 purchases
-    const [inc] = await db()<{ id: string }[]>`select id from autopilot_decisions where brand_id = ${brand} and kind = 'promote'`;
+    const [inc] = await db()<{ id: string }[]>`select id from autopilot_decisions where brand_id = ${brand} and kind = 'promote' and key like 'promote:%'`; // the loop's scaling decision, not the judge's verdict row (test:<id>:ready_to_scale)
     const incDay = await today(); // the promotion ran on this simulated day
-    await advanceSimClock(db(), 121 * H);
+    // advance to the moment the review falls due (cooldown plus conversion lag after the promotion), not a fixed
+    // number of hours from "now": the review must land on incDay + 5 whatever time of day the suite runs (I9)
+    const [due] = await db()<{ at: Date }[]>`select next_evaluation_at as at from autopilot_decisions where id = ${inc.id}`;
+    await advanceSimClock(db(), due.at.getTime() - (await now()).getTime() + 60_000);
+    expect(await today()).toBe(addDaysLocal(incDay, 5));
     await day(winner, addDaysLocal(incDay, 1), 800, 3, 1800);
     await day(winner, addDaysLocal(incDay, 2), 800, 2, 1200);
     for (const d of [3, 4]) await day(winner, addDaysLocal(incDay, d), 360, 2, 1200);

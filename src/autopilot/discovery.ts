@@ -6,7 +6,8 @@ import { accountContext } from "@/domain/guards";
 import { effectivePolicy, authorize } from "@/domain/policy";
 import { localDate, localTime, addDaysLocal } from "@/domain/slots";
 import { EVENT_ACTION_TYPE } from "@/domain/measurement";
-import { approvalSummary, approveDiscoveryBatch, getFolderBatch, prepareItem, refreshReadiness, saveFolderSettings, LaunchError } from "@/launch/batch";
+import { approvalSummary, approveDiscoveryBatch, approveStandingBatch, getFolderBatch, prepareItem, refreshReadiness, requireStandingOwner, saveFolderSettings, LaunchError, type StandingApproval } from "@/launch/batch";
+import { activeAuthorization, cycleState } from "@/cycle/authorization";
 import { postSource } from "@/reuse/post";
 import { currentEconomics, performance, thresholds, type Thresholds } from "./economics";
 import { getSettings, type AutopilotSettings } from "./settings";
@@ -27,7 +28,7 @@ import { recordDecision } from "./decisions";
 
 export const OPEN_STATES = ["launching", "testing", "awaiting_attribution", "ready_to_scale", "scaling"] as const;
 /** States whose daily budget still counts against the testing allocation. */
-const FUNDED_STATES = ["launching", "testing", "ready_to_scale"];
+export const FUNDED_STATES: string[] = ["launching", "testing", "ready_to_scale"];
 
 export interface SlotView {
   currency: string | null;
@@ -258,13 +259,33 @@ export async function startTests(tx: Db, brandId: string, req: { count: number |
   return { started, queued, skipped, slots: after, constraint, duplicate: false };
 }
 
-/** What every new test needs: Autopilot running, testing not stopped, a testing budget and the policy's launch_test authority. */
-async function preconditions(tx: Db, s: AutopilotSettings) {
-  if (s.status !== "running") throw new DiscoveryError(`Autopilot is ${s.status}. Start or resume it before tests can launch.`);
+/**
+ * What every new test needs: Autopilot running, testing not stopped, a testing budget and the policy's launch_test authority.
+ * For the daily cycle (`standing`, Ruling R16) the cycle must be live instead of Autopilot running, and the account's standing
+ * authorization must cover new tests instead of the Autopilot policy; every other condition is the same.
+ */
+async function preconditions(tx: Db, s: AutopilotSettings, standing?: StandingApproval) {
   const now = await appNow(tx);
+  if (standing) {
+    if (!(await cycleState(tx, s.brandId, now)).live) throw new DiscoveryError("The daily cycle is not live for this brand");
+  } else if (s.status !== "running") throw new DiscoveryError(`Autopilot is ${s.status}. Start or resume it before tests can launch.`);
   if (s.discoveryStopped) throw new DiscoveryError(`New tests are stopped${s.discoveryStoppedReason ? ` (${s.discoveryStoppedReason})` : ""}. Say "start looking for new tests again" to turn them back on.`);
   if (s.suppressTestsUntil && s.suppressTestsUntil > now) throw new DiscoveryError(`Testing is paused until ${s.suppressTestsUntil.toISOString()}${s.suppressReason ? ` (${s.suppressReason})` : ""}.`);
   if (!s.testDailyMinor || !s.testAllocationMinor || !s.testMaxSpendMinor) throw new DiscoveryError("No testing budget agreed yet. Tell Ads Pilot how much to spend per test and on testing in total.");
+  if (standing) {
+    const a = await activeAuthorization(tx, s.brandId, standing.adAccountId, now);
+    if (!a || a.id !== standing.authorizationId) throw new DiscoveryError("This account's standing authorization changed or ended");
+    if (!a.actions.includes("launch_test") && !a.actions.includes("schedule_test")) throw new DiscoveryError("The standing authorization does not cover new tests");
+    if (a.approved_by !== standing.approvedBy) throw new DiscoveryError("This account's standing authorization changed or ended");
+    try {
+      await requireStandingOwner(tx, s.brandId, standing.approvedBy);
+    } catch (e) {
+      throw e instanceof LaunchError ? new DiscoveryError(e.message) : e;
+    }
+    const policy = await effectivePolicy(tx, s.brandId, standing.adAccountId);
+    if (policy.mode === "observe") throw new DiscoveryError("The spending policy is in observe mode");
+    return { now, policy };
+  }
   const policy = await effectivePolicy(tx, s.brandId, s.accountIds[0]);
   const auth = authorize(policy, "launch_test", { kind: "agent", id: "autopilot" }, false);
   if (auth.decision !== "execute") throw new DiscoveryError(`The spending policy does not let Autopilot launch tests: ${auth.reason}`);
@@ -279,12 +300,21 @@ export interface OneTestResult { test: TestRow; funded: boolean; constraint: str
  * checks and explains); the test's total stays capped by the saved max spend and days. When the testing
  * budget has no room for it the test is queued with the reason, never funded beyond the allocation.
  */
-export async function testCreative(tx: Db, brandId: string, req: { assetId: string; dailyMinor: bigint; key: string; actor: string }): Promise<OneTestResult> {
+export async function testCreative(tx: Db, brandId: string, req: {
+  assetId: string; dailyMinor: bigint; key: string; actor: string;
+  /** A future start chosen in the plan; the ad set's start_time on Meta. Null: 30 minutes from now. */
+  startAt?: Date | null;
+  /**
+   * The daily cycle's standing authorization (Ruling R16). The test runs in that account, is approved in the same
+   * transaction or not created at all (no queueing, no waiting), and is approved by the owner who gave the authorization.
+   */
+  standing?: StandingApproval;
+}): Promise<OneTestResult> {
   await tx`select pg_advisory_xact_lock(hashtextextended(${`autopilot:tests:${brandId}`}, 0))`;
   const s = await getSettings(tx, brandId);
   const [prior] = await tx<TestRow[]>`select * from discovery_tests where brand_id = ${brandId} and idempotency_key = ${req.key}`;
   if (prior) return { test: prior, funded: prior.state !== "queued", constraint: prior.state_reason, duplicate: true };
-  const { now, policy } = await preconditions(tx, s);
+  const { now, policy } = await preconditions(tx, s, req.standing);
   if (req.dailyMinor > s.testDailyMinor!) throw new DiscoveryError(`That is more than your per-test cap of ${formatMoney(s.testDailyMinor, s.currency)} a day`);
   await refreshCandidates(tx, brandId, s);
   const [c] = await tx<Candidate[]>`select id, key, source, asset_id, video_id, post_id, offer_id, hook, rank::float as rank, reasons, status, blocked_reason
@@ -295,17 +325,20 @@ export async function testCreative(tx: Db, brandId: string, req: { assetId: stri
   if (c.status === "excluded") throw new DiscoveryError("You excluded this creative from testing");
   const slots = await slotView(tx, s);
   const fund = slots.allocationMinor - slots.committedMinor >= req.dailyMinor;
-  const t = await createTest(tx, s, c, { key: req.key, actor: req.actor, launch: fund, policyKey: policy.versionKey, now, dailyMinor: req.dailyMinor });
+  if (req.standing && !fund) throw new DiscoveryError("Not enough room in today's budget");
+  const t = await createTest(tx, s, c, { key: req.key, actor: req.actor, launch: fund, policyKey: policy.versionKey, now, dailyMinor: req.dailyMinor, startAt: req.startAt ?? null, standing: req.standing });
   const constraint = fund ? null : `Queued: ${formatMoney(slots.committedMinor, s.currency)} of the ${formatMoney(slots.allocationMinor, s.currency)} testing budget is already committed, so it starts when a slot frees up`;
   await audit(tx, { brandId, actor: req.actor, action: "autopilot.creative_test", target: t.id, detail: { asset: req.assetId, funded: fund, daily: req.dailyMinor.toString(), key: req.key } });
   return { test: t, funded: fund, constraint, duplicate: false };
 }
 
-async function createTest(tx: Db, s: AutopilotSettings, c: Candidate, o: { key: string; actor: string; launch: boolean; policyKey: string; now: Date; dailyMinor?: bigint }): Promise<TestRow> {
+interface LaunchOpts { startAt?: Date | null; standing?: StandingApproval }
+
+async function createTest(tx: Db, s: AutopilotSettings, c: Candidate, o: { key: string; actor: string; launch: boolean; policyKey: string; now: Date; dailyMinor?: bigint } & LaunchOpts): Promise<TestRow> {
   if (!c.offer_id) throw new DiscoveryError("No in-scope offer for this creative");
   const [offer] = await tx<{ id: string; name: string; approved_urls: string[]; markets: string[]; default_page_meta_id: string | null; default_ig_meta_id: string | null }[]>`
     select id, name, approved_urls, markets, default_page_meta_id, default_ig_meta_id from offers where id = ${c.offer_id}`;
-  const account = s.accountIds[0];
+  const account = o.standing?.adAccountId ?? s.accountIds[0];
   const ctx = await accountContext(tx, s.brandId, account);
   if (!ctx?.currency || !ctx.timezone) throw new DiscoveryError("The ad account's currency or time zone is unknown: sync it first");
   if (ctx.currency !== s.currency) throw new DiscoveryError(`The ad account reports in ${ctx.currency} but the testing budget is in ${s.currency}. Set a ${ctx.currency} amount.`);
@@ -335,45 +368,53 @@ async function createTest(tx: Db, s: AutopilotSettings, c: Candidate, o: { key: 
       ${o.launch ? "launching" : "queued"}, ${o.launch ? "Creating the campaign, ad set and ad (paused until scheduled)" : "Waiting for a free test slot"}, ${o.key}, ${o.actor})
     returning *`;
   await tx`update discovery_candidates set status = 'testing' where id = ${c.id}`;
-  if (o.launch) await launchTest(tx, s, t, { pageId, igId: offer.default_ig_meta_id, destination, markets, policyKey: o.policyKey, now: o.now });
+  if (o.launch) await launchTest(tx, s, t, { pageId, igId: offer.default_ig_meta_id, destination, markets, policyKey: o.policyKey, now: o.now, startAt: o.startAt, standing: o.standing });
   return (await tx<TestRow[]>`select * from discovery_tests where id = ${t.id}`)[0];
 }
 
 /** Build the one-row batch for a test and approve it under the Autopilot policy when it is ready. */
-async function launchTest(tx: Db, s: AutopilotSettings, t: TestRow, o: { pageId: string; igId: string | null; destination: string; markets: string[]; policyKey: string; now: Date }) {
+async function launchTest(tx: Db, s: AutopilotSettings, t: TestRow, o: { pageId: string; igId: string | null; destination: string; markets: string[]; policyKey: string; now: Date } & LaunchOpts) {
   const [cand] = await tx<Candidate[]>`select * from discovery_candidates where id = ${t.candidate_id}`;
   const label = `Test ${t.id.slice(0, 8)}`;
+  const requestedBy = o.standing ? "agent:cycle" : "agent:autopilot";
   let batchId: string;
   if (t.source === "post") {
     const src = await postSource(tx, s.brandId, cand.asset_id!);
     const [b] = await tx<{ id: string }[]>`insert into schedule_batches (brand_id, kind, source, requested_by, idempotency_key, name, offer_id, status, source_asset_id, purpose)
-      values (${s.brandId}, 'reuse', 'folder', 'agent:autopilot', ${`discovery:${t.id}`}, ${label}, ${t.offer_id}, 'awaiting_approval', ${cand.asset_id}, 'discovery') returning id`;
+      values (${s.brandId}, 'reuse', 'folder', ${requestedBy}, ${`discovery:${t.id}`}, ${label}, ${t.offer_id}, 'awaiting_approval', ${cand.asset_id}, 'discovery') returning id`;
     batchId = b.id;
     await tx`insert into schedule_items (batch_id, brand_id, template_id, video_id, timezone, daily_budget_minor, currency, max_commitment_minor, status, status_reason, source_post_id, source_creative_id)
       values (${b.id}, ${s.brandId}, null, null, 'UTC', 0, '', 0, 'draft', 'Checking the post', ${src!.postId}, ${src!.creatives.find((x) => x.adAccountId === t.ad_account_meta_id)?.creativeId ?? null})`;
   } else {
     const [b] = await tx<{ id: string }[]>`insert into schedule_batches (brand_id, kind, template_id, template_version, source, requested_by, idempotency_key, name, offer_id, status, purpose)
-      values (${s.brandId}, 'folder', null, null, 'folder', 'agent:autopilot', ${`discovery:${t.id}`}, ${label}, ${t.offer_id}, 'awaiting_approval', 'discovery') returning id`;
+      values (${s.brandId}, 'folder', null, null, 'folder', ${requestedBy}, ${`discovery:${t.id}`}, ${label}, ${t.offer_id}, 'awaiting_approval', 'discovery') returning id`;
     batchId = b.id;
     await prepareItem(tx, b.id, cand.video_id!, "Autopilot discovery test");
   }
   await tx`update discovery_tests set batch_id = ${batchId}, updated_at = now() where id = ${t.id}`;
-  await saveTestSettings(tx, s, t, batchId, o);
-  await tryApprove(tx, s, t.id, o.policyKey);
+  await saveTestSettings(tx, s, t, batchId, { ...o, approvedBy: o.standing?.approvedBy });
+  const r = await tryApprove(tx, s, t.id, o.policyKey, { standing: o.standing, startAt: o.startAt });
+  if (o.standing && r !== "approved") {
+    // a cycle test is approved now or not at all: the caller's transaction rolls back and nothing is kept
+    const [x] = await tx<{ state_reason: string | null }[]>`select state_reason from discovery_tests where id = ${t.id}`;
+    throw new DiscoveryError((x?.state_reason ?? "This test could not be approved").replace(/^Waiting: /, ""));
+  }
 }
 
-async function saveTestSettings(tx: Db, s: AutopilotSettings, t: TestRow, batchId: string, o: { pageId: string; igId: string | null; destination: string; markets: string[]; now: Date }) {
+/** o.approvedBy: under a standing authorization, the owner who gave it saves the settings (never nobody). */
+async function saveTestSettings(tx: Db, s: AutopilotSettings, t: TestRow, batchId: string, o: { pageId: string; igId: string | null; destination: string; markets: string[]; now: Date; startAt?: Date | null; approvedBy?: string }) {
   const ctx = await accountContext(tx, s.brandId, t.ad_account_meta_id);
   const tz = ctx!.timezone!;
-  // start 30 minutes from now (account-local), so Meta can review the ad; run for the test's max days
-  const start = new Date(o.now.getTime() + 30 * 60_000);
+  // start 30 minutes from now (account-local), so Meta can review the ad, or at the planned start if that is later; run for the test's max days
+  const soonest = new Date(o.now.getTime() + 30 * 60_000);
+  const start = o.startAt && o.startAt > soonest ? o.startAt : soonest;
   const startDate = localDate(tz, start);
   const startTime = localTime(tz, start);
   await saveFolderSettings(tx, s.brandId, batchId, {
     adAccountId: t.ad_account_meta_id, pageId: o.pageId, igId: o.igId, destinationUrl: o.destination, countries: o.markets, ageMin: 18, ageMax: 65, placements: "advantage",
     budgetBasis: "daily", budgetMinor: BigInt(t.daily_budget_minor), startDate, startTime, endDate: addDaysLocal(startDate, t.max_days), endTime: startTime,
     campaignMode: "new", namingPattern: `{offer} · Discovery ${t.id.slice(0, 8)} · {date}`,
-  }, (await ownerId(tx, s))!);
+  }, o.approvedBy ?? (await ownerId(tx, s))!, { system: true });
 }
 
 async function ownerId(tx: Db, s: AutopilotSettings): Promise<string | null> {
@@ -382,7 +423,7 @@ async function ownerId(tx: Db, s: AutopilotSettings): Promise<string | null> {
 }
 
 /** Approve a test's batch when its row is ready (file processed / post checked live). Safe to call repeatedly. */
-export async function tryApprove(tx: Db, s: AutopilotSettings, testId: string, policyKey: string): Promise<"approved" | "waiting" | "failed"> {
+export async function tryApprove(tx: Db, s: AutopilotSettings, testId: string, policyKey: string, opts: LaunchOpts = {}): Promise<"approved" | "waiting" | "failed"> {
   const [t] = await tx<TestRow[]>`select * from discovery_tests where id = ${testId} for update`;
   if (!t?.batch_id || t.state !== "launching") return "waiting";
   const b = await getFolderBatch(tx, t.batch_id);
@@ -394,7 +435,7 @@ export async function tryApprove(tx: Db, s: AutopilotSettings, testId: string, p
     // the row took longer to get ready than the start allowed: move the start, then try again next tick
     const [offer] = await tx<{ default_page_meta_id: string | null; default_ig_meta_id: string | null; markets: string[] }[]>`select default_page_meta_id, default_ig_meta_id, markets from offers where id = ${t.offer_id}`;
     const [tmpl] = await tx<{ page_meta_id: string; ig_meta_id: string | null; destination_url: string; countries: string[] }[]>`select page_meta_id, ig_meta_id, destination_url, countries from launch_templates where id = ${b.template_id}`;
-    await saveTestSettings(tx, s, t, t.batch_id, { pageId: tmpl?.page_meta_id ?? offer.default_page_meta_id!, igId: tmpl?.ig_meta_id ?? offer.default_ig_meta_id, destination: tmpl.destination_url, markets: tmpl.countries, now: await appNow(tx) });
+    await saveTestSettings(tx, s, t, t.batch_id, { pageId: tmpl?.page_meta_id ?? offer.default_page_meta_id!, igId: tmpl?.ig_meta_id ?? offer.default_ig_meta_id, destination: tmpl.destination_url, markets: tmpl.countries, now: await appNow(tx), startAt: opts.startAt, approvedBy: opts.standing?.approvedBy });
     return "waiting";
   }
   if (sum.blockers.length) {
@@ -408,8 +449,9 @@ export async function tryApprove(tx: Db, s: AutopilotSettings, testId: string, p
     return "waiting";
   }
   try {
-    const r = await approveDiscoveryBatch(tx, s.brandId, t.batch_id, (await getFolderBatch(tx, t.batch_id)).version, policyKey);
-    await tx`update discovery_tests set proposal_id = ${r.proposalId}, state_reason = 'Approved under the Autopilot policy; being sent to Meta', updated_at = now() where id = ${t.id}`;
+    const version = (await getFolderBatch(tx, t.batch_id)).version;
+    const r = opts.standing ? await approveStandingBatch(tx, s.brandId, t.batch_id, version, opts.standing) : await approveDiscoveryBatch(tx, s.brandId, t.batch_id, version, policyKey);
+    await tx`update discovery_tests set proposal_id = ${r.proposalId}, state_reason = ${opts.standing ? "Approved under the standing authorization; being sent to Meta" : "Approved under the Autopilot policy; being sent to Meta"}, updated_at = now() where id = ${t.id}`;
     return "approved";
   } catch (e) {
     if (e instanceof LaunchError) {

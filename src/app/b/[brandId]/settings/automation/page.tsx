@@ -1,6 +1,5 @@
 import { requireUser } from "@/server/session";
 import { emergencyPauseAction, resumeAutomationAction, savePolicyAction, stopAutomationAction } from "@/app/actions";
-import { AUTOPILOT_SELECTABLE } from "@/domain/policy";
 import type { EmergencyResult } from "@/domain/emergency";
 import { brandRead, envelopeFor, loadBrand } from "@/ui/data";
 import { Button, Envelope, Field, FlashMessages, inputCls, Notice, PageHead, Panel, Tag } from "@/ui/components";
@@ -9,7 +8,6 @@ import { ACTION_LABEL, money, when } from "@/ui/format";
 const MODES = [
   { id: "observe", title: "Observe", text: "Reports and suggestions only. Nothing is ever sent to Meta automatically. Default." },
   { id: "approval", title: "Approval required", text: "Agents propose; an approver or owner approves each exact change before it runs." },
-  { id: "autopilot", title: "Autopilot", text: "Only the actions you tick below may run without approval, and only inside every limit on this page." },
 ];
 const dec = (v: bigint | null | undefined) => (v === null || v === undefined ? "" : (Number(v) / 100).toFixed(2));
 
@@ -105,7 +103,7 @@ export default async function Autopilot({ params, searchParams }: { params: Prom
         <input type="hidden" name="returnTo" value={`/b/${brandId}/settings/automation`} />
         <fieldset disabled={ro} className="space-y-6">
           <Panel title={`Mode${v ? ` (version ${v.version})` : ""}`}>
-            <div className="grid gap-3 md:grid-cols-3">
+            <div className="grid gap-3 md:grid-cols-2">
               {MODES.map((m) => (
                 <label key={m.id} className="flex gap-2 rounded border border-rule p-3 text-sm has-[:checked]:border-steel">
                   <input type="radio" name="mode" value={m.id} defaultChecked={(v?.mode ?? "observe") === m.id} className="mt-1" />
@@ -113,15 +111,7 @@ export default async function Autopilot({ params, searchParams }: { params: Prom
                 </label>
               ))}
             </div>
-            <fieldset className="mt-4">
-              <legend className="text-sm font-medium">Actions Autopilot may take without approval</legend>
-              <div className="mt-2 flex flex-wrap gap-x-5 gap-y-2 text-sm">
-                {AUTOPILOT_SELECTABLE.map((a) => (
-                  <label key={a} className="flex items-center gap-2"><input type="checkbox" name="autopilotActions" value={a} defaultChecked={v?.autopilot_actions.includes(a)} />{ACTION_LABEL[a]}</label>
-                ))}
-              </div>
-              <p className="mt-1 text-xs text-ink-soft">Ads paused by a person, rejected by Meta, restricted, or emergency-paused are never turned back on automatically, whatever is ticked.</p>
-            </fieldset>
+<p className="mt-3 text-sm text-ink-soft">Autopilot now runs as the daily cycle, under each ad account&rsquo;s authorization on the Autopilot page. Nothing on this page lets an agent change delivery without approval.</p>
           </Panel>
 
           <Panel title="Money limits">

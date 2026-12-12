@@ -118,13 +118,14 @@ describe("manual edits and human pauses", () => {
     await syncStructure(ids.brands.masterclass, "act_demo_ph");
     const [o] = await db()<{ pause_reason: string }[]>`select pause_reason from meta_objects where meta_id = ${ad.meta_id}`;
     expect(o.pause_reason).toBe("human");
-    await setPolicy({ mode: "autopilot", autopilotActions: ["resume", "pause"] });
+    // brand-wide Autopilot no longer exists (I1): agents run only owner-approved proposals, the way the daily
+    // cycle records its standing authorization. Even approved, an agent never resumes a person's pause.
     await db()`update meta_objects set manual_override_until = null where meta_id = ${ad.meta_id}`;
-    const { proposal } = await sys((tx) => createProposal(tx, { brandId: ids.brands.masterclass, action: "resume", targetMetaId: ad.meta_id, adAccountId: "act_demo_ph", params: {}, rationale: "agent wants it back", evidence: {}, dataWindow: {}, spendAtRiskMinor: 0n, currency: "PHP", ruleRef: "t", proposedBy: "agent:media_buyer" }));
-    const r = await executeProposal(proposal.id, { kind: "agent", id: "media_buyer" });
+    const { proposal } = await sys((tx) => createProposal(tx, { brandId: ids.brands.masterclass, action: "resume", targetMetaId: ad.meta_id, adAccountId: "act_demo_ph", params: {}, rationale: "agent wants it back", evidence: {}, dataWindow: {}, spendAtRiskMinor: 0n, currency: "PHP", ruleRef: "t", proposedBy: "agent:cycle" }));
+    await sys((tx) => decideProposal(tx, proposal.id, owner(), "approve", proposal.input_hash, "standing authorization"));
+    const r = await executeProposal(proposal.id, { kind: "agent", id: "cycle" });
     expect(r.status).toBe("blocked");
     expect(r.detail).toMatch(/never resumed automatically/);
-    await setPolicy({});
   });
 });
 

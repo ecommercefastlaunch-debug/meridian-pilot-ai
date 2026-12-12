@@ -1,0 +1,210 @@
+/**
+ * Demo/test only: a published daily-cycle plan for the RD Masterclass demo brand, so the Autopilot page can be
+ * seen and tested. Simulated Meta only; nothing here reaches a real ad account or spends money.
+ *
+ *   npx tsx scripts/seed-cycle-demo.ts                  plan with 3 actions, review open (demo clock at 8:45 PM Manila)
+ *   npx tsx scripts/seed-cycle-demo.ts --after-cutoff   the same plan after the 10 PM cutoff, with receipts (10:20 PM)
+ *   npx tsx scripts/seed-cycle-demo.ts --done           the cutoff finished: two actions ran at 10:01 PM, the test was skipped
+ *   npx tsx scripts/seed-cycle-demo.ts --nothing-sent   the cutoff finished and sent nothing (everything disapproved)
+ *   npx tsx scripts/seed-cycle-demo.ts --restore-clock=<ms>   put the demo clock offset back
+ *
+ * Each run uses the next cycle date that has no plan yet (a published plan never changes), and moves the demo
+ * clock (sim_clock) to that evening. It prints one JSON line: brandId, cycleDate, planId, previousOffsetMs.
+ * It refuses unless APP_ENV=demo or DATABASE_URL is a test database, and refuses if any live Meta connection exists.
+ */
+import { randomUUID } from "node:crypto";
+import { closeDb, sql, withSystem, type Tx } from "@/lib/db";
+import { env } from "@/lib/env";
+import { DEMO_USERS } from "@/demo/seed";
+import { addDaysLocal } from "@/domain/slots";
+import { getSettings, saveSettings } from "@/autopilot/settings";
+import { currentEconomics, saveEconomics } from "@/autopilot/economics";
+import { activeAuthorization, enableCycle, saveCycleAuthorization } from "@/cycle/authorization";
+import { manilaAt, manilaDate } from "@/cycle/clock";
+import { publishMorningSummary } from "@/cycle/summary";
+import { promotedSkill, seedSkillFromRepo } from "@/skills/versions";
+
+const ACCOUNT = "act_demo_ph";
+const args = process.argv.slice(2);
+const nothingSent = args.includes("--nothing-sent");
+const done = args.includes("--done") || nothingSent;
+const afterCutoff = args.includes("--after-cutoff") || done;
+const restore = args.find((a) => a.startsWith("--restore-clock="));
+
+function guard() {
+  const url = process.env.DATABASE_URL ?? "";
+  const testDb = /_(test|e2e)(\?|$)/.test(url) || (!!process.env.TEST_DATABASE_URL && url === process.env.TEST_DATABASE_URL);
+  if (env().APP_ENV !== "demo" && !testDb) throw new Error("seed-cycle-demo runs only with APP_ENV=demo or on a test database");
+}
+
+async function setOffset(ms: number) {
+  if (ms === 0) await sql()`delete from sim_clock`;
+  else await sql()`insert into sim_clock (id, offset_ms) values (1, ${ms}) on conflict (id) do update set offset_ms = ${ms}`;
+}
+
+async function main() {
+  guard();
+  const live = await sql()`select 1 from meta_connections where adapter <> 'demo' limit 1`;
+  if (live.length) throw new Error("A live Meta connection exists in this database; refusing to seed demo plans here");
+  if (restore) {
+    const ms = Number(restore.split("=")[1]);
+    if (!Number.isFinite(ms)) throw new Error("--restore-clock needs a number of milliseconds");
+    await setOffset(ms);
+    console.log(JSON.stringify({ restoredOffsetMs: ms }));
+    return;
+  }
+
+  const [brand] = await sql()<{ id: string }[]>`select id from brands where slug = 'masterclass' and is_demo`;
+  if (!brand) throw new Error("No demo brand: run the demo workflow first (npm run demo:workflow)");
+  const B = brand.id;
+  const users = Object.fromEntries(await Promise.all(Object.entries(DEMO_USERS).map(async ([role, email]) => {
+    const [u] = await sql()<{ id: string }[]>`select id from users where email = ${email}`;
+    return [role, u?.id] as const;
+  }))) as Record<keyof typeof DEMO_USERS, string>;
+  const owner = { id: users.owner, role: "owner" };
+
+  // the demo clock: a fresh cycle date after both real and simulated today, at 8:45 PM (or 10:20 PM) Manila
+  const [clk] = await sql()<{ offset_ms: bigint }[]>`select offset_ms from sim_clock where id = 1`;
+  const previousOffsetMs = Number(clk?.offset_ms ?? 0);
+  let date = addDaysLocal(manilaDate(new Date(Date.now() + Math.max(0, previousOffsetMs))), 1);
+  for (;;) {
+    const [taken] = await sql()`select 1 from daily_plans where brand_id = ${B} and cycle_date = ${date}::date limit 1`;
+    if (!taken) break;
+    date = addDaysLocal(date, 1);
+  }
+  const now = manilaAt(date, afterCutoff ? "22:20" : "20:45");
+  await setOffset(now.getTime() - Date.now());
+  const at = (hhmm: string, d = date) => manilaAt(d, hhmm);
+
+  const out = await withSystem(async (tx) => {
+    // the owner's saved limits and offer numbers (demo values), the promoted skill and a standing authorization
+    const offer = (await tx<{ id: string }[]>`select id from offers where brand_id = ${B} order by created_at limit 1`)[0];
+    const s = await getSettings(tx, B);
+    if (s.version === 0) {
+      await saveSettings(tx, B, {
+        accountIds: [ACCOUNT], offerIds: [offer.id], currency: "PHP", markets: ["PH"], dailyBudgetMinor: 500_000n, reserveMinor: 50_000n,
+        testAllocationMinor: 100_000n, testDailyMinor: 30_000n, testMaxSpendMinor: 150_000n,
+      }, `user:${owner.id}`);
+    }
+    if (!(await currentEconomics(tx, offer.id))) {
+      await saveEconomics(tx, B, offer.id, {
+        currency: "PHP", costsKnown: true, revenueMinor: 199_700n, refundBp: 300, cogsMinor: 0n, paymentFeeMinor: 6_000n, fulfillmentMinor: 0n,
+        desiredContributionMinor: 50_000n, targetCppMinor: null, targetRoas: null, revenueBasis: "collected", source: "demo seed",
+      }, `user:${owner.id}`);
+    }
+    await seedSkillFromRepo(tx);
+    let auth = await activeAuthorization(tx, B, ACCOUNT, now);
+    if (!auth) {
+      await saveCycleAuthorization(tx, B, {
+        adAccountId: ACCOUNT, actions: ["pause", "resume", "budget_decrease", "budget_increase", "launch_test", "schedule_test"], campaignIds: null,
+        dailyBudgetMinor: 500_000n, currency: "PHP", testDailyMinor: 30_000n, stopCppMinor: null, stopCppDays: null, stopRoasBp: null,
+        expiresAt: at("23:59", addDaysLocal(date, 30)),
+      }, owner);
+      auth = (await activeAuthorization(tx, B, ACCOUNT, now))!;
+    }
+    await enableCycle(tx, B, owner);
+    // enabled since last evening, and Duet called every slot since except the noon refresh (shown as missed)
+    await tx`update cycle_settings set enabled_at = ${at("20:00", addDaysLocal(date, -1))} where brand_id = ${B}`;
+    const yesterday = addDaysLocal(date, -1);
+    const runs: Array<[string, Date]> = [
+      ["publish", at("20:00", yesterday)], ["cutoff", at("22:00", yesterday)], ["learning", at("23:00", yesterday)], ["refresh", at("00:00")], ["refresh", at("06:00")],
+      ["morning_summary", at("08:00")], ["plan", at("12:00")], ["refresh", at("18:00")], ["publish", at("20:00")],
+    ];
+    for (const [routine, slot] of runs) {
+      await tx`insert into cycle_runs (brand_id, routine, slot, caller, status, started_at, finished_at, result)
+        values (${B}, ${routine}, ${slot}, 'duet', 'done', ${new Date(slot.getTime() + 120_000)}, ${new Date(slot.getTime() + 180_000)}, ${tx.json({ seeded: true } as never)})
+        on conflict (brand_id, routine, slot) do nothing`;
+    }
+    await tx`insert into research_runs (brand_id, manila_date, mode, target) values (${B}, ${date}::date, 'daily', 10) on conflict do nothing`;
+    await publishMorningSummary(tx, B, at("08:05"));
+
+    const planId = await seedPlan(tx, B, date, auth.id, auth.policy_version_id, users);
+    return { planId };
+  });
+  console.log(JSON.stringify({ brandId: B, cycleDate: date, planId: out.planId, previousOffsetMs, now: now.toISOString() }));
+}
+
+interface MetaRow { meta_id: string; state_hash: string | null; status: string | null; daily_budget_minor: bigint | null }
+
+async function seedPlan(tx: Tx, B: string, date: string, authId: string, policyVersionId: string | null, users: Record<string, string>): Promise<string> {
+  const at = (hhmm: string) => manilaAt(date, hhmm);
+  const objects = new Map((await tx<MetaRow[]>`select meta_id, state_hash, status, daily_budget_minor from meta_objects where brand_id = ${B} and meta_id in ('lib_adset_main', 'demo_adset_legacy')`)
+    .map((o) => [o.meta_id, o]));
+  const main = objects.get("lib_adset_main");
+  const legacy = objects.get("demo_adset_legacy");
+  if (!main || !legacy) throw new Error("The demo library objects are missing: run scripts/demo-library.ts first");
+  const [asset] = await tx<{ id: string; name: string }[]>`select id, name from library_assets where brand_id = ${B} and name = 'Testimonial-Ana.mp4' limit 1`;
+  const skill = await promotedSkill(tx);
+  const mainBudget = main.daily_budget_minor ?? 60_000n;
+  const raised = (mainBudget * 120n) / 100n;
+  const legacyBudget = legacy.daily_budget_minor ?? 50_000n;
+  const pre = (o: MetaRow) => ({ level: "adset", metaId: o.meta_id, stateHash: o.state_hash, status: o.status, dailyBudgetMinor: o.daily_budget_minor?.toString() ?? null, dataAgeLimitMinutes: 180 });
+
+  const ids = { raise: randomUUID(), pause: randomUUID(), test: randomUUID() };
+  const actions = [
+    {
+      id: ids.raise, kind: "budget_increase", level: "adset", metaId: "lib_adset_main", campaign: "lib_campaign_evergreen", adset: "lib_adset_main", assetId: null,
+      previous: { dailyBudgetMinor: mainBudget.toString() }, proposed: { dailyBudgetMinor: raised.toString() }, impact: raised - mainBudget, priority: 3,
+      reason: "Broad PH (DEMO) made 9 purchases at PHP 410 each over the last 7 days, under the PHP 650 cost per purchase limit. Raise its daily budget by 20%.",
+      evidence: { rule: "marginal", verdict: "profitable", spendMinor: "369000", purchases: 9, cppMinor: "41000", maxCppMinor: "65000", minRoas: 1.6 },
+      preconditions: pre(main),
+    },
+    {
+      id: ids.pause, kind: "pause", level: "adset", metaId: "demo_adset_legacy", campaign: "demo_campaign_legacy", adset: "demo_adset_legacy", assetId: null,
+      previous: { status: "ACTIVE", dailyBudgetMinor: legacyBudget.toString() }, proposed: { status: "PAUSED" }, impact: -legacyBudget, priority: 0,
+      reason: "Retargeting 30d (DEMO) spent PHP 2,100 over the last 7 days for 1 purchase, above the PHP 650 cost per purchase limit.",
+      evidence: { rule: "scaling_loss", spendMinor: "210000", purchases: 1, cppMinor: "210000", maxCppMinor: "65000" },
+      preconditions: pre(legacy),
+    },
+    {
+      id: ids.test, kind: "launch_test", level: null, metaId: null, campaign: null, adset: null, assetId: asset?.id ?? null,
+      previous: {}, proposed: { dailyBudgetMinor: "30000", assetId: asset?.id ?? null, postId: null, name: asset?.name ?? "Testimonial-Ana.mp4" }, impact: 30_000n, priority: 4,
+      reason: "Test Testimonial-Ana.mp4 at PHP 300 a day: one PHP 300 slot is free in the PHP 1,000 testing budget.",
+      evidence: { rule: "test_slots", rank: 1, allocationMinor: "100000", committedMinor: "60000" },
+      preconditions: {},
+    },
+  ];
+  const projected = actions.reduce((s, a) => s + a.impact, 0n);
+  const [plan] = await tx<{ id: string }[]>`
+    insert into daily_plans (brand_id, ad_account_meta_id, cycle_date, version, status, summary, projected_spend_minor, currency, published_at, review_closes_at,
+      policy_version_id, authorization_id, submitted_by)
+    values (${B}, ${ACCOUNT}, ${date}::date, 1, ${done ? "done" : afterCutoff ? "executing" : "published"},
+      'Raise the broad ad set that keeps buying under the limit, pause the retargeting ad set that does not, and test one new creative.',
+      ${projected}, 'PHP', ${at("20:00")}, ${at("22:00")}, ${policyVersionId}, ${authId}, 'duet')
+    returning id`;
+
+  for (const a of actions) {
+    const ran = afterCutoff && !nothingSent && a.kind !== "launch_test";
+    const receipt = ran
+      ? { proposal_id: null, outcome: "executed", meta_id: a.metaId, level: a.level, at: at("22:01").toISOString(),
+          detail: a.kind === "pause" ? "Paused on Meta and read back (simulated)" : `Daily budget set and read back from Meta (simulated)` }
+      : null;
+    const provenance = { moveId: `${a.kind}:${a.metaId ?? a.assetId}`, reason: a.reason, metrics: a.evidence, moveProposed: a.proposed, skillVersion: skill.versionLabel, submittedBy: "duet", note: null,
+      ...(a.kind === "launch_test" ? { candidate: { assetId: a.assetId, postId: null } } : {}) };
+    await tx`
+      insert into plan_actions (id, plan_id, brand_id, ad_account_meta_id, move_id, kind, level, meta_id, campaign_meta_id, adset_meta_id, asset_id, previous, proposed,
+        spend_impact_minor, priority, reason, evidence, preconditions, provenance, requested_at, expires_at, review_status, exec_status, skip_reason, receipt, idempotency_key)
+      values (${a.id}, ${plan.id}, ${B}, ${ACCOUNT}, ${provenance.moveId}, ${a.kind}, ${a.level}, ${a.metaId}, ${a.campaign}, ${a.adset}, ${a.assetId},
+        ${tx.json(a.previous as never)}, ${tx.json(a.proposed as never)}, ${a.impact}, ${a.priority}, ${a.reason}, ${tx.json(a.evidence as never)}, ${tx.json(a.preconditions as never)},
+        ${tx.json(provenance as never)}, ${at("22:00")}, ${new Date(manilaAt(addDaysLocal(date, 1), "00:00").getTime() - 1000)},
+        ${nothingSent ? "disapproved" : afterCutoff && a.kind === "budget_increase" ? "approved" : "pending"},
+        ${!afterCutoff ? "not_dispatched" : ran ? "executed" : done ? "skipped" : "deferred"},
+        ${nothingSent ? "You disapproved it." : done && !ran ? "This creative is not ready to test" : afterCutoff && !ran ? "Meta asked us to slow down. It is tried again before 11:59 PM." : null},
+        ${receipt ? tx.json(receipt as never) : null}, ${`plan:${a.id}:v1`})`;
+  }
+  if (afterCutoff) {
+    await tx`insert into plan_review_events (brand_id, plan_id, action_id, plan_version, user_id, choice, via, at)
+      values (${B}, ${plan.id}, ${ids.raise}, 1, ${users.owner}, ${nothingSent ? "disapprove" : "approve"}, 'app', ${at("20:31")})`;
+    await tx`insert into cycle_runs (brand_id, routine, slot, caller, status, started_at, finished_at, result)
+      values (${B}, 'cutoff', ${at("22:00")}, 'duet', ${done ? "done" : "partial"}, ${at("22:00")}, ${done ? at("22:03") : null}, ${tx.json({ seeded: true } as never)})
+      on conflict (brand_id, routine, slot) do nothing`;
+  }
+  return plan.id;
+}
+
+main()
+  .catch((e) => {
+    console.error(e instanceof Error ? e.message : e);
+    process.exitCode = 1;
+  })
+  .finally(() => closeDb());

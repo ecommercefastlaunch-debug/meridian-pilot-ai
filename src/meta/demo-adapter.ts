@@ -984,6 +984,7 @@ function demoCreativeInfo(adAccountId: string, c: Record<string, unknown> & { id
     linkUrl: (c.link as string) ?? null,
     objectStoryId: (c.story_id as string) ?? null,
     effectiveObjectStoryId: (c.story_id as string) ?? `${c.page_id ?? "demo_page"}_${c.id}`,
+    storyPageId: (c.page_id as string | undefined) ?? (c.story_id ? null : "demo_page"),
     videoId: (c.video_id as string) ?? null,
     imageHash: (c.image_hash as string) ?? null,
     coverHash: (c.cover_hash as string) ?? null,

@@ -12,7 +12,7 @@ import type { Role } from "@/server/auth";
  * (user, tenant, chosen brands, scopes) and re-checked against the user's current roles on every call.
  */
 
-export const SCOPES = ["schedule:read", "schedule:request"] as const;
+export const SCOPES = ["schedule:read", "schedule:request", "cycle:operate"] as const;
 export type Scope = (typeof SCOPES)[number];
 export const ACCESS_TTL_S = 3600;
 const REFRESH_TTL_S = 30 * 86_400;

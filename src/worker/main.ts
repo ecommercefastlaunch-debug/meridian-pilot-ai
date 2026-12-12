@@ -2,20 +2,17 @@ import { createServer } from "node:http";
 import { closeDb, sql } from "@/lib/db";
 import { env } from "@/lib/env";
 import { log } from "@/lib/log";
-import { tick } from "@/jobs/scheduler";
 import { runOnce } from "./run";
 import { beat, HEARTBEAT_MS } from "./heartbeat";
 
 /**
- * Long-running worker (Railway). Claims jobs, runs ffmpeg and Meta calls, and reaps dead leases.
- * Set WORKER_RUN_TICK=1 to also run the scheduler every minute (useful when the Vercel cron is not
- * available, e.g. on the Hobby plan). A small HTTP server answers health checks on $PORT, on
- * 127.0.0.1 only unless WORKER_HEALTH_HOST says otherwise (the container image sets 0.0.0.0).
+ * Long-running worker (runs on the owner's Mac). Claims jobs, runs ffmpeg and Meta calls, and reaps
+ * dead leases. It runs no scheduler. A small HTTP server answers health checks on $PORT, on
+ * 127.0.0.1 only unless WORKER_HEALTH_HOST says otherwise.
  * Every 30 s it records a heartbeat so the dashboard can show whether this machine is online.
  */
 const e = env();
 let stopping = false;
-let lastTick = 0;
 let lastLoopAt = Date.now();
 let lastBeat = 0;
 const startedAt = new Date();
@@ -23,11 +20,6 @@ const startedAt = new Date();
 async function loop() {
   while (!stopping) {
     try {
-      if (process.env.WORKER_RUN_TICK === "1" && Date.now() - lastTick > 60_000) {
-        lastTick = Date.now();
-        const t = await tick();
-        if (t.enqueued || t.reaped) log.info("tick", t);
-      }
       if (Date.now() - lastBeat > HEARTBEAT_MS) {
         lastBeat = Date.now();
         await beat(sql(), { workerId: e.WORKER_ID, environment: e.APP_ENV, startedAt, version: process.env.APP_VERSION ?? null });

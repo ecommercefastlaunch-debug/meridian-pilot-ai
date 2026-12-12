@@ -192,6 +192,11 @@ export interface CreativeInfo {
   linkUrl: string | null;
   objectStoryId: string | null;
   effectiveObjectStoryId: string | null;
+  /**
+   * The Page the story belongs to, when the adapter knows it. Meta's story ids are "<page id>_<post id>" with numeric
+   * ids, so the part before the first "_" is the Page; the demo's Page ids contain "_" themselves and say it here.
+   */
+  storyPageId?: string | null;
   videoId: string | null;
   imageHash: string | null;
   /** Video ads: the hash of the cover image set on the video (read back to verify the chosen cover). */

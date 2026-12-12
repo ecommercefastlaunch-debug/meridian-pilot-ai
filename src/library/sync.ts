@@ -103,8 +103,13 @@ export async function ensureAsset(tx: Db, brandId: string, keyAccount: string, k
       ${init.thumbnailUrl ?? null}, ${init.thumbnailUrl ? "meta" : "none"}, ${init.width ?? null}, ${init.height ?? null}, ${init.durationMs ?? null},
       ${init.createdAt ?? null}, ${init.availability ?? "available"}, ${init.availabilityDetail ?? null}, ${init.listed ? new Date() : null})
     returning id`;
-  await tx`insert into library_asset_keys (brand_id, ad_account_meta_id, key_kind, meta_key, asset_id) values (${brandId}, ${keyAccount}, ${keyKind}, ${metaKey}, ${a.id})`;
-  return a.id;
+  // two syncs can see the same key first at the same moment (a post and the creative that shows it): the second
+  // waits for the first to commit, drops its own new row and uses the first one's
+  const [won] = await tx<{ asset_id: string }[]>`insert into library_asset_keys (brand_id, ad_account_meta_id, key_kind, meta_key, asset_id)
+    values (${brandId}, ${keyAccount}, ${keyKind}, ${metaKey}, ${a.id}) on conflict do nothing returning asset_id`;
+  if (won) return a.id;
+  await tx`delete from library_assets where id = ${a.id}`;
+  return ensureAsset(tx, brandId, keyAccount, keyKind, metaKey, init);
 }
 
 /**
@@ -199,7 +204,8 @@ export async function storeCreatives(tx: Db, brandId: string, account: string, i
       const m = c.media[0];
       assetId = await ensureAsset(tx, brandId, account, m.kind, m.key, { kind: m.kind, name: c.name || `${m.kind === "video" ? "Video" : "Image"} ${m.key}`, thumbnailUrl: c.thumbnailUrl });
     } else if (c.effectiveObjectStoryId) {
-      const page = c.effectiveObjectStoryId.split("_")[0];
+      // the same Page key the post listing uses, so a post and the creative that shows it are one library row
+      const page = c.storyPageId ?? c.effectiveObjectStoryId.split("_")[0];
       assetId = await ensureAsset(tx, brandId, page, "story", c.effectiveObjectStoryId, { kind: "post", source: "page_post", name: c.name || "Page post", thumbnailUrl: c.thumbnailUrl });
     } else {
       assetId = await ensureAsset(tx, brandId, account, "missing", `creative:${c.metaId}`, {

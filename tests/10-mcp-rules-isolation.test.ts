@@ -60,9 +60,13 @@ describe("MCP connector: authorization is bound on the server", () => {
     expect([...p.roles.keys()]).toEqual([ids.brands.sidehustle]);
   });
 
-  it("lists exactly five tools and none of them can approve", async () => {
+  it("lists the five scheduling tools and the eight daily cycle tools, and none of them can approve", async () => {
     const r = (await handleRpc({ jsonrpc: "2.0", id: 1, method: "tools/list" }, p)) as { result: { tools: Array<{ name: string }> } };
-    expect(r.result.tools.map((t) => t.name).sort()).toEqual(["get_delivery_status", "inspect_video", "list_brand_runs", "preview_schedule", "submit_schedule_request"]);
+    expect(r.result.tools.map((t) => t.name).sort()).toEqual([
+      "cycle_status", "get_decision_evidence", "get_delivery_status", "inspect_video", "list_brand_runs", "preview_schedule", "publish_evening_review", "publish_morning_summary",
+      "refresh_data", "run_cutoff", "run_daily_learning", "submit_plan", "submit_schedule_request",
+    ]);
+    expect(r.result.tools.some((t) => /approv|disapprov|authoriz|limit|setting/.test(t.name))).toBe(false);
     const r2 = await call(p, "approve_batch", { batch_id: firstBatch });
     expect(r2.error?.message).toMatch(/Unknown tool/);
   });

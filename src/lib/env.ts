@@ -14,7 +14,6 @@ const schema = z.object({
   // base64 32-byte keys, keyed by version: TOKEN_ENCRYPTION_KEYS="1:BASE64,2:BASE64"
   TOKEN_ENCRYPTION_KEYS: z.string().optional(),
   TOKEN_ENCRYPTION_ACTIVE_VERSION: z.coerce.number().default(1),
-  CRON_SECRET: z.string().optional(),
   CRM_WEBHOOK_SECRET: z.string().optional(),
   CUSTOMER_HASH_SALT: z.string().optional(),
 
@@ -44,6 +43,15 @@ const schema = z.object({
   // demo only: "fixture" runs scripted agents (labelled as simulated). Live deployments always use Claude.
   AGENT_PROVIDER: z.enum(["anthropic", "fixture", "deterministic"]).default("fixture"),
   ANTHROPIC_WORKSPACE_LABEL: z.string().optional(),
+  /**
+   * Who answers Ask Ads Pilot: "mac_cli" (the `claude` CLI on RD's Mac, run by the worker on his subscription),
+   * "api" (the agent runtime, as before) or "fixture" (a labelled canned answer, tests only).
+   */
+  CHAT_PROVIDER: z.enum(["mac_cli", "api", "fixture"]).default("mac_cli"),
+  /** The `claude` executable the worker runs for chat. */
+  CLAUDE_CLI_PATH: z.string().default("claude"),
+  /** YouTube Data API key for daily research (optional): without it research queues nothing. Never logged. */
+  YOUTUBE_API_KEY: z.string().optional(),
   ALLOW_ACTIVATION: z.enum(["0", "1"]).optional(),
   GOOGLE_OAUTH_CLIENT_ID: z.string().optional(),
   GOOGLE_OAUTH_CLIENT_SECRET: z.string().optional(),
@@ -59,7 +67,7 @@ export type Env = z.infer<typeof schema>;
 let cached: Env | null = null;
 
 /** Live deployments (preview, production) refuse to start on dev fallbacks. */
-const LIVE_REQUIRED = ["SESSION_SECRET", "TOKEN_ENCRYPTION_KEYS", "CRON_SECRET", "CUSTOMER_HASH_SALT", "META_APP_ID", "META_APP_SECRET"] as const;
+const LIVE_REQUIRED = ["SESSION_SECRET", "TOKEN_ENCRYPTION_KEYS", "CUSTOMER_HASH_SALT", "META_APP_ID", "META_APP_SECRET"] as const;
 
 export function liveConfigProblems(e: Env): string[] {
   if (e.APP_ENV === "demo") return [];

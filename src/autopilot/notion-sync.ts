@@ -17,11 +17,23 @@ import type { NotionCollection } from "./notion-outbox";
 const NOTION_VERSION = "2022-06-28";
 const BATCH = 25;
 const MAX_ATTEMPTS = 8;
+/** Bump when a collection gains properties, so databases made earlier are brought up to date. */
+const SCHEMA_VERSION = 2;
+const upgraded = new Set<string>();
+/** Property names databases made before SCHEMA_VERSION 2 already have. An upgrade adds only names outside these; it never changes, renames or removes one. */
+const LEGACY_PROPS: Record<string, string[]> = {
+  decisions: ["Name", "Key", "Kind", "Status", "Outcome", "Why", "Budget change", "Evidence", "Result", "Next check", "Source", "Created"],
+  daily_summary: ["Name", "Key", "Date", "Status", "Tests running", "Scaling", "Tests decided", "Decisions", "Testing", "Scaling budget", "Reserve"],
+  offer_economics: ["Name", "Key", "Version", "Price", "Before ads", "Profit wanted", "CPP limit", "ROAS floor", "Basis", "Source", "Effective"],
+  research: ["Name", "Key", "Link", "Status", "Watched", "Lesson", "Tactics", "Not done because", "Studied"],
+};
 
 export interface NotionApi {
   createDatabase(parentPageId: string, title: string, properties: Record<string, unknown>): Promise<{ id: string }>;
   createPage(databaseId: string, properties: Record<string, unknown>): Promise<{ id: string }>;
   updatePage(pageId: string, properties: Record<string, unknown>): Promise<{ id: string }>;
+  /** Adds the properties a newer schema has to a database made earlier. Optional: a client without it leaves old databases as they were. */
+  updateDatabase?(databaseId: string, properties: Record<string, unknown>): Promise<{ id: string }>;
 }
 
 export class NotionHttpError extends Error {
@@ -50,6 +62,7 @@ export function notionHttp(token: string, base = "https://api.notion.com/v1"): N
     createDatabase: (parent, title, properties) => call("POST", "/databases", { parent: { type: "page_id", page_id: parent }, title: [{ type: "text", text: { content: title } }], properties }),
     createPage: (db, properties) => call("POST", "/pages", { parent: { database_id: db }, properties }),
     updatePage: (id, properties) => call("PATCH", `/pages/${id}`, { properties }),
+    updateDatabase: (id, properties) => call("PATCH", `/databases/${id}`, { properties }),
   };
 }
 
@@ -76,34 +89,45 @@ interface CollectionDef { title: string; schema: Record<string, unknown>; props(
 export const COLLECTIONS: Record<NotionCollection, CollectionDef> = {
   decisions: {
     title: "Ads Pilot: Decisions",
-    schema: { Name: { title: {} }, Key: { rich_text: {} }, Kind: { select: {} }, Status: { select: {} }, Outcome: { select: {} }, Why: { rich_text: {} }, "Budget change": { rich_text: {} }, Evidence: { rich_text: {} }, Result: { rich_text: {} }, "Next check": { date: {} }, Source: { select: {} }, Created: { date: {} } },
+    schema: {
+      Name: { title: {} }, Key: { rich_text: {} }, Kind: { select: {} }, Status: { select: {} }, Why: { rich_text: {} }, Evidence: { rich_text: {} }, Source: { select: {} }, Created: { date: {} }, Result: { rich_text: {} }, "Next check": { date: {} },
+      Account: { rich_text: {} }, Campaign: { rich_text: {} }, "Ad set": { rich_text: {} }, "Post id": { rich_text: {} }, Audience: { rich_text: {} }, Hypothesis: { rich_text: {} },
+      "Baseline window": { rich_text: {} }, "Old settings": { rich_text: {} }, "New settings": { rich_text: {} }, "Budget change": { rich_text: {} }, "Expected outcome": { rich_text: {} },
+      Outcome: { select: {} }, "Outcome summary": { rich_text: {} }, Label: { select: {} }, "Next evaluation": { date: {} }, "Skill version": { rich_text: {} },
+    },
     props: (p, key) => ({
-      Name: title(p.title), Key: text(key), Kind: select(String(p.kind ?? "").replace(/_/g, " ")), Status: select(p.status), Outcome: select(p.outcome_label), Why: text(p.rationale),
-      "Budget change": text(p.budget_change ? `${p.currency ?? ""} ${(Number(p.budget_change) / 100).toFixed(2)}`.trim() : ""), Evidence: text(json(p.evidence)), Result: text(json(p.outcome)),
-      "Next check": date(p.next_evaluation), Source: select(p.source), Created: date(p.created_at),
+      Name: title(p.title), Key: text(key), Kind: select(String(p.kind ?? "").replace(/_/g, " ")), Status: select(p.status), Why: text(p.rationale), Evidence: text(json(p.evidence)), Source: select(p.source), Created: date(p.created_at),
+      Account: text(p.account), Campaign: text(p.campaign), "Ad set": text(p.adset), "Post id": text(p.post), Audience: text(p.audience), Hypothesis: text(p.hypothesis),
+      "Baseline window": text(p.baseline_window), "Old settings": text(json(p.old_value)), "New settings": text(json(p.new_value)),
+      "Budget change": text(p.budget_change ? `${p.currency ?? ""} ${(Number(p.budget_change) / 100).toFixed(2)}`.trim() : ""), "Expected outcome": text(p.expected),
+      Outcome: select(p.outcome_label), "Outcome summary": text(p.outcome_text ?? json(p.outcome)), Label: select(p.outcome_label), "Next evaluation": date(p.next_evaluation), "Skill version": text(p.skill_version),
     }),
   },
   daily_summary: {
     title: "Ads Pilot: Daily summary",
-    schema: { Name: { title: {} }, Key: { rich_text: {} }, Date: { date: {} }, Status: { select: {} }, "Tests running": { number: {} }, Scaling: { number: {} }, "Tests decided": { number: {} }, Decisions: { number: {} }, Testing: { rich_text: {} }, "Scaling budget": { rich_text: {} }, Reserve: { rich_text: {} } },
+    schema: { Name: { title: {} }, Key: { rich_text: {} }, Date: { date: {} }, Status: { select: {} }, "Tests running": { number: {} }, Scaling: { number: {} }, "Tests decided": { number: {} }, Decisions: { number: {} }, Testing: { rich_text: {} }, "Scaling budget": { rich_text: {} }, Reserve: { rich_text: {} }, Changed: { rich_text: {} }, Cost: { rich_text: {} }, Earned: { rich_text: {} }, "Needs evidence": { rich_text: {} }, Next: { rich_text: {} } },
     props: (p, key) => ({
       Name: title(p.title), Key: text(key), Date: date(p.date), Status: select(p.status), "Tests running": num(p.tests_running), Scaling: num(p.scaling), "Tests decided": num(p.tests_decided_today), Decisions: num(p.decisions_today),
-      Testing: text(`${p.testing_committed} of ${p.testing_budget}`), "Scaling budget": text(`${p.scaling_committed} of ${p.scaling_budget}`), Reserve: text(p.reserve),
+      Testing: text(p.testing_budget === undefined ? "" : `${p.testing_committed} of ${p.testing_budget}`), "Scaling budget": text(p.scaling_budget === undefined ? "" : `${p.scaling_committed} of ${p.scaling_budget}`), Reserve: text(p.reserve),
+      Changed: text(p.changed), Cost: text(p.cost), Earned: text(p.earned), "Needs evidence": text(p.needs_evidence), Next: text(p.next),
     }),
   },
   offer_economics: {
     title: "Ads Pilot: Offer economics",
-    schema: { Name: { title: {} }, Key: { rich_text: {} }, Version: { number: {} }, Price: { rich_text: {} }, "Before ads": { rich_text: {} }, "Profit wanted": { rich_text: {} }, "CPP limit": { rich_text: {} }, "ROAS floor": { number: {} }, Basis: { select: {} }, Source: { rich_text: {} }, Effective: { date: {} } },
+    schema: { Name: { title: {} }, Key: { rich_text: {} }, Version: { number: {} }, Price: { rich_text: {} }, "Before ads": { rich_text: {} }, "Profit wanted": { rich_text: {} }, "CPP limit": { rich_text: {} }, "ROAS floor": { number: {} }, Basis: { select: {} }, "Data source": { rich_text: {} }, "Effective date": { date: {} } },
     props: (p, key) => ({
       Name: title(p.title), Key: text(key), Version: num(p.version), Price: text(p.price), "Before ads": text(p.before_ads), "Profit wanted": text(p.profit_wanted), "CPP limit": text(p.cpp_limit),
-      "ROAS floor": num(p.roas_floor), Basis: select(p.basis), Source: text(p.source), Effective: date(p.effective_date),
+      "ROAS floor": num(p.roas_floor), Basis: select(p.basis), "Data source": text(p.source), "Effective date": date(p.effective_date),
     }),
   },
   research: {
     title: "Ads Pilot: Research",
-    schema: { Name: { title: {} }, Key: { rich_text: {} }, Link: { url: {} }, Status: { select: {} }, Watched: { rich_text: {} }, Lesson: { rich_text: {} }, Tactics: { rich_text: {} }, "Not done because": { rich_text: {} }, Studied: { date: {} } },
+    schema: { Name: { title: {} }, Key: { rich_text: {} }, Link: { url: {} }, Status: { select: {} }, Watched: { rich_text: {} }, Lesson: { rich_text: {} }, Tactics: { rich_text: {} }, "Not done because": { rich_text: {} }, Studied: { date: {} },
+      Tactic: { rich_text: {} }, "Source video": { url: {} }, Timestamp: { rich_text: {} }, Conditions: { rich_text: {} }, "Evidence strength": { select: {} }, "Linked experiments": { rich_text: {} }, "Skill version": { rich_text: {} } },
     props: (p, key) => ({
       Name: title(p.title), Key: text(key), Link: url(p.url), Status: select(p.status), Watched: text(p.watched), Lesson: text(p.lesson), Tactics: text(json(p.tactics)), "Not done because": text(p.skip_reason), Studied: date(p.studied_at),
+      Tactic: text(p.tactic), "Source video": url(p.source_video ?? p.url), Timestamp: text(p.timestamp), Conditions: text(p.conditions), "Evidence strength": select(p.evidence_strength),
+      "Linked experiments": text(json(p.linked_experiments)), "Skill version": text(p.skill_version),
     }),
   },
 };
@@ -123,10 +147,12 @@ export async function syncNotion(brandId: string, api?: NotionApi): Promise<Sync
 
   // 1. databases (created once, ids kept)
   const dbs = { ...link.databases };
+  const createdNow = new Set<string>();
   try {
     for (const [c, def] of Object.entries(COLLECTIONS)) {
       if (dbs[c]) continue;
       dbs[c] = (await notion.createDatabase(link.parent_page_id, def.title, def.schema)).id;
+      createdNow.add(c);
       await withSystem((tx) => tx`update notion_links set databases = ${tx.json(dbs as never)}, updated_at = now() where brand_id = ${brandId}`);
     }
   } catch (e) {
@@ -135,6 +161,24 @@ export async function syncNotion(brandId: string, api?: NotionApi): Promise<Sync
       : (e as Error).message;
     await setLink(brandId, "error", msg);
     return { status: "error", written: 0, failed: 0, message: msg };
+  }
+
+  // 1b. databases made by an earlier version get the properties added since. Additions only, and never allowed to block the copy.
+  let upgradeError: string | null = null;
+  if (notion.updateDatabase) {
+    for (const [c, def] of Object.entries(COLLECTIONS)) {
+      const seen = `${dbs[c]}:${SCHEMA_VERSION}`;
+      if (!dbs[c] || upgraded.has(seen) || createdNow.has(c)) continue;
+      const legacy = new Set(LEGACY_PROPS[c] ?? []);
+      const added = Object.fromEntries(Object.entries(def.schema).filter(([name]) => !legacy.has(name)));
+      try {
+        await notion.updateDatabase(dbs[c], added);
+        upgraded.add(seen);
+      } catch (err) {
+        upgradeError = `Could not add new properties to the ${def.title} database: ${(err as Error).message.slice(0, 200)}`;
+        log.warn("notion schema upgrade failed", { brandId, collection: c, error: (err as Error).message.slice(0, 200) });
+      }
+    }
   }
 
   // 2. due entries
@@ -170,7 +214,7 @@ export async function syncNotion(brandId: string, api?: NotionApi): Promise<Sync
       if (err instanceof NotionHttpError && err.status === 429) break; // rate limited: stop this pass
     }
   }
-  await setLink(brandId, failed && !written ? "error" : "connected", failed ? `${failed} entr${failed === 1 ? "y" : "ies"} could not be written; retrying later` : null, true);
+  await setLink(brandId, failed && !written ? "error" : "connected", failed ? `${failed} entr${failed === 1 ? "y" : "ies"} could not be written; retrying later` : upgradeError, true);
   log.info("notion sync", { brandId, written, failed });
   return { status: "synced", written, failed, message: null };
 }

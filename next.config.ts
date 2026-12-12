@@ -32,6 +32,8 @@ const config: NextConfig = {
   poweredByHeader: false,
   devIndicators: false,
   serverExternalPackages: ["postgres"],
+  // the skill files are read from disk at run time (src/audience/skill.ts), so the serverless bundles must carry them
+  outputFileTracingIncludes: { "/api/**/*": ["./skills/**"], "/api/mcp": ["./skills/**"] },
   async redirects() {
     return MOVED_ROUTES.flatMap(([from, to]) => [
       { source: `/b/:brandId/${from}`, destination: `/b/:brandId/${to}`, permanent: false },

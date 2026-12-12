@@ -6,15 +6,15 @@ import { parseDecimalToMinor } from "@/lib/money";
 import { appNow } from "@/lib/clock";
 import { field, runAction } from "@/server/action-runner";
 import { saveEconomics } from "@/autopilot/economics";
-import { getSettings, liftTestSuppression, pauseAutopilot, resumeAutopilot, saveSettings, SettingsError, startAutopilot, stopManagedDelivery, suppressTests, type SettingsPatch } from "@/autopilot/settings";
-import { startTests, DiscoveryError } from "@/autopilot/discovery";
-import { formatMoney } from "@/lib/money";
+import { liftTestSuppression, saveSettings, SettingsError, stopManagedDelivery, suppressTests, type SettingsPatch } from "@/autopilot/settings";
+import { DiscoveryError } from "@/autopilot/discovery";
 import { linkNotion, unlinkNotion } from "@/autopilot/notion-sync";
 import { addStudyLinks, describeAdd, retryStudy } from "@/study/study";
 
 /**
- * Autopilot controls. Spending authority (budgets, accounts, offers, test limits) is the owner's alone;
- * saving a change to it while Autopilot runs pauses Autopilot until the owner starts it again.
+ * Autopilot settings forms. Spending authority (budgets, accounts, offers, test limits) is the owner's alone.
+ * Turning the daily cycle on and pausing it live in app/b/[brandId]/autopilot/actions.ts (enableCycle, pauseCycle):
+ * nothing here starts or resumes the old brand-wide Autopilot.
  */
 
 const wrap = async <T>(fn: () => Promise<T>): Promise<T> => {
@@ -51,7 +51,6 @@ export async function saveAutopilotSettingsAction(fd: FormData) {
     if (!/^[A-Z]{3}$/.test(currency)) throw new UserError("Choose the budget currency");
     const markets = field(fd, "markets").toUpperCase().split(/[\s,]+/).filter(Boolean);
     if (markets.some((m) => !/^[A-Z]{2}$/.test(m))) throw new UserError("Markets are two-letter country codes, like PH or PH, SG");
-    const stop = field(fd, "stopAt");
     const patch: SettingsPatch = {
       accountIds: list(fd, "accountIds"), offerIds: list(fd, "offerIds"), creativeSources: list(fd, "creativeSources"), currency, markets,
       dailyBudgetMinor: money(fd, "dailyBudget", currency, "Total daily budget", true), reserveMinor: money(fd, "reserve", currency, "Reserve") ?? 0n,
@@ -59,15 +58,10 @@ export async function saveAutopilotSettingsAction(fd: FormData) {
       testMaxSpendMinor: money(fd, "testMaxSpend", currency, "Most one test may spend"), testMaxDays: int(fd, "testMaxDays", "Days per test", 2, 30),
       minPurchases: int(fd, "minPurchases", "Purchases needed to scale", 1, 50), conversionLagHours: int(fd, "lagHours", "Hours to wait for late purchases", 0, 168),
       scaleStepPct: int(fd, "scaleStep", "Increase per step", 5, 50), scaleCooldownHours: int(fd, "cooldown", "Hours between increases", 24, 168),
-      allowReverse: field(fd, "allowReverse") === "on", stopAt: stop ? new Date(`${stop}T23:59:00`) : null,
+      allowReverse: field(fd, "allowReverse") === "on", // stop_at is no longer set here: the authorization's last day ends the 10 PM run
     };
-    const s = await withSystem((tx) => wrap(async () => {
-      const before = await getSettings(tx, brandId);
-      const after = await saveSettings(tx, brandId, patch, `user:${u.id}`);
-      return { before, after };
-    }));
-    if (s.before.status === "running" && s.after.status === "paused") return "Saved. These are spending limits, so Autopilot is paused until you start it again with them.";
-    return "Autopilot settings saved.";
+    await withSystem((tx) => wrap(() => saveSettings(tx, brandId, patch, `user:${u.id}`)));
+    return "Limits saved. The next noon plan uses them. Tonight's plan keeps the amounts it was made with; disapprove anything you no longer want.";
   });
 }
 
@@ -91,42 +85,11 @@ export async function saveEconomicsAction(fd: FormData) {
   });
 }
 
-export async function startAutopilotAction(fd: FormData) {
-  return runAction(fd, ["owner"], async (u, brandId) => {
-    const r = await withSystem((tx) => wrap(() => startAutopilot(tx, brandId, { id: u.id, role: u.roles[brandId] })));
-    return `Autopilot is running under policy version ${r.policy.version}: ${r.summary[1]}. ${r.summary[2]}.`;
-  });
-}
-
-export async function pauseAutopilotAction(fd: FormData) {
-  return runAction(fd, ["owner", "operator", "approver"], async (u, brandId) => {
-    await withSystem((tx) => pauseAutopilot(tx, brandId, u.id, field(fd, "reason") || "Paused from the Autopilot page"));
-    return "Autopilot is paused. Queued changes were cancelled; ads keep running exactly as they are.";
-  });
-}
-
-export async function resumeAutopilotAction(fd: FormData) {
-  return runAction(fd, ["owner", "approver"], async (u, brandId) => {
-    await withSystem((tx) => wrap(() => resumeAutopilot(tx, brandId, { id: u.id, role: u.roles[brandId] })));
-    return "Autopilot is running again under the same limits.";
-  });
-}
-
 export async function stopManagedDeliveryAction(fd: FormData) {
   return runAction(fd, ["owner", "operator"], async (u, brandId) => {
     if (field(fd, "confirm") !== "STOP") throw new UserError('Type STOP to confirm pausing every managed campaign');
     await withSystem((tx) => stopManagedDelivery(tx, brandId, u.id));
     return "Stopping: Autopilot is off and each managed campaign is being paused and read back. See Automation and limits for the result.";
-  });
-}
-
-export async function startTestsAction(fd: FormData) {
-  return runAction(fd, ["owner", "operator", "approver"], async (u, brandId) => {
-    const count = int(fd, "count", "Number of tests", 1, 20);
-    const r = await withSystem((tx) => wrap(() => startTests(tx, brandId, { count, key: `page:${field(fd, "nonce") || crypto.randomUUID()}`, actor: `user:${u.id}` })));
-    const cur = r.slots.currency;
-    const parts = [`${r.started.length} test(s) launching`, r.queued.length ? `${r.queued.length} queued` : "", `${formatMoney(r.slots.committedMinor, cur)} of ${formatMoney(r.slots.allocationMinor, cur)} testing budget committed`];
-    return `${parts.filter(Boolean).join(", ")}.${r.constraint ? ` ${r.constraint}` : ""}`;
   });
 }
 

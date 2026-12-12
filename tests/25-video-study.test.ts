@@ -1,4 +1,5 @@
 import { afterEach, beforeAll, describe, expect, it } from "vitest";
+import { resetEnvCache } from "@/lib/env";
 import { db, freshDemo, sys } from "./helpers";
 import type { DemoIds } from "@/demo/seed";
 import { setAgentProvider, type AgentProvider, type AgentRequest } from "@/agents/llm";
@@ -6,6 +7,9 @@ import { findYouTubeLinks, parseYouTubeLink } from "@/study/links";
 import { addStudyLinks, runStudy } from "@/study/study";
 import { frameTimes, parseStamp, type VideoViewer, type Viewing } from "@/study/viewer";
 import { ask } from "@/autopilot/chat";
+
+/** Chat answers in the request here (the agent runtime), not on the Mac. */
+const useApiChat = () => { process.env.CHAT_PROVIDER = "api"; resetEnvCache(); };
 
 /** Video study with a fake viewer and a scripted model: no browser, no YouTube, no Claude call. */
 const base: Viewing = { blocked: null, title: "How I test ads at PHP 300 a day", channel: "Some Buyer", durationSec: 600, transcript: null, transcriptNote: null, frames: [], framesNote: null };
@@ -24,7 +28,11 @@ const scripted = (out: unknown): AgentProvider => ({ name: "anthropic", run: asy
 
 let ids: DemoIds;
 let brand: string;
-beforeAll(async () => { ids = await freshDemo(); brand = ids.brands.masterclass; });
+beforeAll(async () => {
+  useApiChat();
+  ids = await freshDemo();
+  brand = ids.brands.masterclass;
+});
 afterEach(() => { setAgentProvider(null); sent = null; });
 
 const idOf = async (yt: string) => (await db()<{ id: string }[]>`select id from study_videos where brand_id = ${brand} and youtube_id = ${yt}`)[0].id;

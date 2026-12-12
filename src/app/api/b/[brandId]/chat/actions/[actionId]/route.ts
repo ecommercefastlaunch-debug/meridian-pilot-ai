@@ -5,6 +5,8 @@ import { currentUser } from "@/server/session";
 import { cancelAction, ChatError, confirmAction } from "@/autopilot/chat";
 
 export const dynamic = "force-dynamic";
+// "Run the approved actions now" runs tonight's cutoff in this request
+export const maxDuration = 300;
 
 /** Confirm or cancel an action Ask Ads Pilot proposed. The role is checked again here, not taken from the chat. */
 export async function POST(req: Request, { params }: { params: Promise<{ brandId: string; actionId: string }> }) {

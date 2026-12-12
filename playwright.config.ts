@@ -2,7 +2,7 @@ import { defineConfig, devices } from "@playwright/test";
 
 // Browser tests run against a separate database seeded by the full no-spend demo workflow.
 const DATABASE_URL = process.env.E2E_DATABASE_URL ?? "postgres://localhost:5432/meta_ads_autopilot_e2e";
-const env = { DATABASE_URL, APP_ENV: "demo", LOG_SILENT: "1", STORAGE_LOCAL_DIR: ".local-storage-e2e", SESSION_SECRET: "e2e-session-secret-0123456789abcdef" };
+const env = { DATABASE_URL, APP_ENV: "demo", LOG_SILENT: "1", STORAGE_LOCAL_DIR: ".local-storage-e2e", SESSION_SECRET: "e2e-session-secret-0123456789abcdef", CHAT_PROVIDER: "api" };
 Object.assign(process.env, env);
 
 export default defineConfig({
