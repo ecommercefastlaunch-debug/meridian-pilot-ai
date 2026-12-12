@@ -2,7 +2,7 @@ import { formatMoney } from "@/lib/money";
 import { manilaAt, manilaDate, MANILA } from "@/cycle/clock";
 import type { PlanActionRow, PlanRow } from "@/cycle/plans";
 import type { CutoffReport } from "@/cycle/cutoff";
-import { finishedOutcome } from "@/cycle/outcome";
+import { finishedOutcome, NOT_CONFIRMED, NOTHING_SENT } from "@/cycle/outcome";
 
 /** Shared wording for the daily cycle on the Autopilot page. Every time shown is Manila time. */
 
@@ -81,15 +81,20 @@ export function planState(p: PlanRow, now: Date, today: string, live: boolean): 
 export const isReviewState = (state: string) => state === "review" || state === "not_live_review";
 
 /**
- * What a finished cutoff did, at the time it really happened: the latest receipt's time (else the cutoff run's
- * finish) when at least one action was sent, otherwise when review closed and that nothing was sent.
+ * What a finished cutoff did, from finishedOutcome (receipts are stored on skipped and failed actions too, so a
+ * receipt alone never means something ran). The time is the latest receipt of what was actually sent (else the
+ * cutoff run's finish): "Ran at 10:02 PM"; only changes not confirmed: "Sent at 10:03 PM, not confirmed";
+ * nothing sent: when review closed and that nothing was sent.
  */
 export function ranNotice(p: PlanRow & { actions: PlanActionRow[]; cutoffFinishedAt?: Date | null }): string {
-  const sent = p.actions.filter((a) => a.receipt || ["executed", "dispatched", "ambiguous"].includes(a.execStatus));
-  if (!sent.length) return `Review closed at ${p.reviewClosesAt ? clock(p.reviewClosesAt) : "10:00 PM"}. Nothing was sent.`;
-  const times = sent.map((a) => (a.receipt as Record<string, unknown> | null)?.at).filter((x): x is string => typeof x === "string")
-    .map((x) => new Date(x)).filter((d) => !Number.isNaN(d.getTime()));
+  const o = finishedOutcome(p.actions.map((a) => a.execStatus));
+  if (o.label === NOTHING_SENT) return `Review closed at ${p.reviewClosesAt ? clock(p.reviewClosesAt) : "10:00 PM"}. Nothing was sent.`;
+  const ran = o.label !== NOT_CONFIRMED;
+  const counted = ran ? ["executed"] : ["ambiguous", "dispatched"];
+  const times = p.actions.filter((a) => counted.includes(a.execStatus)).map((a) => (a.receipt as Record<string, unknown> | null)?.at)
+    .filter((x): x is string => typeof x === "string").map((x) => new Date(x)).filter((d) => !Number.isNaN(d.getTime()));
   const at = times.length ? new Date(Math.max(...times.map((d) => d.getTime()))) : p.cutoffFinishedAt ?? null;
+  if (!ran) return at ? `Sent at ${clock(at)}, not confirmed` : "Sent, not confirmed";
   return at ? `Ran at ${clock(at)}` : "Ran";
 }
 

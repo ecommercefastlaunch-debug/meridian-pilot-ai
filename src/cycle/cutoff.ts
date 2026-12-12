@@ -2,7 +2,7 @@ import { withSystem, type Db } from "@/lib/db";
 import { appNow } from "@/lib/clock";
 import { UserError } from "@/lib/errors";
 import { jsonSafe } from "@/lib/json";
-import { audit, raiseAlert } from "@/domain/audit";
+import { audit, raiseAlert, resolveAlert } from "@/domain/audit";
 import { budgetHeadroom } from "@/domain/budget";
 import { executeProposal, type AdapterFactory, type ExecOutcome } from "@/domain/executor";
 import { accountContext } from "@/domain/guards";
@@ -281,8 +281,11 @@ async function runActionAt(run: RunCtx, a: PlanActionRow): Promise<void> {
     returning *`);
   if (claimed.length === 0) {
     await withSystem(async (tx) => {
-      // past its time: it expires, unsent (saying so when what paid for it never ran)
-      const [unfunded] = a.fundedBy.length ? await tx`select 1 from plan_actions where id = any(${a.fundedBy}) and exec_status <> 'executed' limit 1` : [];
+      // past its time: it expires, unsent. Its funding is the reason only when a funding action was actually tried and
+      // did not run (Meta asked it to wait, it failed, or it was skipped); when that one simply ran out of time too, so
+      // did this one, and it says so (I8)
+      const [unfunded] = a.fundedBy.length ? await tx`select 1 from plan_actions where id = any(${a.fundedBy})
+        and exec_status not in ('executed', 'not_dispatched') and not (exec_status = 'expired' and skip_reason = ${NOT_RUN_BY_CUTOFF}) limit 1` : [];
       const why = unfunded ? FUNDING_DID_NOT_RUN : NOT_RUN_BY_CUTOFF;
       const late = await tx<ActionRef[]>`
         update plan_actions set exec_status = 'expired', skip_reason = ${why}
@@ -674,6 +677,8 @@ export async function runCutoff(brandId: string, calledAt: Date, opts: CutoffOpt
       }
     }
     await withSystem(async (tx) => {
+      // a later call finished what an earlier one stopped short of: the "stopped" alert no longer asks anything (I8)
+      if (finished) await resolveAlert(tx, brandId, `cycle_stopped:${begun.run.id}`);
       await finishRun(tx, begun.run.id, finished ? "done" : "partial", report as unknown as Record<string, unknown>);
       await audit(tx, { brandId, actor: opts.user ? `user:${opts.user.id}` : `system:cycle:${opts.caller}`, action: "cycle.cutoff", detail: { slot: report.slot, caller: opts.caller, plans: report.plans.map((p) => ({ planId: p.planId, result: p.result })) } });
     });

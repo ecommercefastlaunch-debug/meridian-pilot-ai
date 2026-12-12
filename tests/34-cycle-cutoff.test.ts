@@ -464,6 +464,16 @@ describe("the 10 PM cutoff", () => {
     expect(byMove(rows, moveOf("budget_increase", READY))).toMatchObject({ execStatus: "expired", skipReason: "Its funding action did not run" });
   });
 
+  it("a cutoff call at 11:59:59 that reaches nothing in time: the increase expires for want of time, like its pause (I8)", async () => {
+    await published([moveOf("pause", LOSER), moveOf("budget_increase", READY)]);
+    const c = countingFactory();
+    await cutoff(new Date(at(D, "24:00").getTime() - 1000), c.factory);
+    const rows = await actionsNow();
+    expect(byMove(rows, moveOf("pause", LOSER))).toMatchObject({ execStatus: "expired", skipReason: "Not run by 11:59 PM" });
+    expect(byMove(rows, moveOf("budget_increase", READY))).toMatchObject({ execStatus: "expired", skipReason: "Not run by 11:59 PM" });
+    expect(c.writes).toEqual([]);
+  });
+
   it("a run stopped at its time limit tells the owner once, and leaves plans already finished as they are (R30)", async () => {
     const p = await published([moveOf("pause", TEST), moveOf("pause", LOSER)]);
     // another account's plan for the same night, already finished
@@ -480,6 +490,12 @@ describe("the 10 PM cutoff", () => {
     expect(runs).toHaveLength(1); // both calls belong to the one 10 PM run
     const alerts = await db()<{ title: string; body: string }[]>`select title, body from alerts where brand_id = ${brand} and kind = 'cycle_stopped' and dedupe_key like ${"cycle_stopped:" + runs[0].id}`;
     expect(alerts).toEqual([{ title: "The 10 PM run stopped at the time limit", body: "2 actions not sent yet. Press Run approved actions now before 11:59 PM." }]);
+    // I8: a later call that finishes the run resolves it, so the owner is not told to act on a run that is done
+    const open = () => db()<{ status: string }[]>`select status from alerts where brand_id = ${brand} and dedupe_key = ${"cycle_stopped:" + runs[0].id}`;
+    expect((await open())[0].status).not.toBe("resolved");
+    await runCutoff(brand, at(D, "22:10"), { caller: "test", factory: c.factory });
+    expect(c.writes.sort()).toEqual([`setStatus:${LOSER}`, `setStatus:${TEST}`]);
+    expect((await open())[0].status).toBe("resolved");
   });
 
   it("an object changed on Meta is skipped as stale", async () => {

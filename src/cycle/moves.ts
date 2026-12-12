@@ -424,7 +424,7 @@ export function allowedMoves(i: MovesInput): { moves: AllowedMove[]; holds: Hold
     const atLimit = t.startedAt !== null && (spent >= t.maxSpendMinor || hours >= t.maxDays * 24);
     // a winner that cannot be promoted stops at its approved exposure, unless it is already paused
     const pauseInstead = () => { if (atLimit && !paused) offer(testPause(t, true, spent, hours, fmt), subject); };
-    const waiting = paused ? "It stays paused until there is room." : atLimit ? "It reached its approved test limit, so it is paused until there is room." : `It keeps running at ${fmt(t.dailyBudgetMinor)} as a test.`;
+    const waiting = paused ? "It stays paused until there is room." : atLimit ? "It reached its approved test limit, so it waits until there is room." : `It keeps running at ${fmt(t.dailyBudgetMinor)} as a test.`;
     if (t.otherOffer) { holds.push({ subject, reason: OTHER_OFFER }); pauseInstead(); continue; }
     if (thProblem) { holds.push({ subject, reason: thProblem }); pauseInstead(); continue; }
     if (i.scalingExposureUnknown) { holds.push({ subject, reason: `${EXPOSURE_UNKNOWN} ${t.name} is ready to scale. ${waiting}` }); pauseInstead(); continue; }

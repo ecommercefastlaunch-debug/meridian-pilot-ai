@@ -67,11 +67,11 @@ describe("Ask Ads Pilot", () => {
     expect(ok.status).toBe("done");
     const s = await sys((tx) => getSettings(tx, brand));
     expect(s.dailyBudgetMinor).toBe(PHP(4500));
-    expect(s.status).toBe("paused");
+    // the daily cycle owns this brand: saving limits does not mark Autopilot paused while the cycle keeps running (I8)
+    expect(s.status).toBe("running");
     expect(ok.statusReason).toBe("Limits saved. The next noon plan uses them. Tonight's plan keeps the amounts it was made with; disapprove anything you no longer want.");
     // confirming twice does nothing more
     expect((await confirmAction(brand, owner, t2.actions[0].id)).statusReason).toBe("Already handled");
-    await sys((tx) => enableCycle(tx, brand, owner)); // brand-wide Autopilot is gone (I1); the daily cycle is what runs
   });
 
   it("an operator cannot change spending limits, even if the model proposes it", async () => {

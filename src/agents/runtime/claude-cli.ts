@@ -113,12 +113,14 @@ export async function runClaudeCli(prompt: string, opts: { system: string; timeo
   const ac = new AbortController();
   const secs = Math.round(opts.timeoutMs / 1000);
   const timeoutError = new ClaudeCliError(`Claude on your Mac did not answer within ${secs >= 1 ? `${secs} seconds` : `${opts.timeoutMs} ms`} and was stopped`, "timeout");
+  // a fresh, empty working folder per call (no project files, so no CLAUDE.md or project settings), removed after.
+  // Made before the timer starts: if it can't be made, the call fails here and no timer is left to reject later (I7).
+  const cwd = mkdtempSync(path.join(tmpdir(), "ads-pilot-chat-"));
   let timer: NodeJS.Timeout | undefined;
   const timeout = new Promise<never>((_res, rej) => {
     timer = setTimeout(() => { ac.abort(); rej(timeoutError); }, opts.timeoutMs);
   });
-  // a fresh, empty working folder per call (no project files, so no CLAUDE.md or project settings), removed after
-  const cwd = mkdtempSync(path.join(tmpdir(), "ads-pilot-chat-"));
+  timeout.catch(() => {}); // the race below reports it; never an unhandled rejection
   let r: { code: number; stdout: string };
   try {
     r = await Promise.race([exec(args, prompt, { env: childVars, signal: ac.signal, cwd, cliPath }), timeout]);

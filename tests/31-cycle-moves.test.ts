@@ -190,6 +190,13 @@ describe("fix round 1: paused winners, purchase volume, over-committed scaling",
     expect(hold?.reason).toMatch(/Ready to scale, but the scaling budget has PHP 0\.00 free.*stays paused until there is room/);
   });
 
+  it("a running winner at its limit without room: the pause is offered and the hold says it waits, not that it is paused (I8)", () => {
+    const r = allowedMoves(input({ scaling: [full(4000)], tests: [pausedWinner({ state: "ready_to_scale", pausedAt: null })] }));
+    expect(r.moves.filter((x) => x.metaId === "as_tw").map((x) => x.kind)).toEqual(["pause"]);
+    const hold = r.holds.find((h) => h.subject === "Winner test");
+    expect(hold?.reason).toMatch(/It reached its approved test limit, so it waits until there is room\.$/);
+  });
+
   it("an already-paused test at its limit is not paused again", () => {
     const r = allowedMoves(input({ tests: [test({ state: "testing", startedAt: daysAgo(4), pausedAt: daysAgo(0.5) })] }));
     expect(r.moves.find((x) => x.kind === "pause")).toBeUndefined();

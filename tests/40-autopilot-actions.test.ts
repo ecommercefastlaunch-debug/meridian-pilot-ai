@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import { db, sys } from "./helpers";
 import { at, cycleBrand, setNow } from "./cycle-helpers";
 import { loadCycle } from "@/ui/autopilot-data";
-import { describeCutoff, detailLine, planBadge, settledReason } from "@/ui/cycle/labels";
+import { describeCutoff, detailLine, planBadge, ranNotice, settledReason } from "@/ui/cycle/labels";
 import { manilaDate } from "@/cycle/clock";
 import { resetSimClock } from "@/lib/clock";
 import { sha256Hex } from "@/lib/crypto";
@@ -120,6 +120,15 @@ describe("Autopilot page actions refuse on the server", () => {
     expect(after[0].n).toBe(before[0].n);
   });
 
+  it("saving an authorization says tonight's plan is skipped because its limits changed (I8)", async () => {
+    await signInAs(users.owner);
+    const r = await post(actions.saveAuthorizationAction, {
+      adAccountId: "act_demo_ph", actions: ["pause", "budget_decrease", "resume", "budget_increase", "launch_test", "schedule_test"], dailyBudget: "5000", testDaily: "300", expiresOn: "2099-01-01",
+    });
+    expect(r.error).toBeNull();
+    expect(r.msg).toMatch(/^Standing authorization saved \(policy version [0-9a-f]{8}\)\. Tonight's plan, if one was already made, is skipped at 10 PM because its limits changed; the next noon plan uses the new limits\.$/);
+  });
+
   it("a number of days without a cost per purchase to stop above is refused (I5)", async () => {
     await signInAs(users.owner);
     const before = await db()<{ n: number }[]>`select count(*)::int as n from cycle_authorizations where brand_id = ${brand}`;
@@ -139,7 +148,7 @@ describe("Autopilot page actions refuse on the server", () => {
     expect(v.status).toBe("proposed");
     await signInAs(solo);
     const r = await post(actions.promoteSkillAction, { versionId: v.id, role: "owner" });
-    expect(r.error).toBe("Only an owner of every brand can change the media-buyer guidance");
+    expect(r.error).toBe("Only a tenant admin who owns this brand can change the media-buyer guidance"); // I8: says who may, as checked
     const [row] = await db()<{ status: string }[]>`select status from skill_versions where id = ${v.id}`;
     expect(row.status).toBe("proposed");
     // the workspace admin (owner of every demo brand) may
@@ -286,3 +295,40 @@ describe("brand-wide Autopilot is gone (I1)", () => {
     expect(v?.mode).toBe("autopilot");
   });
 });
+
+describe("the finished plan's notice (I6)", () => {
+  const closes = new Date("2026-12-12T14:00:00Z"); // 10:00 PM Manila
+  const act = (execStatus: string, receiptAt: string | null) => ({ execStatus, receipt: receiptAt ? { at: receiptAt, outcome: execStatus } : null });
+  const plan = (actions: Array<{ execStatus: string; receipt: Record<string, unknown> | null }>, cutoffFinishedAt: Date | null = null) =>
+    ({ reviewClosesAt: closes, cutoffFinishedAt, actions }) as unknown as Parameters<typeof ranNotice>[0];
+
+  it("skipped and failed actions carry receipts but are not \"Ran\"", () => {
+    expect(ranNotice(plan([act("skipped", "2026-12-12T14:00:30Z"), act("failed", "2026-12-12T14:01:00Z")]))).toBe("Review closed at 10:00 PM. Nothing was sent.");
+  });
+
+  it("the time comes from executed receipts only", () => {
+    expect(ranNotice(plan([act("executed", "2026-12-12T14:02:00Z"), act("failed", "2026-12-12T14:09:00Z")]))).toBe("Ran at 10:02 PM");
+  });
+
+  it("only changes not confirmed: sent, not confirmed", () => {
+    expect(ranNotice(plan([act("ambiguous", "2026-12-12T14:03:00Z"), act("skipped", "2026-12-12T14:05:00Z")]))).toBe("Sent at 10:03 PM, not confirmed");
+    expect(ranNotice(plan([act("dispatched", null)], new Date("2026-12-12T14:04:00Z")))).toBe("Sent at 10:04 PM, not confirmed");
+  });
+
+  it("executed without a receipt time falls back to the cutoff's finish", () => {
+    expect(ranNotice(plan([act("executed", null)], new Date("2026-12-12T14:06:00Z")))).toBe("Ran at 10:06 PM");
+    expect(ranNotice(plan([act("executed", null)]))).toBe("Ran");
+  });
+});
+
+describe("the morning summary's outcome tag (I8)", () => {
+  it("takes its tone from the outcome constants, not a copy of their wording", async () => {
+    const { outcomeTone, finishedOutcome } = await import("@/cycle/outcome");
+    for (const statuses of [["executed"], ["ambiguous"], ["skipped"], []]) {
+      const o = finishedOutcome(statuses);
+      expect(outcomeTone(o.label)).toBe(o.tone);
+    }
+    expect(outcomeTone("Not started before the time limit")).toBe("neutral");
+  });
+});
+

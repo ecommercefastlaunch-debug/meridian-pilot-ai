@@ -23,7 +23,9 @@ import { clock, describeCutoff } from "@/ui/cycle/labels";
  * own function, and refreshNowAction, which only reads.
  */
 
-const GUIDANCE_ADMIN_ONLY = "Only an owner of every brand can change the media-buyer guidance";
+const GUIDANCE_ADMIN_ONLY = "Only a tenant admin who owns this brand can change the media-buyer guidance";
+/** Saving an authorization writes a new account policy version; the cutoff skips any plan made under the old one (LIMITS_CHANGED). */
+const LIMITS_CHANGED_NOTE = "Tonight's plan, if one was already made, is skipped at 10 PM because its limits changed; the next noon plan uses the new limits.";
 const MEMBERS: Role[] = ["owner", "operator", "approver", "viewer"];
 const who = (u: SessionUser, brandId: string) => ({ id: u.id, role: u.roles[brandId] as string });
 
@@ -219,7 +221,8 @@ export async function saveAuthorizationAction(fd: FormData) {
         expiresAt,
       }, who(u, brandId));
     });
-    return `Standing authorization saved (policy version ${r.policyVersionId.slice(0, 8)}). Plans already published keep the limits they were made with.`;
+    // the cutoff skips a plan made under the previous policy version (LIMITS_CHANGED), drafts included
+    return `Standing authorization saved (policy version ${r.policyVersionId.slice(0, 8)}). ${LIMITS_CHANGED_NOTE}`;
   });
 }
 

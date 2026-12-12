@@ -117,7 +117,7 @@ function Authorization({ c, a, isOwner, hidden }: { c: CycleView; a: CycleView["
                 </label>
               </div>
               <SubmitButton className={BTN.primary} pendingLabel="Saving">Save authorization</SubmitButton>
-              <p className="text-[13px] text-ink-soft">Saving writes a new spending policy for this account. Plans already published keep the limits they were made with and are skipped if those limits changed.</p>
+              <p className="text-[13px] text-ink-soft">Saving writes a new spending policy for this account. Tonight&rsquo;s plan, if one was already made, is then skipped at 10 PM because its limits changed; the next noon plan uses the new limits.</p>
             </form>
           )}
         </details>
@@ -343,7 +343,7 @@ export function Setup({ c, v, ctx, offers, videos, tactics, hidden, canChangeGui
                   {p.reasons.length ? <ul className="mt-1 list-disc pl-5 text-[13px] text-ink-soft">{p.reasons.map((x) => <li key={x}>{x}</li>)}</ul> : null}
                   {canChangeGuidance ? (
                     <form action={promoteSkillAction} className="mt-2">{hidden}<input type="hidden" name="versionId" value={p.id} /><Button tone="quiet" pendingLabel="Promoting">Use this version</Button></form>
-                  ) : <p className="mt-1 text-[13px] text-ink-soft">Waiting for an owner of every brand.</p>}
+                  ) : <p className="mt-1 text-[13px] text-ink-soft">Waiting for a tenant admin who owns this brand.</p>}
                 </li>
               ))}
             </ul>

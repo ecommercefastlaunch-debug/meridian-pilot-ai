@@ -116,6 +116,11 @@ export async function saveSettings(db: Db, brandId: string, patch: SettingsPatch
   const cur = await getSettings(db, brandId);
   const next = { ...cur, ...patch };
   const touchesAuthority = AUTHORITY_FIELDS.some((f) => f in patch && JSON.stringify(String(patch[f])) !== JSON.stringify(String(cur[f])));
+  // when the daily cycle owns the brand (turned on, or an account authorization exists) limits take effect at the next
+  // noon plan, so saving them must not mark Autopilot paused while the cycle keeps running (I8)
+  const [owned] = await db<{ yes: boolean }[]>`select exists (select 1 from cycle_settings where brand_id = ${brandId} and enabled)
+    or exists (select 1 from cycle_authorizations where brand_id = ${brandId} and revoked_at is null) as yes`;
+  const pauses = touchesAuthority && !owned.yes;
   await db`
     insert into autopilot_settings (brand_id, account_ids, campaign_ids, offer_ids, creative_sources, goal_event, currency, daily_budget_minor, reserve_minor, test_daily_minor,
       test_allocation_minor, test_max_days, test_max_spend_minor, min_purchases, conversion_lag_hours, review_horizon_days, scale_step_pct, scale_cooldown_hours, allow_reverse,
@@ -128,8 +133,8 @@ export async function saveSettings(db: Db, brandId: string, patch: SettingsPatch
       test_allocation_minor = excluded.test_allocation_minor, test_max_days = excluded.test_max_days, test_max_spend_minor = excluded.test_max_spend_minor, min_purchases = excluded.min_purchases,
       conversion_lag_hours = excluded.conversion_lag_hours, review_horizon_days = excluded.review_horizon_days, scale_step_pct = excluded.scale_step_pct,
       scale_cooldown_hours = excluded.scale_cooldown_hours, allow_reverse = excluded.allow_reverse, markets = excluded.markets, start_at = excluded.start_at, stop_at = excluded.stop_at,
-      -- a change to spending limits takes effect only after the owner starts Autopilot again
-      status = case when ${touchesAuthority} and autopilot_settings.status = 'running' then 'paused' else autopilot_settings.status end,
+      -- outside the daily cycle (legacy), a change to spending limits takes effect only after the owner starts Autopilot again
+      status = case when ${pauses} and autopilot_settings.status = 'running' then 'paused' else autopilot_settings.status end,
       version = autopilot_settings.version + 1, updated_by = excluded.updated_by, updated_at = now()`;
   await audit(db, { brandId, actor, action: "autopilot.settings_saved", detail: { fields: Object.keys(patch), touches_authority: touchesAuthority } });
   return getSettings(db, brandId);
