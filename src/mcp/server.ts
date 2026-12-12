@@ -21,8 +21,9 @@ import { callCycleTool, cycleToolList, isCycleTool } from "./cycle-tools";
  * including the 10 PM run (run_cutoff). That run writes to Meta only within the owner's standing
  * authorization and only for actions the owner didn't disapprove; refresh_data reads from Meta and never
  * writes. The connector still cannot approve or disapprove, change limits, authorizations or settings, or
- * reach Meta any other way. Arguments from chat are data; they never widen what the token can do. Work
- * continues in the durable worker if the chat disconnects.
+ * reach Meta any other way. Arguments from chat are data; they never widen what the token can do. Work that
+ * submit_schedule_request starts continues in the durable worker if the chat disconnects. The cycle tools run
+ * inline in the request; if one is cut short, a repeat call for the same slot resumes it rather than replaying it.
  */
 
 export const PROTOCOL_VERSION = "2025-06-18";

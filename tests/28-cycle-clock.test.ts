@@ -60,4 +60,25 @@ describe("run ledger", () => {
     const missed = await sys((tx) => missedSlots(tx, brand, at("2026-12-13", "13:00")));
     expect(missed).toEqual([{ routine: "morning_summary", slot: at("2026-12-13", "08:00") }]);
   });
+  it("a noon plan run that never finished counts as missed once its window closed (R22a)", async () => {
+    const day = "2026-12-14";
+    await db()`update cycle_settings set enabled_at = ${at(day, "05:00")} where brand_id = ${brand}`;
+    const plan = await sys((tx) => beginRun(tx, brand, "plan", at(day, "12:00"), "duet"));
+    await sys((tx) => finishRun(tx, plan.run.id, "partial", {}));
+    const plans = (now: Date) => sys((tx) => missedSlots(tx, brand, now)).then((m) => m.filter((x) => x.routine === "plan"));
+    expect(await plans(at(day, "19:00"))).toEqual([]); // window still open
+    expect(await plans(at(day, "20:30"))).toEqual([{ routine: "plan", slot: at(day, "12:00") }]);
+    await sys((tx) => finishRun(tx, plan.run.id, "done", {}));
+    expect(await plans(at(day, "20:30"))).toEqual([]);
+  });
+  it("lists each account that got evidence at noon but no plan (R22a)", async () => {
+    const day = "2026-12-15";
+    await db()`update cycle_settings set enabled_at = ${at(day, "05:00")} where brand_id = ${brand}`;
+    const plan = await sys((tx) => beginRun(tx, brand, "plan", at(day, "12:00"), "duet"));
+    await sys((tx) => finishRun(tx, plan.run.id, "done", { evidence: ["act_demo_ph", "act_x"] }));
+    await db()`insert into daily_plans (brand_id, ad_account_meta_id, cycle_date, version, status, summary, currency, submitted_by)
+      values (${brand}, 'act_demo_ph', ${day}, 1, 'draft', 'Hold.', 'PHP', 'duet')`;
+    const missed = (await sys((tx) => missedSlots(tx, brand, at(day, "20:30")))).filter((x) => x.routine === "plan");
+    expect(missed).toEqual([{ routine: "plan", slot: at(day, "12:00"), account: "act_x", note: "Noon plan: no plan for act_x" }]);
+  });
 });

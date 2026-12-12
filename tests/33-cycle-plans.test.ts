@@ -193,6 +193,19 @@ describe("publishing at 8 PM", () => {
     const [alert] = await db()<{ body: string }[]>`select body from alerts where brand_id = ${brand} and kind = 'cycle_plan'`;
     expect(alert.body).toBe("Tonight's plan is ready: 1 action, runs at 11:10 PM unless you disapprove.");
   });
+
+  it("while the cycle is paused it still publishes the plan but sends no review alert (R22b)", async () => {
+    await submit([`pause:${TEST}`]);
+    await db()`update cycle_settings set enabled = false where brand_id = ${brand}`;
+    try {
+      const [p] = await publish();
+      expect(p.status).toBe("published");
+      expect(await db()`select 1 from alerts where brand_id = ${brand} and kind = 'cycle_plan'`).toHaveLength(0);
+      expect(await db()`select 1 from cycle_summaries where brand_id = ${brand} and kind = 'evening' and cycle_date = ${D}`).toHaveLength(1);
+    } finally {
+      await db()`update cycle_settings set enabled = true where brand_id = ${brand}`;
+    }
+  });
 });
 
 describe("review", () => {

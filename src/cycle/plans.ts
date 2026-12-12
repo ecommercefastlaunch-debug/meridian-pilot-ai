@@ -265,7 +265,7 @@ function windowsFor(ev: DecisionEvidence, metaId: string | null): Record<string,
 
 /**
  * Publish today's drafts (plans with no authority are shown but never published or run). Review closes at
- * max(10 PM, published + 2 h). Raises one in-app alert and writes the evening summary. Returns the plans
+ * max(10 PM, published + 2 h). Raises one in-app alert (not while the cycle is paused) and writes the evening summary. Returns the plans
  * this call published; a repeat call publishes nothing new.
  */
 export async function publishPlans(tx: Db, brandId: string, now: Date, caller: Caller): Promise<PlanRow[]> {
@@ -287,11 +287,15 @@ export async function publishPlans(tx: Db, brandId: string, now: Date, caller: C
   const noAuthority = await tx<{ ad_account_meta_id: string }[]>`
     select ad_account_meta_id from daily_plans where brand_id = ${brandId} and cycle_date = ${cycleDate} and status = 'no_authority' order by ad_account_meta_id`;
 
-  const body = `Tonight's plan is ready: ${plural(total, "action")}, runs at ${clockLabel(closes)} unless you disapprove.`;
-  await raiseAlert(tx, {
-    brandId, severity: "info", kind: "cycle_plan", title: "Tonight's plan is ready", body, dedupeKey: `cycle_plan:${cycleDate}`, link: "/autopilot",
-    evidence: { cycleDate, plans: published.map((p) => p.id), actions: total, reviewClosesAt: closes.toISOString() },
-  });
+  // a paused cycle still shows the plan, but nothing runs at 10 PM, so RD is not asked to review it (Ruling R22b)
+  const [cs] = await tx<{ enabled: boolean }[]>`select enabled from cycle_settings where brand_id = ${brandId}`;
+  if (cs?.enabled) {
+    const body = `Tonight's plan is ready: ${plural(total, "action")}, runs at ${clockLabel(closes)} unless you disapprove.`;
+    await raiseAlert(tx, {
+      brandId, severity: "info", kind: "cycle_plan", title: "Tonight's plan is ready", body, dedupeKey: `cycle_plan:${cycleDate}`, link: "/autopilot",
+      evidence: { cycleDate, plans: published.map((p) => p.id), actions: total, reviewClosesAt: closes.toISOString() },
+    });
+  }
   const summary = {
     publishedAt: now.toISOString(), reviewClosesAt: closes.toISOString(), caller, actions: total,
     plans: published.map((p) => ({ planId: p.id, account: p.adAccountMetaId, version: p.version, actions: counts.get(p.id) ?? 0, summary: p.summary,

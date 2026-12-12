@@ -143,7 +143,7 @@ describe("Duet connector tools", () => {
   it("the audit row for a run_cutoff call holds ids, the slot and the result only", async () => {
     await setNow(at(D, "22:30"));
     const since = await lastAuditId();
-    const r = await call(owner, "run_cutoff", { brand: "RD Masterclass" });
+    const r = await call(owner, "run_cutoff", { brand: " rd masterclass  (DEMO)" });
     expect(r.result?.isError).toBeFalsy();
     const rows = await db()<{ brand_id: string; actor: string; detail: Record<string, unknown> }[]>`select brand_id, actor, detail from audit_log where action = 'mcp.cycle.run_cutoff' and id > ${since}`;
     expect(rows).toHaveLength(1);
@@ -164,6 +164,54 @@ describe("Duet connector tools", () => {
     expect(await db()`select 1 from cycle_runs where brand_id = ${brand}`).toHaveLength(0);
     const [a] = await db()<{ detail: Record<string, unknown> }[]>`select detail from audit_log where action = 'mcp.cycle.run_cutoff' and id > ${since}`;
     expect(a.detail).toEqual({ slot: null, status: "refused" });
+  });
+
+  it("tool annotations are honest (R21)", async () => {
+    const r = (await handleRpc({ jsonrpc: "2.0", id: 1, method: "tools/list" }, owner)) as { result: { tools: Array<{ name: string; annotations: { readOnlyHint: boolean; destructiveHint: boolean } }> } };
+    const table = Object.fromEntries(r.result.tools.filter((t) => CYCLE_TOOLS.includes(t.name)).map((t) => [t.name, [t.annotations.readOnlyHint, t.annotations.destructiveHint]]));
+    expect(table).toEqual({
+      cycle_status: [true, false],
+      get_decision_evidence: [true, false],
+      refresh_data: [false, false],
+      publish_morning_summary: [false, false],
+      submit_plan: [false, false],
+      publish_evening_review: [false, false],
+      run_daily_learning: [false, false],
+      run_cutoff: [false, true],
+    });
+  });
+
+  it("operate tools take an exact brand name or id only (R22c)", async () => {
+    await setNow(at(D, "22:30"));
+    for (const name of ["a", "Masterclass", "RD Masterclass"]) {
+      const r = await call(owner, "run_cutoff", { brand: name });
+      expect(r.result?.isError).toBe(true);
+      expect(text(r)).toContain("RD Masterclass (DEMO)");
+    }
+    expect(await db()`select 1 from cycle_runs where brand_id = ${brand}`).toHaveLength(0);
+    expect((await call(owner, "run_cutoff", { brand })).result?.isError).toBeFalsy();
+    // cycle_status may still find a brand by part of its name
+    expect((await call(owner, "cycle_status", { brand: "masterclass" })).result?.isError).toBeFalsy();
+  });
+
+  it("while the cycle is paused, submit_plan and publish_evening_review say nothing will run (R22b)", async () => {
+    const PAUSED = "The daily cycle is paused; nothing will run at 10 PM";
+    await db()`update cycle_settings set enabled = false where brand_id = ${brand}`;
+    try {
+      await setNow(NOON);
+      const sub = await call(owner, "submit_plan", { account: acct, summary: "Hold today.", actions: [] });
+      expect(sub.result?.isError).toBeFalsy();
+      expect(text(sub)).toContain(PAUSED);
+      await setNow(at(D, "20:05"));
+      const pub = await call(owner, "publish_evening_review", {});
+      expect(pub.result?.isError).toBeFalsy();
+      expect(text(pub)).toContain(PAUSED);
+    } finally {
+      await db()`update cycle_settings set enabled = true where brand_id = ${brand}`;
+    }
+    await setNow(NOON);
+    const live = await call(owner, "cycle_status", {});
+    expect(text(live)).not.toContain(PAUSED);
   });
 
   it("the noon plan and the evening publish are recorded as Duet's runs", async () => {

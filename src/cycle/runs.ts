@@ -46,8 +46,21 @@ export const DAILY: Array<{ routine: Routine; time: string }> = [
   { routine: "cutoff", time: "22:00" }, { routine: "learning", time: "23:00" },
 ];
 
-/** Slots of the last 24 hours whose window has closed, that began after the cycle was enabled, and that have no run. */
-export async function missedSlots(tx: Db, brandId: string, now: Date): Promise<Array<{ routine: Routine; slot: Date }>> {
+export interface MissedSlot {
+  routine: Routine;
+  slot: Date;
+  /** Set when one ad account of a multi-account brand got no noon plan. */
+  account?: string;
+  note?: string;
+}
+
+/**
+ * Slots of the last 24 hours whose window has closed, that began after the cycle was enabled, and that have no
+ * run. A noon plan run also counts as missed when it never finished (status other than done), and each account
+ * that got decision evidence at noon (result.evidence, written by the connector) but has no plan that day is
+ * listed on its own (Ruling R22a).
+ */
+export async function missedSlots(tx: Db, brandId: string, now: Date): Promise<MissedSlot[]> {
   const [settings] = await tx<{ enabled_at: Date | null }[]>`select enabled_at from cycle_settings where brand_id = ${brandId}`;
   if (!settings?.enabled_at) return [];
   const enabledAt = settings.enabled_at;
@@ -61,10 +74,20 @@ export async function missedSlots(tx: Db, brandId: string, now: Date): Promise<A
   const candidates = expected.filter((e) => e.slot >= from && e.slot >= enabledAt && windowClose(e.routine, e.slot) <= now);
   if (candidates.length === 0) return [];
 
-  const have = await tx<{ routine: string; slot: Date }[]>`
-    select routine, slot from cycle_runs where brand_id = ${brandId} and slot >= ${from}`;
-  const seen = new Set(have.map((h) => `${h.routine}|${h.slot.getTime()}`));
-  return candidates
-    .filter((c) => !seen.has(`${c.routine}|${c.slot.getTime()}`))
-    .sort((a, b) => a.slot.getTime() - b.slot.getTime());
+  const have = await tx<{ routine: string; slot: Date; status: RunStatus; result: { evidence?: unknown } | null }[]>`
+    select routine, slot, status, result from cycle_runs where brand_id = ${brandId} and slot >= ${from}`;
+  const runs = new Map(have.map((h) => [`${h.routine}|${h.slot.getTime()}`, h]));
+  const missed: MissedSlot[] = [];
+  for (const c of candidates) {
+    const run = runs.get(`${c.routine}|${c.slot.getTime()}`);
+    if (!run) { missed.push(c); continue; }
+    if (c.routine !== "plan") continue;
+    const evidence = Array.isArray(run.result?.evidence) ? run.result.evidence.map(String) : [];
+    const planned = new Set((await tx<{ account: string }[]>`
+      select distinct ad_account_meta_id as account from daily_plans where brand_id = ${brandId} and cycle_date = ${manilaDate(c.slot)}::date`).map((r) => r.account));
+    const without = [...new Set(evidence)].filter((a) => !planned.has(a)).sort();
+    if (without.length) for (const account of without) missed.push({ ...c, account, note: `Noon plan: no plan for ${account}` });
+    else if (run.status !== "done") missed.push(c);
+  }
+  return missed.sort((a, b) => a.slot.getTime() - b.slot.getTime());
 }

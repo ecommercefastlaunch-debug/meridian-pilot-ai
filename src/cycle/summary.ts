@@ -47,7 +47,7 @@ export interface MorningSummary {
   coverage: Array<{ accountId: string; name: string; synced: boolean; dataAgeMinutes: number | null; lastSyncAt: string | null }>;
   yesterday: Array<{ accountId: string; name: string; currency: string; date: string } & Omit<WindowFigures, "from" | "to" | "days"> & { note: string }>;
   receipts: Array<{ planId: string; account: string; version: number; result: string; summary: string | null; actions: Array<{ kind: string; status: string; reason: string | null; outcome: string | null }> }>;
-  missedSlots: Array<{ routine: string; slot: string }>;
+  missedSlots: Array<{ routine: string; slot: string; account?: string }>;
   exceptions: string[];
   researchCount: number;
   text: string;
@@ -167,13 +167,13 @@ export async function publishMorningSummary(tx: Db, brandId: string, now: Date):
 
   // slots that closed with no run
   const missed = await missedSlots(tx, brandId, now);
-  for (const m of missed) exceptions.push(`Missed the ${ROUTINE_WORD[m.routine]} at ${manilaClock(m.slot)} Manila time on ${manilaDate(m.slot)}`);
+  for (const m of missed) exceptions.push(m.note ? `${m.note} on ${manilaDate(m.slot)}` : `Missed the ${ROUTINE_WORD[m.routine]} at ${manilaClock(m.slot)} Manila time on ${manilaDate(m.slot)}`);
 
   const [r] = await tx<{ n: number }[]>`select count(*)::int as n from study_videos where brand_id = ${brandId} and status = 'reviewed' and reviewed_at >= ${new Date(now.getTime() - 24 * 3_600_000)} and reviewed_at <= ${now}`;
 
   const text = summaryText(date, yesterday, receipts, exceptions);
   const summary: MorningSummary = {
-    date, generatedAt: now.toISOString(), coverage, yesterday, receipts, missedSlots: missed.map((m) => ({ routine: m.routine, slot: m.slot.toISOString() })), exceptions, researchCount: r.n, text,
+    date, generatedAt: now.toISOString(), coverage, yesterday, receipts, missedSlots: missed.map((m) => ({ routine: m.routine, slot: m.slot.toISOString(), ...(m.account ? { account: m.account } : {}) })), exceptions, researchCount: r.n, text,
   };
   const body = jsonSafe(summary) as Record<string, unknown>;
   await tx`insert into cycle_summaries (brand_id, kind, cycle_date, body) values (${brandId}, 'morning', ${date}::date, ${tx.json(body as never)})

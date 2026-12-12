@@ -32,6 +32,7 @@ type Status = "ok" | "refused" | "error";
 
 export const NO_OPERATE_SCOPE = "This connection was not allowed to run the daily cycle (cycle:operate). Reconnect and tick it.";
 export const NOT_OWNER = "Only the brand owner can run the daily cycle";
+export const CYCLE_PAUSED_NOTE = "The daily cycle is paused; nothing will run at 10 PM";
 const NO_READ_SCOPE = "This connection was not granted schedule:read. Reconnect and allow it.";
 
 interface Ctx {
@@ -50,12 +51,14 @@ interface CycleTool {
   input: z.ZodObject;
   scope: ToolScope;
   readOnly: boolean;
+  /** May change existing ads on Meta (only the cutoff: pauses and budget changes within the standing authorization). */
+  destructive: boolean;
   /** Reaches Meta (reads for refresh, writes within the standing authorization for the cutoff). */
   openWorld: boolean;
   run(ctx: Ctx, input: Record<string, unknown>): Promise<unknown>;
 }
 
-const brandArg = z.string().max(120).optional().describe("Brand name. Needed only when this connection has more than one brand.");
+const brandArg = z.string().max(120).optional().describe("The brand's full name (or id). Needed only when this connection has more than one brand.");
 const accountArg = z.string().min(1).max(64).describe("Ad account id, e.g. act_123");
 const ID = /^[A-Za-z0-9_-]{1,64}$/;
 
@@ -90,6 +93,12 @@ async function recorded<T>(ctx: Ctx, routine: Routine, slot: Date, step: (prior:
 
 const list = (v: unknown): unknown[] => (Array.isArray(v) ? v : []);
 
+/** A note for replies about tonight's plan when the cycle is paused (Ruling R22b), else nothing. */
+async function pausedNote(ctx: Ctx): Promise<{ paused?: string }> {
+  const state = await withSystem((tx) => cycleState(tx, ctx.brandId, ctx.now));
+  return state.enabled ? {} : { paused: CYCLE_PAUSED_NOTE };
+}
+
 const clockLabel = (d: Date) => new Intl.DateTimeFormat("en-US", { timeZone: MANILA, hour: "numeric", minute: "2-digit", hour12: true }).format(d);
 
 /** The next slot of each routine after now. */
@@ -111,6 +120,7 @@ export const CYCLE_TOOLS: Record<string, CycleTool> = {
     input: z.object({ brand: brandArg }),
     scope: "schedule:read",
     readOnly: true,
+    destructive: false,
     openWorld: false,
     async run(ctx) {
       return withBrandScope([ctx.brandId], async (tx) => {
@@ -142,6 +152,7 @@ export const CYCLE_TOOLS: Record<string, CycleTool> = {
     input: z.object({ brand: brandArg }),
     scope: "cycle:operate",
     readOnly: false,
+    destructive: false,
     openWorld: true,
     async run(ctx) {
       windowFor(ctx, "refresh");
@@ -153,6 +164,7 @@ export const CYCLE_TOOLS: Record<string, CycleTool> = {
     input: z.object({ brand: brandArg }),
     scope: "cycle:operate",
     readOnly: false,
+    destructive: false,
     openWorld: false,
     async run(ctx) {
       const w = windowFor(ctx, "morning_summary");
@@ -167,6 +179,7 @@ export const CYCLE_TOOLS: Record<string, CycleTool> = {
     input: z.object({ brand: brandArg, account: accountArg }),
     scope: "cycle:operate",
     readOnly: true,
+    destructive: false,
     openWorld: false,
     async run(ctx, i) {
       const account = String(i.account);
@@ -185,6 +198,7 @@ export const CYCLE_TOOLS: Record<string, CycleTool> = {
     input: PlanSubmission.extend({ brand: brandArg }),
     scope: "cycle:operate",
     readOnly: false,
+    destructive: false,
     openWorld: false,
     async run(ctx, i) {
       const sub = PlanSubmission.parse(i);
@@ -195,7 +209,7 @@ export const CYCLE_TOOLS: Record<string, CycleTool> = {
         const [stored] = await withSystem((tx) => tx<{ n: number }[]>`select count(*)::int as n from plan_actions where plan_id = ${r.plan.id}`);
         const submitted = [...list(prior.submitted), { account: sub.account, planId: r.plan.id, status: r.plan.status, actions: stored.n, rejected: r.rejected.length }];
         return {
-          value: { plan: r.plan, actions_kept: stored.n, rejected: r.rejected, next: "The plan is published for the owner's review at 8 PM. This connection cannot approve or disapprove it." },
+          value: { plan: r.plan, actions_kept: stored.n, rejected: r.rejected, next: "The plan is published for the owner's review at 8 PM. This connection cannot approve or disapprove it.", ...(await pausedNote(ctx)) },
           status: "done",
           result: { ...prior, evidence: list(prior.evidence), submitted },
         };
@@ -207,6 +221,7 @@ export const CYCLE_TOOLS: Record<string, CycleTool> = {
     input: z.object({ brand: brandArg }),
     scope: "cycle:operate",
     readOnly: false,
+    destructive: false,
     openWorld: false,
     async run(ctx) {
       const w = windowFor(ctx, "publish");
@@ -217,6 +232,7 @@ export const CYCLE_TOOLS: Record<string, CycleTool> = {
           value: {
             published: plans.map((p) => ({ plan_id: p.id, account: p.adAccountMetaId, version: p.version, review_closes_at: p.reviewClosesAt })),
             note: plans.length ? "Published for the owner's review." : "Nothing new to publish.",
+            ...(await pausedNote(ctx)),
           },
           status: "done",
           result: { plans: ids },
@@ -229,6 +245,7 @@ export const CYCLE_TOOLS: Record<string, CycleTool> = {
     input: z.object({ brand: brandArg }),
     scope: "cycle:operate",
     readOnly: false,
+    destructive: true,
     openWorld: true,
     async run(ctx) {
       windowFor(ctx, "cutoff");
@@ -240,6 +257,7 @@ export const CYCLE_TOOLS: Record<string, CycleTool> = {
     input: z.object({ brand: brandArg }),
     scope: "cycle:operate",
     readOnly: false,
+    destructive: false,
     openWorld: false,
     async run(ctx) {
       windowFor(ctx, "learning");
@@ -255,14 +273,18 @@ export function cycleToolList() {
     name,
     description: t.description,
     inputSchema: z.toJSONSchema(t.input, { target: "draft-7", io: "input" }),
-    annotations: { readOnlyHint: t.readOnly, destructiveHint: false, idempotentHint: true, openWorldHint: t.openWorld },
+    annotations: { readOnlyHint: t.readOnly, destructiveHint: t.destructive, idempotentHint: true, openWorldHint: t.openWorld },
   }));
 }
 
 const norm = (s: string) => s.toLowerCase().replace(/\s+/g, " ").trim();
 
-/** Exactly one brand among those the token was consented for and the user still holds a role on. */
-async function resolveBrand(p: McpPrincipal, brand: string | undefined): Promise<{ id: string; name: string }> {
+/**
+ * Exactly one brand among those the token was consented for and the user still holds a role on. With exact set
+ * (every cycle:operate tool, Ruling R22c) only the full name, ignoring case and spaces, or the brand id matches;
+ * read-only cycle_status also accepts part of a name.
+ */
+async function resolveBrand(p: McpPrincipal, brand: string | undefined, exact: boolean): Promise<{ id: string; name: string }> {
   const ids = [...p.roles.keys()];
   if (!ids.length) throw new Refused("This connection has no brands you can still access.");
   const rows = await withSystem((tx) => tx<{ id: string; name: string }[]>`select id, name from brands where id = any(${ids}) order by name`);
@@ -272,8 +294,8 @@ async function resolveBrand(p: McpPrincipal, brand: string | undefined): Promise
     throw new Refused(`Name the brand: ${names}`);
   }
   const want = norm(brand);
-  const exact = rows.filter((r) => r.id === brand.trim() || norm(r.name) === want);
-  const cand = exact.length ? exact : rows.filter((r) => norm(r.name).includes(want));
+  const full = rows.filter((r) => r.id === brand.trim() || norm(r.name) === want);
+  const cand = full.length || exact ? full : rows.filter((r) => norm(r.name).includes(want));
   if (cand.length === 1) return cand[0];
   if (cand.length === 0) throw new Refused(`No brand on this connection has that name. Name the brand: ${names}`);
   throw new Refused(`Name the brand: ${cand.map((r) => r.name).join(", ")}`);
@@ -303,7 +325,7 @@ export async function callCycleTool(name: string, p: McpPrincipal, args: unknown
   let brand: { id: string; name: string } | null = null;
   let brandProblem: string | null = null;
   try {
-    brand = await resolveBrand(p, typeof raw.brand === "string" ? raw.brand.slice(0, 120) : undefined);
+    brand = await resolveBrand(p, typeof raw.brand === "string" ? raw.brand.slice(0, 120) : undefined, tool.scope === "cycle:operate");
     brandId = brand.id;
   } catch (e) {
     if (!(e instanceof Refused)) {
