@@ -9,6 +9,7 @@ import { localTime } from "@/domain/slots";
 import { activeAuthorization } from "./authorization";
 import { MANILA, manilaAt, reviewClose, slotFor } from "./clock";
 import { decisionEvidence, type DecisionEvidence, type EvidenceMove } from "./evidence";
+import { cycleLock } from "./invalidate";
 import type { Caller } from "./runs";
 
 /**
@@ -136,7 +137,7 @@ function toAction(r: any): PlanActionRow {
 /** jsonb value, keeping SQL null for null. */
 const jsonb = (tx: Db, v: unknown) => (v === null || v === undefined ? null : tx.json(v as never));
 
-const lock = (tx: Db, brandId: string) => tx`select pg_advisory_xact_lock(hashtext(${`cycle:${brandId}`}))`;
+const lock = cycleLock;
 
 /** "10:00 PM" (Manila). */
 function clockLabel(d: Date): string {
@@ -223,7 +224,7 @@ export async function submitPlan(tx: Db, brandId: string, input: PlanSubmission,
       ? { level: move.level ?? o?.level ?? null, metaId: move.metaId, stateHash: o?.state_hash ?? null, status: o?.status ?? null, dailyBudgetMinor: o?.daily_budget_minor != null ? String(o.daily_budget_minor) : null, dataAgeLimitMinutes: dataAge }
       : {};
     const provenance = {
-      moveId: move.moveId, reason: move.reason, metrics: move.metrics, skillVersion: ev.skill.version, evidenceWindows: windowsFor(ev, move.metaId),
+      moveId: move.moveId, reason: move.reason, metrics: move.metrics, moveProposed: move.proposed, skillVersion: ev.skill.version, evidenceWindows: windowsFor(ev, move.metaId),
       ...(move.kind === "launch_test" ? { candidate: { assetId: move.assetId, postId: move.postId } } : {}),
       submittedBy: caller, note,
     };
@@ -328,6 +329,10 @@ function requireReviewer(user: User) {
   if (!REVIEWERS.includes(user.role)) throw new UserError("Only brand members can review plans");
 }
 
+/** An edited action changes what RD's standing approval covered, so only an owner or approver may approve it. */
+const EDIT_APPROVERS = ["owner", "approver"];
+const EDITED_NEEDS_APPROVER = "Only an owner or approver can approve an edited action";
+
 const reviewStatusFor = (c: Choice): ReviewStatus => (c === "approve" ? "approved" : "disapproved");
 
 /** Approve or disapprove one action. Reversible until review closes. */
@@ -338,6 +343,7 @@ export async function reviewAction(tx: Db, brandId: string, user: User, actionId
   requireOpen(plan, now);
   if (action.reviewStatus === "invalidated") throw new UserError(`This action was cancelled: ${action.invalidReason ?? "it no longer applies"}`);
   if (!UNDISPATCHED.includes(action.execStatus)) throw new UserError(action.execStatus === "cancelled" ? "This action was cancelled" : "This action has already run");
+  if (choice === "approve" && action.materialEdit && !EDIT_APPROVERS.includes(user.role)) throw new UserError(EDITED_NEEDS_APPROVER);
   const [row] = await tx`update plan_actions set review_status = ${reviewStatusFor(choice)} where id = ${action.id} returning *`;
   await tx`insert into plan_review_events (brand_id, plan_id, action_id, plan_version, user_id, choice, via, at)
     values (${brandId}, ${plan.id}, ${action.id}, ${plan.version}, ${user.id}, ${choice}, ${via}, ${now})`;
@@ -350,6 +356,11 @@ export async function reviewAll(tx: Db, brandId: string, user: User, planId: str
   await lock(tx, brandId);
   const plan = await loadPlan(tx, brandId, planId);
   requireOpen(plan, now);
+  if (choice === "approve" && !EDIT_APPROVERS.includes(user.role)) {
+    // the whole call is refused (nothing changes) rather than silently skipping the edited actions
+    const [edited] = await tx`select id from plan_actions where plan_id = ${plan.id} and material_edit and review_status in ('pending', 'disapproved') and exec_status = any(${UNDISPATCHED}) limit 1`;
+    if (edited) throw new UserError(EDITED_NEEDS_APPROVER);
+  }
   const rows = await tx`
     update plan_actions set review_status = ${reviewStatusFor(choice)}
     where plan_id = ${plan.id} and brand_id = ${brandId} and review_status <> 'invalidated' and exec_status = any(${UNDISPATCHED})
@@ -362,6 +373,8 @@ export async function reviewAll(tx: Db, brandId: string, user: User, planId: str
 // ------------------------------------------------------------------------------------------ edit and cancel
 
 const BUDGET_KINDS = ["budget_increase", "budget_decrease", "launch_test"];
+const SMALLER_ONLY = "Edits can only make this change smaller";
+const minorOf = (v: unknown): bigint | null => (typeof v === "string" && /^-?\d+$/.test(v)) || (typeof v === "number" && Number.isInteger(v)) ? BigInt(v) : null;
 
 /**
  * The owner (or an approver) changes one action's daily budget or scheduled start. Creates plan version n+1:
@@ -388,11 +401,14 @@ export async function editAction(tx: Db, brandId: string, user: User, actionId: 
     if (!auth || auth.daily_budget_minor === null) throw new UserError("This account has no standing authorization");
     const limit = BigInt(auth.daily_budget_minor);
     if (budget > limit) throw new UserError(`Above your standing authorization (${wholeMoney(limit, auth.currency ?? plan.currency ?? "")}/day)`);
-    const prevRaw = (action.previous ?? {}).dailyBudgetMinor;
-    const prev = typeof prevRaw === "string" || typeof prevRaw === "number" ? BigInt(prevRaw) : null;
-    const cur = plan.currency ?? auth.currency ?? "";
-    if (action.kind === "budget_increase" && prev !== null && budget <= prev) throw new UserError(`An increase must stay above today's ${formatMoney(prev, cur)} a day`);
-    if (action.kind === "budget_decrease" && prev !== null && budget >= prev) throw new UserError(`A decrease must stay below today's ${formatMoney(prev, cur)} a day`);
+    // edits never add authority: the new value stays between today's budget and what the rules offered (R14)
+    const prev = minorOf((action.previous ?? {}).dailyBudgetMinor);
+    const offered = minorOf(((action.provenance ?? {}).moveProposed as Record<string, unknown> | undefined ?? action.proposed ?? {}).dailyBudgetMinor);
+    const within =
+      action.kind === "budget_increase" ? prev !== null && offered !== null && budget > prev && budget <= offered
+      : action.kind === "budget_decrease" ? prev !== null && offered !== null && budget >= offered && budget < prev
+      : offered !== null && budget <= offered;
+    if (!within) throw new UserError(SMALLER_ONLY);
     proposed.dailyBudgetMinor = budget.toString();
     spendImpact = action.kind === "launch_test" ? budget : budget - (prev ?? 0n);
   }
@@ -453,7 +469,7 @@ export async function cancelAction(tx: Db, brandId: string, user: User, actionId
 // ------------------------------------------------------------------------------------------ manual changes win
 
 // In their own small module so the shared manual path (domain/workflow) and the emergency stop can call them without importing the evidence code.
-export { invalidateAllPending, invalidateFor } from "./invalidate";
+export { cycleLock, invalidateAllPending, invalidateFor } from "./invalidate";
 
 // ------------------------------------------------------------------------------------------ reading
 
@@ -475,18 +491,25 @@ const KIND_GROUP: Record<string, string[]> = {
 };
 
 /**
- * True when RD disapproved this object (an ad set or campaign id, or a creative's asset or post id) for this
- * kind of change in any version of today's plans for the account. Budget increases and decreases count as one
- * kind. submitPlan refuses such moves; chat test_creative and set_budget (Task 12) refuse with DISAPPROVED_TODAY.
+ * True when RD's latest choice on this object (an ad set or campaign id, or a creative's asset or post id) for
+ * this kind of change is a disapproval (R13). The current version of today's plan for the account decides: if
+ * it holds an action on the object and kind, only its review status counts (a reversal or an edit clears the
+ * block). Only when the current version has no such action does a disapproval in any version today count.
+ * Budget increases and decreases count as one kind. submitPlan refuses such moves; chat test_creative and
+ * set_budget (Task 12) refuse with DISAPPROVED_TODAY.
  */
 export async function disapprovedToday(tx: Db, brandId: string, account: string, objectId: string, kind: string, cycleDate: string): Promise<boolean> {
   const kinds = KIND_GROUP[kind] ?? [kind];
-  const [r] = await tx<{ found: boolean }[]>`
-    select exists (
-      select 1 from plan_actions a join daily_plans p on p.id = a.plan_id
-      where p.brand_id = ${brandId} and p.ad_account_meta_id = ${account} and p.cycle_date = ${cycleDate}
-        and a.review_status = 'disapproved' and a.kind = any(${kinds})
-        and (a.meta_id = ${objectId} or a.asset_id::text = ${objectId} or a.post_id = ${objectId})
-    ) as found`;
-  return r.found;
+  const rows = await tx<{ current: boolean; review_status: string }[]>`
+    with cur as (
+      select id from daily_plans where brand_id = ${brandId} and ad_account_meta_id = ${account} and cycle_date = ${cycleDate} and status <> 'superseded'
+      order by version desc limit 1
+    )
+    select (a.plan_id = (select id from cur)) as current, a.review_status
+    from plan_actions a join daily_plans p on p.id = a.plan_id
+    where p.brand_id = ${brandId} and p.ad_account_meta_id = ${account} and p.cycle_date = ${cycleDate}
+      and a.kind = any(${kinds}) and (a.meta_id = ${objectId} or a.asset_id::text = ${objectId} or a.post_id = ${objectId})`;
+  const current = rows.filter((r) => r.current);
+  if (current.length) return current.some((r) => r.review_status === "disapproved");
+  return rows.some((r) => r.review_status === "disapproved");
 }

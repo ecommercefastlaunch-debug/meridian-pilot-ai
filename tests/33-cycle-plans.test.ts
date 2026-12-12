@@ -5,7 +5,7 @@ import { setAgentProvider, type AgentProvider } from "@/agents/llm";
 import { ask } from "@/autopilot/chat";
 import { resumeAutomation, stopAutomation } from "@/domain/emergency";
 import {
-  cancelAction, currentPlans, disapprovedToday, editAction, invalidateAllPending, publishPlans, reviewAction, reviewAll, submitPlan,
+  cancelAction, currentPlans, disapprovedToday, editAction, invalidateAllPending, invalidateFor, publishPlans, reviewAction, reviewAll, submitPlan,
   type PlanActionRow, type PlanSubmission,
 } from "@/cycle/plans";
 import type { DemoIds } from "@/demo/seed";
@@ -292,6 +292,54 @@ describe("edits and cancel", () => {
     expect((await db()<{ n: number }[]>`select count(*)::int as n from daily_plans where brand_id = ${brand}`)[0].n).toBe(1);
   });
 
+  it("edits can only make a change smaller than the rules offered", async () => {
+    const p = await publishedPlan();
+    const inc = byMove(p.actions, `budget_increase:${READY}`); // PHP 300 -> PHP 360 offered
+    const test = byMove(p.actions, `launch_test:${asset}`); // PHP 300 a day offered
+    const pause = byMove(p.actions, `pause:${TEST}`);
+    // a decrease offered from PHP 300 down to PHP 200 (simulated on the pause row: no reverse move in this data)
+    await db()`update plan_actions set kind = 'budget_decrease', previous = ${db().json({ dailyBudgetMinor: String(PHP(300)) })}, proposed = ${db().json({ dailyBudgetMinor: String(PHP(200)) })},
+      provenance = provenance || ${db().json({ moveProposed: { dailyBudgetMinor: String(PHP(200)) } })}, spend_impact_minor = ${-PHP(100)} where id = ${pause.id}`;
+    const before = await actionsOf(p.id);
+    const edit = (id: string, v: bigint) => sys((tx) => editAction(tx, brand, owner, id, { dailyBudgetMinor: v }, at(D, "20:30")));
+    const SMALLER = "Edits can only make this change smaller";
+    await expect(edit(inc.id, PHP(400))).rejects.toThrow(SMALLER); // past the offered step
+    await expect(edit(inc.id, PHP(300))).rejects.toThrow(SMALLER); // no longer an increase
+    await expect(edit(test.id, PHP(301))).rejects.toThrow(SMALLER); // a test above PHP 300
+    await expect(edit(pause.id, PHP(150))).rejects.toThrow(SMALLER); // a decrease below what was offered
+    await expect(edit(pause.id, PHP(300))).rejects.toThrow(SMALLER); // no longer a decrease
+    expect(await actionsOf(p.id)).toEqual(before);
+    expect((await db()<{ n: number }[]>`select count(*)::int as n from daily_plans where brand_id = ${brand}`)[0].n).toBe(1);
+
+    // a smaller increase is accepted
+    const v2 = await edit(inc.id, PHP(330));
+    const edited = (await actionsOf(v2.id)).find((r) => r.carried_from === inc.id)!;
+    expect(edited).toMatchObject({ spend_impact_minor: PHP(30), material_edit: true, review_status: "pending" });
+    expect(edited.proposed.dailyBudgetMinor).toBe(String(PHP(330)));
+    // the bound stays the rules' offer, not the last edit: back up to PHP 360 is still allowed, PHP 361 is not
+    await expect(sys((tx) => editAction(tx, brand, owner, edited.id, { dailyBudgetMinor: PHP(361) }, at(D, "20:35")))).rejects.toThrow(SMALLER);
+    await sys((tx) => editAction(tx, brand, owner, edited.id, { dailyBudgetMinor: PHP(360) }, at(D, "20:36")));
+  });
+
+  it("only an owner or approver can approve an edited action; operators still approve the rest", async () => {
+    const p = await publishedPlan();
+    const v2 = await sys((tx) => editAction(tx, brand, owner, byMove(p.actions, `launch_test:${asset}`).id, { dailyBudgetMinor: PHP(250) }, at(D, "20:30")));
+    const rows = await actionsOf(v2.id);
+    const edited = rows.find((r) => r.material_edit)!;
+    const plain = rows.find((r) => r.move_id === `pause:${TEST}`)!;
+    const MSG = "Only an owner or approver can approve an edited action";
+    await expect(sys((tx) => reviewAction(tx, brand, operator, edited.id, "approve", "app", at(D, "20:40")))).rejects.toThrow(MSG);
+    // approve all by an operator is refused as a whole while an edited action is unapproved
+    await expect(sys((tx) => reviewAll(tx, brand, operator, v2.id, "approve", "app", at(D, "20:40")))).rejects.toThrow(MSG);
+    expect((await actionsOf(v2.id)).map((r) => r.review_status)).toEqual(rows.map((r) => r.review_status));
+    expect((await sys((tx) => reviewAction(tx, brand, operator, plain.id, "approve", "app", at(D, "20:41")))).reviewStatus).toBe("approved");
+    // an operator may still disapprove the edited action, and an approver may approve it
+    expect((await sys((tx) => reviewAction(tx, brand, operator, edited.id, "disapprove", "app", at(D, "20:42")))).reviewStatus).toBe("disapproved");
+    expect((await sys((tx) => reviewAction(tx, brand, approver, edited.id, "approve", "app", at(D, "20:43")))).reviewStatus).toBe("approved");
+    // once approved, approve all by an operator goes through
+    expect(await sys((tx) => reviewAll(tx, brand, operator, v2.id, "approve", "app", at(D, "20:44")))).toBe(4);
+  });
+
   it("cancel stops an action that has not been dispatched", async () => {
     const p = await publishedPlan();
     const a = byMove(p.actions, `launch_test:${asset}`);
@@ -330,9 +378,62 @@ describe("manual changes and disapprovals win", () => {
     expect(await sys((tx) => disapprovedToday(tx, brand, acct, READY, "pause", D))).toBe(false);
     expect(await sys((tx) => disapprovedToday(tx, brand, "act_demo_us", asset, "launch_test", D))).toBe(false);
     expect(await sys((tx) => disapprovedToday(tx, brand, acct, asset, "launch_test", "2026-12-13"))).toBe(false);
-    // still true after the plan is edited into version 2
-    await sys((tx) => editAction(tx, brand, owner, byMove(p.actions, `budget_increase:${READY}`).id, { dailyBudgetMinor: PHP(330) }, at(D, "20:45")));
-    expect(await sys((tx) => disapprovedToday(tx, brand, acct, READY, "budget_increase", D))).toBe(true);
+    // RD's latest choice decides: editing the disapproved increase makes it pending in version 2, so it no longer blocks
+    const v2 = await sys((tx) => editAction(tx, brand, owner, byMove(p.actions, `budget_increase:${READY}`).id, { dailyBudgetMinor: PHP(330) }, at(D, "20:45")));
+    expect(await sys((tx) => disapprovedToday(tx, brand, acct, READY, "budget_increase", D))).toBe(false);
+    // the disapproved test carried into version 2 still blocks
+    expect(await sys((tx) => disapprovedToday(tx, brand, acct, asset, "launch_test", D))).toBe(true);
+    // a reversal in the current version clears it
+    const testV2 = (await actionsOf(v2.id)).find((r) => r.move_id === `launch_test:${asset}`)!;
+    await sys((tx) => reviewAction(tx, brand, owner, testV2.id, "approve", "app", at(D, "20:50")));
+    expect(await sys((tx) => disapprovedToday(tx, brand, acct, asset, "launch_test", D))).toBe(false);
+  });
+
+  it("a disapproval in an earlier version still counts when the current version has no action on that object", async () => {
+    const p = await publishedPlan();
+    await sys((tx) => reviewAction(tx, brand, owner, byMove(p.actions, `launch_test:${asset}`).id, "disapprove", "app", at(D, "20:30")));
+    const v2 = await sys((tx) => editAction(tx, brand, owner, byMove(p.actions, `budget_increase:${READY}`).id, { dailyBudgetMinor: PHP(330) }, at(D, "20:45")));
+    // the current version no longer holds the test (removed directly; only the plan versions matter here)
+    await db()`delete from plan_actions where plan_id = ${v2.id} and move_id = ${`launch_test:${asset}`}`;
+    expect(await sys((tx) => disapprovedToday(tx, brand, acct, asset, "launch_test", D))).toBe(true);
+  });
+
+  it("an invalidation after an edit lands on the current version", async () => {
+    const p = await publishedPlan();
+    await sys((tx) => reviewAction(tx, brand, owner, byMove(p.actions, `pause:${TEST}`).id, "approve", "app", at(D, "20:10")));
+    const v2 = await sys((tx) => editAction(tx, brand, owner, byMove(p.actions, `launch_test:${asset}`).id, { dailyBudgetMinor: PHP(250) }, at(D, "20:30")));
+    expect(await sys((tx) => invalidateFor(tx, brand, TEST, "You changed this manually"))).toBe(1);
+    expect((await actionsOf(v2.id)).find((r) => r.move_id === `pause:${TEST}`)).toMatchObject({ review_status: "invalidated", invalid_reason: "You changed this manually" });
+    expect((await actionsOf(p.id)).find((r) => r.move_id === `pause:${TEST}`)!.review_status).toBe("approved"); // the superseded version is left as it was
+  });
+
+  it("invalidation waits for the cycle lock held by an edit or review in flight", async () => {
+    await publishedPlan();
+    let release!: () => void;
+    const held = new Promise<void>((r) => { release = r; });
+    let locked!: () => void;
+    const isLocked = new Promise<void>((r) => { locked = r; });
+    // another transaction holds the per-brand cycle lock (as editAction does while it copies a version)
+    const holder = sys(async (tx) => {
+      await tx`select pg_advisory_xact_lock(hashtext(${`cycle:${brand}`}))`;
+      locked();
+      await held;
+    });
+    await isLocked;
+    let done = false;
+    let waiting: Promise<number>;
+    try {
+      waiting = sys((tx) => invalidateAllPending(tx, brand, "Automation stopped")).then((n) => { done = true; return n; });
+      await new Promise((r) => setTimeout(r, 300));
+      expect(done).toBe(false);
+    } finally {
+      release(); // never leave the lock held for later cases
+      await holder;
+    }
+    expect(await waiting).toBe(4);
+    expect(done).toBe(true);
+    // with the pool (no transaction) it runs in its own transaction and still takes the lock
+    expect(await invalidateFor(db(), brand, TEST, "You changed this manually")).toBe(0);
   });
 
   it("emergency stop invalidates every pending action", async () => {
