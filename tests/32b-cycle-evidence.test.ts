@@ -1,6 +1,6 @@
 import { beforeAll, describe, expect, it } from "vitest";
 import { db, sys } from "./helpers";
-import { at, cycleBrand, setNow } from "./cycle-helpers";
+import { at, cycleBrand, cycleSeed, setNow } from "./cycle-helpers";
 import { decisionEvidence, movesInputFor } from "@/cycle/evidence";
 import { recordDecision } from "@/autopilot/decisions";
 import type { DemoIds } from "@/demo/seed";
@@ -19,28 +19,14 @@ let brand: string;
 let acct: string;
 let ids: DemoIds;
 
-async function insight(adset: string, date: string, spend: bigint, purchases: number) {
-  await db()`insert into insights_daily (brand_id, ad_account_meta_id, level, object_meta_id, date, currency, spend_minor, impressions, link_clicks, actions, action_values, fetched_at)
-    values (${brand}, ${acct}, 'adset', ${adset}, ${date}, 'PHP', ${spend}, 1000, 20, ${db().json({ purchase: purchases })}, ${db().json({ purchase: purchases * 60_000 })}, ${at(D, "11:30")})`; // fresh: within the 180-minute data age limit at noon
-}
-
-async function adset(metaId: string, campaign: string, name: string, budget: bigint | null) {
-  await db()`insert into meta_objects (brand_id, ad_account_meta_id, level, meta_id, parent_meta_id, campaign_meta_id, name, status, effective_status, daily_budget_minor, is_budget_owner)
-    values (${brand}, ${acct}, 'adset', ${metaId}, ${campaign}, ${campaign}, ${name}, 'ACTIVE', 'ACTIVE', ${budget}, true)`;
-}
-
-async function discoveryTest(o: { adset: string; campaign: string; state: string; daily: bigint; startedAt: Date; key: string; offer?: string; account?: string }) {
-  const [t] = await db()<{ id: string }[]>`
-    insert into discovery_tests (brand_id, offer_id, ad_account_meta_id, currency, source, source_ref, hypothesis, slot_reason, daily_budget_minor, max_spend_minor, max_days,
-      campaign_meta_id, adset_meta_id, state, started_at, idempotency_key, created_by)
-    values (${brand}, ${o.offer ?? ids.offers.masterclass}, ${o.account ?? acct}, 'PHP', 'drive', 'video_ev', 'A Drive creative can sell the masterclass at or below the limit', 'test', ${o.daily}, ${PHP(1200)}, 5,
-      ${o.campaign}, ${o.adset}, ${o.state}, ${o.startedAt}, ${o.key}, 'test')
-    returning id`;
-  return t.id;
-}
+let seed: ReturnType<typeof cycleSeed>;
+const insight = (...a: Parameters<typeof seed.insight>) => seed.insight(...a);
+const adset = (...a: Parameters<typeof seed.adset>) => seed.adset(...a);
+const discoveryTest = (...a: Parameters<typeof seed.discoveryTest>) => seed.discoveryTest(...a);
 
 beforeAll(async () => {
   ({ brand, acct, ids } = await cycleBrand());
+  seed = cycleSeed(brand, acct, ids, at(D, "11:30")); // fresh: within the 180-minute data age limit at noon
   await setNow(NOW);
 
   // A scaling ad set (a promoted test) whose budget went PHP 1,000 -> PHP 1,200 on Dec 6 (Manila).

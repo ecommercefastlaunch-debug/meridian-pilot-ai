@@ -7,6 +7,7 @@ import { audit, raiseAlert } from "./audit";
 import { accountContext } from "./guards";
 import { applySnapshot } from "./objects";
 import type { AdapterFactory } from "./executor";
+import { invalidateAllPending } from "@/cycle/invalidate";
 
 /**
  * Two distinct controls:
@@ -20,6 +21,8 @@ export async function stopAutomation(db: Db, brandId: string, userId: string, re
     on conflict (brand_id) do update set automation_stopped = true, stopped_by = excluded.stopped_by, stopped_at = now(), reason = excluded.reason`;
   const cancelled = await cancelQueuedWrites(db, brandId);
   await db`update proposals set status = 'cancelled', status_reason = 'Automation stopped' where brand_id = ${brandId} and status = 'pending' and proposed_by like 'agent:%'`;
+  // nothing in tonight's plan runs after a stop (RD's disapprovals and actions already sent are left as they are)
+  await invalidateAllPending(db, brandId, "Automation stopped");
   const [inflight] = await db<{ n: bigint }[]>`select count(*)::bigint as n from jobs where brand_id = ${brandId} and is_write and status = 'running'`;
   await audit(db, { brandId, actor: `user:${userId}`, action: "control.stop_automation", detail: { reason, cancelled_jobs: cancelled, in_flight: Number(inflight.n) } });
   return { cancelled, inFlight: Number(inflight.n) };

@@ -3,6 +3,7 @@ import { formatMoney } from "@/lib/money";
 import { enqueue } from "@/jobs/queue";
 import { laneForAccount } from "@/meta/lanes";
 import { audit } from "./audit";
+import { invalidateFor } from "@/cycle/invalidate";
 import type { LaunchPlan, LaunchRow } from "./launch";
 import { authorize, effectivePolicy, type Action, type Actor } from "./policy";
 import { createProposal, decideProposal, getProposal, type ProposalRow } from "./proposals";
@@ -90,6 +91,8 @@ export async function manualAction(
   const auth = authorize(policy, action, actor, false);
   if (auth.decision === "execute") {
     await enqueueExecution(db, proposal, actor);
+    // manual changes win: tonight's plan no longer acts on this object (page and chat both come through here)
+    await invalidateFor(db, brandId, target.metaId, "You changed this manually");
     return { proposal, queued: true, detail: "Queued for the executor; live state is checked again just before the write." };
   }
   return { proposal, queued: false, detail: auth.reason };

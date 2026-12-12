@@ -64,3 +64,35 @@ export async function setNow(d: Date): Promise<void> {
   await resetSimClock(db());
   await advanceSimClock(db(), d.getTime() - Date.now());
 }
+
+/**
+ * Seeding for evidence and plans: ad sets in the local mirror, daily insights and discovery tests, so
+ * allowedMoves returns real moves. Demo data only; nothing here reads or writes Meta.
+ */
+export function cycleSeed(brand: string, acct: string, ids: DemoIds, fetchedAt: Date) {
+  const insight = async (adset: string, date: string, spend: bigint, purchases: number) => {
+    await db()`insert into insights_daily (brand_id, ad_account_meta_id, level, object_meta_id, date, currency, spend_minor, impressions, link_clicks, actions, action_values, fetched_at)
+      values (${brand}, ${acct}, 'adset', ${adset}, ${date}, 'PHP', ${spend}, 1000, 20, ${db().json({ purchase: purchases })}, ${db().json({ purchase: purchases * 60_000 })}, ${fetchedAt})`;
+  };
+  const adset = async (metaId: string, campaign: string, name: string, budget: bigint | null) => {
+    await db()`insert into meta_objects (brand_id, ad_account_meta_id, level, meta_id, parent_meta_id, campaign_meta_id, name, status, effective_status, daily_budget_minor, is_budget_owner)
+      values (${brand}, ${acct}, 'adset', ${metaId}, ${campaign}, ${campaign}, ${name}, 'ACTIVE', 'ACTIVE', ${budget}, true)`;
+  };
+  const discoveryTest = async (o: { adset: string; campaign: string; state: string; daily: bigint; startedAt: Date; key: string; offer?: string; account?: string }) => {
+    const [t] = await db()<{ id: string }[]>`
+      insert into discovery_tests (brand_id, offer_id, ad_account_meta_id, currency, source, source_ref, hypothesis, slot_reason, daily_budget_minor, max_spend_minor, max_days,
+        campaign_meta_id, adset_meta_id, state, started_at, idempotency_key, created_by)
+      values (${brand}, ${o.offer ?? ids.offers.masterclass}, ${o.account ?? acct}, 'PHP', 'drive', 'video_ev', 'A Drive creative can sell the masterclass at or below the limit', 'test', ${o.daily}, ${PHP(1200)}, 5,
+        ${o.campaign}, ${o.adset}, ${o.state}, ${o.startedAt}, ${o.key}, 'test')
+      returning id`;
+    return t.id;
+  };
+  /** An approved Drive creative ranked for the next test. Returns the library asset id. */
+  const candidate = async (name: string, rank: number) => {
+    const [a] = await db()<{ id: string }[]>`insert into library_assets (brand_id, kind, source, name) values (${brand}, 'video', 'drive', ${name}) returning id`;
+    await db()`insert into discovery_candidates (brand_id, key, source, asset_id, offer_id, ad_account_meta_id, hook, rank, reasons, status)
+      values (${brand}, ${`cand:${a.id}`}, 'drive', ${a.id}, ${ids.offers.masterclass}, ${acct}, ${name}, ${rank}, ${db().json(["Strong hook"])}, 'eligible')`;
+    return a.id;
+  };
+  return { insight, adset, discoveryTest, candidate };
+}
