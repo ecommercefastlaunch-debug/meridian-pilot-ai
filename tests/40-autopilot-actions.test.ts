@@ -38,6 +38,8 @@ vi.mock("@/cycle/cutoff", async (orig) => {
 });
 
 const actions = await import("@/app/b/[brandId]/autopilot/actions");
+const appActions = await import("@/app/actions");
+const { savePolicyVersion } = await import("@/domain/policy");
 
 let brand = "";
 let users: Record<string, string> = {};
@@ -241,5 +243,35 @@ describe("a finished plan's badge and an action's detail line (R30)", () => {
     expect(detailLine(["Meta lib_adset_main", why, why])).toBe(`Meta lib_adset_main · ${why}`);
     expect(detailLine([null, why, undefined, why])).toBe(why);
     expect(detailLine(["Meta x", "Paused", "Changed on Meta"])).toBe("Meta x · Paused · Changed on Meta");
+  });
+});
+
+describe("brand-wide Autopilot is gone (I1)", () => {
+  const brandMode = async () => (await db()<{ mode: string; autopilot_actions: string[] }[]>`
+    select pv.mode, pv.autopilot_actions from policies p join policy_versions pv on pv.id = p.current_version_id where p.brand_id = ${brand} and p.scope = 'brand'`)[0];
+  it("the owner posting mode=autopilot on the settings page is refused and the brand stays in approval mode", async () => {
+    await signInAs(users.owner);
+    const before = await brandMode();
+    const r = await post(appActions.savePolicyAction, { returnTo: `/b/${brand}/settings/automation`, mode: "autopilot", currency: "PHP", dailyEnvelope: "5000", autopilotActions: ["pause", "change_budget", "launch_test"] });
+    expect(r.error).toBe("Brand-wide Autopilot is no longer available. Use the daily cycle's account authorization on the Autopilot page.");
+    expect(await brandMode()).toEqual(before);
+  });
+
+  it("an approval-mode save cannot smuggle in actions that run without approval", async () => {
+    await signInAs(users.owner);
+    const r = await post(appActions.savePolicyAction, { returnTo: `/b/${brand}/settings/automation`, mode: "approval", currency: "PHP", dailyEnvelope: "5000", autopilotActions: ["pause", "change_budget"] });
+    expect(r.error).toBeNull();
+    expect(await brandMode()).toEqual({ mode: "approval", autopilot_actions: [] });
+  });
+
+  it("no other caller can save a brand (or campaign) Autopilot version either; the account authorization still can", async () => {
+    const input = { mode: "autopilot" as const, autopilotActions: ["pause"], currency: "PHP", dailyEnvelopeMinor: 500_000n };
+    await expect(sys((tx) => savePolicyVersion(tx, brand, "brand", null, input, users.owner))).rejects.toThrow(/Brand-wide Autopilot is no longer available/);
+    await expect(sys((tx) => savePolicyVersion(tx, brand, "campaign", "demo_campaign_x", input, users.owner))).rejects.toThrow(/Brand-wide Autopilot is no longer available/);
+    const v = await sys(async (tx) => {
+      const out = await savePolicyVersion(tx, brand, "account", "act_demo_ph", input, users.owner);
+      throw Object.assign(new Error("rollback"), { out });
+    }).catch((e: Error & { out?: { mode: string } }) => e.out);
+    expect(v?.mode).toBe("autopilot");
   });
 });

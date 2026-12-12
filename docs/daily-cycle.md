@@ -184,6 +184,10 @@ On the brand's **Autopilot** page (owner only):
 The account must be on Manila time. Otherwise the page says "Daily cycle needs a Manila-time account".
 "Live" means the cycle is on and at least one account has an active authorization.
 
+The brand's **Settings, Automation** page offers only Observe and Approval. Brand-wide Autopilot is gone:
+the account authorization above is the only standing grant, and outside the 10 PM run every change
+(the media buyer, rules, the MCP connector, the chat) waits for a person's approval.
+
 Testing money is 20% of the managed daily budget, at PHP 300 per test (1 campaign, 1 ad set, 1 ad). At
 PHP 5,000 a day that is PHP 1,000 for tests: 3 tests and PHP 100 left unassigned.
 
@@ -263,8 +267,8 @@ menu and chat button are hidden for the full-page capture. Setup
 2. Redeploy the previous build in Vercel (Deployments, the previous production deployment, Promote).
 3. Then, only if you also want the tables gone, run `migrations/rollback/0013_down.sql` against the
    database. It deletes the cycle's plans, runs, authorizations, research and guidance history. It does
-   not restart the old loop: old routines stay stopped and the brand policy stays in approval mode, so
-   restart those on purpose.
+   not restart the old loop: old routines stay stopped and the brand policy stays in approval mode
+   (brand-wide Autopilot can no longer be turned on).
 
 ## 8. What was checked here, and what depends on you
 

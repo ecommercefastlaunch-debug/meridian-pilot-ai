@@ -501,13 +501,14 @@ describe("plan review by chat", () => {
     expect(await count(`select count(*)::int as n from audit_log where action = 'cycle.enabled' and target = 'brand:${brand}'`)).toBeGreaterThan(0);
   });
 
+  // I2: chat never starts a test, so the refusal is "tests start from tonight's plan" whatever was disapproved
   it("test_creative for a creative disapproved today is refused", async () => {
     const p = await publishedPlan();
     await sys((tx) => reviewAction(tx, brand, owner, byMove(p.actions, `launch_test:${asset}`).id, "disapprove", "app", at(D, "20:31")));
     reply({ reply: "Testing it at PHP 300 a day.", question: null, actions: [{ type: "test_creative", assetId: asset, dailyBudget: "300" }] });
     const tests = await count(`select count(*)::int as n from discovery_tests where brand_id = '${brand}'`);
     const { actions } = await turn("test this creative at 300 a day", owner, { account: acct, assetId: asset });
-    expect(actions).toMatchObject([{ kind: "test_creative", status: "refused", status_reason: "You disapproved this today." }]);
+    expect(actions).toMatchObject([{ kind: "test_creative", status: "refused", status_reason: "Tests start from tonight's plan. Approve the launch actions there." }]);
     expect(await count(`select count(*)::int as n from discovery_tests where brand_id = '${brand}'`)).toBe(tests);
   });
 

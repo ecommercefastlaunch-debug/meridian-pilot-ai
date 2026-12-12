@@ -5,7 +5,8 @@ import type { DemoIds } from "@/demo/seed";
 import { setAgentProvider, type AgentProvider } from "@/agents/llm";
 import { ask, confirmAction } from "@/autopilot/chat";
 import { saveEconomics } from "@/autopilot/economics";
-import { getSettings, saveSettings, startAutopilot } from "@/autopilot/settings";
+import { getSettings, saveSettings } from "@/autopilot/settings";
+import { enableCycle } from "@/cycle/authorization";
 
 /** Chat answers in the request here (the agent runtime), not on the Mac. */
 const useApiChat = () => { process.env.CHAT_PROVIDER = "api"; resetEnvCache(); };
@@ -30,7 +31,7 @@ beforeAll(async () => {
   owner = { id: ids.users.owner, role: "owner" };
   await sys((tx) => saveEconomics(tx, brand, ids.offers.masterclass, { currency: "PHP", revenueMinor: PHP(600), costsKnown: true, desiredContributionMinor: PHP(200), source: "test" }, `user:${ids.users.owner}`));
   await sys((tx) => saveSettings(tx, brand, { accountIds: ["act_demo_ph"], offerIds: [ids.offers.masterclass], currency: "PHP", markets: ["PH"], dailyBudgetMinor: PHP(3000), reserveMinor: PHP(300), testAllocationMinor: PHP(900), testDailyMinor: PHP(300), testMaxSpendMinor: PHP(1200) }, "test"));
-  await sys((tx) => startAutopilot(tx, brand, owner));
+  await sys((tx) => enableCycle(tx, brand, owner)); // brand-wide Autopilot is gone (I1); the daily cycle is what runs
 });
 afterEach(() => setAgentProvider(null));
 
@@ -70,7 +71,7 @@ describe("Ask Ads Pilot", () => {
     expect(ok.statusReason).toBe("Limits saved. The next noon plan uses them. Tonight's plan keeps the amounts it was made with; disapprove anything you no longer want.");
     // confirming twice does nothing more
     expect((await confirmAction(brand, owner, t2.actions[0].id)).statusReason).toBe("Already handled");
-    await sys((tx) => startAutopilot(tx, brand, owner));
+    await sys((tx) => enableCycle(tx, brand, owner)); // brand-wide Autopilot is gone (I1); the daily cycle is what runs
   });
 
   it("an operator cannot change spending limits, even if the model proposes it", async () => {

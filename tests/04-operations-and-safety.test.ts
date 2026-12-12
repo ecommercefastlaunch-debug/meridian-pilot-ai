@@ -5,10 +5,9 @@ import type { DemoIds } from "@/demo/seed";
 import { withBrandScope } from "@/lib/db";
 import { enqueue } from "@/jobs/queue";
 import { startEmergencyPause, stopAutomation, resumeAutomation } from "@/domain/emergency";
-import { createProposal } from "@/domain/proposals";
+import { createProposal, decideProposal } from "@/domain/proposals";
 import { executeProposal } from "@/domain/executor";
 import { optInManagement, enqueueExecution } from "@/domain/workflow";
-import { savePolicyVersion } from "@/domain/policy";
 import { checkBreakdown, portfolioSummary } from "@/domain/measurement";
 import { buildCandidates } from "@/agents/media-buyer";
 import { draftVariants } from "@/agents/copywriter";
@@ -65,17 +64,21 @@ describe("API throttling and recovery", () => {
 describe("emergency controls", () => {
   it("Stop automation cancels queued writes and blocks new agent writes, without touching Meta", async () => {
     const [ad] = await db()<{ meta_id: string }[]>`select ${x.adA}::text as meta_id`;
-    await savePolicyVersion(db(), ids.brands.masterclass, "brand", null, { mode: "autopilot", autopilotActions: ["pause"], currency: "PHP", dailyEnvelopeMinor: 300_000n, maxIncreasePctBp: 2000, experimentAllocationMinor: 100_000n }, ids.users.owner);
-    const { proposal } = await sys((tx) => createProposal(tx, { brandId: ids.brands.masterclass, action: "pause", targetMetaId: ad.meta_id, adAccountId: "act_demo_ph", params: {}, rationale: "agent", evidence: {}, dataWindow: {}, spendAtRiskMinor: 0n, currency: "PHP", ruleRef: "t", proposedBy: "agent:media_buyer" }));
-    await sys((tx) => enqueueExecution(tx, proposal, { kind: "agent", id: "media_buyer" }));
+    // agents run only owner-approved proposals now (brand-wide Autopilot is gone, I1)
+    const { proposal: made } = await sys((tx) => createProposal(tx, { brandId: ids.brands.masterclass, action: "pause", targetMetaId: ad.meta_id, adAccountId: "act_demo_ph", params: {}, rationale: "agent", evidence: {}, dataWindow: {}, spendAtRiskMinor: 0n, currency: "PHP", ruleRef: "t", proposedBy: "agent:cycle" }));
+    const proposal = await sys((tx) => decideProposal(tx, made.id, owner(), "approve", made.input_hash, "standing authorization"));
+    await sys((tx) => enqueueExecution(tx, proposal, { kind: "agent", id: "cycle" }));
     const r = await sys((tx) => stopAutomation(tx, ids.brands.masterclass, ids.users.owner, "test"));
     expect(r.cancelled).toBe(1);
     const statusBefore = (await db()<{ status: string }[]>`select status from meta_objects where meta_id = ${ad.meta_id}`)[0].status;
     expect(statusBefore).toBe("ACTIVE"); // stop automation does not pause delivery
-    expect((await db()<{ status: string }[]>`select status from proposals where id = ${proposal.id}`)[0].status).toBe("cancelled");
+    // its queued write was cancelled; the owner's approval stays on record, and the agent cannot send it while stopped
+    expect((await db()<{ status: string }[]>`select status from proposals where id = ${proposal.id}`)[0].status).toBe("approved");
+    expect((await executeProposal(proposal.id, { kind: "agent", id: "cycle" })).detail).toMatch(/Automation is stopped/);
     // a new agent proposal made while stopped is blocked at execution time
-    const { proposal: p2 } = await sys((tx) => createProposal(tx, { brandId: ids.brands.masterclass, action: "pause", targetMetaId: ad.meta_id, adAccountId: "act_demo_ph", params: { n: 2 }, rationale: "agent", evidence: {}, dataWindow: {}, spendAtRiskMinor: 0n, currency: "PHP", ruleRef: "t", proposedBy: "agent:media_buyer" }));
-    const blocked = await executeProposal(p2.id, { kind: "agent", id: "media_buyer" });
+    const { proposal: p2 } = await sys((tx) => createProposal(tx, { brandId: ids.brands.masterclass, action: "pause", targetMetaId: ad.meta_id, adAccountId: "act_demo_ph", params: { n: 2 }, rationale: "agent", evidence: {}, dataWindow: {}, spendAtRiskMinor: 0n, currency: "PHP", ruleRef: "t", proposedBy: "agent:cycle" }));
+    await sys((tx) => decideProposal(tx, p2.id, owner(), "approve", p2.input_hash, "standing authorization"));
+    const blocked = await executeProposal(p2.id, { kind: "agent", id: "cycle" });
     expect(blocked.status).toBe("blocked");
     expect(blocked.detail).toMatch(/Automation is stopped/);
     await sys((tx) => resumeAutomation(tx, ids.brands.masterclass, ids.users.owner));
@@ -105,9 +108,9 @@ describe("emergency controls", () => {
   it("never auto-resumes an emergency-paused campaign", async () => {
     await sys((tx) => resumeAutomation(tx, ids.brands.masterclass, ids.users.owner));
     const [c] = await db()<{ meta_id: string }[]>`select meta_id from meta_objects where pause_reason = 'emergency' limit 1`;
-    await savePolicyVersion(db(), ids.brands.masterclass, "brand", null, { mode: "autopilot", autopilotActions: ["resume"], currency: "PHP", dailyEnvelopeMinor: 300_000n, maxIncreasePctBp: 2000 }, ids.users.owner);
-    const { proposal } = await sys((tx) => createProposal(tx, { brandId: ids.brands.masterclass, action: "resume", targetMetaId: c.meta_id, adAccountId: "act_demo_ph", params: {}, rationale: "agent", evidence: {}, dataWindow: {}, spendAtRiskMinor: 0n, currency: "PHP", ruleRef: "t", proposedBy: "agent:media_buyer" }));
-    const r = await executeProposal(proposal.id, { kind: "agent", id: "media_buyer" });
+    const { proposal } = await sys((tx) => createProposal(tx, { brandId: ids.brands.masterclass, action: "resume", targetMetaId: c.meta_id, adAccountId: "act_demo_ph", params: {}, rationale: "agent", evidence: {}, dataWindow: {}, spendAtRiskMinor: 0n, currency: "PHP", ruleRef: "t", proposedBy: "agent:cycle" }));
+    await sys((tx) => decideProposal(tx, proposal.id, owner(), "approve", proposal.input_hash, "standing authorization"));
+    const r = await executeProposal(proposal.id, { kind: "agent", id: "cycle" });
     expect(r.status).toBe("blocked");
     expect(r.detail).toMatch(/emergency pause/);
     await DemoAdapter.clearFaults(db());

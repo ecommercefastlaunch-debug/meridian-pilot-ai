@@ -1,12 +1,13 @@
 import { beforeAll, describe, expect, it } from "vitest";
-import { db, drain, freshDemo, sys } from "./helpers";
+import { db, drain, freshDemo, seedLegacyBrandAutopilot, sys } from "./helpers";
 import type { DemoIds } from "@/demo/seed";
 import { makeDemoVideo } from "@/demo/seed";
 import { FixtureDriveClient } from "@/drive/fixture";
 import { createGoogleConnection } from "@/drive/inbox";
 import { createFolderBatch } from "@/launch/batch";
 import { saveEconomics } from "@/autopilot/economics";
-import { getSettings, saveSettings, startAutopilot, pauseAutopilot, resumeAutopilot, suppressTests } from "@/autopilot/settings";
+import { getSettings, saveSettings, suppressTests } from "@/autopilot/settings";
+import { enableCycle, pauseCycle } from "@/cycle/authorization";
 import { advanceTests, judge, refreshCandidates, rankedCandidates, slotView, startTests, DiscoveryError } from "@/autopilot/discovery";
 import { runCycle, acquireLease } from "@/autopilot/loop";
 import { thresholds } from "@/autopilot/economics";
@@ -44,17 +45,18 @@ beforeAll(async () => {
   await db()`insert into portfolio_limits (tenant_id, currency, daily_limit_minor) values (${ids.tenantId}, 'PHP', ${PHP(50_000)}) on conflict (tenant_id, currency) do update set daily_limit_minor = excluded.daily_limit_minor`;
 });
 
+/**
+ * Brand-wide Autopilot can no longer be started (I1: savePolicyVersion refuses it; startAutopilot is deleted).
+ * The cases below exercise the discovery machinery the daily cycle still reuses (createTest, slots, the ledger,
+ * judge), so they run on the pre-0013 state seeded directly. The cycle's own launch path is covered in tests 34 and 41.
+ */
 describe("Autopilot settings", () => {
-  it("cannot start without the limits a person must agree: budget, test size and the most one test may spend", async () => {
+  it("the legacy start path needs the seeded pre-0013 brand-wide policy; nothing in the app can create it", async () => {
     await sys((tx) => saveSettings(tx, brand, { accountIds: ["act_demo_ph"], offerIds: [ids.offers.masterclass], currency: "PHP", markets: ["PH"] }, "test"));
-    await expect(sys((tx) => startAutopilot(tx, brand, { id: ids.users.owner, role: "owner" }))).rejects.toThrow(/Agree the total daily budget/);
     await sys((tx) => saveSettings(tx, brand, { dailyBudgetMinor: PHP(5000), reserveMinor: PHP(500), testAllocationMinor: PHP(1000), testDailyMinor: PHP(300) }, "test"));
-    await expect(sys((tx) => startAutopilot(tx, brand, { id: ids.users.owner, role: "owner" }))).rejects.toThrow(/most one test may spend/);
     await sys((tx) => saveSettings(tx, brand, { testMaxSpendMinor: PHP(1200), testMaxDays: 5 }, "test"));
-    await expect(sys((tx) => startAutopilot(tx, brand, { id: ids.users.operator ?? ids.users.owner, role: "operator" }))).rejects.toThrow(/Only the owner/);
-    const r = await sys((tx) => startAutopilot(tx, brand, { id: ids.users.owner, role: "owner" }));
-    expect(r.policy.mode).toBe("autopilot");
-    expect(BigInt(r.policy.experiment_allocation_minor!)).toBe(PHP(1000));
+    await expect(sys((tx) => startTests(tx, brand, { count: 1, key: "chat:not-started", actor: "test" }))).rejects.toThrow(DiscoveryError);
+    await seedLegacyBrandAutopilot(brand, ids.users.owner);
     expect((await sys((tx) => getSettings(tx, brand))).status).toBe("running");
   });
 
@@ -120,10 +122,10 @@ describe("discovery tests: 1 campaign, 1 ad set, 1 ad each, inside the testing b
     expect(v.queued).toBe(1);
   });
 
-  it("pausing Autopilot blocks new tests; resuming allows them again", async () => {
-    await sys((tx) => pauseAutopilot(tx, brand, ids.users.owner));
+  it("pausing the daily cycle blocks new tests; turning it back on allows them again", async () => {
+    await sys((tx) => pauseCycle(tx, brand, ids.users.owner, "test"));
     await expect(sys((tx) => startTests(tx, brand, { count: 1, key: "chat:msg-3", actor: "test" }))).rejects.toThrow(DiscoveryError);
-    await sys((tx) => resumeAutopilot(tx, brand, { id: ids.users.owner, role: "owner" }));
+    await sys((tx) => enableCycle(tx, brand, { id: ids.users.owner, role: "owner" }));
     expect((await sys((tx) => getSettings(tx, brand))).status).toBe("running");
   });
 

@@ -1,11 +1,11 @@
 import { afterEach, beforeAll, describe, expect, it } from "vitest";
 import { resetEnvCache } from "@/lib/env";
-import { db, drain, freshDemo, sys, tick } from "./helpers";
+import { db, drain, freshDemo, seedLegacyBrandAutopilot, sys, tick } from "./helpers";
 import type { DemoIds } from "@/demo/seed";
 import { setAgentProvider, type AgentProvider } from "@/agents/llm";
 import { ask } from "@/autopilot/chat";
 import { saveEconomics } from "@/autopilot/economics";
-import { saveSettings, startAutopilot } from "@/autopilot/settings";
+import { saveSettings } from "@/autopilot/settings";
 import { enqueue } from "@/jobs/queue";
 import { advanceSimClock } from "@/lib/clock";
 import { GET, POST } from "@/app/api/cron/tick/route";
@@ -30,7 +30,7 @@ beforeAll(async () => {
   owner = { id: ids.users.owner, role: "owner" };
   await sys((tx) => saveEconomics(tx, brand, ids.offers.masterclass, { currency: "PHP", revenueMinor: PHP(600), costsKnown: true, desiredContributionMinor: PHP(200), source: "test" }, `user:${ids.users.owner}`));
   await sys((tx) => saveSettings(tx, brand, { accountIds: ["act_demo_ph"], offerIds: [ids.offers.masterclass], currency: "PHP", markets: ["PH"], dailyBudgetMinor: PHP(3000), reserveMinor: PHP(300), testAllocationMinor: PHP(900), testDailyMinor: PHP(300), testMaxSpendMinor: PHP(1200) }, "test"));
-  await sys((tx) => startAutopilot(tx, brand, owner)); // a running autopilot used to get a cycle job from tick
+  await seedLegacyBrandAutopilot(brand, owner.id); // a running pre-0013 autopilot used to get a cycle job from tick
 });
 afterEach(() => setAgentProvider(null));
 

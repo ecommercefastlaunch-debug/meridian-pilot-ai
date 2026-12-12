@@ -1,8 +1,7 @@
 import type { Db } from "@/lib/db";
 import { formatMoney, minorUnitDigits } from "@/lib/money";
 import { audit } from "@/domain/audit";
-import { savePolicyVersion, type PolicyVersion } from "@/domain/policy";
-import { resumeAutomation, startEmergencyPause, stopAutomation } from "@/domain/emergency";
+import { startEmergencyPause } from "@/domain/emergency";
 
 /**
  * Autopilot settings and its four controls.
@@ -16,7 +15,6 @@ import { resumeAutomation, startEmergencyPause, stopAutomation } from "@/domain/
  * Nothing here is ever changed by the agent or by learning: only a person's action moves these limits.
  */
 
-export const AUTOPILOT_ACTIONS = ["launch_test", "schedule_delivery", "create_paused", "activate", "pause", "resume", "change_budget"];
 
 export interface AutopilotSettings {
   brandId: string;
@@ -137,73 +135,11 @@ export async function saveSettings(db: Db, brandId: string, patch: SettingsPatch
   return getSettings(db, brandId);
 }
 
-export interface StartResult {
-  policy: PolicyVersion;
-  summary: string[];
-}
-
-/** Owner only. Saves the policy version that grants exactly what the panel shows, then runs. */
-export async function startAutopilot(db: Db, brandId: string, user: { id: string; role: string }): Promise<StartResult> {
-  if (user.role !== "owner") throw new SettingsError("Only the owner can start Autopilot");
-  const s = await getSettings(db, brandId);
-  const problems = validate(s);
-  if (problems.length) throw new SettingsError(problems.join(". "));
-  const [portfolio] = await db<{ daily_limit_minor: bigint }[]>`
-    select pl.daily_limit_minor from portfolio_limits pl join brands b on b.tenant_id = pl.tenant_id where b.id = ${brandId} and pl.currency = ${s.currency}`;
-  if (!portfolio) throw new SettingsError(`There is no overall ${s.currency} daily limit for your workspace yet. Set it in Settings first; Autopilot never creates or raises it.`);
-  if (BigInt(portfolio.daily_limit_minor) < s.dailyBudgetMinor!) throw new SettingsError(`Your workspace's ${s.currency} daily limit (${formatMoney(portfolio.daily_limit_minor, s.currency)}) is below the Autopilot budget (${formatMoney(s.dailyBudgetMinor, s.currency)}).`);
-  const policy = await savePolicyVersion(db, brandId, "brand", null, {
-    mode: "autopilot",
-    autopilotActions: AUTOPILOT_ACTIONS,
-    outcomeMetric: s.goalEvent.toLowerCase(),
-    currency: s.currency,
-    dailyEnvelopeMinor: s.dailyBudgetMinor,
-    reserveMinor: s.reserveMinor,
-    experimentAllocationMinor: s.testAllocationMinor,
-    maxIncreasePctBp: s.scaleStepPct * 100,
-    cooldownHours: s.scaleCooldownHours,
-    minConversions: s.minPurchases,
-    attributionMaturityHours: s.conversionLagHours,
-    allowedOfferIds: s.offerIds,
-    expiresAt: s.stopAt,
-    notes: `Started from the Autopilot panel (settings version ${s.version})`,
-  }, user.id);
-  await resumeAutomation(db, brandId, user.id);
-  await db`update autopilot_settings set status = 'running', policy_version_id = ${policy.id}, started_by = ${user.id}, started_at = now(), next_review_at = now() where brand_id = ${brandId}`;
-  const c = s.currency!;
-  const summary = [
-    `Total daily budget ${formatMoney(s.dailyBudgetMinor, c)} across managed campaigns (Meta daily budgets; a single day can deliver more or less, the week evens out)`,
-    s.testAllocationMinor ? `Testing ${formatMoney(s.testAllocationMinor, c)}/day in tests of ${formatMoney(s.testDailyMinor, c)}/day, each stopping at ${formatMoney(s.testMaxSpendMinor, c)} or ${s.testMaxDays} days` : "No discovery tests",
-    `Reserve ${formatMoney(s.reserveMinor, c)} never assigned`,
-    `Scaling steps of at most ${s.scaleStepPct}% with ${s.scaleCooldownHours} h between steps${s.allowReverse ? "; unprofitable increases may be reversed" : ""}`,
-    `Accounts: ${s.accountIds.join(", ")}`,
-  ];
-  await audit(db, { brandId, actor: `user:${user.id}`, action: "autopilot.started", detail: { policy_version: policy.version, summary } });
-  return { policy, summary };
-}
-
-export async function pauseAutopilot(db: Db, brandId: string, userId: string, reason = "Paused from Autopilot"): Promise<void> {
-  await stopAutomation(db, brandId, userId, reason);
-  await db`update autopilot_settings set status = 'paused' where brand_id = ${brandId}`;
-  await audit(db, { brandId, actor: `user:${userId}`, action: "autopilot.paused", detail: { reason } });
-}
-
 export async function stopManagedDelivery(db: Db, brandId: string, userId: string): Promise<string> {
   const runId = await startEmergencyPause(db, brandId, userId);
   await db`update autopilot_settings set status = 'stopped' where brand_id = ${brandId}`;
   await audit(db, { brandId, actor: `user:${userId}`, action: "autopilot.stopped", target: runId });
   return runId;
-}
-
-export async function resumeAutopilot(db: Db, brandId: string, user: { id: string; role: string }): Promise<void> {
-  if (!["owner", "approver"].includes(user.role)) throw new SettingsError("Only the owner or an approver can resume Autopilot");
-  const s = await getSettings(db, brandId);
-  if (!s.policyVersionId) throw new SettingsError("Autopilot was never started. Use Start Autopilot.");
-  const [current] = await db<{ current_version_id: string | null }[]>`select current_version_id from policies where brand_id = ${brandId} and scope = 'brand'`;
-  if (current?.current_version_id !== s.policyVersionId) throw new SettingsError("The spending policy changed since Autopilot started. Review the panel and use Start Autopilot again.");
-  await resumeAutomation(db, brandId, user.id);
-  await db`update autopilot_settings set status = 'running', next_review_at = now() where brand_id = ${brandId}`;
-  await audit(db, { brandId, actor: `user:${user.id}`, action: "autopilot.resumed" });
 }
 
 /** "Stop all testing until Monday 8:00": tests in flight are paused by the loop; no replacements before then. */

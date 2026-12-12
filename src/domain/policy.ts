@@ -141,8 +141,16 @@ export interface PolicyInput {
   notes?: string;
 }
 
+/**
+ * Brand-wide Autopilot is retired: agents never get "execute" from a brand policy. The daily cycle runs under the owner's
+ * account authorization (an account-scope version plus a brand version in approval mode, Ruling R1), each change approved
+ * by the owner who gave it. Every caller (settings page, chat, MCP) ends here, so it is refused here.
+ */
+export const BRAND_AUTOPILOT_REFUSED = "Brand-wide Autopilot is no longer available. Use the daily cycle's account authorization on the Autopilot page.";
+
 /** Policies are versioned: every save creates a new immutable version. Nothing rewrites limits silently. */
 export async function savePolicyVersion(db: Db, brandId: string, scope: "brand" | "account" | "campaign", ref: string | null, input: PolicyInput, userId: string): Promise<PolicyVersion> {
+  if (scope !== "account" && input.mode === "autopilot") throw new Error(BRAND_AUTOPILOT_REFUSED);
   const invalid = input.autopilotActions.filter((a) => !AUTOPILOT_SELECTABLE.includes(a as Action));
   if (invalid.length) throw new Error(`Not selectable for Autopilot: ${invalid.join(", ")}`);
   if (input.mode === "autopilot" && input.autopilotActions.some((a) => POSITIVE_SPEND_ACTIONS.has(a as Action)) && !input.dailyEnvelopeMinor) {

@@ -1,10 +1,10 @@
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { beforeAll, describe, expect, it } from "vitest";
-import { db, freshDemo, sys } from "./helpers";
+import { db, freshDemo, seedLegacyBrandAutopilot, sys } from "./helpers";
 import type { DemoIds } from "@/demo/seed";
 import { saveEconomics } from "@/autopilot/economics";
-import { saveSettings, startAutopilot } from "@/autopilot/settings";
+import { saveSettings } from "@/autopilot/settings";
 import { effectivePolicy } from "@/domain/policy";
 
 /** Migration 0013: the daily cycle installs switched off, and the old Autopilot paths are lowered or stopped. */
@@ -27,7 +27,7 @@ describe("migration 0013", () => {
     await sys((tx) => saveEconomics(tx, brand, ids.offers.masterclass, { currency: "PHP", revenueMinor: PHP(600), costsKnown: true, desiredContributionMinor: PHP(200), source: "test" }, `user:${ids.users.owner}`));
     await db()`insert into portfolio_limits (tenant_id, currency, daily_limit_minor) values (${ids.tenantId}, 'PHP', ${PHP(50_000)}) on conflict (tenant_id, currency) do update set daily_limit_minor = excluded.daily_limit_minor`;
     await sys((tx) => saveSettings(tx, brand, { accountIds: ["act_demo_ph"], offerIds: [ids.offers.masterclass], currency: "PHP", markets: ["PH"], dailyBudgetMinor: PHP(5000), reserveMinor: PHP(500), testAllocationMinor: PHP(1000), testDailyMinor: PHP(300), testMaxSpendMinor: PHP(1200), testMaxDays: 5 }, "test"));
-    await sys((tx) => startAutopilot(tx, brand, { id: ids.users.owner, role: "owner" }));
+    await seedLegacyBrandAutopilot(brand, ids.users.owner); // the pre-0013 state the cutover lowers
     await db()`insert into assistant_routines (brand_id, ad_account_meta_id, kind, local_time, timezone, status) values (${brand}, 'act_demo_ph', 'find_test', '09:00', 'Asia/Manila', 'active')`;
     expect((await effectivePolicy(db(), brand, null)).mode).toBe("autopilot");
     expect(await one("select count(*)::int n from autopilot_settings where status='running'")).toBe(1);

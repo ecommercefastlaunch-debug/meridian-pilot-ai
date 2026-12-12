@@ -1,6 +1,6 @@
 import { afterEach, beforeAll, describe, expect, it } from "vitest";
 import { resetEnvCache } from "@/lib/env";
-import { db, drain, freshDemo, sys } from "./helpers";
+import { db, drain, freshDemo, seedLegacyBrandAutopilot, sys } from "./helpers";
 import type { DemoIds } from "@/demo/seed";
 import { makeDemoVideo } from "@/demo/seed";
 import { FixtureDriveClient } from "@/drive/fixture";
@@ -9,7 +9,7 @@ import { createFolderBatch } from "@/launch/batch";
 import { setAgentProvider } from "@/agents/llm";
 import { ask, confirmAction, type ChatContext } from "@/autopilot/chat";
 import { saveEconomics } from "@/autopilot/economics";
-import { getSettings, saveSettings, startAutopilot } from "@/autopilot/settings";
+import { getSettings, saveSettings } from "@/autopilot/settings";
 import { advanceTests, refreshCandidates, startTests, DiscoveryError } from "@/autopilot/discovery";
 import { nextRunAt, runRoutine, createRoutine, stopRoutine } from "@/autopilot/routines";
 import { tick } from "@/jobs/scheduler";
@@ -55,7 +55,8 @@ beforeAll(async () => {
   await sys((tx) => saveEconomics(tx, brand, ids.offers.masterclass, { currency: "PHP", revenueMinor: PHP(600), costsKnown: true, desiredContributionMinor: PHP(200), source: "test" }, `user:${ids.users.owner}`));
   await db()`insert into portfolio_limits (tenant_id, currency, daily_limit_minor) values (${ids.tenantId}, 'PHP', ${PHP(50_000)}) on conflict (tenant_id, currency) do update set daily_limit_minor = excluded.daily_limit_minor`;
   await sys((tx) => saveSettings(tx, brand, { accountIds: [ACCT], offerIds: [ids.offers.masterclass], currency: "PHP", markets: ["PH"], creativeSources: ["drive"], dailyBudgetMinor: PHP(5000), reserveMinor: PHP(500), testAllocationMinor: PHP(600), testDailyMinor: PHP(300), testMaxSpendMinor: PHP(1200), testMaxDays: 5 }, "test"));
-  await sys((tx) => startAutopilot(tx, brand, owner));
+  // "stop looking for new tests" below fills the queue through the legacy discovery start, which needs the pre-0013 state
+  await seedLegacyBrandAutopilot(brand, owner.id);
   await sys((tx) => refreshCandidates(tx, brand));
   // the Creatives page opens library assets; make sure each Drive video has one (the library sync does this in the app)
   const vids = await db()<{ video_id: string; name: string }[]>`select c.video_id, v.original_filename as name from discovery_candidates c join videos v on v.id = c.video_id where c.brand_id = ${brand} and c.asset_id is null`;
@@ -92,50 +93,30 @@ describe("a question", () => {
   });
 });
 
-describe("a one-time order", () => {
-  it("asks which creative when none is open on the page", async () => {
-    const t = await say("Test this creative at ₱300/day");
-    expect(t.actions).toHaveLength(0);
-    expect(t.question).toMatch(/Which creative/);
-  });
+describe("a one-time order (I2: tests start only from tonight's plan)", () => {
+  const FROM_PLAN = "Tests start from tonight's plan. Approve the launch actions there.";
 
-  it("refuses an amount above the saved per-test cap, and spends nothing", async () => {
-    const t = await say("Test this creative at ₱500/day", { account: ACCT, assetId: assetA });
-    expect(t.actions[0].status).toBe("refused");
-    expect(t.actions[0].statusReason).toMatch(/above your saved per-test cap of PHP 300/);
+  it("'Test this creative at ₱300/day' changes nothing and points to tonight's plan, with or without a creative open", async () => {
+    for (const context of [{ account: ACCT }, { account: ACCT, assetId: assetA }]) {
+      const t = await say("Test this creative at ₱300/day", context);
+      expect(t.actions).toHaveLength(0);
+      expect(t.question).toBeNull();
+      expect(t.reply).toContain(FROM_PLAN);
+      expect(t.reply).toMatch(/I changed nothing/);
+    }
     expect(await count(`select count(*)::int as n from discovery_tests`)).toBe(0);
   });
 
-  it("'Test this creative at ₱300/day' runs one campaign, one ad set, one ad through the test workflow and shows the real state", async () => {
+  it("a model that still proposes test_creative is refused, and the owner cannot confirm it into a test", async () => {
+    setAgentProvider({ name: "anthropic", run: async <T,>() => ({ reply: "Testing it.", question: null, actions: [{ type: "test_creative", assetId: assetA, dailyBudget: "300" }] }) as T });
     const t = await say("Test this creative at ₱300/day", { account: ACCT, assetId: assetA });
-    const a = t.actions[0];
-    expect(a.kind).toBe("test_creative");
-    expect(a.account).toBe(ACCT);
-    expect(a.status).toBe("queued");
-    const [test] = await db()<{ id: string; daily_budget_minor: bigint; state: string; batch_id: string | null }[]>`select id, daily_budget_minor, state, batch_id from discovery_tests where id = ${a.receipt.test as string}`;
-    expect(BigInt(test.daily_budget_minor)).toBe(PHP(300));
-    expect(test.batch_id).not.toBeNull();
-    // one batch with one row: one campaign, one ad set, one ad
-    expect(await count(`select count(*)::int as n from schedule_items where batch_id = '${test.batch_id}'`)).toBe(1);
-    expect(a.live?.state).toMatch(/running|queued|done/);
-    expect(a.live?.href).toMatch(/\/b\//);
-  });
-
-  it("the same message sent twice (double click) makes one test", async () => {
-    const before = await count(`select count(*)::int as n from discovery_tests`);
-    const x = await say("Test this creative at ₱300/day", { account: ACCT, assetId: assetA }, owner, "double-send-0001");
-    const y = await say("Test this creative at ₱300/day", { account: ACCT, assetId: assetA }, owner, "double-send-0001");
-    expect(y.duplicate).toBe(true);
-    expect(y.actions.map((q) => q.id)).toEqual(x.actions.map((q) => q.id));
-    // the creative is already being tested, so the first send was refused with that reason and nothing was added
-    expect(await count(`select count(*)::int as n from discovery_tests`)).toBe(before);
-    expect(x.actions[0].statusReason).toMatch(/already being tested/);
-  });
-
-  it("a creative on an ad account Autopilot does not manage is refused", async () => {
-    const t = await say("Test this creative at ₱300/day", { account: "act_demo_other", assetId: assetA });
+    expect(t.actions[0].kind).toBe("test_creative");
     expect(t.actions[0].status).toBe("refused");
-    expect(t.actions[0].statusReason).toMatch(/does not manage ad account act_demo_other/);
+    expect(t.actions[0].statusReason).toBe(FROM_PLAN);
+    const r = await confirmAction(brand, owner, t.actions[0].id);
+    expect(r.status).toBe("refused");
+    expect(await count(`select count(*)::int as n from discovery_tests`)).toBe(0);
+    expect(await count(`select count(*)::int as n from schedule_batches where brand_id = '${brand}' and purpose = 'discovery'`)).toBe(0);
   });
 });
 

@@ -19,12 +19,11 @@ import { workerStatus } from "@/ui/worker-status";
 import { enableCycle, pauseCycle } from "@/cycle/authorization";
 import { manilaAt, manilaDate, slotFor } from "@/cycle/clock";
 import { runApprovedNow, type CutoffReport } from "@/cycle/cutoff";
-import { invalidateFor } from "@/cycle/invalidate";
 import { currentPlans, disapprovedToday, DISAPPROVED_TODAY, editAction, reviewAction, reviewAll, toAction, type PlanActionRow } from "@/cycle/plans";
 import { findYouTubeLinks } from "@/study/links";
 import { addStudyLinks, describeAdd } from "@/study/study";
 import { getSettings, liftTestSuppression, resumeDiscovery, saveSettings, SettingsError, stopDiscovery, suppressTests, type SettingsPatch } from "./settings";
-import { slotView, testCreative, rankedCandidates, refreshCandidates, DiscoveryError } from "./discovery";
+import { slotView, rankedCandidates, refreshCandidates, DiscoveryError } from "./discovery";
 import { describeRoutine, listRoutines, routineCard, stopRoutine } from "./routines";
 import { scalingEnvelope } from "./loop";
 import { currentEconomics, saveEconomics, thresholds } from "./economics";
@@ -67,7 +66,7 @@ export const ChatAction = z.discriminatedUnion("type", [
   z.object({ type: z.literal("pause"), ...objectRef }),
   z.object({ type: z.literal("resume"), ...objectRef }),
   z.object({ type: z.literal("set_budget"), ...objectRef, dailyBudget: money }),
-  // one-time: test one creative (the one open on the page, or named) in its own campaign, ad set and ad
+  // kept so a model that still proposes it gets a plain refusal: tests start only from tonight's plan (I2)
   z.object({ type: z.literal("test_creative"), assetId: z.string().uuid(), dailyBudget: money }),
   // recurring: every day at a local time, find one new creative to test within the testing budget
   z.object({ type: z.literal("schedule_find_test"), time: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/), timezone: z.string().regex(/^[A-Za-z_]+(\/[A-Za-z_+-]+){0,2}$|^UTC$/) }),
@@ -102,7 +101,7 @@ You may propose at most 3 actions from the schema. Propose an action only when t
 Budget changes, new limits and offer numbers are proposals the owner confirms with a button; say so. Pausing and stopping tests happen right away.
 The person may write in English or Taglish. Tell apart a question (answer it, no action), a one-time order (one action) and an ongoing instruction (a schedule_find_test that the owner confirms). Say which one it is.
 "This creative" means context.selected_creative; "this campaign" means context.selected_campaign. If what the person means is not on the page and not named, ask which one.
-test_creative uses the saved per-test cap: if no cap is saved, ask for the most one test may spend in total; if the amount is above the cap, say the cap and do not propose the test.
+New tests start only from tonight's plan, never from chat: to test a creative, say it will be considered at noon and that the person approves the plan's launch actions on the Autopilot page. Never propose test_creative or start_tests.
 "Stop looking for new tests" is stop_discovery: it never pauses running ads. To list creatives worth testing set show "candidates"; for what you did today set show "activity"; for recurring jobs set show "routines". The server attaches the verified records, so do not list them yourself.
 Autopilot now runs as a daily cycle: a plan is published at 8 PM, the person reviews it, and approved actions run at 10 PM. todays_plan lists tonight's plan for the selected account with each action's id.
 To disapprove one action use disapprove_action with its id (done right away). approve_action (one action), approve_all and disapprove_all (plan_id), edit_action (an action's daily budget, which can only make the change smaller, or a test's start time as YYYY-MM-DD HH:MM, Manila time) and run_approved_now (every account's approved actions, after review closes) wait for the person's Confirm; say so. Propose approve_action only when the person asked to approve. Use only ids from todays_plan; never guess one.
@@ -278,8 +277,6 @@ export function fixtureReply(text: string, f: Record<string, unknown>): ChatRepl
   const ctx = (f.context ?? {}) as { selected_creative?: { asset_id: string } | null; ad_account?: string | null };
   const creativeName = (f.names as ChatNames | undefined)?.creative ?? null;
   const jobs = (f.recurring_jobs ?? []) as Array<{ id: string; what: string }>;
-  const amount = /(?:₱|php|p)\s*([\d,]+(?:\.\d{1,2})?)|([\d,]+(?:\.\d{1,2})?)\s*(?:\/|a |per |kada )?(?:day|araw)/.exec(t);
-  const amt = amount ? (amount[1] ?? amount[2]).replace(/,/g, "") : null;
   // a question: which creatives to test next (verified list attached by the server)
   if (/(which|what) creatives?.*(test|try)|test next|ano.*(i-?test|susunod)/.test(t)) {
     return { reply: "This is a question, so I changed nothing. These are the creatives ranked highest for the next test, with the evidence behind each:", actions: [], question: null, show: "candidates" };
@@ -300,7 +297,7 @@ export function fixtureReply(text: string, f: Record<string, unknown>): ChatRepl
     return { reply: "Stopping the recurring job. Tests it already started keep running.", actions: jobs.slice(0, 3).map((j) => ({ type: "stop_routine" as const, routineId: j.id })), question: null };
   }
   if (/what('s| is) (running|scheduled)|recurring|scheduled jobs/.test(t)) {
-    return { reply: jobs.length ? "These recurring jobs are running. Say \"stop the daily job\" to stop one." : "No recurring jobs are set up. Autopilot's own checks run every 30 minutes while it is running.", actions: [], question: null, show: "routines" };
+    return { reply: jobs.length ? "These recurring jobs are running. Say \"stop the daily job\" to stop one." : "No recurring jobs are set up. The daily cycle runs on its own schedule: refreshes through the day, the noon plan and the 10 PM cutoff.", actions: [], question: null, show: "routines" };
   }
   // "stop looking for new tests, keep my current ads running"
   if (/stop (looking|searching) for (new )?tests?|no new tests|huwag na.*(bagong )?test/.test(t)) {
@@ -309,12 +306,10 @@ export function fixtureReply(text: string, f: Record<string, unknown>): ChatRepl
   if (/start (looking|searching) for (new )?tests? again|resume (new )?tests/.test(t)) {
     return { reply: "Turning the search for new tests back on needs your Confirm.", actions: [{ type: "resume_discovery" }], question: null };
   }
-  // one-time: "test this creative at PHP 300/day"
+  // "test this creative at PHP 300/day": tests start only from tonight's plan, so this changes nothing
   if (/\btest (this|that|the selected) creative|i-?test (ito|itong|yung)/.test(t)) {
-    if (!ctx.selected_creative) return { reply: "Which creative? Open it in Creatives (or name it) and ask again.", actions: [], question: "Which creative should I test?" };
-    const perTest = String(ap.per_test_daily ?? "not agreed");
-    if (!amt) return { reply: `This is a one-time order. Your saved cap is ${perTest} per test a day.`, actions: [], question: "How much a day should this test spend?" };
-    return { reply: `This is a one-time order: one campaign, one ad set and one ad for "${creativeName ?? "this creative"}" at ${amt} a day, stopping at your saved per-test limit.`, actions: [{ type: "test_creative", assetId: ctx.selected_creative.asset_id, dailyBudget: amt }], question: null };
+    const which = ctx.selected_creative ? `"${creativeName ?? "This creative"}" is one of the creatives the noon plan can pick. ` : "";
+    return { reply: `${TESTS_FROM_PLAN} ${which}I changed nothing.`, actions: [], question: null };
   }
   const n = /(\d+|one|two|three|four|five)\s+(?:more\s+)?(?:php\s*\d+\s+)?tests?/.exec(t);
   const words: Record<string, number> = { one: 1, two: 2, three: 3, four: 4, five: 5 };
@@ -548,7 +543,6 @@ async function blockedToday(tx: Db, brandId: string, account: string | null, a: 
   if (a.type === "pause") return disapprovedToday(tx, brandId, account, a.metaId, "pause", day);
   if (a.type === "resume") return disapprovedToday(tx, brandId, account, a.metaId, "resume", day);
   if (a.type === "set_budget") return disapprovedToday(tx, brandId, account, a.metaId, "budget_increase", day);
-  if (a.type === "test_creative") return disapprovedToday(tx, brandId, account, a.assetId, "launch_test", day);
   return false;
 }
 
@@ -579,8 +573,6 @@ export const LIMITS_SAVED = "Limits saved. The next noon plan uses them. Tonight
 /** Tests launch only through the plan's approved launch actions, never straight from chat. */
 export const TESTS_FROM_PLAN = "Tests start from tonight's plan. Approve the launch actions there.";
 
-const NEEDS_ACCOUNT: ChatAction["type"][] = ["test_creative"];
-
 async function decide(tx: Db, brandId: string, user: ChatUser, threadId: string, messageId: string, a: ChatAction, key: string, sel: ChatContext = {}): Promise<ActionResult> {
   const [existing] = await tx<{ id: string; status: string; status_reason: string | null; receipt: Record<string, unknown>; ad_account_meta_id: string | null }[]>`select id, status, status_reason, receipt, ad_account_meta_id from chat_actions where brand_id = ${brandId} and idempotency_key = ${key}`;
   if (existing) return { id: existing.id, kind: a.type, status: existing.status, statusReason: existing.status_reason, summary: String(existing.receipt.summary ?? a.type), receipt: existing.receipt, account: existing.ad_account_meta_id };
@@ -594,19 +586,8 @@ async function decide(tx: Db, brandId: string, user: ChatUser, threadId: string,
   };
   // recurring tasks moved to the daily cycle: the model may still emit this action, but it never creates a routine
   if (a.type === "schedule_find_test") return set("refused", RECURRING_MOVED);
-  if (a.type === "start_tests") return set("refused", TESTS_FROM_PLAN);
+  if (a.type === "start_tests" || a.type === "test_creative") return set("refused", TESTS_FROM_PLAN);
   if (user.role === "viewer") return set("refused", "Viewers can ask questions but not change anything");
-  if (NEEDS_ACCOUNT.includes(a.type)) {
-    if (!account) return set("needs_clarification", "Which ad account? Choose one in the top bar and ask again.");
-    const s = await getSettings(tx, brandId);
-    if (!s.accountIds.includes(account)) return set("refused", `Autopilot does not manage ad account ${account}. Add it to Autopilot's accounts first.`);
-    if (!s.testDailyMinor || !s.testMaxSpendMinor || !s.testAllocationMinor) return set("needs_clarification", "No testing limits are saved yet: tell me the most one test may spend per day and in total, and the whole testing budget per day.");
-    if (a.type === "test_creative") {
-      const v = minor(a.dailyBudget, s.currency ?? "PHP");
-      if (v === null || v <= 0n) return set("needs_clarification", "How much a day should the test spend?");
-      if (v > s.testDailyMinor) return set("refused", `${formatMoney(v, s.currency)} a day is above your saved per-test cap of ${formatMoney(s.testDailyMinor, s.currency)}. Raise the cap first (that needs your Confirm), or test at ${formatMoney(s.testDailyMinor, s.currency)} or less.`);
-    }
-  }
   if (PLAN_BOUND.includes(a.type)) {
     if (!account) return set("needs_clarification", "Which ad account? Choose one in the top bar and ask again.");
     if (!(await planFor(tx, brandId, account, a))) return set("refused", NOT_IN_PLAN);
@@ -634,15 +615,6 @@ async function execute(tx: Db, brandId: string, user: ChatUser, actionId: string
   const actor = `user:${user.id}`;
   try {
     switch (a.type) {
-      case "test_creative": {
-        const s = await getSettings(tx, brandId);
-        const r = await testCreative(tx, brandId, { assetId: a.assetId, dailyMinor: minor(a.dailyBudget, s.currency ?? "PHP")!, key: `chataction:${actionId}`, actor });
-        await recordDecision(tx, { brandId, key: `chat-creative-test:${actionId}`, kind: "launch_test", adAccountId: account, testId: r.test.id, hypothesis: r.test.hypothesis,
-          rationale: `Asked in chat: test this creative at ${a.dailyBudget} a day. ${r.funded ? "Launching" : "Queued"}. ${r.constraint ?? ""}`.trim(), ruleRef: "chat.test_creative", source: "chat", status: "executed", currency: s.currency });
-        // manual changes win: tonight's plan no longer tests this creative (test_creative does not go through manualAction)
-        await invalidateFor(tx, brandId, a.assetId, "You changed this manually");
-        return set("queued", r.constraint, { test: r.test.id, funded: r.funded });
-      }
       case "stop_discovery": {
         const r = await stopDiscovery(tx, brandId, a.reason || "Asked in chat", actor);
         await recordDecision(tx, { brandId, key: `chat-stop-discovery:${actionId}`, kind: "suppress_tests", rationale: `Asked in chat: stop looking for new tests. ${r.queuedCancelled} queued test(s) won't start; ${r.routinesStopped} recurring job(s) stopped. Running tests and ads keep delivering.`, ruleRef: "chat.stop_discovery", source: "chat", status: "executed" });
