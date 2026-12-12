@@ -1,4 +1,5 @@
 import { afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { resetEnvCache } from "@/lib/env";
 import { db, sys } from "./helpers";
 import { at, cycleBrand, cycleSeed, setNow } from "./cycle-helpers";
 import { setAgentProvider, type AgentProvider } from "@/agents/llm";
@@ -9,6 +10,9 @@ import {
   type PlanActionRow, type PlanSubmission,
 } from "@/cycle/plans";
 import type { DemoIds } from "@/demo/seed";
+
+/** Chat answers in the request here (the agent runtime), not on the Mac. */
+const useApiChat = () => { process.env.CHAT_PROVIDER = "api"; resetEnvCache(); };
 
 /**
  * Plans, publishing and review. The noon plan keeps only moves the rules allow today, copied from the
@@ -56,6 +60,7 @@ async function publishedPlan(moveIds?: string[]) {
 }
 
 beforeAll(async () => {
+  useApiChat();
   let o;
   ({ brand, acct, ids, owner: o } = await cycleBrand());
   owner = o;

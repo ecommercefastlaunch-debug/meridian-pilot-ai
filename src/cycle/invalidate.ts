@@ -18,8 +18,9 @@ const UNDISPATCHED = ["not_dispatched", "deferred"];
 
 /**
  * A manual change to an object invalidates pending actions on it (and on anything inside it, for a
- * campaign or ad set). Only actions not yet dispatched, on plans that can still run; RD's disapprovals
- * are kept. Returns how many actions were invalidated.
+ * campaign or ad set). The id may also be a creative's library asset id or post id (a test started from
+ * chat), matching tests of that creative. Only actions not yet dispatched, on plans that can still run;
+ * RD's disapprovals are kept. Returns how many actions were invalidated.
  */
 export function invalidateFor(db: Db, brandId: string, metaId: string, reason: string): Promise<number> {
   return inTx(db, async (tx) => {
@@ -29,7 +30,7 @@ export function invalidateFor(db: Db, brandId: string, metaId: string, reason: s
       from daily_plans p
       where p.id = a.plan_id and a.brand_id = ${brandId} and p.status = any(${LIVE_PLAN})
         and a.review_status in ('pending', 'approved') and a.exec_status = any(${UNDISPATCHED})
-        and (a.meta_id = ${metaId} or a.adset_meta_id = ${metaId} or a.campaign_meta_id = ${metaId})
+        and (a.meta_id = ${metaId} or a.adset_meta_id = ${metaId} or a.campaign_meta_id = ${metaId} or a.asset_id::text = ${metaId} or a.post_id = ${metaId})
       returning a.id`;
     return rows.length;
   });

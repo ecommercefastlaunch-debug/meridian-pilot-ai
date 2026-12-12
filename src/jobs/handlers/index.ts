@@ -140,6 +140,8 @@ export const HANDLERS: Record<string, Handler> = {
   audience_propose: async (j, f) => (await import("@/audience/research")).proposeAudiences(p(j, "batchId"), f, { fresh: (j.payload as { fresh?: boolean }).fresh === true }),
   study_video: async (j) => (await import("@/study/study")).runStudy(p(j, "videoId"), `worker:${(j as { locked_by?: string | null }).locked_by ?? "unknown"}`),
   notion_sync: async (j) => (await import("@/autopilot/notion-sync")).syncNotion(p(j, "brandId")),
+  // Ask Ads Pilot on RD's Mac: needs the local claude CLI (fails with "Claude CLI is not installed on this Mac" elsewhere). Never a Meta write.
+  chat_turn: async (j) => (await import("@/autopilot/chat")).chatTurn(p(j, "messageId")),
   // Retired: the daily cycle replaces these. Jobs already queued complete without running anything.
   autopilot_cycle: retired,
   media_buyer: retired,

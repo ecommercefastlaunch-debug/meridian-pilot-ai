@@ -3,7 +3,7 @@ import { withBrandScope } from "@/lib/db";
 import { log } from "@/lib/log";
 import { assertSameOrigin, AuthError } from "@/server/auth";
 import { currentUser } from "@/server/session";
-import { ask, ChatError, liveStates } from "@/autopilot/chat";
+import { ask, ChatError, threadState } from "@/autopilot/chat";
 import { loadBrand } from "@/ui/data";
 import { readScope } from "@/ui/scope";
 
@@ -17,14 +17,8 @@ export async function GET(_req: Request, { params }: { params: Promise<{ brandId
   if (!user || !user.roles[brandId]) return new Response("Not found", { status: 404 });
   const data = await withBrandScope([brandId], async (tx) => {
     const [t] = await tx<{ id: string }[]>`select id from chat_threads where brand_id = ${brandId} and user_id = ${user.id} order by updated_at desc limit 1`;
-    if (!t) return { threadId: null, messages: [] };
-    const messages = await tx<{ id: string; role: string; body: string; facts: { provider?: string; actions?: string[] } | null; created_at: Date }[]>`
-      select id, role, body, facts, created_at from chat_messages where thread_id = ${t.id} order by created_at desc limit 40`;
-    const actions = await tx<{ id: string; message_id: string; kind: string; status: string; status_reason: string | null; receipt: Record<string, unknown>; ad_account_meta_id: string | null }[]>`
-      select id, message_id, kind, status, status_reason, receipt, ad_account_meta_id from chat_actions where thread_id = ${t.id} order by created_at`;
-    // the real state of each action's work (proposal, test or routine), so a reopened chat shows what finished
-    const live = await liveStates(tx, brandId, actions.map((a) => a.id));
-    return { threadId: t.id, messages: messages.reverse(), actions: actions.map((a) => ({ ...a, live: live.get(a.id) ?? null })) };
+    if (!t) return { threadId: null, messages: [], actions: [], pending: [] };
+    return threadState(tx, brandId, t.id);
   });
   return NextResponse.json(data);
 }

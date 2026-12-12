@@ -1,10 +1,14 @@
 import { afterEach, beforeAll, describe, expect, it } from "vitest";
+import { resetEnvCache } from "@/lib/env";
 import { db, freshDemo, sys } from "./helpers";
 import type { DemoIds } from "@/demo/seed";
 import { setAgentProvider, type AgentProvider } from "@/agents/llm";
 import { ask, confirmAction } from "@/autopilot/chat";
 import { saveEconomics } from "@/autopilot/economics";
 import { getSettings, saveSettings, startAutopilot } from "@/autopilot/settings";
+
+/** Chat answers in the request here (the agent runtime), not on the Mac. */
+const useApiChat = () => { process.env.CHAT_PROVIDER = "api"; resetEnvCache(); };
 
 /**
  * Ask Ads Pilot: the model only proposes; the server decides. A scripted provider stands in for Claude
@@ -20,6 +24,7 @@ const msg = (text: string, user: { id: string; role: "owner" | "operator" | "app
   ask(brand, user, { threadId: null, clientId, text, selection: null });
 
 beforeAll(async () => {
+  useApiChat();
   ids = await freshDemo();
   brand = ids.brands.masterclass;
   owner = { id: ids.users.owner, role: "owner" };

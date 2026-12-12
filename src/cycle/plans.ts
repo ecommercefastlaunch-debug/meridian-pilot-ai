@@ -387,7 +387,7 @@ const minorOf = (v: unknown): bigint | null => (typeof v === "string" && /^-?\d+
  * every action is copied (new ids and keys, same choices), only the edited one changes, and it needs explicit
  * approval. The old version is superseded.
  */
-export async function editAction(tx: Db, brandId: string, user: User, actionId: string, change: { dailyBudgetMinor?: bigint; startAt?: Date | null }, now: Date): Promise<PlanRow> {
+export async function editAction(tx: Db, brandId: string, user: User, actionId: string, change: { dailyBudgetMinor?: bigint; startAt?: Date | null }, now: Date, via: Via = "app"): Promise<PlanRow> {
   if (user.role !== "owner" && user.role !== "approver") throw new UserError("Only the owner or an approver can edit a plan");
   await lock(tx, brandId);
   const { action, plan } = await loadAction(tx, brandId, actionId);
@@ -452,7 +452,7 @@ export async function editAction(tx: Db, brandId: string, user: User, actionId: 
         ${a.id}, ${a.execStatus}, ${a.skipReason}, ${`plan:${id}:v${version}`})`;
   }
   await tx`insert into plan_review_events (brand_id, plan_id, action_id, plan_version, user_id, choice, via, at)
-    values (${brandId}, ${next.id}, ${ids.get(action.id)!}, ${version}, ${user.id}, 'edit', 'app', ${now})`;
+    values (${brandId}, ${next.id}, ${ids.get(action.id)!}, ${version}, ${user.id}, 'edit', ${via}, ${now})`;
   await audit(tx, { brandId, actor: `user:${user.id}`, action: "cycle.plan_edited", target: `plan:${next.id}`, detail: {
     from: plan.id, version, actionId: ids.get(action.id), carriedFrom: action.id, dailyBudgetMinor: change.dailyBudgetMinor?.toString() ?? null,
     startAt: change.startAt === undefined ? undefined : change.startAt?.toISOString() ?? null } });

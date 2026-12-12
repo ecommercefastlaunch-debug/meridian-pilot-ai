@@ -1,4 +1,5 @@
 import { afterEach, beforeAll, describe, expect, it } from "vitest";
+import { resetEnvCache } from "@/lib/env";
 import { db, drain, freshDemo, sys } from "./helpers";
 import type { DemoIds } from "@/demo/seed";
 import { makeDemoVideo } from "@/demo/seed";
@@ -13,6 +14,9 @@ import { advanceTests, refreshCandidates, startTests, DiscoveryError } from "@/a
 import { nextRunAt, runRoutine, createRoutine, stopRoutine } from "@/autopilot/routines";
 import { tick } from "@/jobs/scheduler";
 import { anchorPanel, clampButton, moveBy, toFraction, DEFAULT_POS, BUTTON, type Viewport } from "@/ui/assistant/placement";
+
+/** Chat answers in the request here (the agent runtime), not on the Mac. */
+const useApiChat = () => { process.env.CHAT_PROVIDER = "api"; resetEnvCache(); };
 
 /**
  * The floating assistant's commands, on the simulated Meta adapter (APP_ENV=demo): no money moves.
@@ -33,6 +37,7 @@ const count = async (sql: string) => (await db().unsafe<{ n: number }[]>(sql))[0
 let assetA: string; // an eligible creative with a library asset (the one "open" on the Creatives page)
 
 beforeAll(async () => {
+  useApiChat();
   ids = await freshDemo();
   brand = ids.brands.masterclass;
   owner = { id: ids.users.owner, role: "owner" };

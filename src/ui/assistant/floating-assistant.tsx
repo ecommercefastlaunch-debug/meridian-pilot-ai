@@ -21,6 +21,18 @@ const STATUS_TEXT: Record<string, string> = {
 };
 const LIVE_TEXT: Record<LiveState["state"], string> = { waiting: "Waiting for review", queued: "Queued", running: "Running", done: "Confirmed", failed: "Failed", cancelled: "Stopped" };
 const UNFINISHED = new Set(["waiting", "queued", "running"]);
+// Claude answers on RD's Mac: the question waits in the thread while the chat polls for the answer
+const WAIT_TEXT = "Asking Claude on your Mac…";
+const NO_ANSWER = "No answer yet. Your Mac may be busy or offline.";
+const MAC_FAILED = "Your Mac couldn't answer this one. Ask again in a moment.";
+const POLL_MS = 2_000;
+const POLL_LIMIT_MS = 120_000;
+interface ThreadData {
+  threadId: string | null;
+  messages: Array<{ id: string; role: "user" | "assistant"; body: string; facts: { provider?: string; actions?: string[]; cards?: Cards | null } | null }>;
+  actions?: Array<{ id: string; kind: string; status: string; status_reason: string | null; receipt: { summary?: string; terms?: Terms }; ad_account_meta_id: string | null; live: LiveState | null }>;
+  pending?: Array<{ messageId: string; state: "waiting" | "failed" }>;
+}
 const ISO = /\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z/g;
 const when = (iso: string) => new Date(iso).toLocaleString("en-PH", { weekday: "short", month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
 const humanTimes = (t: string | null | undefined) => (t ? t.replace(ISO, (m) => when(m)) : t ?? "");
@@ -54,6 +66,10 @@ export function FloatingAssistant({ brandId, userId, accounts, acctCookieName }:
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [acct, setAcct] = useState<string | null>(null);
+  /** Questions the Mac is still answering, polled every 2 s for up to 2 minutes. */
+  const [waiting, setWaiting] = useState<{ threadId: string; ids: string[]; since: number } | null>(null);
+  const timedOut = useRef<Set<string>>(new Set());
+  const polling = useRef(false);
   const btnRef = useRef<HTMLButtonElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
@@ -91,19 +107,63 @@ export function FloatingAssistant({ brandId, userId, accounts, acctCookieName }:
   const acctLabel = acct ? (accounts.find((a) => a.metaId === acct)?.name ?? acct) : accounts.length === 1 ? (accounts[0].name ?? accounts[0].metaId) : "All accounts";
 
   // ---------------------------------------------------------------- the thread
+  /** Shows a thread as the server has it, with a waiting line under each question the Mac has not answered. Returns those questions. */
+  const apply = useCallback((d: ThreadData): string[] => {
+    setThreadId(d.threadId);
+    const acts = new Map((d.actions ?? []).map((a) => [a.id, { id: a.id, kind: a.kind, status: a.status, statusReason: a.status_reason, summary: a.receipt.summary ?? a.kind, receipt: a.receipt, account: a.ad_account_meta_id, live: a.live }]));
+    const pend = new Map((d.pending ?? []).map((p) => [p.messageId, p.state]));
+    const out: Msg[] = [];
+    for (const m of d.messages) {
+      out.push({ id: m.id, role: m.role, body: m.body, provider: m.facts?.provider, cards: m.facts?.cards ?? null, actions: (m.facts?.actions ?? []).map((id) => acts.get(id)).filter((x): x is NonNullable<typeof x> => !!x) });
+      const st = m.role === "user" ? pend.get(m.id) : undefined;
+      if (st) {
+        const late = timedOut.current.has(m.id);
+        out.push({ id: `${m.id}-r`, role: "assistant", body: st === "failed" ? MAC_FAILED : late ? NO_ANSWER : WAIT_TEXT, pending: st === "waiting" && !late });
+      }
+    }
+    setMsgs(out);
+    return (d.pending ?? []).filter((p) => p.state === "waiting" && !timedOut.current.has(p.messageId)).map((p) => p.messageId);
+  }, []);
+
   const load = useCallback(async () => {
     const r = await fetch(`/api/b/${brandId}/chat`, { cache: "no-store" });
     if (!r.ok) return;
-    const d = (await r.json()) as {
-      threadId: string | null;
-      messages: Array<{ id: string; role: "user" | "assistant"; body: string; facts: { provider?: string; actions?: string[]; cards?: Cards | null } | null }>;
-      actions?: Array<{ id: string; kind: string; status: string; status_reason: string | null; receipt: { summary?: string; terms?: Terms }; ad_account_meta_id: string | null; live: LiveState | null }>;
-    };
+    const d = (await r.json()) as ThreadData;
     if (sending.current) return; // a message in flight owns the thread until its answer lands
-    setThreadId(d.threadId);
-    const acts = new Map((d.actions ?? []).map((a) => [a.id, { id: a.id, kind: a.kind, status: a.status, statusReason: a.status_reason, summary: a.receipt.summary ?? a.kind, receipt: a.receipt, account: a.ad_account_meta_id, live: a.live }]));
-    setMsgs(d.messages.map((m) => ({ id: m.id, role: m.role, body: m.body, provider: m.facts?.provider, cards: m.facts?.cards ?? null, actions: (m.facts?.actions ?? []).map((id) => acts.get(id)).filter((x): x is NonNullable<typeof x> => !!x) })));
-  }, [brandId]);
+    const w = apply(d);
+    // reopened while the Mac is still answering: keep following it
+    const tid = d.threadId;
+    if (w.length && tid) setWaiting((cur) => cur ?? { threadId: tid, ids: w, since: Date.now() });
+  }, [brandId, apply]);
+
+  // follow the Mac's answer: every 2 s, for up to 2 minutes; reading the thread never changes anything
+  useEffect(() => {
+    if (!waiting) return;
+    const t = setInterval(async () => {
+      if (sending.current || polling.current) return;
+      if (Date.now() - waiting.since > POLL_LIMIT_MS) {
+        waiting.ids.forEach((id) => timedOut.current.add(id));
+        setMsgs((m) => m.map((x) => (x.pending && waiting.ids.some((id) => x.id === `${id}-r`) ? { ...x, body: NO_ANSWER, pending: false } : x)));
+        setWaiting(null);
+        return;
+      }
+      polling.current = true;
+      try {
+        const r = await fetch(`/api/b/${brandId}/chat/${waiting.threadId}`, { cache: "no-store" });
+        if (!r.ok) return;
+        const d = (await r.json()) as ThreadData;
+        if (sending.current) return;
+        const still = apply(d);
+        if (!still.some((id) => waiting.ids.includes(id))) {
+          setWaiting(null);
+          if ((d.actions ?? []).some((a) => a.status === "done" || a.status === "queued")) router.refresh();
+        }
+      } catch { /* a failed poll is retried on the next tick */ } finally {
+        polling.current = false;
+      }
+    }, POLL_MS);
+    return () => clearInterval(t);
+  }, [waiting, brandId, apply, router]);
 
   // reopening shows what finished while it was closed
   useEffect(() => { if (open) void load(); }, [open, load]);
@@ -130,7 +190,7 @@ export function FloatingAssistant({ brandId, userId, accounts, acctCookieName }:
 
   async function send(body: string) {
     const t = body.trim();
-    if (!t || sending.current) return; // a double click or Enter+click sends once
+    if (!t || sending.current || waiting) return; // a double click or Enter+click sends once; one question at a time while the Mac answers
     sending.current = true;
     const clientId = crypto.randomUUID();
     setBusy(true);
@@ -145,6 +205,12 @@ export function FloatingAssistant({ brandId, userId, accounts, acctCookieName }:
       const d = await r.json();
       if (!r.ok) throw new Error(d.error ?? "That did not work. Nothing was changed.");
       setThreadId(d.threadId);
+      if (d.pending) {
+        // queued for the Mac: the answer arrives by polling the thread
+        setMsgs((m) => m.map((x) => (x.id === clientId ? { ...x, id: d.messageId } : x.id === `${clientId}-r` ? { ...x, id: `${d.messageId}-r`, body: WAIT_TEXT } : x)));
+        setWaiting({ threadId: d.threadId, ids: [d.messageId], since: Date.now() });
+        return;
+      }
       setMsgs((m) => m.map((x) => (x.id === `${clientId}-r` ? { id: d.messageId, role: "assistant", body: d.question ? `${d.reply}\n\n${d.question}` : d.reply, provider: d.provider, actions: d.actions, cards: d.cards } : x)));
       if ((d.actions as Action[]).some((a) => a.status === "done" || a.status === "queued")) router.refresh();
     } catch (e) {
@@ -295,7 +361,7 @@ export function FloatingAssistant({ brandId, userId, accounts, acctCookieName }:
             <textarea id="ads-pilot-input" ref={inputRef} value={text} onChange={(e) => setText(e.target.value)} rows={2} maxLength={4000} enterKeyHint="send"
               onKeyDown={(e) => { if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); void send(text); } }}
               placeholder="Ask, or say what to do" className="min-h-11 flex-1 resize-none rounded-[10px] border border-rule bg-paper px-3 py-2 text-[16px] leading-snug focus:border-steel md:text-[15px]" />
-            <button type="submit" disabled={busy || !text.trim()} className="inline-flex min-h-11 items-center rounded-[10px] bg-mint px-4 text-[14px] font-semibold text-navy disabled:opacity-50">{busy ? "Working…" : "Send"}</button>
+            <button type="submit" disabled={busy || !!waiting || !text.trim()} className="inline-flex min-h-11 items-center rounded-[10px] bg-mint px-4 text-[14px] font-semibold text-navy disabled:opacity-50">{busy ? "Working…" : "Send"}</button>
           </form>
         </section>
       ) : null}

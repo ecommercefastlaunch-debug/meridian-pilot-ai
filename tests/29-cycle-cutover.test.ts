@@ -1,4 +1,5 @@
 import { afterEach, beforeAll, describe, expect, it } from "vitest";
+import { resetEnvCache } from "@/lib/env";
 import { db, drain, freshDemo, sys, tick } from "./helpers";
 import type { DemoIds } from "@/demo/seed";
 import { setAgentProvider, type AgentProvider } from "@/agents/llm";
@@ -8,6 +9,9 @@ import { saveSettings, startAutopilot } from "@/autopilot/settings";
 import { enqueue } from "@/jobs/queue";
 import { advanceSimClock } from "@/lib/clock";
 import { GET, POST } from "@/app/api/cron/tick/route";
+
+/** Chat answers in the request here (the agent runtime), not on the Mac. */
+const useApiChat = () => { process.env.CHAT_PROVIDER = "api"; resetEnvCache(); };
 
 /**
  * Cutover: nothing on a timer can make an AI decision or change ads. Demo adapter only; no live spend.
@@ -20,6 +24,7 @@ let owner: { id: string; role: "owner" };
 const scripted = (out: unknown): AgentProvider => ({ name: "anthropic", run: async <T,>() => out as T });
 
 beforeAll(async () => {
+  useApiChat();
   ids = await freshDemo();
   brand = ids.brands.masterclass;
   owner = { id: ids.users.owner, role: "owner" };

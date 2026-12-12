@@ -44,6 +44,13 @@ const schema = z.object({
   // demo only: "fixture" runs scripted agents (labelled as simulated). Live deployments always use Claude.
   AGENT_PROVIDER: z.enum(["anthropic", "fixture", "deterministic"]).default("fixture"),
   ANTHROPIC_WORKSPACE_LABEL: z.string().optional(),
+  /**
+   * Who answers Ask Ads Pilot: "mac_cli" (the `claude` CLI on RD's Mac, run by the worker on his subscription),
+   * "api" (the agent runtime, as before) or "fixture" (a labelled canned answer, tests only).
+   */
+  CHAT_PROVIDER: z.enum(["mac_cli", "api", "fixture"]).default("mac_cli"),
+  /** The `claude` executable the worker runs for chat. */
+  CLAUDE_CLI_PATH: z.string().default("claude"),
   ALLOW_ACTIVATION: z.enum(["0", "1"]).optional(),
   GOOGLE_OAUTH_CLIENT_ID: z.string().optional(),
   GOOGLE_OAUTH_CLIENT_SECRET: z.string().optional(),

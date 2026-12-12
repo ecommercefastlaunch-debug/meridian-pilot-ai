@@ -6,7 +6,8 @@
 #   bash scripts/mac-worker/install.sh staging --remove # stop and remove the service
 #
 # Needs: gh (signed in to GitHub), vercel (signed in to the account that owns the project),
-# Node 22+, ffmpeg. The code is checked out outside Google Drive; settings are pulled from the
+# Node 22+, ffmpeg. Ask Ads Pilot answers with the Claude Code CLI (`claude`, signed in to RD's
+# subscription); this script only checks that it runs and never installs it or signs in. The code is checked out outside Google Drive; settings are pulled from the
 # Vercel project into ~/.config/meta-ads-autopilot (readable only by you) and never committed.
 set -euo pipefail
 
@@ -37,6 +38,15 @@ for cmd in git gh node npm vercel ffmpeg ffprobe curl; do
   command -v "$cmd" >/dev/null || { echo "Missing $cmd. Install it first (see docs/deployment.md)."; exit 1; }
 done
 node -e 'process.exit(+process.versions.node.split(".")[0] >= 22 ? 0 : 1)' || { echo "Node 22 or newer is needed."; exit 1; }
+
+# Ask Ads Pilot runs the local Claude CLI. Only checked: a missing CLI does not stop the install.
+CLAUDE_DIR=""
+if command -v claude >/dev/null && claude --version >/dev/null 2>&1; then
+  CLAUDE_DIR="$(dirname "$(command -v claude)")"
+  echo "Claude CLI: $(claude --version 2>/dev/null | head -1)"
+else
+  echo "Claude CLI not found. Ask Ads Pilot needs it on this Mac to answer chat: install Claude Code, run \`claude\` once to sign in, then run this again. Plan approval still works without it."
+fi
 
 echo "1/5 Code: main branch into $APP_DIR"
 if [ -d "$APP_DIR/.git" ]; then
@@ -80,6 +90,7 @@ echo "3/5 Database migrations"
 
 echo "4/5 Service $LABEL"
 TOOL_PATH="$(dirname "$(command -v node)"):$(dirname "$(command -v ffmpeg)"):/usr/bin:/bin:/usr/sbin:/sbin"
+[ -n "$CLAUDE_DIR" ] && TOOL_PATH="$CLAUDE_DIR:$TOOL_PATH"   # chat runs `claude` from the worker's PATH
 cat > "$RUNNER" <<EOF
 #!/bin/bash
 set -a; . "$ENV_FILE"; set +a
