@@ -14,7 +14,7 @@ import { findYouTubeLinks } from "@/study/links";
 import { addStudyLinks, describeAdd } from "@/study/study";
 import { getSettings, liftTestSuppression, pauseAutopilot, resumeAutopilot, resumeDiscovery, saveSettings, SettingsError, stopDiscovery, suppressTests, type SettingsPatch } from "./settings";
 import { startTests, slotView, testCreative, rankedCandidates, refreshCandidates, DiscoveryError } from "./discovery";
-import { createRoutine, describeRoutine, listRoutines, nextRunAt, routineCard, stopRoutine } from "./routines";
+import { describeRoutine, listRoutines, routineCard, stopRoutine } from "./routines";
 import { scalingEnvelope } from "./loop";
 import { currentEconomics, saveEconomics, thresholds } from "./economics";
 import { recentDecisions, recordDecision } from "./decisions";
@@ -188,7 +188,7 @@ export function fixtureReply(text: string, f: Record<string, unknown>): ChatRepl
     if (tm?.[3] === "pm" && hh < 12) hh += 12;
     const tz = /manila|ph time|philippine/.test(t) ? "Asia/Manila" : String(f.account_timezone ?? "Asia/Manila");
     const time = `${String(hh).padStart(2, "0")}:${tm?.[2] ?? "00"}`;
-    return { reply: `This is an ongoing instruction. Every day at ${time} (${tz}) I would pick the best untested creative and start one test inside your testing budget, or queue it when no slot is funded. It needs your Confirm below; nothing runs before that.`, actions: [{ type: "schedule_find_test", time, timezone: tz }], question: null };
+    return { reply: `This is an ongoing instruction. Every day at ${time} (${tz}) I would pick the best untested creative and start one test inside your testing budget, or queue it when no slot is funded. Recurring tasks now run in the daily cycle, so I will not set up a schedule from chat.`, actions: [{ type: "schedule_find_test", time, timezone: tz }], question: null };
   }
   if (/stop (the )?(daily|morning|recurring|\d+ ?(am)?) ?(job|routine|task)|stop the routine/.test(t) && jobs.length) {
     return { reply: "Stopping the recurring job. Tests it already started keep running.", actions: jobs.slice(0, 3).map((j) => ({ type: "stop_routine" as const, routineId: j.id })), question: null };
@@ -305,7 +305,7 @@ async function replay(brandId: string, threadId: string, userMessageId: string):
   });
 }
 
-const SPENDING: ChatAction["type"][] = ["set_limits", "set_offer_numbers", "set_budget", "resume", "resume_autopilot", "schedule_find_test", "resume_discovery"];
+const SPENDING: ChatAction["type"][] = ["set_limits", "set_offer_numbers", "set_budget", "resume", "resume_autopilot", "resume_discovery"];
 
 /**
  * The ad account an action is bound to: the object's own account for pause/resume/budget, otherwise the
@@ -319,7 +319,9 @@ async function bindAccount(tx: Db, brandId: string, a: ChatAction, sel: ChatCont
   return s.accountIds.length === 1 ? s.accountIds[0] : null;
 }
 
-const NEEDS_ACCOUNT: ChatAction["type"][] = ["test_creative", "schedule_find_test"];
+const RECURRING_MOVED = "Recurring tasks now run in the daily cycle. Tonight's plan is on the Autopilot page.";
+
+const NEEDS_ACCOUNT: ChatAction["type"][] = ["test_creative"];
 
 async function decide(tx: Db, brandId: string, user: ChatUser, threadId: string, messageId: string, a: ChatAction, key: string, sel: ChatContext = {}): Promise<ActionResult> {
   const [existing] = await tx<{ id: string; status: string; status_reason: string | null; receipt: Record<string, unknown>; ad_account_meta_id: string | null }[]>`select id, status, status_reason, receipt, ad_account_meta_id from chat_actions where brand_id = ${brandId} and idempotency_key = ${key}`;
@@ -332,6 +334,8 @@ async function decide(tx: Db, brandId: string, user: ChatUser, threadId: string,
     await tx`update chat_actions set status = ${status}, status_reason = ${reason}, receipt = ${tx.json(jsonSafe({ summary, ...receipt }) as never)}, updated_at = now() where id = ${row.id}`;
     return { id: row.id, kind: a.type, status, statusReason: reason, summary, receipt, account };
   };
+  // recurring tasks moved to the daily cycle: the model may still emit this action, but it never creates a routine
+  if (a.type === "schedule_find_test") return set("refused", RECURRING_MOVED);
   if (user.role === "viewer") return set("refused", "Viewers can ask questions but not change anything");
   if (NEEDS_ACCOUNT.includes(a.type)) {
     if (!account) return set("needs_clarification", "Which ad account? Choose one in the top bar and ask again.");
@@ -345,27 +349,12 @@ async function decide(tx: Db, brandId: string, user: ChatUser, threadId: string,
     }
   }
   if (SPENDING.includes(a.type)) {
-    const ownerOnly = a.type === "set_limits" || a.type === "set_offer_numbers" || a.type === "schedule_find_test";
-    if (ownerOnly && user.role !== "owner") return set("refused", a.type === "schedule_find_test" ? "Only the owner can hand Ads Pilot recurring work that spends" : "Only the owner can change spending limits or an offer's numbers");
+    const ownerOnly = a.type === "set_limits" || a.type === "set_offer_numbers";
+    if (ownerOnly && user.role !== "owner") return set("refused", "Only the owner can change spending limits or an offer's numbers");
     if ((a.type === "resume_autopilot" || a.type === "resume_discovery") && !["owner", "approver"].includes(user.role)) return set("refused", "Only the owner or an approver can turn this back on");
-    return set("needs_confirmation", "Confirm to apply. Nothing changes until you do.", a.type === "schedule_find_test" ? await routineTerms(tx, brandId, a, account!) : {});
+    return set("needs_confirmation", "Confirm to apply. Nothing changes until you do.");
   }
   return execute(tx, brandId, user, row.id, a, set, account);
-}
-
-/** What the owner is agreeing to, shown on the Confirm card: amount, account, frequency and when it stops. */
-async function routineTerms(tx: Db, brandId: string, a: Extract<ChatAction, { type: "schedule_find_test" }>, account: string) {
-  const s = await getSettings(tx, brandId);
-  const c = s.currency;
-  return {
-    terms: {
-      kind: "recurring",
-      amount: `${formatMoney(s.testDailyMinor, c)} a day per test, at most ${formatMoney(s.testMaxSpendMinor, c)} or ${s.testMaxDays} days each, all inside the ${formatMoney(s.testAllocationMinor, c)} daily testing budget`,
-      account,
-      frequency: `Every day at ${a.time} (${a.timezone}); first run ${nextRunAt(a.time, a.timezone, await appNow(tx)).toISOString()}`,
-      stop: "Until you say stop. A day with no funded slot queues the creative instead of spending more.",
-    },
-  };
 }
 
 type Setter = (status: string, reason: string | null, receipt?: Record<string, unknown>) => Promise<ActionResult>;
@@ -488,15 +477,8 @@ export async function confirmAction(brandId: string, user: ChatUser, actionId: s
           if (!["owner", "approver"].includes(user.role)) return set("refused", "Only the owner or an approver can turn new tests back on");
           await resumeDiscovery(tx, brandId, actor);
           return set("done", "New tests can launch again inside the testing budget.");
-        case "schedule_find_test": {
-          if (user.role !== "owner") return set("refused", "Only the owner can hand Ads Pilot recurring work that spends");
-          // the account the request was bound to, not whichever account the page shows now
-          const account = row.ad_account_meta_id;
-          const s = await getSettings(tx, brandId);
-          if (!account || !s.accountIds.includes(account)) return set("refused", `Autopilot does not manage ad account ${account ?? "(none)"}`);
-          const r = await createRoutine(tx, { brandId, account, time: a.time, timezone: a.timezone, chatActionId: row.id, createdBy: row.created_by, confirmedBy: user.id });
-          return set("done", `Next run ${r.next_run_at?.toISOString() ?? "not scheduled"}`, { routine: r.id, next_run: r.next_run_at });
-        }
+        case "schedule_find_test":
+          return set("refused", RECURRING_MOVED);
         case "resume":
         case "set_budget": {
           const acct = await objectAccount(tx, brandId, a.metaId);

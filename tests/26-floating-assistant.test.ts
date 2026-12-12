@@ -10,7 +10,7 @@ import { ask, confirmAction, type ChatContext } from "@/autopilot/chat";
 import { saveEconomics } from "@/autopilot/economics";
 import { getSettings, saveSettings, startAutopilot } from "@/autopilot/settings";
 import { advanceTests, refreshCandidates, startTests, DiscoveryError } from "@/autopilot/discovery";
-import { nextRunAt, runRoutine, listRoutines } from "@/autopilot/routines";
+import { nextRunAt, runRoutine, createRoutine, stopRoutine } from "@/autopilot/routines";
 import { tick } from "@/jobs/scheduler";
 import { anchorPanel, clampButton, moveBy, toFraction, DEFAULT_POS, BUTTON, type Viewport } from "@/ui/assistant/placement";
 
@@ -135,64 +135,43 @@ describe("a one-time order", () => {
 });
 
 describe("a recurring instruction", () => {
-  let actionId: string;
-  it("'Every morning at 9 Manila time…' waits for the owner's Confirm and shows amount, account, frequency and stop condition", async () => {
-    const t = await say("Every morning at 9 Manila time, find a new creative to test within my testing budget.");
+  const ask9 = "Every morning at 9 Manila time, find a new creative to test within my testing budget.";
+  const RECURRING_MOVED = "Recurring tasks now run in the daily cycle. Tonight's plan is on the Autopilot page.";
+
+  it("'Every morning at 9 Manila time…' is refused with a pointer to the daily cycle, and creates no routine", async () => {
+    const t = await say(ask9);
     expect(t.reply).toMatch(/ongoing instruction/);
     const a = t.actions[0];
     expect(a.kind).toBe("schedule_find_test");
-    expect(a.status).toBe("needs_confirmation");
-    const terms = a.receipt.terms as Record<string, string>;
-    expect(terms.amount).toMatch(/PHP 300.*a day per test/);
-    expect(terms.account).toBe(ACCT);
-    expect(terms.frequency).toMatch(/Every day at 09:00 \(Asia\/Manila\)/);
-    expect(terms.stop).toMatch(/Until you say stop/);
+    expect(a.status).toBe("refused");
+    expect(a.statusReason).toBe(RECURRING_MOVED);
     expect(await count(`select count(*)::int as n from assistant_routines`)).toBe(0);
-    actionId = a.id;
   });
 
-  it("an operator cannot confirm it; the owner's Confirm creates it on the account it was asked for, even after the page changed account", async () => {
-    expect((await confirmAction(brand, { id: ids.users.operator, role: "operator" }, actionId)).status).toBe("refused");
-    // the refusal is final for that action: ask again, then switch the page to another account before confirming
-    const t = await say("Every morning at 9 Manila time, find a new creative to test within my testing budget.");
-    await say("How are we doing?", { account: "act_demo_other" });
-    const ok = await confirmAction(brand, owner, t.actions[0].id);
-    expect(ok.status).toBe("done");
-    const [r] = await sys((tx) => listRoutines(tx, brand));
-    expect(r.ad_account_meta_id).toBe(ACCT);
-    expect(r.local_time).toBe("09:00");
-    expect(r.timezone).toBe("Asia/Manila");
-    // 09:00 in Manila is 01:00 UTC
+  it("the owner cannot confirm it into a routine either", async () => {
+    const t = await say(ask9);
+    const r = await confirmAction(brand, owner, t.actions[0].id);
+    expect(r.status).toBe("refused");
+    expect(await count(`select count(*)::int as n from assistant_routines`)).toBe(0);
+  });
+
+  // a routine that already exists from before the cutover stays readable, stoppable and runnable as a unit
+  it("a legacy routine is listed through chat and a due one is never enqueued by the scheduler", async () => {
+    const [m] = await db()<{ id: string }[]>`select id from chat_messages where brand_id = ${brand} limit 1`;
+    const [ca] = await db()<{ id: string }[]>`insert into chat_actions (brand_id, thread_id, message_id, kind, params, status, idempotency_key, created_by)
+      select brand_id, thread_id, id, 'schedule_find_test', '{}'::jsonb, 'done', 'legacy-routine-0001', ${ids.users.owner} from chat_messages where id = ${m.id} returning id`;
+    const r = await sys((tx) => createRoutine(tx, { brandId: brand, account: ACCT, time: "09:00", timezone: "Asia/Manila", chatActionId: ca.id, createdBy: ids.users.owner, confirmedBy: ids.users.owner }));
     expect(r.next_run_at!.toISOString()).toMatch(/T01:00:00/);
-    // Confirm twice: still one routine
-    await confirmAction(brand, owner, t.actions[0].id);
-    expect(await count(`select count(*)::int as n from assistant_routines where status = 'active'`)).toBe(1);
-  });
-
-  it("a due run starts or queues one test inside the testing budget; the scheduler enqueues it once", async () => {
-    const [r] = await sys((tx) => listRoutines(tx, brand));
-    await db()`update assistant_routines set next_run_at = now() - interval '1 minute' where id = ${r.id}`;
-    await tick();
-    await tick();
-    expect(await count(`select count(*)::int as n from jobs where kind = 'routine_run'`)).toBe(1);
-    const before = await count(`select count(*)::int as n from discovery_tests where state <> 'cancelled'`);
-    const res = await runRoutine(r.id);
-    expect(res.ran).toBe(true);
-    const [after] = await sys((tx) => listRoutines(tx, brand));
-    expect((after.last_result?.started ?? 0) + (after.last_result?.queued ?? 0)).toBe(1);
-    expect(await count(`select count(*)::int as n from discovery_tests where state <> 'cancelled'`)).toBe(before + 1);
-    // the testing budget (PHP 600) never funds more than two PHP 300 tests at once
-    const [c] = await db()<{ committed: bigint }[]>`select coalesce(sum(daily_budget_minor), 0)::bigint as committed from discovery_tests where brand_id = ${brand} and state in ('launching', 'testing', 'ready_to_scale')`;
-    expect(BigInt(c.committed)).toBeLessThanOrEqual(PHP(600));
-    expect(after.next_run_at! > new Date()).toBe(true);
-    // not due again: a second run does nothing
-    expect((await runRoutine(r.id)).ran).toBe(false);
-  });
-
-  it("is listed and stoppable through chat", async () => {
     const list = await say("What's running on a schedule? Any recurring jobs?");
     expect(list.cards?.kind).toBe("routines");
     expect(list.cards!.kind === "routines" && list.cards!.items[0].summary).toMatch(/Every day at 09:00/);
+    await db()`update assistant_routines set next_run_at = now() - interval '1 minute' where id = ${r.id}`;
+    await tick();
+    expect(await count(`select count(*)::int as n from jobs where kind = 'routine_run'`)).toBe(0);
+    // runRoutine itself still works when called directly
+    const res = await runRoutine(r.id);
+    expect(res.ran).toBe(true);
+    await sys((tx) => stopRoutine(tx, brand, r.id, "test"));
   });
 
   it("nextRunAt is the next 09:00 Manila", () => {

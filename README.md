@@ -20,14 +20,14 @@ Open http://localhost:3200 and sign in as `owner@demo.local`, `operator@demo.loc
 
 `npm run demo:workflow` plays the acceptance scenario end to end: two videos are processed, copy is screened, a PHP 1,000/day hook test is created paused and activated after approval, payment tracking breaks, evidence is marked incomplete, scaling is blocked, the backlog arrives, the rule decides once at the end date, and managed delivery is paused in an emergency. It then sets up the **AI Side Hustle Masterclass (DEMO)** brand: three hooks arrive in the simulated Drive inbox, Claude's roles (simulated fixtures) place two in the first approved slot (two may run at once) and the third waits for capacity, ready for an approver on the Schedule screen. Every Meta call goes to the simulated adapter, and every screen shows a striped **DEMO DATA** band.
 
-Run the worker in a second terminal so queued jobs execute: `npm run worker` (set `WORKER_RUN_TICK=1` locally, since there is no Vercel cron).
+Run the worker in a second terminal so queued jobs execute: `npm run worker`. Nothing runs on a timer; the daily cycle drives scheduling.
 
 ## Commands
 
 | Command | What it does |
 |---|---|
 | `npm run dev` | Next.js on port 3200 |
-| `npm run worker` | Job worker: Meta calls, ffmpeg, agents, scheduler (with `WORKER_RUN_TICK=1`) |
+| `npm run worker` | Job worker: Meta calls, ffmpeg, queued jobs (no scheduler) |
 | `npm run db:migrate` | Apply new migrations |
 | `npm run db:reset` | Drop and recreate the schema, then seed demo users and brands |
 | `npm run demo:workflow` | Full no-spend scenario on an empty demo database |
@@ -55,7 +55,7 @@ Run the worker in a second terminal so queued jobs execute: `npm run worker` (se
 ## Documents
 
 - [Operator guide](docs/operator-guide.md): roles, modes, limits, decisions, emergency controls, CRM import
-- [Deployment](docs/deployment.md): Vercel, Railway, Postgres, storage, Meta app setup, monitoring, backup, rotation, rollback, costs
+- [Deployment](docs/deployment.md): Vercel, the Mac worker, Postgres, storage, Meta app setup, monitoring, backup, rotation, rollback, costs
 - [Meta capabilities](docs/meta-capabilities.md): API version, permissions, App Review, rate limits, with sources
 - [Owner checklist](docs/owner-checklist.md): what only the owner can do before going live
 - [First run](docs/first-run.md): three Drive videos to scheduled tests, on staging then production

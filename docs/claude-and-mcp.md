@@ -12,7 +12,7 @@ Neither one ever uses a Claude chat login, browser cookie, personal token or a d
 1. Sign in to the Claude Console with the business account that will pay for usage.
 2. Create two **workspaces**: `ads-autopilot-preview` and `ads-autopilot-production`. Set a monthly spend limit on each (start with USD 50 for preview, and what you approve for production).
 3. In each workspace, create one API key. Name it after the environment. Never use the production key on preview or on a laptop.
-4. Put the key in Vercel **and** Railway for that environment only:
+4. Put the key in Vercel **and** the Mac worker for that environment only:
    - `ANTHROPIC_API_KEY` = the key
    - `AGENT_MODEL` = `claude-opus-5-5`
    - `ANTHROPIC_WORKSPACE_LABEL` = the workspace name (shown on the Agents screen and stored on each run)

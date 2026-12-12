@@ -67,7 +67,6 @@ umask 077
   grep -vE '^(DATABASE_URL|NODE_ENV|PORT|WORKER_[A-Z_]+)=' "$TMP"
   echo "DATABASE_URL=$UNPOOLED"   # the worker holds long transactions: use the direct connection
   echo "NODE_ENV=production"
-  echo "WORKER_RUN_TICK=1"        # the worker runs the 5-minute scheduler itself (Vercel cron is daily)
   echo "WORKER_ID=\"$(scutil --get LocalHostName 2>/dev/null || hostname -s)-$ENV_NAME\""
   echo "WORKER_CONCURRENCY=2"
   echo "PORT=$PORT"

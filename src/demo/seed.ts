@@ -181,6 +181,19 @@ export async function seedDemo(opts: { withVideos?: boolean } = {}): Promise<Dem
   // verify mappings, then sync structure and reporting through the normal jobs
   const { tick } = await import("@/jobs/scheduler");
   await tick();
+  // tick no longer schedules Meta syncs (the daily cycle's refresh does), so the demo asks for its first sync here
+  const { laneForAccount } = await import("@/meta/lanes");
+  await withSystem(async (tx) => {
+    const grants = await tx<{ brand_id: string; tenant_id: string; meta_id: string }[]>`
+      select ag.brand_id, b.tenant_id, ag.meta_id from asset_grants ag join brands b on b.id = ag.brand_id
+      join meta_assets ma on ma.id = ag.asset_id join meta_connections mc on mc.id = ma.connection_id
+      where ag.kind = 'ad_account' and b.status <> 'archived' and mc.status = 'active'`;
+    for (const g of grants) {
+      const base = { lane: laneForAccount(g.meta_id), brandId: g.brand_id, tenantId: g.tenant_id, payload: { brandId: g.brand_id, adAccountId: g.meta_id } };
+      await enqueue(tx, { ...base, kind: "sync_structure", priority: 30, idempotencyKey: `seed:structure:${g.meta_id}` });
+      await enqueue(tx, { ...base, kind: "sync_insights", priority: 40, idempotencyKey: `seed:insights:${g.meta_id}` });
+    }
+  });
   await drain(undefined, 60, ["verify_grant", "sync_structure", "sync_insights", "tracking_health", "connection_check"]);
 
   if (opts.withVideos !== false) {
