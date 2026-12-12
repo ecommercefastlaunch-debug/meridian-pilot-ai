@@ -1,7 +1,7 @@
 import { Panel, Tag } from "@/ui/components";
 import { TestLine } from "@/ui/autopilot";
 import type { ActivityPlanView, AutopilotTest, CycleView } from "@/ui/autopilot-data";
-import { CALLER_LABEL, chip, clock, dayLabel, headline, notionUrl, perDay, planState, settledReason, PLAN_STATE_LABEL, PLAN_STATE_TONE, when } from "./labels";
+import { CALLER_LABEL, chip, clock, dayLabel, detailLine, headline, notionUrl, perDay, planBadge, planState, settledReason, when } from "./labels";
 
 const CHOICE: Record<string, string> = { approve: "approved", disapprove: "disapproved", edit: "edited", cancel: "cancelled" };
 const RUN: Record<string, string> = { done: "finished", partial: "partly finished", failed: "failed", refused: "refused", running: "running" };
@@ -16,13 +16,14 @@ function PlanLine({ p, c, many }: { p: ActivityPlanView; c: CycleView; many: boo
   const state = planState(p, c.now, c.today, c.live);
   const silent = p.actions.filter((a) => a.execStatus === "executed" && a.reviewStatus === "pending").length;
   const account = c.accounts.find((a) => a.id === p.adAccountMetaId)?.name ?? p.adAccountMetaId;
+  const badge = planBadge(state, p.actions);
   return (
     <li className="border-t border-rule py-3 first:border-t-0">
       <div className="flex flex-wrap items-baseline justify-between gap-2">
         <p className="font-medium">{dayLabel(p.cycleDate)}{many ? <span className="font-normal text-ink-soft"> · {account}</span> : null}</p>
         <span className="flex flex-wrap items-center gap-2 text-[13px] text-ink-soft">
           Version {p.versions}
-          <Tag tone={PLAN_STATE_TONE[state] ?? "neutral"}>{PLAN_STATE_LABEL[state] ?? state}</Tag>
+          <Tag tone={badge.tone}>{badge.label}</Tag>
         </span>
       </div>
       {p.summary ? <p className="mt-1 text-[14px]">{p.summary}</p> : null}
@@ -59,9 +60,7 @@ function PlanLine({ p, c, many }: { p: ActivityPlanView; c: CycleView; many: boo
               <li key={a.id} className="rounded-md bg-raised/40 px-2 py-1.5">
                 <p className="flex flex-wrap items-baseline gap-x-2"><Tag tone={ch.tone}>{ch.label}</Tag><span className="min-w-0 break-words">{headline(a, a.kind === "launch_test" ? a.names.asset ?? a.names.target : a.names.target)}</span></p>
                 <p className="mt-0.5 break-words text-ink-soft">
-                  {ids.length ? `Meta ${ids.join(", ")}` : null}
-                  {typeof r.detail === "string" ? `${ids.length ? " · " : ""}${r.detail}` : null}
-                  {reason ? `${ids.length || r.detail ? " · " : ""}${reason}` : null}
+                  {detailLine([ids.length ? `Meta ${ids.join(", ")}` : null, typeof r.detail === "string" ? r.detail : null, reason])}
                   {a.decision?.nextEvaluationAt ? ` · checked again ${when(a.decision.nextEvaluationAt, c.today)}` : null}
                   {a.decision?.notionPageId ? <> · <a className="text-steel underline" href={notionUrl(a.decision.notionPageId)} target="_blank" rel="noreferrer">Notion</a></> : null}
                 </p>

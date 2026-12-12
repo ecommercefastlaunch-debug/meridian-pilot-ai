@@ -440,8 +440,8 @@ describe("a Manila day", () => {
     expectOneWriteEach(m.writes, plan.actions);
     const [cutRun] = await db()<{ slot: Date; status: string }[]>`select slot, status from cycle_runs where brand_id = ${brand} and routine = 'cutoff'`;
     expect(cutRun).toEqual({ slot: at(D, "22:00"), status: "done" });
-    // the test starts 30 minutes later, 00:20 Manila on the 13th (still the 12th in UTC): its money is reserved on the
-    // account-local date, the 13th
+    // the test starts 30 minutes later, 00:20 Manila on the 2nd (still the 1st in UTC): its money is reserved on the
+    // account-local date, the 2nd
     const r = byMove(plan.actions, launch).receipt as { start: string; proposal_id: string };
     expect(new Date(r.start) >= at(NEXT, "00:20") && new Date(r.start) < at(NEXT, "00:22")).toBe(true);
     expect(r.start.slice(0, 10)).toBe(D);
@@ -459,7 +459,7 @@ describe("a Manila day", () => {
     await routine("00:10", "run_daily_learning", {}, NEXT);
     const [learnRun] = await db()<{ slot: Date }[]>`select slot from cycle_runs where brand_id = ${brand} and routine = 'learning'`;
     expect(learnRun.slot).toEqual(at(D, "23:00"));
-    // yesterday's plan stays done; tomorrow has none yet; the cutoff window of the 12th is closed
+    // yesterday's plan stays done; tomorrow has none yet; the cutoff window of the 1st is closed
     expect((await plans())[0].status).toBe("done");
     expect(await plans(NEXT)).toEqual([]);
     expect(await refused("00:15", "run_cutoff", {}, NEXT)).toBe("The cutoff opens at 10:00 PM Manila time.");
@@ -493,13 +493,18 @@ describe("a Manila day", () => {
     expect(pub.again.result!.structuredContent).toMatchObject({ published: [], note: "Nothing new to publish." });
     expect(m.writes).toEqual([]);
 
-    // the cutoff twice in a row, then twice at the same moment (two overlapping deliveries of one routine)
-    const cut = await twice("22:00", "run_cutoff");
-    expect(cut.again.result!.structuredContent).toEqual(cut.first);
-    const after = [...m.writes];
-    await setNow(at(D, "22:01"));
+    // the first two 10 PM calls arrive at the same moment, on a plan nothing has been sent for yet (two overlapping
+    // deliveries of one routine): a genuine race, in which exactly one call sends each action, once
+    await setNow(at(D, "22:00"));
     const [x, y] = await Promise.all([rpc(duet, "run_cutoff"), rpc(duet, "run_cutoff")]);
-    expect(x.result?.isError || y.result?.isError).toBeFalsy();
+    expect(x.result?.isError).toBeFalsy();
+    expect(y.result?.isError).toBeFalsy();
+    const after = [...m.writes];
+    const [raced] = await plans();
+    expectOneWriteEach(after, raced.actions.filter((a) => a.execStatus === "executed"));
+    // then twice in a row: the stored result, and nothing more is sent
+    const cut = await twice("22:01", "run_cutoff");
+    expect(cut.again.result!.structuredContent).toEqual(cut.first);
     expect(m.writes).toEqual(after);
     const learn = await twice("23:00", "run_daily_learning");
     expect(learn.again.result!.structuredContent).toEqual(learn.first);

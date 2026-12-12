@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import { db, sys } from "./helpers";
 import { at, cycleBrand, setNow } from "./cycle-helpers";
 import { loadCycle } from "@/ui/autopilot-data";
-import { describeCutoff, settledReason } from "@/ui/cycle/labels";
+import { describeCutoff, detailLine, planBadge, settledReason } from "@/ui/cycle/labels";
 import { manilaDate } from "@/cycle/clock";
 import { resetSimClock } from "@/lib/clock";
 import { sha256Hex } from "@/lib/crypto";
@@ -222,5 +222,21 @@ describe("an action whose day is over", () => {
     expect(settledReason(r, false)).toBe(r);
     expect(settledReason("It is tried again before 11:59 PM.", true)).toBeNull();
     expect(settledReason("Changed on Meta since the plan was made.", true)).toBe("Changed on Meta since the plan was made.");
+  });
+});
+
+describe("a finished plan's badge and an action's detail line (R30)", () => {
+  it("says \"Finished, nothing sent\" when nothing ran, and \"Ran\" when something did", () => {
+    expect(planBadge("done", [{ execStatus: "skipped" }, { execStatus: "cancelled" }])).toEqual({ label: "Finished, nothing sent", tone: "neutral" });
+    expect(planBadge("done", [])).toEqual({ label: "Finished, nothing sent", tone: "neutral" });
+    expect(planBadge("done", [{ execStatus: "skipped" }, { execStatus: "executed" }])).toEqual({ label: "Ran", tone: "ok" });
+    expect(planBadge("review", [])).toEqual({ label: "Pending review", tone: "warn" });
+  });
+
+  it("shows the same reason once", () => {
+    const why = "Object is monitor-only; opt it into management first";
+    expect(detailLine(["Meta lib_adset_main", why, why])).toBe(`Meta lib_adset_main · ${why}`);
+    expect(detailLine([null, why, undefined, why])).toBe(why);
+    expect(detailLine(["Meta x", "Paused", "Changed on Meta"])).toBe("Meta x · Paused · Changed on Meta");
   });
 });

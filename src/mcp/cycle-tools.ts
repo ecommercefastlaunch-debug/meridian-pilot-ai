@@ -40,6 +40,8 @@ interface Ctx {
   brandId: string;
   brand: string;
   now: Date;
+  /** When the HTTP request started, on the wall clock (ms): the cutoff's time limit counts from here. */
+  startedAtMs: number;
   /** The slot this call belongs to, once its window is known (for the audit row). */
   slot: Date | null;
   /** An ad account id named by the call, kept for the audit row. */
@@ -249,7 +251,7 @@ export const CYCLE_TOOLS: Record<string, CycleTool> = {
     openWorld: true,
     async run(ctx) {
       windowFor(ctx, "cutoff");
-      return runCutoff(ctx.brandId, ctx.now, { caller: "duet" });
+      return runCutoff(ctx.brandId, ctx.now, { caller: "duet", startedAtMs: ctx.startedAtMs });
     },
   },
   run_daily_learning: {
@@ -308,7 +310,7 @@ const jsonSafe = (v: unknown) => JSON.parse(JSON.stringify(v ?? null, (_k, x) =>
  * audited as mcp.cycle.<tool> with the brand, the slot and the result status, plus the ad account id when one was
  * named. Nothing else from the arguments or the result is logged.
  */
-export async function callCycleTool(name: string, p: McpPrincipal, args: unknown): Promise<Record<string, unknown>> {
+export async function callCycleTool(name: string, p: McpPrincipal, args: unknown, startedAtMs: number = Date.now()): Promise<Record<string, unknown>> {
   const tool = CYCLE_TOOLS[name];
   const raw = (args && typeof args === "object" ? args : {}) as Record<string, unknown>;
   let ctx: Ctx | null = null;
@@ -344,7 +346,7 @@ export async function callCycleTool(name: string, p: McpPrincipal, args: unknown
   const parsed = tool.input.safeParse(raw);
   if (!parsed.success) return refuse(`Invalid arguments: ${parsed.error.issues.map((x) => `${x.path.join(".") || "input"}: ${x.message}`).join("; ")}`);
 
-  ctx = { p, brandId: brand.id, brand: brand.name, now: await withSystem((tx) => appNow(tx)), slot: null, account: null };
+  ctx = { p, brandId: brand.id, brand: brand.name, now: await withSystem((tx) => appNow(tx)), startedAtMs, slot: null, account: null };
   try {
     const safe = jsonSafe(await tool.run(ctx, parsed.data as Record<string, unknown>));
     return finish("ok", { content: [{ type: "text", text: JSON.stringify(safe, null, 2) }], structuredContent: safe });

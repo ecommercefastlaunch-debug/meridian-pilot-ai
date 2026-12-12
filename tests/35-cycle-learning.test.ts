@@ -311,4 +311,12 @@ describe("the morning summary", () => {
       ]) }),
     ]);
   });
+  it("calls a finished plan that sent nothing \"Finished, nothing sent\", not \"Ran\" (R30)", async () => {
+    const [plan] = await db()<{ id: string }[]>`insert into daily_plans (brand_id, ad_account_meta_id, cycle_date, version, status, summary, currency, published_at)
+      values (${brand}, ${acct}, '2026-12-11', 1, 'done', 'Pause the loser', 'PHP', ${at("2026-12-11", "20:00")}) returning id`;
+    await db()`insert into plan_actions (plan_id, brand_id, ad_account_meta_id, kind, meta_id, adset_meta_id, exec_status, reason, skip_reason)
+      values (${plan.id}, ${brand}, ${acct}, 'pause', 'as_other', 'as_other', 'skipped', 'Pause the loser', 'You disapproved this')`;
+    const s = await sys((tx) => publishMorningSummary(tx, brand, at(D, "08:00")));
+    expect(s.receipts).toEqual([expect.objectContaining({ planId: plan.id, result: "Finished, nothing sent" })]);
+  });
 });

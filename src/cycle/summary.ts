@@ -155,7 +155,8 @@ export async function publishMorningSummary(tx: Db, brandId: string, now: Date):
     const rows = await tx<{ kind: string; exec_status: string; skip_reason: string | null; receipt: { outcome?: string } | null }[]>`
       select kind, exec_status, skip_reason, receipt from plan_actions where plan_id = ${p.id} order by priority, created_at, id`;
     receipts.push({
-      planId: p.id, account: p.ad_account_meta_id, version: p.version, result: PLAN_RESULT[p.status] ?? p.status, summary: p.summary,
+      planId: p.id, account: p.ad_account_meta_id, version: p.version, summary: p.summary,
+      result: p.status === "done" && !rows.some((r) => r.exec_status === "executed") ? "Finished, nothing sent" : PLAN_RESULT[p.status] ?? p.status,
       actions: rows.map((r) => ({ kind: r.kind.replace(/_/g, " "), status: ACTION_STATUS[r.exec_status] ?? r.exec_status, reason: r.skip_reason, outcome: r.receipt?.outcome ?? null })),
     });
     const failed = rows.filter((r) => r.exec_status === "failed" || r.exec_status === "ambiguous").length;

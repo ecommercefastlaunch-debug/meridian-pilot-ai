@@ -112,14 +112,21 @@ Good to know:
   time." Nothing happens.
 - The windows: refresh until the next refresh; morning summary 8 AM to noon; noon plan noon to 8 PM;
   publish 8 PM to 11:59 PM; cutoff from review close to 11:59 PM; learning 11 PM to 8 AM.
-- Duet's calls land a few seconds after the minute. If the 8 PM call was a little late, review closes a
-  little after 10 PM, and a 10 PM call that comes up to two minutes early waits for it. If the plan was
+- Duet's calls are expected to land a few seconds after the minute (not yet checked with Duet). If the
+  8 PM call was a little late, review closes a little after 10 PM, and a 10 PM call that comes up to two
+  minutes early waits for it. So the 10 PM reply can take up to about 2 minutes. If the plan was
   published much later (say 9:30 PM), the 10 PM call leaves it alone. Press **Run approved actions now** on
   the Autopilot page once review has closed, before 11:59 PM. Otherwise it expires unsent.
+- The 10 PM run stops taking new actions about 4 minutes after the call started, so it can always answer.
+  If a big plan doesn't finish in that time, the reply says "Stopped before the time limit", with how many
+  actions were not sent yet. That is a partial run: what was sent stays sent, and the rest waits. Call
+  `run_cutoff` again or press **Run approved actions now** before 11:59 PM, and it sends only the rest.
 - Duet may ask you to allow `run_cutoff`. That is expected: the tool is honestly marked as one that changes
   things (it pauses ads and changes budgets on Meta), and the app does not try to get around Duet's own
-  approval step. Allowing it is your choice. If Duet keeps asking every night, the 10 PM run will not happen
-  unattended; use **Run approved actions now** instead, and tell the builder.
+  approval step. Allowing it is your choice.
+- If Duet keeps asking you to allow `run_cutoff`, keep the daily cycle on, with its authorization. Each
+  night after review closes (10 PM), the owner presses **Run approved actions now** on the Autopilot page,
+  before 11:59 PM. If the cycle is off, nothing runs at all, and that button sends nothing either.
 
 ## 3. Check Duet before going live (spec section 16)
 
@@ -132,13 +139,15 @@ cycle is still off, so nothing can run.
    Every hour for the next 3 hours, call the Ads Autopilot tool cycle_status for brand OGIMI. Do not call any other tool. Report the result.
    ```
 
-2. One routine that calls `run_cutoff` while the daily cycle is off, for example once at 3:15 PM:
+2. One routine that calls `run_cutoff` while the daily cycle is off, once at 10:05 PM (inside the cutoff's
+   window, so it tests the "cycle off" path, not the time window):
 
    ```text
-   At 3:15 PM Asia/Manila today, call the Ads Autopilot tool run_cutoff for brand OGIMI. Do not call any other tool. Report the result.
+   At 10:05 PM Asia/Manila today, call the Ads Autopilot tool run_cutoff for brand OGIMI. Do not call any other tool. Report the result.
    ```
 
-   Expected reply: "The cutoff opens at 10:00 PM Manila time." Nothing runs.
+   Expected reply: a result with an empty plans list. With the cycle off there is no plan, so nothing is
+   sent.
 
 Record what happened:
 
@@ -147,8 +156,8 @@ Record what happened:
 | `cycle_status` every hour, 3 times | | | | | |
 | `run_cutoff` with the cycle off | | | | | |
 
-If Duet asked for approval on `run_cutoff`, keep the cycle off for unattended nights. The page says the
-cutoff needs your manual button.
+If Duet asked for approval on `run_cutoff`, follow the last point of section 2: the cycle stays on, and the
+owner presses **Run approved actions now** each night after review closes.
 
 ## 4. Turn it on
 
@@ -227,8 +236,11 @@ The outcome text now goes in a new **Outcome summary** column. You can hide the 
 ### What it looks like
 
 Review open (8:45 PM, demo data): [desktop](screenshots/cycle-review-desktop.png),
-[phone](screenshots/cycle-review-phone.png). After the cutoff (10:20 PM, with receipts):
-[desktop](screenshots/cycle-after-desktop.png), [phone](screenshots/cycle-after-phone.png). Setup
+[phone](screenshots/cycle-review-phone.png). After the cutoff: [desktop](screenshots/cycle-after-desktop.png),
+[phone](screenshots/cycle-after-phone.png). There, tonight's plan card (two actions ran, with receipts) is
+seeded demo data, not a real run, and so are the Activity days marked "Ran". The oldest Activity day is a real
+cutoff on the demo data. It sent nothing, so it shows "Finished, nothing sent". On the phone shots the bottom
+menu and chat button are hidden for the full-page capture. Setup
 (authorizations, limits, offer numbers, stops, Notion, research, guidance):
 [desktop](screenshots/cycle-setup-desktop.png), [phone](screenshots/cycle-setup-phone.png).
 
@@ -261,8 +273,9 @@ account, no spend.
 | Only the 10 PM cutoff writes to Meta, one write per action (one 1:1:1 launch per test); every other routine only reads | same file, counting every Meta read and write | 3 actions ran, 3 sets of writes, 0 writes from other routines |
 | No response means pending actions run; a disapproved action is skipped | same file | pass |
 | Duet unavailable: no calls, the missed slots are listed, nothing runs and Meta is not even read | same file | 5 missed slots at 11:59 PM, 7 after midnight, 0 Meta calls |
-| The midnight boundary: a 11:50 PM cutoff belongs to that day; a 12:10 AM refresh belongs to the next day; a test starting 12:20 AM reserves its money on that account day | same file | pass |
-| Every routine called twice, and the cutoff twice at the same moment: no extra write, one run per slot | same file | pass |
+| The midnight boundary: an 11:50 PM cutoff belongs to that day; a 12:10 AM refresh belongs to the next day; a test starting 12:20 AM reserves its money on that account day | same file | pass |
+| Every routine called twice. The first two 10 PM calls arrive at the same moment, on a plan nothing was sent for yet: each action is sent exactly once, and later calls send nothing more. One run per slot | same file | pass |
+| The 10 PM run stops taking new actions at its time limit, says how many were not sent, and the next call sends only those | `tests/34-cycle-cutoff.test.ts` | pass |
 | A chat budget change during the cutoff waits for the cycle lock (two real database connections), drops nothing already sent, and is made against the new budget | same file | pass |
 | The 6 PM refresh (and the housekeeping it queues) launches nothing | same file | pass |
 | The whole test suite, types, the build and the browser tests | `npm test`, `npm run typecheck`, `npm run build`, `npx playwright test` | 518 tests in 42 files pass; types clean; build passes; 27 of 28 browser tests pass on the full run, and the one known flaky phone test passes when run alone |

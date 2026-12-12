@@ -117,6 +117,17 @@ export const PLAN_STATE_LABEL: Record<string, string> = {
 };
 export const PLAN_STATE_TONE: Record<string, Tone> = { done: "ok", expired: "neutral", no_authority: "warn", draft: "neutral", review: "warn", locked: "neutral", superseded: "neutral", not_live_review: "warn", not_live: "warn" };
 
+/** A plan's badge. A finished plan that sent nothing is never called "Ran". */
+export function planBadge(state: string, actions: Array<{ execStatus: string }>): { label: string; tone: Tone } {
+  if (state === "done" && !actions.some((a) => a.execStatus === "executed")) return { label: "Finished, nothing sent", tone: "neutral" };
+  return { label: PLAN_STATE_LABEL[state] ?? state, tone: PLAN_STATE_TONE[state] ?? "neutral" };
+}
+
+/** An action's detail line: the parts that have text, each shown once, joined with a dot. */
+export function detailLine(parts: Array<string | null | undefined>): string {
+  return [...new Set(parts.filter((x): x is string => !!x))].join(" · ");
+}
+
 export const ROUTINE_LABEL: Record<string, string> = {
   refresh: "data refresh", morning_summary: "morning summary", plan: "noon plan", publish: "evening publish", cutoff: "10 PM cutoff", learning: "learning pass",
 };
@@ -145,7 +156,7 @@ export function describeCutoff(r: CutoffReport): string {
   parts.push(`${skipped.length} skipped${why(skipped)}`);
   parts.push(`${failed.length} failed${why(failed)}`);
   if (waiting.length) parts.push(`${waiting.length} waiting to retry before 11:59 PM${why(waiting)}`);
-  return `Tonight's plan: ${parts.join("; ")}.`;
+  return `Tonight's plan: ${parts.join("; ")}.${r.stopped ? ` ${r.stopped}` : ""}`;
 }
 
 /**

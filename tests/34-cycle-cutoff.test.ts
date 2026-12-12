@@ -20,7 +20,8 @@ import { CYCLE_ACTIONS, saveCycleAuthorization } from "@/cycle/authorization";
 import { decisionEvidence } from "@/cycle/evidence";
 import { currentPlans, editAction, publishPlans, reviewAction, submitPlan, type PlanActionRow } from "@/cycle/plans";
 import { refreshData } from "@/cycle/refresh";
-import { eligibleActions, expireStalePlans, runApprovedNow, runCutoff } from "@/cycle/cutoff";
+import { CUTOFF_DEADLINE_MS, eligibleActions, expireStalePlans, runApprovedNow, runCutoff } from "@/cycle/cutoff";
+import { describeCutoff } from "@/ui/cycle/labels";
 
 /**
  * The 10 PM cutoff on the simulated Meta adapter (APP_ENV=demo): no money moves. The cutoff is the only
@@ -289,6 +290,25 @@ describe("the 10 PM cutoff", () => {
     expect((await actionsNow()).map((a) => a.execStatus)).toEqual(["executed", "executed"]);
   });
 
+  it("an overlapping call never skips an increase whose funding pause the other call is still sending", async () => {
+    await published([moveOf("pause", LOSER), moveOf("budget_increase", READY)]);
+    await setNow(TEN);
+    // while the first call is sending the funding pause, a second 10 PM call runs from start to finish
+    let second: Promise<unknown> | null = null;
+    const h = hookFactory(async (prop, args) => {
+      if (prop === "setStatus" && args[1] === LOSER && !second) {
+        second = runCutoff(brand, TEN, { caller: "test", factory: h.factory });
+        await second;
+      }
+    });
+    await runCutoff(brand, TEN, { caller: "test", factory: h.factory });
+    const rows = await actionsNow();
+    expect(byMove(rows, moveOf("pause", LOSER)).execStatus).toBe("executed");
+    expect(byMove(rows, moveOf("budget_increase", READY))).toMatchObject({ execStatus: "executed", skipReason: null });
+    expect(h.writes).toEqual([`setStatus:${LOSER}`, `setDailyBudget:${READY}`]);
+    expect((await plans())[0].status).toBe("done");
+  });
+
   it("disapproving a funding pause blocks the dependent increase", async () => {
     const p = await published([moveOf("pause", LOSER), moveOf("budget_increase", READY)]);
     await review(byMove(p.actions, moveOf("pause", LOSER)), "disapprove");
@@ -326,6 +346,66 @@ describe("the 10 PM cutoff", () => {
     expect(c.writes).toEqual([`setStatus:${TEST}`]);
     const [run] = await db()<{ status: string }[]>`select status from cycle_runs where brand_id = ${brand} and routine = 'cutoff'`;
     expect(run.status).toBe("done");
+  });
+
+  it("stops claiming new actions at its time limit, says so, and the next call sends the rest (R30)", async () => {
+    await published([moveOf("pause", TEST), moveOf("pause", LOSER)]);
+    // a wall clock that jumps past the limit as soon as the first write is sent
+    let wall = 1_000_000;
+    const h = hookFactory((prop) => { if (prop === "setStatus") wall += CUTOFF_DEADLINE_MS; });
+    await setNow(TEN);
+    const first = await runCutoff(brand, TEN, { caller: "test", factory: h.factory, startedAtMs: 1_000_000, wallNow: () => wall });
+    expect(h.writes).toHaveLength(1);
+    expect(first.stopped).toBe("Stopped before the time limit; 1 action not sent yet. Call run_cutoff again or press Run approved actions now before 11:59 PM.");
+    const rows = await actionsNow();
+    expect(rows.map((r) => r.execStatus).sort()).toEqual(["executed", "not_dispatched"]);
+    expect((await plans())[0].status).toBe("executing");
+    expect(first.plans[0].result).toBe("Running: 1 ran, 0 skipped, 1 waiting");
+    const [run] = await db()<{ status: string }[]>`select status from cycle_runs where brand_id = ${brand} and routine = 'cutoff'`;
+    expect(run.status).toBe("partial");
+    expect(describeCutoff(first)).toContain("Stopped before the time limit; 1 action not sent yet.");
+
+    // the next call for the slot resumes: only the unsent action is sent, once
+    const c = countingFactory();
+    const second = await cutoff(at(D, "22:06"), c.factory);
+    expect(c.writes).toHaveLength(1);
+    expect(c.writes[0]).not.toBe(h.writes[0]); // the other object
+    expect(second.stopped).toBeUndefined();
+    expect(second.plans[0].result).toBe("Ran: 2 ran, 0 skipped");
+    const [done] = await db()<{ status: string }[]>`select status from cycle_runs where brand_id = ${brand} and routine = 'cutoff'`;
+    expect(done.status).toBe("done");
+  });
+
+  it("counts the time before it started and the wait for review toward its limit (R30)", async () => {
+    // the request started 250 s ago (on the wall clock): nothing is claimed
+    await published([moveOf("pause", TEST), moveOf("pause", LOSER)]);
+    const c = countingFactory();
+    await setNow(TEN);
+    const late = await runCutoff(brand, TEN, { caller: "test", factory: c.factory, startedAtMs: Date.now() - CUTOFF_DEADLINE_MS });
+    expect(c.writes).toEqual([]);
+    expect(late.stopped).toBe("Stopped before the time limit; 2 actions not sent yet. Call run_cutoff again or press Run approved actions now before 11:59 PM.");
+    expect((await actionsNow()).map((r) => r.execStatus)).toEqual(["not_dispatched", "not_dispatched"]);
+  });
+
+  it("the wait for a review about to close counts toward the limit (R30)", async () => {
+    await published([moveOf("pause", TEST)], new Date(EIGHT.getTime() + 3000));
+    const c = countingFactory();
+    await setNow(TEN);
+    // a 2-second limit, shorter than the 3-second wait for review to close
+    const r = await runCutoff(brand, TEN, { caller: "test", factory: c.factory, deadlineMs: 2000 });
+    expect(c.writes).toEqual([]);
+    expect(r.stopped).toBe("Stopped before the time limit; 1 action not sent yet. Call run_cutoff again or press Run approved actions now before 11:59 PM.");
+  });
+
+  it("a plan that finished with nothing sent says so, in the result and the alert (R30)", async () => {
+    const p = await published([moveOf("pause", TEST)]);
+    await review(byMove(p.actions, moveOf("pause", TEST)), "disapprove");
+    const c = countingFactory();
+    const report = await cutoff(TEN, c.factory);
+    expect(c.writes).toEqual([]);
+    expect(report.plans[0].result).toBe("Finished, nothing sent: 0 ran, 1 skipped");
+    const [alert] = await db()<{ title: string; body: string }[]>`select title, body from alerts where brand_id = ${brand} and kind = 'cycle_result' and dedupe_key = ${`cycle_result:${p.id}`}`;
+    expect(alert).toMatchObject({ title: "Tonight's plan finished. Nothing was sent.", body: "0 ran, 1 skipped." });
   });
 
   it("an object changed on Meta is skipped as stale", async () => {

@@ -10,6 +10,7 @@ const challenge = () => ({ "WWW-Authenticate": `Bearer resource_metadata="${base
 
 /** Streamable HTTP MCP endpoint: one JSON-RPC message (or a batch) per POST, JSON response. */
 export async function POST(req: Request) {
+  const startedAtMs = Date.now(); // the 10 PM cutoff's time limit counts from the request's start
   const p = await principalFor(req.headers.get("authorization"));
   if (!p) return NextResponse.json({ error: "invalid_token", resource: resourceUrl() }, { status: 401, headers: challenge() });
   let body: unknown;
@@ -27,7 +28,7 @@ export async function POST(req: Request) {
       out.push({ jsonrpc: "2.0", id: (m as { id?: unknown })?.id ?? null, error: { code: -32600, message: "Invalid request" } });
       continue;
     }
-    const r = await handleRpc(m as never, p);
+    const r = await handleRpc(m as never, p, startedAtMs);
     if (r) out.push(r);
   }
   if (!out.length) return new Response(null, { status: 202 });

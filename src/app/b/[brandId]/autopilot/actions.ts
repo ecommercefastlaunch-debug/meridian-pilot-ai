@@ -104,13 +104,14 @@ export async function cancelAction(fd: FormData) {
 
 /** "Run approved actions now": the cutoff's own function, under the same rules and keys, once review has closed. Owner only. */
 export async function runApprovedNowAction(fd: FormData) {
+  const startedAtMs = Date.now(); // the cutoff's time limit counts from the request's start
   return runAction(fd, MEMBERS, async (u, brandId) => {
     const now = await withSystem((tx) => appNow(tx));
     const statuses = () => withSystem((tx) => tx<{ id: string; exec_status: string }[]>`
       select a.id, a.exec_status from plan_actions a join daily_plans p on p.id = a.plan_id where p.brand_id = ${brandId} and p.cycle_date = ${manilaDate(now)}::date`);
     const before = new Map((await statuses()).map((a) => [a.id, a.exec_status]));
     try {
-      return describeCutoff(await runApprovedNow(brandId, who(u, brandId), now));
+      return describeCutoff(await runApprovedNow(brandId, who(u, brandId), now, undefined, startedAtMs));
     } catch (e) {
       if (e instanceof UserError) throw e; // a refusal, before anything was sent
       // some actions may already have gone to Meta: never claim nothing changed

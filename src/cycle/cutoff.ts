@@ -73,6 +73,8 @@ const defaultFactory: AdapterFactory = (id, p) => adapterForConnection(id, p);
 export interface CutoffReport {
   slot: string;
   plans: Array<{ planId: string; account: string; version: number; result: string; actions: Array<{ id: string; kind: string; exec_status: string; reason: string | null }> }>;
+  /** Set when the run stopped claiming actions at its time limit and some are still unsent (the next call resumes). */
+  stopped?: string;
 }
 
 export interface EligibilityContext {
@@ -260,6 +262,12 @@ async function runActionAt(run: RunCtx, a: PlanActionRow): Promise<void> {
   const now = await withSystem((tx) => appNow(tx));
   const c: RunCtx = { ...run, now };
   const deadline = deadlineOf(c.plan);
+  // an overlapping call is still sending what pays for this one: left unclaimed, never skipped. The call sending the
+  // funding action reaches this one next in its own list (or the next call does, once that action is settled).
+  if (a.fundedBy.length) {
+    const inFlight = await withSystem((tx) => tx`select 1 from plan_actions where id = any(${a.fundedBy}) and exec_status = 'dispatched' limit 1`);
+    if (inFlight.length) return;
+  }
   // the claim: only one caller ever gets a row back, and only then may it call Meta
   const claimed = await withSystem((tx) => tx`
     update plan_actions set exec_status = 'dispatched', dispatched_at = ${now}
@@ -463,6 +471,9 @@ async function recordCycleDecision(c: RunCtx, a: PlanActionRow, proposalId: stri
 
 const TERMINAL_PLAN = ["done", "expired", "no_authority", "draft", "superseded"];
 const PLAN_RESULT: Record<string, string> = { done: "Ran", expired: "Expired", no_authority: NO_AUTHORIZATION, draft: "Not published", superseded: "Replaced by a newer version" };
+/** A finished plan in which no action was sent: never called "Ran". */
+export const NOTHING_SENT = "Finished, nothing sent";
+const NOTHING_SENT_TITLE = "Tonight's plan finished. Nothing was sent.";
 
 /** Short, under the cycle lock, no Meta call: close review, re-check, decide what runs and record what does not. */
 async function prepare(brandId: string, planId: string, now: Date): Promise<{ plan: PlanRow; run: PlanActionRow[]; auth: CycleAuthorization | null; result?: string }> {
@@ -470,7 +481,13 @@ async function prepare(brandId: string, planId: string, now: Date): Promise<{ pl
     await cycleLock(tx, brandId);
     const [row] = await tx`select * from daily_plans where id = ${planId} and brand_id = ${brandId} for update`;
     const plan = toPlan(row);
-    if (!["published", "review_closed", "executing"].includes(plan.status)) return { plan, run: [], auth: null, result: PLAN_RESULT[plan.status] ?? plan.status };
+    if (!["published", "review_closed", "executing"].includes(plan.status)) {
+      if (plan.status === "done") {
+        const [x] = await tx<{ n: number }[]>`select count(*)::int as n from plan_actions where plan_id = ${plan.id} and exec_status = 'executed'`;
+        if (x.n === 0) return { plan, run: [], auth: null, result: NOTHING_SENT };
+      }
+      return { plan, run: [], auth: null, result: PLAN_RESULT[plan.status] ?? plan.status };
+    }
     if (plan.status === "published" && (!plan.reviewClosesAt || now < plan.reviewClosesAt)) {
       return { plan, run: [], auth: null, result: plan.reviewClosesAt ? `Review still open until ${clockLabel(plan.reviewClosesAt)}` : "Review still open" };
     }
@@ -514,12 +531,12 @@ async function close(brandId: string, plan: PlanRow, caller: Caller): Promise<st
     const [done] = await tx`update daily_plans set status = 'done' where id = ${plan.id} and status = 'executing' returning id`;
     if (done) {
       await raiseAlert(tx, {
-        brandId, severity: n("failed") || n("ambiguous") ? "warning" : "info", kind: "cycle_result", title: "Tonight's plan ran", body: `${summary}.`,
+        brandId, severity: n("failed") || n("ambiguous") ? "warning" : "info", kind: "cycle_result", title: n("executed") ? "Tonight's plan ran" : NOTHING_SENT_TITLE, body: `${summary}.`,
         dedupeKey: `cycle_result:${plan.id}`, adAccountMetaId: plan.adAccountMetaId, link: "/autopilot", evidence: { planId: plan.id, version: plan.version, counts: Object.fromEntries(rows.map((r) => [r.exec_status, r.n])) },
       });
       await audit(tx, { brandId, actor: `system:cycle:${caller}`, action: "cycle.plan_ran", target: `plan:${plan.id}`, detail: { counts: Object.fromEntries(rows.map((r) => [r.exec_status, r.n])) } });
     }
-    return `Ran: ${summary}`;
+    return `${n("executed") ? "Ran" : NOTHING_SENT}: ${summary}`;
   });
 }
 
@@ -544,10 +561,37 @@ async function afterImminentClose(plans: PlanRow[], now: Date): Promise<Date> {
 }
 
 /**
+ * The cutoff stops claiming new actions once this long has passed since its request started, on the wall clock (so the
+ * wait for a review about to close counts). That leaves room inside the 300 s function limit to settle what was
+ * claimed and answer; what was not claimed stays unsent and the next call for the slot picks it up.
+ */
+export const CUTOFF_DEADLINE_MS = 250_000;
+
+export interface CutoffOptions {
+  caller: Caller;
+  factory?: AdapterFactory;
+  user?: { id: string };
+  /** When the request started, on the wall clock (ms). Defaults to when runCutoff was called. */
+  startedAtMs?: number;
+  /** The wall clock, for tests. */
+  wallNow?: () => number;
+  /** The time limit, for tests. Defaults to CUTOFF_DEADLINE_MS. */
+  deadlineMs?: number;
+}
+
+const stoppedText = (n: number) =>
+  `Stopped before the time limit; ${n} action${n === 1 ? "" : "s"} not sent yet. Call run_cutoff again or press Run approved actions now before 11:59 PM.`;
+
+/**
  * The 10 PM run (and "Run approved actions now"). A repeat call for the same slot returns the stored result
  * once every plan is finished; until then it resumes: actions still not dispatched or deferred are picked up.
  */
-export async function runCutoff(brandId: string, calledAt: Date, opts: { caller: Caller; factory?: AdapterFactory; user?: { id: string } }): Promise<CutoffReport> {
+export async function runCutoff(brandId: string, calledAt: Date, opts: CutoffOptions): Promise<CutoffReport> {
+  const wallNow = opts.wallNow ?? Date.now;
+  const startedAt = opts.startedAtMs ?? wallNow();
+  const limit = opts.deadlineMs ?? CUTOFF_DEADLINE_MS;
+  const overdue = () => wallNow() - startedAt >= limit;
+  let stopped = false;
   let now = calledAt;
   const s = slotFor("cutoff", now);
   if ("refused" in s) throw new UserError(s.refused);
@@ -565,15 +609,25 @@ export async function runCutoff(brandId: string, calledAt: Date, opts: { caller:
     const plans = await withSystem((tx) => currentPlans(tx, brandId, s.cycleDate));
     now = await afterImminentClose(plans, now);
     for (const p of plans) {
-      const prep = await prepare(brandId, p.id, now);
-      let result = prep.result ?? null;
-      if (!result) {
-        if (!prep.auth) result = await close(brandId, prep.plan, opts.caller);
-        else {
-          const note = `Standing authorization ${prep.auth.id}, plan v${prep.plan.version}, review closed ${clockLabel(prep.plan.reviewClosesAt ?? now)}`;
-          const ctx: RunCtx = { brandId, plan: prep.plan, auth: prep.auth, note, factory, now, caller: opts.caller };
-          for (const a of prep.run) await runActionAt(ctx, a);
-          result = await close(brandId, prep.plan, opts.caller);
+      let result: string | null = null;
+      if (stopped || overdue()) {
+        // past the time limit: this plan is left as it is for the next call
+        stopped = true;
+        result = "Not started before the time limit";
+      } else {
+        const prep = await prepare(brandId, p.id, now);
+        result = prep.result ?? null;
+        if (!result) {
+          if (!prep.auth) result = await close(brandId, prep.plan, opts.caller);
+          else {
+            const note = `Standing authorization ${prep.auth.id}, plan v${prep.plan.version}, review closed ${clockLabel(prep.plan.reviewClosesAt ?? now)}`;
+            const ctx: RunCtx = { brandId, plan: prep.plan, auth: prep.auth, note, factory, now, caller: opts.caller };
+            for (const a of prep.run) {
+              if (overdue()) { stopped = true; break; } // nothing new is claimed past the limit; this one stays unsent
+              await runActionAt(ctx, a);
+            }
+            result = await close(brandId, prep.plan, opts.caller);
+          }
         }
       }
       const rows = (await withSystem((tx) => tx`select * from plan_actions where plan_id = ${p.id} order by priority, created_at, id`)).map(toAction);
@@ -584,6 +638,13 @@ export async function runCutoff(brandId: string, calledAt: Date, opts: { caller:
     }
     const statuses = await withSystem((tx) => tx<{ status: string }[]>`select status from daily_plans where brand_id = ${brandId} and cycle_date = ${s.cycleDate} and status <> 'superseded'`);
     const finished = statuses.every((x) => TERMINAL_PLAN.includes(x.status));
+    if (stopped) {
+      const [u] = await withSystem((tx) => tx<{ n: number }[]>`
+        select count(*)::int as n from plan_actions a join daily_plans p on p.id = a.plan_id
+        where p.brand_id = ${brandId} and p.cycle_date = ${s.cycleDate} and p.status in ('published', 'review_closed', 'executing')
+          and a.exec_status in ('not_dispatched', 'deferred') and a.review_status in ('pending', 'approved') and not (a.material_edit and a.review_status = 'pending')`);
+      if (u.n > 0) report.stopped = stoppedText(u.n);
+    }
     await withSystem(async (tx) => {
       await finishRun(tx, begun.run.id, finished ? "done" : "partial", report as unknown as Record<string, unknown>);
       await audit(tx, { brandId, actor: opts.user ? `user:${opts.user.id}` : `system:cycle:${opts.caller}`, action: "cycle.cutoff", detail: { slot: report.slot, caller: opts.caller, plans: report.plans.map((p) => ({ planId: p.planId, result: p.result })) } });
@@ -596,7 +657,7 @@ export async function runCutoff(brandId: string, calledAt: Date, opts: { caller:
 }
 
 /** "Run approved actions now": the owner runs the same cutoff, under the same keys, once review has closed and before 11:59 PM. */
-export async function runApprovedNow(brandId: string, user: { id: string; role: string }, now: Date, factory?: AdapterFactory): Promise<CutoffReport> {
+export async function runApprovedNow(brandId: string, user: { id: string; role: string }, now: Date, factory?: AdapterFactory, startedAtMs?: number): Promise<CutoffReport> {
   if (user.role !== "owner") throw new UserError("Only the owner can run approved actions now");
   const s = slotFor("cutoff", now);
   if ("refused" in s) throw new UserError("Approved actions can run only after review closes and before 11:59 PM");
@@ -607,5 +668,5 @@ export async function runApprovedNow(brandId: string, user: { id: string; role: 
     const first = open.map((p) => p.reviewClosesAt).filter((d): d is Date => !!d).sort((x, y) => x.getTime() - y.getTime())[0];
     throw new UserError(first ? `Review is still open until ${clockLabel(first)}` : "Review is still open");
   }
-  return runCutoff(brandId, now, { caller: "owner_manual", factory, user });
+  return runCutoff(brandId, now, { caller: "owner_manual", factory, user, startedAtMs });
 }

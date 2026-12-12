@@ -207,7 +207,7 @@ export function toolList() {
 
 type Rpc = { jsonrpc: "2.0"; id?: string | number | null; method: string; params?: Record<string, unknown> };
 
-export async function handleRpc(msg: Rpc, p: McpPrincipal): Promise<Record<string, unknown> | null> {
+export async function handleRpc(msg: Rpc, p: McpPrincipal, startedAtMs: number = Date.now()): Promise<Record<string, unknown> | null> {
   const ok = (result: unknown) => ({ jsonrpc: "2.0", id: msg.id ?? null, result });
   const fail = (code: number, message: string) => ({ jsonrpc: "2.0", id: msg.id ?? null, error: { code, message } });
   if (msg.id === undefined) return null; // notification: nothing to answer
@@ -227,7 +227,7 @@ export async function handleRpc(msg: Rpc, p: McpPrincipal): Promise<Record<strin
       return ok({ tools: toolList() });
     case "tools/call": {
       const name = String(msg.params?.name ?? "") as ToolName;
-      if (isCycleTool(name)) return ok(await callCycleTool(name, p, msg.params?.arguments ?? {}));
+      if (isCycleTool(name)) return ok(await callCycleTool(name, p, msg.params?.arguments ?? {}, startedAtMs));
       if (!Object.hasOwn(TOOLS, name)) return fail(-32602, `Unknown tool ${name}`);
       const tool = TOOLS[name];
       if (!p.scopes.has(tool.scope)) return ok({ isError: true, content: [{ type: "text", text: `This connection was not granted ${tool.scope}. Reconnect and allow it.` }] });
