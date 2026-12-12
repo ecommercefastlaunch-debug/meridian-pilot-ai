@@ -169,6 +169,7 @@ create table if not exists research_skips (
   created_at timestamptz not null default now()
 );
 create index if not exists research_skips_brand on research_skips (brand_id, at);
+create unique index if not exists research_skips_once on research_skips (brand_id, youtube_id);
 
 -- global (not per brand): versions of the skill files the cycle uses
 create table if not exists skill_versions (

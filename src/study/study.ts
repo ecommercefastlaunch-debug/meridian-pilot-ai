@@ -164,11 +164,12 @@ async function finish(v: { id: string; brand_id: string; url: string }, status: 
       duration_seconds = coalesce(${meta.duration_seconds}, duration_seconds), transcript_coverage = ${coverage}, frames_analyzed = ${lesson && env().CHAT_PROVIDER !== "mac_cli" ? seen.frames.length : 0},
       reviewed_at = case when ${status} = 'reviewed' then now() else reviewed_at end where id = ${v.id}`;
     // a video found by research that could not be read is logged, so the day can be topped up
-    if (status === "skipped") await tx`insert into research_skips (brand_id, youtube_id, reason) select brand_id, youtube_id, ${reason ?? "Skipped"} from study_videos where id = ${v.id} and source = 'youtube_search'`;
+    if (status === "skipped") await tx`insert into research_skips (brand_id, youtube_id, reason) select brand_id, youtube_id, ${reason ?? "Skipped"} from study_videos where id = ${v.id} and source = 'youtube_search' on conflict do nothing`;
     // same title and channel as a video already reviewed: flag it, keep both
     if (meta.title) await tx`update study_videos s set near_duplicate_of = o.id from study_videos o where s.id = ${v.id} and o.brand_id = s.brand_id and o.id <> s.id
       and o.status = 'reviewed' and lower(o.title) = lower(${meta.title}) and coalesce(o.channel, '') = coalesce(${meta.channel}, '')`;
-    const watched = [seen.transcript ? `transcript ${coverage}% of the video` : (seen.transcriptNote ?? "no transcript"), `${seen.frames.length} frame(s)${lesson ? " read" : ""}`].join(", ");
+    const framesRead = lesson && env().CHAT_PROVIDER === "mac_cli" ? 0 : seen.frames.length;
+    const watched = [seen.transcript ? `transcript ${coverage}% of the video` : (seen.transcriptNote ?? "no transcript"), `${framesRead} frame(s)${lesson ? " read" : ""}`].join(", ");
     await queueNotion(tx, v.brand_id, "research", `video:${v.id}`, {
       title: meta.title ?? v.url, url: v.url, status, watched, lesson: lesson?.summary ?? null, skip_reason: reason,
       tactics: lesson?.tactics.map((t) => `${t.claim} (${t.evidence})`) ?? [], studied_at: new Date().toISOString(),

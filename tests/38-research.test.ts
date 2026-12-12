@@ -12,6 +12,7 @@ import { queueResearch, researchReport } from "@/research/daily";
 import { allowedMoves } from "@/cycle/moves";
 import { movesInputFor } from "@/cycle/evidence";
 import { runDailyLearning } from "@/cycle/learning";
+import { cycleLock } from "@/cycle/invalidate";
 
 /**
  * YouTube research. A fake fetch stands in for the YouTube Data API and a fake viewer for the Mac worker's browser:
@@ -211,13 +212,72 @@ describe("YouTube research", () => {
   it("runDailyLearning reports the research it queued", async () => {
     const { brand: b } = await cycleBrand();
     const api = fakeApi();
-    vi.stubGlobal("fetch", api.fetch);
     const now = at("2026-12-14", "23:00");
     await setNow(now);
-    const r = await runDailyLearning(b, now, { caller: "test" });
+    const r = await runDailyLearning(b, now, { caller: "test", fetch: api.fetch });
     expect(r.researchQueued).toBe(10);
     expect(api.calls()).toBeGreaterThan(0);
     const [{ n }] = await db()<{ n: number }[]>`select count(*)::int as n from study_videos where brand_id = ${b} and source = 'youtube_search'`;
     expect(n).toBe(10);
+  });
+
+  it("the cycle lock is not held while YouTube is being searched", async () => {
+    const { brand: b } = await cycleBrand();
+    const now = at("2026-12-14", "23:00");
+    await setNow(now);
+    let got: "lock" | "blocked" | null = null;
+    const api = fakeApi();
+    const fetch = (async (input: RequestInfo | URL) => {
+      if (got === null) {
+        got = await Promise.race([
+          sys(async (tx) => { await cycleLock(tx, b); return "lock" as const; }),
+          new Promise<"blocked">((res) => setTimeout(() => res("blocked"), 3000)),
+        ]);
+      }
+      return api.fetch(input);
+    }) as typeof globalThis.fetch;
+    const r = await runDailyLearning(b, now, { caller: "test", fetch });
+    expect(got).toBe("lock");
+    expect(r.researchQueued).toBe(10);
+  });
+
+  it("a research database error does not fail the learning run, and its results are kept", async () => {
+    const { brand: b } = await cycleBrand();
+    const now = at("2026-12-14", "23:00");
+    await setNow(now);
+    // a NUL character in a title makes Postgres refuse the insert
+    const bad = (async () => response([{ id: "nulvideo0001", title: "Bad \u0000 title", channelId: "c1" }])) as typeof globalThis.fetch;
+    const r = await runDailyLearning(b, now, { caller: "test", fetch: bad });
+    expect(r).toMatchObject({ researchQueued: 0 });
+    const [run] = await db()<{ status: string }[]>`select status from cycle_runs where brand_id = ${b} and routine = 'learning'`;
+    expect(run.status).toBe("done");
+    const [{ n }] = await db()<{ n: number }[]>`select count(*)::int as n from notion_outbox where brand_id = ${b} and collection = 'daily_summary'`;
+    expect(n).toBe(1);
+  });
+
+  it("under mac_cli the Notion note says no frames were read", async () => {
+    process.env.CHAT_PROVIDER = "mac_cli"; resetEnvCache();
+    try {
+      await sys((tx) => queueResearch(tx, brand, "daily", DAY1, { fetch: fakeApi().fetch }));
+      const [v] = await db()<{ id: string }[]>`select id from study_videos where brand_id = ${brand} limit 1`;
+      setClaudeCliExec(async () => ({ code: 0, stdout: JSON.stringify({ is_error: false, result: JSON.stringify(lesson) }) }));
+      await runStudy(v.id, "test", viewer({ transcript: talky, frames: [{ t: 1, jpeg: Buffer.from("x") }] }));
+      const [n] = await db()<{ payload: { watched: string } }[]>`select payload from notion_outbox where brand_id = ${brand} and collection = 'research'`;
+      expect(n.payload.watched).toMatch(/0 frame\(s\)/);
+    } finally { process.env.CHAT_PROVIDER = "api"; resetEnvCache(); }
+  });
+
+  it("a repeated skip is logged once, and the report labels a bootstrap day", async () => {
+    await sys((tx) => queueResearch(tx, brand, "bootstrap", DAY1, { fetch: fakeApi().fetch }));
+    await sys((tx) => queueResearch(tx, brand, "daily", DAY1, { fetch: fakeApi().fetch }));
+    const [v] = await db()<{ id: string; youtube_id: string }[]>`select id, youtube_id from study_videos where brand_id = ${brand} order by youtube_id limit 1`;
+    await runStudy(v.id, "test", viewer({ transcriptNote: "none" }));
+    await db()`update study_videos set status = 'queued' where id = ${v.id}`;
+    await runStudy(v.id, "test", viewer({ transcriptNote: "none" }));
+    const [{ n }] = await db()<{ n: number }[]>`select count(*)::int as n from research_skips where brand_id = ${brand} and youtube_id = ${v.youtube_id}`;
+    expect(n).toBe(1);
+    const rep = await sys((tx) => researchReport(tx, brand, "2026-12-14"));
+    expect(rep.target).toBe(60);
+    expect(rep.targetLabel).toBe("Bootstrap 50 + daily 10");
   });
 });

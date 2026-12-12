@@ -10,7 +10,7 @@ import { recordOutcome, type DecisionRow } from "@/autopilot/decisions";
 import { queueNotion } from "@/autopilot/notion-outbox";
 import { getSettings, type AutopilotSettings } from "@/autopilot/settings";
 import { loadMediaBuyerSkill } from "@/audience/skill";
-import { queueResearch } from "@/research/daily";
+import { queueResearchSplit } from "@/research/daily";
 import { manilaAt, slotFor } from "./clock";
 import { cycleLock } from "./invalidate";
 import { beginRun, finishRun, type Caller } from "./runs";
@@ -40,11 +40,13 @@ export const UNCERTAINTY = "Observational comparison of the days before and afte
 
 /**
  * The daily research batch: queues up to 10 YouTube videos for the study pipeline (see src/research/daily.ts) and
- * returns how many were queued. Research is learning material only; a failure here never fails the learning run.
+ * returns how many were queued. It runs after the learning transaction has committed, in its own short transactions
+ * and without the cycle lock, because it searches YouTube over the network. Research is learning material only, and
+ * a failure here is logged and never fails the learning run.
  */
-export async function queueDailyResearch(tx: Db, brandId: string, now: Date): Promise<number> {
+export async function queueDailyResearch(brandId: string, now: Date, opts: { fetch?: typeof fetch } = {}): Promise<number> {
   try {
-    return (await queueResearch(tx, brandId, "daily", now)).queued;
+    return (await queueResearchSplit(brandId, "daily", now, opts)).queued;
   } catch (e) {
     log.warn("learning: daily research could not be queued", { brandId, error: e instanceof Error ? e.message.slice(0, 200) : "unknown" });
     return 0;
@@ -60,7 +62,7 @@ interface Revisit {
   after: WindowFigures | null;
 }
 
-export async function runDailyLearning(brandId: string, now: Date, opts: { caller: Caller }): Promise<LearningResult> {
+export async function runDailyLearning(brandId: string, now: Date, opts: { caller: Caller; fetch?: typeof fetch }): Promise<LearningResult> {
   const s = slotFor("learning", now);
   if ("refused" in s) throw new UserError(s.refused);
   const begun = await withSystem((tx) => beginRun(tx, brandId, "learning", s.slot, opts.caller));
@@ -70,9 +72,11 @@ export async function runDailyLearning(brandId: string, now: Date, opts: { calle
     const result = await withSystem(async (tx) => {
       await cycleLock(tx, brandId);
       const r = await learn(tx, brandId, s.cycleDate, now);
-      await audit(tx, { brandId, actor: `system:cycle:${opts.caller}`, action: "cycle.learning", detail: { slot: s.slot.toISOString(), caller: opts.caller, revisited: r.revisited, researchQueued: r.researchQueued } });
+      await audit(tx, { brandId, actor: `system:cycle:${opts.caller}`, action: "cycle.learning", detail: { slot: s.slot.toISOString(), caller: opts.caller, revisited: r.revisited } });
       return r;
     });
+    // after the commit: the search is network work and must not hold the cycle lock
+    result.researchQueued = await queueDailyResearch(brandId, now, { fetch: opts.fetch });
     await withSystem((tx) => finishRun(tx, begun.run.id, "done", result as unknown as Record<string, unknown>));
     return result;
   } catch (e) {
@@ -111,9 +115,8 @@ async function learn(tx: Db, brandId: string, cycleDate: string, now: Date): Pro
     }
   }
 
-  const researchQueued = await queueDailyResearch(tx, brandId, now);
   const summary = await dailySummary(tx, brandId, cycleDate, now, labelled, waiting, unreadable);
-  return { revisited: labelled.length, summary, researchQueued };
+  return { revisited: labelled.length, summary, researchQueued: 0 };
 }
 
 async function revisit(tx: Db, d: DecisionRow, s: AutopilotSettings, accounts: Map<string, AccountFacts>, now: Date, skillVersion: string): Promise<Revisit> {
