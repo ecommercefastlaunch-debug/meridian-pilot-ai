@@ -10,6 +10,7 @@ import { recordOutcome, type DecisionRow } from "@/autopilot/decisions";
 import { queueNotion } from "@/autopilot/notion-outbox";
 import { getSettings, type AutopilotSettings } from "@/autopilot/settings";
 import { loadMediaBuyerSkill } from "@/audience/skill";
+import { queueResearch } from "@/research/daily";
 import { manilaAt, slotFor } from "./clock";
 import { cycleLock } from "./invalidate";
 import { beginRun, finishRun, type Caller } from "./runs";
@@ -38,11 +39,16 @@ const SCALING_KINDS = new Set(["increase", "promote"]);
 export const UNCERTAINTY = "Observational comparison of the days before and after one change, with no control group. Other changes, seasonality and late conversions can move these numbers, so treat it as evidence, not proof.";
 
 /**
- * Where the daily research batch is queued, returning how many videos were queued. The research pipeline is
- * attached here; until then the daily pass queues none.
+ * The daily research batch: queues up to 10 YouTube videos for the study pipeline (see src/research/daily.ts) and
+ * returns how many were queued. Research is learning material only; a failure here never fails the learning run.
  */
-export async function queueDailyResearch(_tx: Db, _brandId: string, _now: Date): Promise<number> {
-  return 0;
+export async function queueDailyResearch(tx: Db, brandId: string, now: Date): Promise<number> {
+  try {
+    return (await queueResearch(tx, brandId, "daily", now)).queued;
+  } catch (e) {
+    log.warn("learning: daily research could not be queued", { brandId, error: e instanceof Error ? e.message.slice(0, 200) : "unknown" });
+    return 0;
+  }
 }
 
 type Label = "supported" | "contradicted" | "inconclusive" | "observational" | "pending";

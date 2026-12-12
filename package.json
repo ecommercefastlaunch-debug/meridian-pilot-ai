@@ -25,6 +25,7 @@
     "setup:owner": "tsx scripts/create-owner.ts",
     "setup:password": "tsx scripts/set-password.ts",
     "setup:claude": "tsx scripts/setup-claude.ts",
+    "research": "tsx scripts/research.ts",
     "staging:verify": "tsx scripts/staging-verify.ts"
   },
   "dependencies": {

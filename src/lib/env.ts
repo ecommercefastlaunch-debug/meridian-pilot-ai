@@ -51,6 +51,8 @@ const schema = z.object({
   CHAT_PROVIDER: z.enum(["mac_cli", "api", "fixture"]).default("mac_cli"),
   /** The `claude` executable the worker runs for chat. */
   CLAUDE_CLI_PATH: z.string().default("claude"),
+  /** YouTube Data API key for daily research (optional): without it research queues nothing. Never logged. */
+  YOUTUBE_API_KEY: z.string().optional(),
   ALLOW_ACTIVATION: z.enum(["0", "1"]).optional(),
   GOOGLE_OAUTH_CLIENT_ID: z.string().optional(),
   GOOGLE_OAUTH_CLIENT_SECRET: z.string().optional(),
