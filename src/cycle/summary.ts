@@ -9,6 +9,7 @@ import { queueNotion } from "@/autopilot/notion-outbox";
 import { getSettings } from "@/autopilot/settings";
 import { manilaAt, manilaDate, type Routine } from "./clock";
 import { missedSlots } from "./runs";
+import { finishedOutcome } from "./outcome";
 
 /**
  * The 8 AM summary. It tells RD what happened since yesterday: whether the data is fresh, what each account
@@ -156,12 +157,16 @@ export async function publishMorningSummary(tx: Db, brandId: string, now: Date):
       select kind, exec_status, skip_reason, receipt from plan_actions where plan_id = ${p.id} order by priority, created_at, id`;
     receipts.push({
       planId: p.id, account: p.ad_account_meta_id, version: p.version, summary: p.summary,
-      result: p.status === "done" && !rows.some((r) => r.exec_status === "executed") ? "Finished, nothing sent" : PLAN_RESULT[p.status] ?? p.status,
+      result: p.status === "done" ? finishedOutcome(rows.map((r) => r.exec_status)).label : PLAN_RESULT[p.status] ?? p.status,
       actions: rows.map((r) => ({ kind: r.kind.replace(/_/g, " "), status: ACTION_STATUS[r.exec_status] ?? r.exec_status, reason: r.skip_reason, outcome: r.receipt?.outcome ?? null })),
     });
     const failed = rows.filter((r) => r.exec_status === "failed" || r.exec_status === "ambiguous").length;
     if (failed > 0) exceptions.push(`${failed} action(s) in last night's plan for ${p.ad_account_meta_id} did not finish cleanly`);
-    if (p.status === "expired") exceptions.push(`Last night's plan for ${p.ad_account_meta_id} expired without running`);
+    if (p.status === "expired") {
+      const ran = rows.filter((r) => r.exec_status === "executed").length;
+      const unrun = rows.filter((r) => r.exec_status === "expired").length;
+      exceptions.push(ran > 0 ? `Last night's plan for ${p.ad_account_meta_id}: ${ran} ran, ${unrun} expired without running` : `Last night's plan for ${p.ad_account_meta_id} expired without running`);
+    }
   }
   const [cs] = await tx<{ enabled: boolean; enabled_at: Date | null }[]>`select enabled, enabled_at from cycle_settings where brand_id = ${brandId}`;
   if (cs?.enabled && cs.enabled_at && cs.enabled_at <= manilaAt(yesterdayManila, "12:00") && plans.length === 0) exceptions.unshift("No plan was made yesterday");

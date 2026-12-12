@@ -39,7 +39,7 @@ export function MorningSummaryCard({ c }: { c: CycleView }) {
           <ul className="mt-1 space-y-1">
             {s.receipts.map((r) => (
               <li key={r.planId}>
-                <Tag tone={r.result === "Ran" ? "ok" : "neutral"}>{r.result}</Tag>{" "}
+                <Tag tone={r.result === "Ran" ? "ok" : r.result === "Finished, not confirmed" ? "warn" : "neutral"}>{r.result}</Tag>{" "}
                 <span className="text-ink-soft">{r.actions.length ? r.actions.map((a) => `${a.kind} ${a.status.toLowerCase()}`).join(", ") : "No actions"}</span>
               </li>
             ))}

@@ -231,6 +231,9 @@ describe("a finished plan's badge and an action's detail line (R30)", () => {
     expect(planBadge("done", [])).toEqual({ label: "Finished, nothing sent", tone: "neutral" });
     expect(planBadge("done", [{ execStatus: "skipped" }, { execStatus: "executed" }])).toEqual({ label: "Ran", tone: "ok" });
     expect(planBadge("review", [])).toEqual({ label: "Pending review", tone: "warn" });
+    // a change that may have reached Meta is never "nothing sent"
+    expect(planBadge("done", [{ execStatus: "ambiguous" }, { execStatus: "skipped" }])).toEqual({ label: "Finished, not confirmed", tone: "warn" });
+    expect(planBadge("done", [{ execStatus: "dispatched" }])).toEqual({ label: "Finished, not confirmed", tone: "warn" });
   });
 
   it("shows the same reason once", () => {

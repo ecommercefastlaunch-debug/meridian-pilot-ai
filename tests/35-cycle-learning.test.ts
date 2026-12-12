@@ -311,6 +311,24 @@ describe("the morning summary", () => {
       ]) }),
     ]);
   });
+  it("never says nothing was sent when a change is unconfirmed, and an expired plan that ran some says how many (R30)", async () => {
+    const [done] = await db()<{ id: string }[]>`insert into daily_plans (brand_id, ad_account_meta_id, cycle_date, version, status, summary, currency, published_at)
+      values (${brand}, ${acct}, '2026-12-11', 1, 'done', 'Pause the loser', 'PHP', ${at("2026-12-11", "20:00")}) returning id`;
+    await db()`insert into plan_actions (plan_id, brand_id, ad_account_meta_id, kind, meta_id, adset_meta_id, exec_status, reason, skip_reason)
+      values (${done.id}, ${brand}, ${acct}, 'pause', 'as_one', 'as_one', 'ambiguous', 'Pause the loser', 'Outcome unknown: timeout'),
+             (${done.id}, ${brand}, ${acct}, 'pause', 'as_two', 'as_two', 'skipped', 'Pause another', 'You disapproved this')`;
+    const [exp] = await db()<{ id: string }[]>`insert into daily_plans (brand_id, ad_account_meta_id, cycle_date, version, status, summary, currency, published_at)
+      values (${brand}, 'act_second', '2026-12-11', 1, 'expired', 'Two pauses', 'PHP', ${at("2026-12-11", "20:00")}) returning id`;
+    await db()`insert into plan_actions (plan_id, brand_id, ad_account_meta_id, kind, meta_id, adset_meta_id, exec_status, reason, skip_reason)
+      values (${exp.id}, ${brand}, 'act_second', 'pause', 'as_three', 'as_three', 'executed', 'Pause', null),
+             (${exp.id}, ${brand}, 'act_second', 'pause', 'as_four', 'as_four', 'expired', 'Pause', 'Not run by the cutoff')`;
+    const s = await sys((tx) => publishMorningSummary(tx, brand, at(D, "08:00")));
+    expect(s.receipts.find((r) => r.planId === done.id)!.result).toBe("Finished, not confirmed");
+    expect(JSON.stringify(s)).not.toMatch(/nothing (was )?sent/i);
+    expect(s.exceptions).toContain("Last night's plan for act_second: 1 ran, 1 expired without running");
+    expect(s.exceptions).not.toContain("Last night's plan for act_second expired without running");
+  });
+
   it("calls a finished plan that sent nothing \"Finished, nothing sent\", not \"Ran\" (R30)", async () => {
     const [plan] = await db()<{ id: string }[]>`insert into daily_plans (brand_id, ad_account_meta_id, cycle_date, version, status, summary, currency, published_at)
       values (${brand}, ${acct}, '2026-12-11', 1, 'done', 'Pause the loser', 'PHP', ${at("2026-12-11", "20:00")}) returning id`;

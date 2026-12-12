@@ -408,6 +408,79 @@ describe("the 10 PM cutoff", () => {
     expect(alert).toMatchObject({ title: "Tonight's plan finished. Nothing was sent.", body: "0 ran, 1 skipped." });
   });
 
+  it("a plan with an unconfirmed change and nothing else sent never says nothing was sent (R30)", async () => {
+    const p = await published([moveOf("pause", TEST), moveOf("pause", LOSER)]);
+    await review(byMove(p.actions, moveOf("pause", TEST)), "disapprove");
+    // LOSER was claimed at 10 PM and the run died mid-send: it may have reached Meta
+    await db()`update plan_actions set exec_status = 'dispatched', dispatched_at = ${TEN} where id = ${byMove(p.actions, moveOf("pause", LOSER)).id}`;
+    const c = countingFactory();
+    const report = await cutoff(at(D, "22:20"), c.factory);
+    expect(c.writes).toEqual([]);
+    expect(byMove(await actionsNow(), moveOf("pause", LOSER)).execStatus).toBe("ambiguous");
+    expect(report.plans[0].result).toBe("Finished, not confirmed: 0 ran, 1 skipped, 1 unconfirmed");
+    const [alert] = await db()<{ title: string }[]>`select title from alerts where brand_id = ${brand} and kind = 'cycle_result' and dedupe_key = ${`cycle_result:${p.id}`}`;
+    expect(alert.title).toBe("Tonight's plan finished. Some changes are not confirmed.");
+    expect(JSON.stringify(report)).not.toMatch(/nothing (was )?sent/i);
+  });
+
+  it("an increase whose funding pause Meta asked to wait is left for later, then sent once the pause runs (R30)", async () => {
+    await published([moveOf("pause", LOSER), moveOf("budget_increase", READY)]);
+    const busy = busyOn(LOSER);
+    await cutoff(TEN, busy.factory);
+    let rows = await actionsNow();
+    expect(byMove(rows, moveOf("pause", LOSER)).execStatus).toBe("deferred");
+    expect(byMove(rows, moveOf("budget_increase", READY))).toMatchObject({ execStatus: "not_dispatched", skipReason: null });
+    expect(busy.writes).toEqual([]);
+    const [run] = await db()<{ status: string }[]>`select status from cycle_runs where brand_id = ${brand} and routine = 'cutoff'`;
+    expect(run.status).toBe("partial");
+    // the retry before 11:59 PM: the pause runs, then the increase it pays for
+    const c = countingFactory();
+    await cutoff(at(D, "22:30"), c.factory);
+    rows = await actionsNow();
+    expect(byMove(rows, moveOf("pause", LOSER)).execStatus).toBe("executed");
+    expect(byMove(rows, moveOf("budget_increase", READY))).toMatchObject({ execStatus: "executed", skipReason: null });
+    expect(c.writes).toEqual([`setStatus:${LOSER}`, `setDailyBudget:${READY}`]);
+  });
+
+  it("if that funding pause finally fails, the increase is skipped for want of funding and never sent (R30)", async () => {
+    await published([moveOf("pause", LOSER), moveOf("budget_increase", READY)]);
+    await cutoff(TEN, busyOn(LOSER).factory);
+    const h = hookFactory((prop, args) => { if (prop === "setStatus" && args[1] === LOSER) throw new Error("Ad set is archived"); });
+    await cutoff(at(D, "22:30"), h.factory);
+    const rows = await actionsNow();
+    expect(byMove(rows, moveOf("pause", LOSER)).execStatus).toBe("failed");
+    expect(byMove(rows, moveOf("budget_increase", READY))).toMatchObject({ execStatus: "skipped", skipReason: "Its funding action did not run" });
+    expect(h.writes.filter((w) => w.startsWith("setDailyBudget"))).toEqual([]);
+  });
+
+  it("if that funding pause is still waiting at midnight, both expire and the increase says why (R30)", async () => {
+    await published([moveOf("pause", LOSER), moveOf("budget_increase", READY)]);
+    await cutoff(TEN, busyOn(LOSER).factory);
+    await setNow(at(NEXT, "00:05"));
+    await sys((tx) => expireStalePlans(tx, brand, at(NEXT, "00:05")));
+    const rows = await actionsNow();
+    expect(byMove(rows, moveOf("pause", LOSER))).toMatchObject({ execStatus: "expired", skipReason: "Not run by 11:59 PM" });
+    expect(byMove(rows, moveOf("budget_increase", READY))).toMatchObject({ execStatus: "expired", skipReason: "Its funding action did not run" });
+  });
+
+  it("a run stopped at its time limit tells the owner once, and leaves plans already finished as they are (R30)", async () => {
+    const p = await published([moveOf("pause", TEST), moveOf("pause", LOSER)]);
+    // another account's plan for the same night, already finished
+    const [other] = await db()<{ id: string }[]>`insert into daily_plans (brand_id, ad_account_meta_id, cycle_date, version, status, currency, published_at, review_closes_at, submitted_by)
+      values (${brand}, 'act_other_done', ${D}::date, 1, 'done', 'PHP', ${EIGHT}, ${TEN}, 'test') returning id`;
+    const c = countingFactory();
+    await setNow(TEN);
+    const r = await runCutoff(brand, TEN, { caller: "test", factory: c.factory, startedAtMs: Date.now() - CUTOFF_DEADLINE_MS });
+    expect(c.writes).toEqual([]);
+    expect(r.plans.find((x) => x.planId === p.id)!.result).toBe("Not started before the time limit");
+    expect(r.plans.find((x) => x.planId === other.id)!.result).toBe("Finished, nothing sent");
+    await runCutoff(brand, at(D, "22:01"), { caller: "test", factory: c.factory, startedAtMs: Date.now() - CUTOFF_DEADLINE_MS });
+    const runs = await db()<{ id: string }[]>`select id from cycle_runs where brand_id = ${brand} and routine = 'cutoff'`;
+    expect(runs).toHaveLength(1); // both calls belong to the one 10 PM run
+    const alerts = await db()<{ title: string; body: string }[]>`select title, body from alerts where brand_id = ${brand} and kind = 'cycle_stopped' and dedupe_key like ${"cycle_stopped:" + runs[0].id}`;
+    expect(alerts).toEqual([{ title: "The 10 PM run stopped at the time limit", body: "2 actions not sent yet. Press Run approved actions now before 11:59 PM." }]);
+  });
+
   it("an object changed on Meta is skipped as stale", async () => {
     await published([moveOf("pause", TEST), moveOf("pause", LOSER)]);
     await DemoAdapter.humanEdit(db(), TEST, { daily_budget: PHP(250).toString() }); // someone edited it in Ads Manager

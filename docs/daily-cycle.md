@@ -114,13 +114,17 @@ Good to know:
   publish 8 PM to 11:59 PM; cutoff from review close to 11:59 PM; learning 11 PM to 8 AM.
 - Duet's calls are expected to land a few seconds after the minute (not yet checked with Duet). If the
   8 PM call was a little late, review closes a little after 10 PM, and a 10 PM call that comes up to two
-  minutes early waits for it. So the 10 PM reply can take up to about 2 minutes. If the plan was
+  minutes early waits for it. If the plan was
   published much later (say 9:30 PM), the 10 PM call leaves it alone. Press **Run approved actions now** on
   the Autopilot page once review has closed, before 11:59 PM. Otherwise it expires unsent.
-- The 10 PM run stops taking new actions about 4 minutes after the call started, so it can always answer.
-  If a big plan doesn't finish in that time, the reply says "Stopped before the time limit", with how many
-  actions were not sent yet. That is a partial run: what was sent stays sent, and the rest waits. Call
-  `run_cutoff` again or press **Run approved actions now** before 11:59 PM, and it sends only the rest.
+- How long the 10 PM reply takes: up to about 2 minutes of waiting for review to close (only when the 8 PM
+  call was late), then the sending. The clock for both starts when the call arrives: after about 4 minutes
+  in all, the run stops taking new actions, finishes the one it is sending, and answers. So Duet may show
+  the reply up to about 5 minutes after 10 PM. Most nights it is much quicker.
+- If a big plan doesn't finish in that time, the reply says "Stopped before the time limit", with how many
+  actions were not sent yet, and the app shows you an alert saying the same. That is a partial run: what was
+  sent stays sent, and the rest waits. Call `run_cutoff` again or press **Run approved actions now** before
+  11:59 PM, and it sends only the rest.
 - Duet may ask you to allow `run_cutoff`. That is expected: the tool is honestly marked as one that changes
   things (it pauses ads and changes budgets on Meta), and the app does not try to get around Duet's own
   approval step. Allowing it is your choice.
@@ -276,9 +280,10 @@ account, no spend.
 | The midnight boundary: an 11:50 PM cutoff belongs to that day; a 12:10 AM refresh belongs to the next day; a test starting 12:20 AM reserves its money on that account day | same file | pass |
 | Every routine called twice. The first two 10 PM calls arrive at the same moment, on a plan nothing was sent for yet: each action is sent exactly once, and later calls send nothing more. One run per slot | same file | pass |
 | The 10 PM run stops taking new actions at its time limit, says how many were not sent, and the next call sends only those | `tests/34-cycle-cutoff.test.ts` | pass |
+| An increase whose funding pause Meta asked to wait is never sent unfunded: it waits, runs after the pause, and is skipped (or expires) with the reason if the pause never runs. A finished plan with an unconfirmed change never says "nothing sent" | `tests/34-cycle-cutoff.test.ts`, `tests/35-cycle-learning.test.ts` | pass |
 | A chat budget change during the cutoff waits for the cycle lock (two real database connections), drops nothing already sent, and is made against the new budget | same file | pass |
 | The 6 PM refresh (and the housekeeping it queues) launches nothing | same file | pass |
-| The whole test suite, types, the build and the browser tests | `npm test`, `npm run typecheck`, `npm run build`, `npx playwright test` | 518 tests in 42 files pass; types clean; build passes; 27 of 28 browser tests pass on the full run, and the one known flaky phone test passes when run alone |
+| The whole test suite, types, the build and the browser tests | `npm test`, `npm run typecheck`, `npm run build`, `npx playwright test` | Types clean. Build passes. 532 tests in 42 files: the first full run had 1 failure in an older 24/7 Autopilot test (`tests/22`, timing-dependent), which passed alone twice and in the next full run (532 of 532). Browser tests: 27 of 28 on the full run; the one known flaky phone test passed when run alone |
 
 | Depends on you (not checked here) | What to do |
 | --- | --- |

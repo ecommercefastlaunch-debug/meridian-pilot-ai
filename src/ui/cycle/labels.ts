@@ -2,6 +2,7 @@ import { formatMoney } from "@/lib/money";
 import { manilaAt, manilaDate, MANILA } from "@/cycle/clock";
 import type { PlanActionRow, PlanRow } from "@/cycle/plans";
 import type { CutoffReport } from "@/cycle/cutoff";
+import { finishedOutcome } from "@/cycle/outcome";
 
 /** Shared wording for the daily cycle on the Autopilot page. Every time shown is Manila time. */
 
@@ -117,9 +118,12 @@ export const PLAN_STATE_LABEL: Record<string, string> = {
 };
 export const PLAN_STATE_TONE: Record<string, Tone> = { done: "ok", expired: "neutral", no_authority: "warn", draft: "neutral", review: "warn", locked: "neutral", superseded: "neutral", not_live_review: "warn", not_live: "warn" };
 
-/** A plan's badge. A finished plan that sent nothing is never called "Ran". */
+/** A plan's badge. A finished plan is "Ran" only if something ran; a change that may have reached Meta is never "nothing sent". */
 export function planBadge(state: string, actions: Array<{ execStatus: string }>): { label: string; tone: Tone } {
-  if (state === "done" && !actions.some((a) => a.execStatus === "executed")) return { label: "Finished, nothing sent", tone: "neutral" };
+  if (state === "done") {
+    const o = finishedOutcome(actions.map((a) => a.execStatus));
+    return { label: o.label, tone: o.tone };
+  }
   return { label: PLAN_STATE_LABEL[state] ?? state, tone: PLAN_STATE_TONE[state] ?? "neutral" };
 }
 
