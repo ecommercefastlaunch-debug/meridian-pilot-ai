@@ -191,6 +191,25 @@ describe("evidence", () => {
       } finally { await cleanup(); }
     });
 
+    it("a ready test of another offer is not promoted, but is still paused at its limit", async () => {
+      const MSG = "Economics for this offer differ from the plan's offer; set them per offer first.";
+      try {
+        // 8 purchases for PHP 800 since Dec 8: ready to scale under the shop offer's rules, not under the plan's
+        await adset("as_fx_shopready", "c_fx_shopready", "Shop ready test", PHP(300));
+        await discoveryTest({ adset: "as_fx_shopready", campaign: "c_fx_shopready", state: "ready_to_scale", daily: PHP(300), startedAt: at("2026-12-08", "10:00"), key: "fx:shopready", offer: ids.offers.shop });
+        for (const d of ["2026-12-08", "2026-12-09", "2026-12-10", "2026-12-11"]) await insight("as_fx_shopready", d, PHP(200), 2);
+        const e = await sys((tx) => decisionEvidence(tx, brand, acct, NOW));
+        expect(e.allowedMoves.filter((m) => m.metaId === "as_fx_shopready")).toEqual([]);
+        expect(e.holds.find((h) => h.subject === "Shop ready test")?.reason).toBe(MSG);
+
+        // past its approved 5 days: the pause is still offered
+        await db()`update discovery_tests set started_at = ${at("2026-12-06", "10:00")} where brand_id = ${brand} and idempotency_key = 'fx:shopready'`;
+        const limit = await sys((tx) => decisionEvidence(tx, brand, acct, NOW));
+        expect(limit.allowedMoves.filter((m) => m.metaId === "as_fx_shopready").map((m) => m.moveId)).toEqual(["pause:as_fx_shopready"]);
+        expect(limit.holds.find((h) => h.subject === "Shop ready test")?.reason).toBe(MSG);
+      } finally { await cleanup(); }
+    });
+
     it("an account without a known currency or time zone must be synced first", async () => {
       const restore = () => db()`update meta_assets set currency = 'PHP', timezone_name = 'Asia/Manila' where kind = 'ad_account' and meta_id = ${acct}`;
       try {

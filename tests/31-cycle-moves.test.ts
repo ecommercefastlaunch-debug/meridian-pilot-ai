@@ -49,7 +49,7 @@ function test(o: Partial<TestLine> = {}): TestLine {
   return {
     testId: "t1", adsetMetaId: "as_test", campaignMetaId: "c_test", name: "Test 1", state: "testing", startedAt: daysAgo(1), pausedAt: null, spendMinor: m(250), dailyBudgetMinor: m(300),
     maxSpendMinor: m(900), maxDays: 3, evidence: { spendMinor: m(250), purchases: 0, valueMinor: 0n, impressions: 2000, linkClicks: 30, days: 1, lastDate: "2026-12-11", fetchedAt: NOW },
-    verdict: null, ...o,
+    verdict: null, otherOffer: false, ...o,
   };
 }
 
@@ -234,5 +234,24 @@ describe("task 7 fix round 1: scaling money outside the lines", () => {
     expect(r.moves.map((x) => x.moveId)).toEqual(["pause:as_lose"]);
     expect(r.holds.find((h) => h.subject === "Ad set as_win")?.reason).toMatch(/^Spending on some managed ad sets is unknown; sync first\./);
     expect(r.holds.find((h) => h.subject === "Ready test")?.reason).toMatch(/^Spending on some managed ad sets is unknown; sync first\./);
+  });
+});
+
+describe("task 7 fix round 2: ready tests of another offer", () => {
+  const ready = (o: Partial<TestLine> = {}) => test({
+    testId: "t_shop", adsetMetaId: "as_shop", name: "Shop test", state: "ready_to_scale", startedAt: daysAgo(4), spendMinor: m(900), maxSpendMinor: m(1500), maxDays: 7,
+    evidence: { ...test().evidence, spendMinor: m(900), purchases: 4, valueMinor: m(2400) }, verdict: { state: "ready_to_scale", reason: "Ready to scale.", pause: false }, otherOffer: true, ...o,
+  });
+
+  it("is never promoted; the hold says to set economics per offer", () => {
+    const r = allowedMoves(input({ tests: [ready()] }));
+    expect(r.moves.filter((x) => x.metaId === "as_shop")).toEqual([]);
+    expect(r.holds.find((h) => h.subject === "Shop test")?.reason).toBe("Economics for this offer differ from the plan's offer; set them per offer first.");
+  });
+
+  it("is still paused at its approved exposure limit", () => {
+    const r = allowedMoves(input({ tests: [ready({ maxDays: 3 })] }));
+    expect(r.moves.filter((x) => x.metaId === "as_shop").map((x) => x.moveId)).toEqual(["pause:as_shop"]);
+    expect(r.holds.find((h) => h.subject === "Shop test")?.reason).toBe("Economics for this offer differ from the plan's offer; set them per offer first.");
   });
 });

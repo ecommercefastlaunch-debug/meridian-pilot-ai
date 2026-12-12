@@ -10,7 +10,7 @@ import { recentDecisions } from "@/autopilot/decisions";
 import { getSettings, type AutopilotSettings } from "@/autopilot/settings";
 import { loadMediaBuyerSkill } from "@/audience/skill";
 import { activeAuthorization, type CycleAction, type CycleAuthorization } from "./authorization";
-import { allowedMoves, PHP_TEST_DAILY_MINOR, TEST_ALLOCATION_PCT, type AllowedMove, type CandidateLine, type Hold, type MovesInput, type ScalingLine, type TestLine } from "./moves";
+import { allowedMoves, OTHER_OFFER, PHP_TEST_DAILY_MINOR, TEST_ALLOCATION_PCT, type AllowedMove, type CandidateLine, type Hold, type MovesInput, type ScalingLine, type TestLine } from "./moves";
 import { manilaDate } from "./clock";
 
 /**
@@ -214,7 +214,7 @@ async function collect(tx: Db, brandId: string, adAccountId: string, now: Date) 
     if (o.status !== "ACTIVE") { holds.push({ subject: name, reason: `${name} is ${String(o.status ?? "not active").toLowerCase()} on Meta, so it is left as it is.` }); continue; }
     if (o.daily_budget_minor === null) { holds.push({ subject: name, reason: `${name} has no ad set daily budget, so its budget is not managed here.` }); stillSpends(o, campaign); continue; }
     if ((t.offer_id ?? null) !== offerId) {
-      holds.push({ subject: name, reason: "Economics for this offer differ from the plan's offer; set them per offer first." });
+      holds.push({ subject: name, reason: OTHER_OFFER });
       stillSpends(o, campaign);
       continue;
     }
@@ -263,7 +263,7 @@ async function collect(tx: Db, brandId: string, adAccountId: string, now: Date) 
     testLines.push({
       testId: t.id, adsetMetaId: t.adset_meta_id, campaignMetaId: t.campaign_meta_id, name, state: t.state, startedAt: t.started_at ? new Date(t.started_at) : null,
       pausedAt: t.paused_at ? new Date(t.paused_at) : null, spendMinor: BigInt(t.spend_minor), dailyBudgetMinor: BigInt(t.daily_budget_minor), maxSpendMinor: BigInt(t.max_spend_minor),
-      maxDays: t.max_days, evidence: ev, verdict,
+      maxDays: t.max_days, evidence: ev, verdict, otherOffer: (t.offer_id ?? null) !== offerId,
     });
     if (t.adset_meta_id && !windows.some((w) => w.metaId === t.adset_meta_id)) {
       const change = changes.get(t.adset_meta_id);

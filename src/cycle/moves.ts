@@ -99,6 +99,11 @@ export interface TestLine {
   evidence: TestEvidence;
   /** judge() for this test with the brand's settings and data-age limit; null when no change is due. */
   verdict: Verdict | null;
+  /**
+   * True when the test's offer is not the offer whose economics this plan uses. Such a test can still be paused
+   * (exposure limit, judge), but is never promoted: as a scaling line it would be judged on the wrong thresholds.
+   */
+  otherOffer: boolean;
 }
 
 /** A ranked candidate from the queue (approved Drive creative or reusable post). */
@@ -155,6 +160,7 @@ export const TEST_ALLOCATION_PCT = 20n;
 /** Constraint: each test is PHP 300 a day unless the owner set another amount. */
 export const PHP_TEST_DAILY_MINOR = 30_000n;
 const PRIORITY: Record<PlanActionKind, number> = { pause: 10, resume: 25, budget_decrease: 20, budget_increase: 30, launch_test: 40 };
+export const OTHER_OFFER = "Economics for this offer differ from the plan's offer; set them per offer first.";
 export const EXPOSURE_UNKNOWN = "Spending on some managed ad sets is unknown; sync first.";
 const KIND_WORDS: Record<PlanActionKind, string> = { pause: "pause", resume: "resume", budget_decrease: "budget decrease", budget_increase: "budget increase", launch_test: "launch a test" };
 
@@ -365,6 +371,7 @@ export function allowedMoves(i: MovesInput): { moves: AllowedMove[]; holds: Hold
     // a winner that cannot be promoted stops at its approved exposure, unless it is already paused
     const pauseInstead = () => { if (atLimit && !paused) offer(testPause(t, true, spent, hours, fmt), subject); };
     const waiting = paused ? "It stays paused until there is room." : atLimit ? "It reached its approved test limit, so it is paused until there is room." : `It keeps running at ${fmt(t.dailyBudgetMinor)} as a test.`;
+    if (t.otherOffer) { holds.push({ subject, reason: OTHER_OFFER }); pauseInstead(); continue; }
     if (thProblem) { holds.push({ subject, reason: thProblem }); pauseInstead(); continue; }
     if (i.scalingExposureUnknown) { holds.push({ subject, reason: `${EXPOSURE_UNKNOWN} ${t.name} is ready to scale. ${waiting}` }); pauseInstead(); continue; }
     const inc = step(t.dailyBudgetMinor);
