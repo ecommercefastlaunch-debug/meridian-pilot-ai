@@ -1,0 +1,99 @@
+import { withSystem, type Db } from "@/lib/db";
+import { syncInsights, syncStructure } from "@/domain/sync";
+import { monitorSchedules } from "@/domain/schedule";
+import { refreshCandidates } from "@/autopilot/discovery";
+import { syncNotion } from "@/autopilot/notion-sync";
+import { tick } from "@/jobs/scheduler";
+import { LaneDeferred } from "@/meta/lanes";
+import { adapterForConnection } from "@/meta";
+import type { AdapterFactory } from "@/domain/executor";
+import { manilaDate, slotFor } from "./clock";
+import { beginRun, finishRun, type Caller } from "./runs";
+import { cycleState } from "./authorization";
+
+export type AccountStatus = "done" | "partial" | "deferred" | "failed";
+export interface RefreshReport {
+  slot: string;
+  accounts: Array<{ id: string; status: AccountStatus; error?: string }>;
+  partial: boolean;
+  flagged: Array<{ actionId: string; reason: string }>;
+}
+
+const defaultFactory: AdapterFactory = (id, p) => adapterForConnection(id, p);
+const LEVEL_WORD: Record<string, string> = { campaign: "campaign", adset: "ad set", ad: "ad" };
+
+/**
+ * Read-only refresh that Duet calls four times a day. It syncs every granted ad account, runs the enqueue-only
+ * housekeeping and the schedule monitor, and at 18:00 Manila re-checks today's plans. It never writes to Meta.
+ * A cut-short run is stored as partial and the next call for the same slot resumes it.
+ */
+export async function refreshData(brandId: string, now: Date, opts: { caller: Caller; budgetMs?: number; factory?: AdapterFactory }): Promise<RefreshReport> {
+  const started = Date.now();
+  const budgetMs = opts.budgetMs ?? 240_000;
+  const factory = opts.factory ?? defaultFactory;
+  const outOfTime = () => Date.now() - started >= budgetMs;
+
+  const s = slotFor("refresh", now);
+  if ("refused" in s) throw new Error(s.refused); // refresh has no closed window
+  const begun = await withSystem((tx) => beginRun(tx, brandId, "refresh", s.slot, opts.caller));
+  if (begun.finished && begun.run.result) return begun.run.result as unknown as RefreshReport;
+
+  const prior = new Map(((begun.run.result as { accounts?: RefreshReport["accounts"] } | null)?.accounts ?? []).map((a) => [a.id, a]));
+  const state = await withSystem((tx) => cycleState(tx, brandId, now));
+  const accounts: RefreshReport["accounts"] = state.accounts.map((a) => ({ id: a.id, status: "partial" as AccountStatus }));
+  const report: RefreshReport = { slot: s.slot.toISOString(), accounts, partial: true, flagged: [] };
+  const save = (status: "running" | "partial" | "done") => withSystem(async (tx) => {
+    if (status === "running") await tx`update cycle_runs set result = ${tx.json(report as never)} where id = ${begun.run.id}`;
+    else await finishRun(tx, begun.run.id, status, report as unknown as Record<string, unknown>);
+  });
+
+  for (const acct of accounts) {
+    if (prior.get(acct.id)?.status === "done") { acct.status = "done"; continue; }
+    if (outOfTime()) break;
+    try {
+      await syncStructure(brandId, acct.id, factory);
+      if (outOfTime()) { acct.status = "partial"; break; }
+      await syncInsights(brandId, acct.id, {}, factory);
+      acct.status = "done";
+    } catch (err) {
+      if (err instanceof LaneDeferred) acct.status = "deferred";
+      else { acct.status = "failed"; acct.error = err instanceof Error ? err.message : "Sync failed"; }
+    }
+    await save("running");
+  }
+
+  const allDone = accounts.every((a) => a.status === "done");
+  if (allDone && !outOfTime()) {
+    await withSystem((tx) => refreshCandidates(tx, brandId)).catch(() => undefined); // no Autopilot settings yet is fine
+    await tick(now).catch(() => undefined);
+    await monitorSchedules(brandId, factory).catch(() => undefined);
+  }
+  if (slotHm(s.slot) === "18") report.flagged = await withSystem((tx) => recheckPlans(tx, brandId, now));
+  if (!outOfTime()) await syncNotion(brandId).catch(() => undefined); // no-op without a token and link
+
+  report.partial = !allDone;
+  await save(report.partial ? "partial" : "done");
+  return report;
+}
+
+const slotHm = (slot: Date) => new Intl.DateTimeFormat("en-GB", { timeZone: "Asia/Manila", hour: "2-digit", hourCycle: "h23" }).format(slot);
+
+/** Flags today's open actions whose object changed or vanished on Meta since the plan was made. Reads only our own tables. */
+export async function recheckPlans(tx: Db, brandId: string, now: Date): Promise<Array<{ actionId: string; reason: string }>> {
+  const rows = await tx<{ id: string; level: string | null; pre: { stateHash?: string | null } | null; o_hash: string | null; o_status: string | null; present: boolean }[]>`
+    select a.id, a.level, a.preconditions as pre, o.state_hash as o_hash, o.status as o_status, (o.id is not null) as present
+    from plan_actions a join daily_plans p on p.id = a.plan_id
+    left join meta_objects o on o.brand_id = a.brand_id and o.meta_id = a.meta_id
+    where a.brand_id = ${brandId} and p.cycle_date = ${manilaDate(now)} and p.status in ('published', 'review_closed')
+      and a.review_status in ('pending', 'approved') and a.exec_status in ('not_dispatched', 'deferred') and a.meta_id is not null`;
+  const flagged: Array<{ actionId: string; reason: string }> = [];
+  for (const r of rows) {
+    let reason: string | null = null;
+    if (!r.present || r.o_status === "ARCHIVED" || r.o_status === "DELETED") reason = `This ${LEVEL_WORD[r.level ?? ""] ?? "object"} no longer exists on Meta`;
+    else if (r.pre?.stateHash && r.o_hash !== r.pre.stateHash) reason = "Changed on Meta since the plan was made";
+    if (!reason) continue;
+    await tx`update plan_actions set review_status = 'invalidated', invalid_reason = ${reason} where id = ${r.id}`;
+    flagged.push({ actionId: r.id, reason });
+  }
+  return flagged;
+}
