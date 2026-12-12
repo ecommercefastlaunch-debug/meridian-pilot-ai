@@ -6,7 +6,7 @@ import { setAgentProvider, type AgentProvider } from "@/agents/llm";
 import { ask, confirmAction } from "@/autopilot/chat";
 import { saveEconomics } from "@/autopilot/economics";
 import { getSettings, saveSettings } from "@/autopilot/settings";
-import { enableCycle } from "@/cycle/authorization";
+import { enableCycle, saveCycleAuthorization } from "@/cycle/authorization";
 
 /** Chat answers in the request here (the agent runtime), not on the Mac. */
 const useApiChat = () => { process.env.CHAT_PROVIDER = "api"; resetEnvCache(); };
@@ -54,24 +54,72 @@ describe("Ask Ads Pilot", () => {
     await db()`update autopilot_settings set suppress_tests_until = null where brand_id = ${brand}`;
   });
 
-  it("a new budget waits for the owner's Confirm; an operator's confirm is refused; confirming says the next noon plan uses the limits", async () => {
-    setAgentProvider(scripted({ reply: "I can raise the total to PHP 4,500 a day.", question: null, actions: [{ type: "set_limits", currency: "PHP", dailyBudget: "4500" }] }));
-    const t = await msg("Raise the budget to 4500 a day");
+  it("a per-test change waits for the owner's Confirm; an operator's confirm is refused; confirming says exactly what tonight and the next noon plan do", async () => {
+    setAgentProvider(scripted({ reply: "I can lower each test to PHP 250 a day.", question: null, actions: [{ type: "set_limits", currency: "PHP", testDaily: "250" }] }));
+    const t = await msg("Lower each test to 250 a day");
     expect(t.actions[0].status).toBe("needs_confirmation");
-    expect((await sys((tx) => getSettings(tx, brand))).dailyBudgetMinor).toBe(PHP(3000)); // nothing changed yet
+    expect((await sys((tx) => getSettings(tx, brand))).testDailyMinor).toBe(PHP(300)); // nothing changed yet
     const op = await confirmAction(brand, { id: ids.users.operator, role: "operator" }, t.actions[0].id);
     expect(op.status).toBe("refused");
     // the refusal is final for that action; the owner asks again and confirms
-    const t2 = await msg("Raise the budget to 4500 a day");
+    const t2 = await msg("Lower each test to 250 a day");
     const ok = await confirmAction(brand, owner, t2.actions[0].id);
     expect(ok.status).toBe("done");
     const s = await sys((tx) => getSettings(tx, brand));
-    expect(s.dailyBudgetMinor).toBe(PHP(4500));
+    expect(s.testDailyMinor).toBe(PHP(250));
+    expect(s.dailyBudgetMinor).toBe(PHP(3000));
     // the daily cycle owns this brand: saving limits does not mark Autopilot paused while the cycle keeps running (I8)
     expect(s.status).toBe("running");
-    expect(ok.statusReason).toBe("Limits saved. The next noon plan uses them. Tonight's plan keeps the amounts it was made with; disapprove anything you no longer want.");
+    expect(ok.statusReason).toBe("Saved. Tonight's launches above PHP 250 a day will be skipped; the next noon plan uses PHP 250.");
     // confirming twice does nothing more
     expect((await confirmAction(brand, owner, t2.actions[0].id)).statusReason).toBe("Already handled");
+    await sys((tx) => saveSettings(tx, brand, { testDailyMinor: PHP(300) }, "test"));
+  });
+
+  it("each changed field gets its own true sentence: reserve and scale step wait for noon; test caps apply to new tests", async () => {
+    setAgentProvider(scripted({ reply: "Changing three things.", question: null, actions: [{ type: "set_limits", currency: "PHP", reserve: "200", testMaxDays: 5, scaleStepPct: 15 }] }));
+    const t = await msg("reserve 200, 5 days per test, 15% steps");
+    const ok = await confirmAction(brand, owner, t.actions[0].id);
+    expect(ok.status).toBe("done");
+    expect(ok.statusReason).toContain("Reserve PHP 200");
+    expect(ok.statusReason).toContain("next noon plan");
+    expect(ok.statusReason).toMatch(/5 days per test: tests launched from now on use it; running tests keep theirs/);
+    expect(ok.statusReason).toMatch(/Scale step 15%/);
+    expect(ok.statusReason).not.toMatch(/Tonight's plan keeps the amounts it was made with; disapprove/);
+    await sys((tx) => saveSettings(tx, brand, { reserveMinor: PHP(300), testMaxDays: 7, scaleStepPct: 20 }, "test"));
+  });
+
+  it("a daily budget change in chat is refused with a pointer to the authorization, and nothing is saved", async () => {
+    setAgentProvider(scripted({ reply: "I can raise the total to PHP 4,500 a day.", question: null, actions: [{ type: "set_limits", currency: "PHP", dailyBudget: "4500" }] }));
+    const t = await msg("Raise the budget to 4500 a day");
+    expect(t.actions[0].status).toBe("refused");
+    expect(t.actions[0].statusReason).toBe("The daily budget and testing budget come from the account authorization on the Autopilot page. Change them there.");
+    expect((await sys((tx) => getSettings(tx, brand))).dailyBudgetMinor).toBe(PHP(3000));
+    // the owner has nothing to confirm
+    expect((await confirmAction(brand, owner, t.actions[0].id)).status).toBe("refused");
+    expect((await sys((tx) => getSettings(tx, brand))).dailyBudgetMinor).toBe(PHP(3000));
+  });
+
+  it("a testing allocation change is refused the same way, even bundled with an allowed field", async () => {
+    setAgentProvider(scripted({ reply: "Changing both.", question: null, actions: [{ type: "set_limits", currency: "PHP", testAllocation: "1200", testDaily: "200" }] }));
+    const t = await msg("testing budget 1200 and 200 per test");
+    expect(t.actions[0].status).toBe("refused");
+    expect(t.actions[0].statusReason).toMatch(/come from the account authorization on the Autopilot page/);
+    const s = await sys((tx) => getSettings(tx, brand));
+    expect(s.testAllocationMinor).toBe(PHP(900));
+    expect(s.testDailyMinor).toBe(PHP(300));
+  });
+
+  it("the facts do not offer the ignored settings budget as the budget: the authorization's is shown", async () => {
+    await sys((tx) => saveSettings(tx, brand, { dailyBudgetMinor: PHP(7777) }, "test"));
+    await sys((tx) => saveCycleAuthorization(tx, brand, { adAccountId: "act_demo_ph", actions: ["pause"], campaignIds: null, dailyBudgetMinor: PHP(3500), currency: "PHP", testDailyMinor: PHP(300), stopCppMinor: null, stopCppDays: null, stopRoasBp: null, expiresAt: new Date(Date.now() + 30 * 86_400_000) }, owner));
+    let seen = "";
+    setAgentProvider({ name: "anthropic", run: async <T,>(req: { facts?: unknown }) => { seen = JSON.stringify(req.facts); return { reply: "ok", question: null, actions: [] } as T; } });
+    await msg("what is my daily budget?");
+    expect(seen).not.toContain("7,777");
+    expect(seen).not.toContain("7777");
+    expect(seen).toMatch(/3,500/); // the authorization's budget
+    await sys((tx) => saveSettings(tx, brand, { dailyBudgetMinor: PHP(3000) }, "test"));
   });
 
   it("an operator cannot change spending limits, even if the model proposes it", async () => {
