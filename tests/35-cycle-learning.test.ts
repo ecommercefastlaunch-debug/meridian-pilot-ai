@@ -1,0 +1,285 @@
+import { beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { db, sys } from "./helpers";
+import { at, cycleBrand, cycleSeed, setNow } from "./cycle-helpers";
+import { recordDecision } from "@/autopilot/decisions";
+import { COLLECTIONS, linkNotion, NotionHttpError, syncNotion, type NotionApi } from "@/autopilot/notion-sync";
+import { decisionEvidence } from "@/cycle/evidence";
+import { publishMorningSummary } from "@/cycle/summary";
+import { runDailyLearning } from "@/cycle/learning";
+import type { DemoIds } from "@/demo/seed";
+
+/**
+ * Summaries, outcome revisits and the Notion Brain. Demo data and a recording fake for Notion: nothing here
+ * reads or writes Meta, spends money or leaves the machine.
+ */
+const D = "2026-12-12";
+const SCALE = "as_lr_scale";
+const SCALE_CAMPAIGN = "c_lr_scale";
+const PHP = (n: number) => BigInt(Math.round(n * 100));
+const PROPS = {
+  decisions: ["Account", "Campaign", "Ad set", "Post id", "Audience", "Hypothesis", "Baseline window", "Old settings", "New settings", "Budget change", "Expected outcome", "Outcome", "Label", "Next evaluation", "Skill version"],
+  research: ["Tactic", "Status", "Source video", "Timestamp", "Conditions", "Evidence strength", "Linked experiments", "Skill version"],
+  offer_economics: ["Effective date", "Data source"],
+  daily_summary: ["Changed", "Cost", "Earned", "Needs evidence", "Next"],
+};
+
+let brand: string;
+let acct: string;
+let ids: DemoIds;
+let scalingTest: string;
+
+/** A recording fake of Notion that can fail the first n page writes. */
+class FakeNotion implements NotionApi {
+  pages = new Map<string, { db: string; props: Record<string, unknown> }>();
+  creates: string[] = [];
+  failCreates = 0;
+  private n = 0;
+  async createDatabase() { return { id: `db-${++this.n}` }; }
+  async createPage(dbId: string, props: Record<string, unknown>) {
+    if (this.failCreates > 0) { this.failCreates--; throw new NotionHttpError("Notion 503 service_unavailable", 503, null); }
+    const id = `page-${++this.n}`;
+    this.creates.push(id);
+    this.pages.set(id, { db: dbId, props });
+    return { id };
+  }
+  async updatePage(id: string, props: Record<string, unknown>) {
+    if (!this.pages.has(id)) throw new NotionHttpError("Notion 404 object_not_found", 404, null);
+    this.pages.set(id, { ...this.pages.get(id)!, props });
+    return { id };
+  }
+}
+
+const richText = (p: Record<string, unknown> | undefined, name: string) => ((p?.[name] as { rich_text?: Array<{ text: { content: string } }> } | undefined)?.rich_text ?? []).map((t) => t.text.content).join("");
+const selectName = (p: Record<string, unknown> | undefined, name: string) => (p?.[name] as { select?: { name: string } | null } | undefined)?.select?.name ?? null;
+
+/** A cycle decision on the scaling ad set: raised PHP 1,000 -> PHP 1,200 on Dec 6 (Manila), looked at again after the 72 h lag. */
+async function increase(key: string, changedAt: Date, due: Date) {
+  const d = await sys((tx) => recordDecision(tx, {
+    brandId: brand, key, kind: "increase", adAccountId: acct, campaignMetaId: SCALE_CAMPAIGN, adsetMetaId: SCALE, testId: scalingTest, hypothesis: "The winner can take 20% more budget at the same cost per purchase",
+    rationale: "Raise the winner from PHP 1,000.00 to PHP 1,200.00 a day", oldValue: String(PHP(1000)), newValue: String(PHP(1200)), budgetChangeMinor: PHP(200), currency: "PHP",
+    expected: "Extra purchases at or below PHP 400.00 each", ruleRef: "cycle:budget_increase", status: "executed", nextEvaluationAt: due,
+  }));
+  await db()`update autopilot_decisions set created_at = ${changedAt} where id = ${d.id}`;
+  return d;
+}
+
+const decisionRow = async (id: string) => (await db()<{ outcome: Record<string, unknown> | null; outcome_label: string | null; next_evaluation_at: Date | null }[]>`
+  select outcome, outcome_label, next_evaluation_at from autopilot_decisions where id = ${id}`)[0];
+const outboxFor = (key: string) => db()<{ id: string; collection: string; stable_key: string; status: string; payload: Record<string, unknown> }[]>`
+  select id, collection, stable_key, status, payload from notion_outbox where brand_id = ${brand} and stable_key = ${key}`;
+
+beforeAll(async () => {
+  ({ brand, acct, ids } = await cycleBrand());
+  await setNow(at(D, "08:00"));
+  await db()`update cycle_settings set enabled_at = ${at("2026-12-01", "09:00")} where brand_id = ${brand}`;
+  const seed = cycleSeed(brand, acct, ids, at(D, "07:30"));
+  // The scaling ad set. Before (Dec 3-5): PHP 3,000 for 10 purchases. After (Dec 7-9): PHP 4,000 for 11. 
+  await seed.adset(SCALE, SCALE_CAMPAIGN, "Masterclass winner", PHP(1200));
+  scalingTest = await seed.discoveryTest({ adset: SCALE, campaign: SCALE_CAMPAIGN, state: "scaling", daily: PHP(1000), startedAt: at("2026-11-25", "10:00"), key: "lr:scale" });
+  for (const [d, p] of [["2026-12-03", 4], ["2026-12-04", 3], ["2026-12-05", 3]] as const) await seed.insight(SCALE, d, PHP(1000), p);
+  for (const [d, s, p] of [["2026-12-07", 1334, 4], ["2026-12-08", 1333, 4], ["2026-12-09", 1333, 3]] as const) await seed.insight(SCALE, d, PHP(s), p);
+  // yesterday, as Meta reports it for the whole account: PHP 1,500 for 3 purchases
+  await db()`delete from insights_daily where ad_account_meta_id = ${acct} and level = 'account' and date = '2026-12-11'`;
+  await db()`insert into insights_daily (brand_id, ad_account_meta_id, level, object_meta_id, date, currency, spend_minor, impressions, link_clicks, actions, action_values, fetched_at)
+    values (${brand}, ${acct}, 'account', ${acct}, '2026-12-11', 'PHP', ${PHP(1500)}, 5000, 100, ${db().json({ purchase: 3 })}, ${db().json({ purchase: 180_000 })}, ${at(D, "07:30")})`;
+  for (const kind of ["structure", "insights"]) {
+    await db()`insert into sync_state (brand_id, ad_account_meta_id, kind, last_success_at) values (${brand}, ${acct}, ${kind}, ${at(D, "07:30")})
+      on conflict (brand_id, ad_account_meta_id, kind) do update set last_success_at = excluded.last_success_at`;
+  }
+}, 120_000);
+
+beforeEach(async () => {
+  await db()`delete from autopilot_decisions where brand_id = ${brand} and key like 'cycle:%'`;
+  await db()`delete from notion_outbox where brand_id = ${brand}`;
+  await db()`delete from cycle_runs where brand_id = ${brand}`;
+  await db()`delete from cycle_summaries where brand_id = ${brand}`;
+  await db()`delete from daily_plans where brand_id = ${brand}`;
+});
+
+describe("the Notion Brain schemas", () => {
+  it("has the property names the brief lists for the four collections", () => {
+    for (const [collection, names] of Object.entries(PROPS)) {
+      const schema = COLLECTIONS[collection as keyof typeof COLLECTIONS].schema;
+      for (const n of names) expect(Object.keys(schema), `${collection}: ${n}`).toContain(n);
+    }
+  });
+});
+
+describe("databases made by an earlier version", () => {
+  it("get the new properties once, and a client without that call is left alone", async () => {
+    await sys((tx) => linkNotion(tx, brand, "0123456789abcdef0123456789abcdef", `user:${ids.users.owner}`));
+    await syncNotion(brand, new FakeNotion()); // creates the four databases
+    const updated: string[] = [];
+    class Upgrading extends FakeNotion {
+      async updateDatabase(id: string, properties: Record<string, unknown>) { updated.push(`${id}:${Object.keys(properties).length}`); return { id }; }
+    }
+    const fake = new Upgrading();
+    await syncNotion(brand, fake);
+    expect(updated).toHaveLength(4);
+    expect(updated.every((u) => Number(u.split(":")[1]) >= 8)).toBe(true);
+    await syncNotion(brand, fake);
+    expect(updated).toHaveLength(4);
+  });
+});
+
+describe("daily learning", () => {
+  it("the acceptance case is logged to Notion as a hold and revisited after late purchases", async () => {
+    const d = await increase("cycle:accept", at("2026-12-06", "10:00"), at("2026-12-09", "10:00"));
+    const [queued] = await outboxFor(`decision:${d.id}`);
+    expect(queued).toMatchObject({ collection: "decisions", status: "pending" });
+    expect(queued.payload.outcome_label).toBe("pending");
+
+    // after the 72 h lag, with the late purchases of Dec 7-9 now counted
+    await setNow(at(D, "23:00"));
+    const r = await runDailyLearning(brand, at(D, "23:00"), { caller: "test" });
+    expect(r).toMatchObject({ revisited: 1, researchQueued: 0 });
+    expect(r.summary).toMatch(/1 decision/);
+
+    const row = await decisionRow(d.id);
+    expect(row.outcome_label).toBe("contradicted"); // +PHP 1,000.00 for +1 purchase against a PHP 400.00 limit: hold
+    expect(row.next_evaluation_at).toBeNull();
+    expect(row.outcome).toMatchObject({ kind: "observational", verdict: "hold" });
+    expect(String(row.outcome!.uncertainty)).toMatch(/other changes|observational/i);
+    expect(row.outcome).toMatchObject({
+      before: { spend: "PHP 3,000.00", purchases: 10, cpp: "PHP 300.00", revenue: "PHP 6,000.00", roas: 2 },
+      after: { spend: "PHP 4,000.00", purchases: 11, cpp: "PHP 363.63", revenue: "PHP 6,600.00", roas: 1.65 },
+    });
+    expect((row.outcome!.after as Record<string, unknown>).contribution).toBe("PHP 2,600.00"); // contribution, never "profit"
+    expect(JSON.stringify(row.outcome)).not.toMatch(/profit/i);
+
+    // the same Notion entry, updated by the same stable key
+    const rows = await outboxFor(`decision:${d.id}`);
+    expect(rows).toHaveLength(1);
+    expect(rows[0].status).toBe("pending");
+    expect(rows[0].payload.outcome_label).toBe("contradicted");
+
+    const fake = new FakeNotion();
+    await sys((tx) => linkNotion(tx, brand, "0123456789abcdef0123456789abcdef", `user:${ids.users.owner}`));
+    await syncNotion(brand, fake);
+    const page = [...fake.pages.values()].find((p) => richText(p.props, "Key") === `decision:${d.id}`);
+    expect(selectName(page?.props, "Label")).toBe("contradicted");
+    expect(richText(page?.props, "Ad set")).toBe(SCALE);
+    expect(richText(page?.props, "Outcome")).toMatch(/PHP 1,000\.00/);
+
+    // a repeated call for the same slot does not revisit again
+    const again = await runDailyLearning(brand, at(D, "23:00"), { caller: "test" });
+    expect(again).toEqual(r);
+  });
+
+  it("a revisit still inside the conversion lag is queued again for 24 hours and gets no label", async () => {
+    // changed Dec 11; by Dec 12 23:00 only matured through Dec 9, so there is no after window yet
+    const d = await increase("cycle:early", at("2026-12-11", "10:00"), at(D, "10:00"));
+    const now = at(D, "23:00");
+    await setNow(now);
+    const r = await runDailyLearning(brand, now, { caller: "test" });
+    expect(r.revisited).toBe(0);
+    const row = await decisionRow(d.id);
+    expect(row.outcome_label).toBe("pending");
+    expect(row.next_evaluation_at!.getTime()).toBe(now.getTime() + 24 * 3_600_000);
+    expect(row.outcome).toMatchObject({ kind: "observational" });
+    expect((await outboxFor(`decision:${d.id}`))[0].payload.outcome_label).toBe("pending");
+  });
+
+  it("a decision not yet due is left alone, and the run is stored as the learning routine", async () => {
+    const d = await increase("cycle:later", at("2026-12-11", "10:00"), at("2026-12-13", "10:00"));
+    await setNow(at(D, "23:00"));
+    const r = await runDailyLearning(brand, at(D, "23:00"), { caller: "test" });
+    expect(r.revisited).toBe(0);
+    expect((await decisionRow(d.id)).outcome).toBeNull();
+    const [run] = await db()<{ routine: string; status: string }[]>`select routine, status from cycle_runs where brand_id = ${brand}`;
+    expect(run).toEqual({ routine: "learning", status: "done" });
+  });
+
+  it("queues the day's summary under the day key, without customer-level data", async () => {
+    await increase("cycle:day", at("2026-12-06", "10:00"), at("2026-12-09", "10:00"));
+    await setNow(at(D, "23:00"));
+    await runDailyLearning(brand, at(D, "23:00"), { caller: "test" });
+    const [s] = await outboxFor(`day:${D}`);
+    expect(s).toMatchObject({ collection: "daily_summary", status: "pending" });
+    for (const k of ["changed", "cost", "earned", "needs_evidence", "next"]) expect(s.payload, k).toHaveProperty(k);
+    expect(JSON.stringify(s.payload)).not.toMatch(/[\w.+-]+@[\w-]+\.[\w.]+/);
+  });
+
+  it("a Notion outage retries without duplicates", async () => {
+    await increase("cycle:outage", at("2026-12-06", "10:00"), at("2026-12-09", "10:00"));
+    await setNow(at(D, "23:00"));
+    const fake = new FakeNotion();
+    fake.failCreates = 2;
+    // the run itself never waits on Notion: it only queues
+    await runDailyLearning(brand, at(D, "23:00"), { caller: "test" });
+    await sys((tx) => publishMorningSummary(tx, brand, at(D, "08:00")));
+    expect(fake.creates).toHaveLength(0);
+    await sys((tx) => linkNotion(tx, brand, "0123456789abcdef0123456789abcdef", `user:${ids.users.owner}`));
+
+    const attempts: number[] = [];
+    for (let i = 0; i < 4; i++) {
+      await db()`update notion_outbox set next_attempt_at = now() where brand_id = ${brand} and status = 'pending'`;
+      attempts.push((await syncNotion(brand, fake)).failed);
+    }
+    expect(attempts[0]).toBeGreaterThan(0);
+    const [{ keys }] = await db()<{ keys: number }[]>`select count(distinct stable_key)::int as keys from notion_outbox where brand_id = ${brand}`;
+    const [{ pending }] = await db()<{ pending: number }[]>`select count(*)::int as pending from notion_outbox where brand_id = ${brand} and status <> 'done'`;
+    expect(pending).toBe(0);
+    expect(keys).toBeGreaterThanOrEqual(3); // the decision, the morning summary and the day summary
+    expect(fake.pages.size).toBe(keys); // one page per stable key
+    const stored = [...fake.pages.values()].map((p) => richText(p.props, "Key"));
+    expect(new Set(stored).size).toBe(stored.length);
+  });
+
+  it("a later plan sees the earlier lesson", async () => {
+    await increase("cycle:lesson", at("2026-12-06", "10:00"), at("2026-12-09", "10:00"));
+    await setNow(at(D, "23:00"));
+    await runDailyLearning(brand, at(D, "23:00"), { caller: "test" });
+    const ev = await sys((tx) => decisionEvidence(tx, brand, acct, at("2026-12-13", "12:00")));
+    const lesson = ev.priorLessons.find((l) => l.lesson.includes("Raise the winner"));
+    expect(lesson).toBeTruthy();
+    expect(lesson!.outcome).toBe("contradicted");
+    expect(lesson!.lesson).toMatch(/extra PHP 1,000\.00/i);
+  });
+});
+
+describe("the morning summary", () => {
+  it("reports a missing plan, yesterday's numbers per account and the data age", async () => {
+    const now = at(D, "08:00");
+    await setNow(now);
+    const s = await sys((tx) => publishMorningSummary(tx, brand, now));
+    expect(s.exceptions).toContain("No plan was made yesterday");
+    expect(s.date).toBe(D);
+    expect(s.coverage).toEqual([expect.objectContaining({ accountId: acct, synced: true, dataAgeMinutes: 30 })]);
+    expect(s.yesterday).toEqual([expect.objectContaining({
+      accountId: acct, date: "2026-12-11", spend: "PHP 1,500.00", spendMinor: String(PHP(1500)), purchases: 3, cpp: "PHP 500.00", revenue: "PHP 1,800.00", roas: 1.2, contribution: "PHP 300.00",
+    })]);
+    expect(s.missedSlots.length).toBeGreaterThan(0);
+    expect(s.exceptions.some((e) => /^Missed /.test(e))).toBe(true);
+    expect(JSON.stringify(s)).not.toMatch(/profit/i);
+    expect(() => JSON.stringify(s)).not.toThrow();
+
+    const [row] = await db()<{ kind: string; body: Record<string, unknown> }[]>`select kind, body from cycle_summaries where brand_id = ${brand} and cycle_date = ${D}`;
+    expect(row.kind).toBe("morning");
+    expect(row.body.exceptions).toContain("No plan was made yesterday");
+    const [n] = await outboxFor(`morning:${D}`);
+    expect(n).toMatchObject({ collection: "daily_summary", status: "pending" });
+
+    // publishing again replaces the same summary and the same Notion entry
+    await sys((tx) => publishMorningSummary(tx, brand, now));
+    expect(await outboxFor(`morning:${D}`)).toHaveLength(1);
+    const [{ n: count }] = await db()<{ n: number }[]>`select count(*)::int as n from cycle_summaries where brand_id = ${brand}`;
+    expect(count).toBe(1);
+  });
+
+  it("lists last night's receipts and does not call the plan missing when there was one", async () => {
+    const [plan] = await db()<{ id: string }[]>`insert into daily_plans (brand_id, ad_account_meta_id, cycle_date, version, status, summary, currency, published_at)
+      values (${brand}, ${acct}, '2026-12-11', 1, 'done', 'Raise the winner', 'PHP', ${at("2026-12-11", "20:00")}) returning id`;
+    await db()`insert into plan_actions (plan_id, brand_id, ad_account_meta_id, kind, meta_id, adset_meta_id, exec_status, reason, receipt)
+      values (${plan.id}, ${brand}, ${acct}, 'budget_increase', ${SCALE}, ${SCALE}, 'executed', 'Raise the winner', ${db().json({ outcome: "executed", proposal_id: "p1" })}),
+             (${plan.id}, ${brand}, ${acct}, 'pause', 'as_other', 'as_other', 'skipped', 'Pause the loser', null)`;
+    const now = at(D, "08:00");
+    const s = await sys((tx) => publishMorningSummary(tx, brand, now));
+    expect(s.exceptions).not.toContain("No plan was made yesterday");
+    expect(s.receipts).toEqual([
+      expect.objectContaining({ planId: plan.id, account: acct, result: "Ran", actions: expect.arrayContaining([
+        expect.objectContaining({ kind: "budget increase", status: "Ran" }), expect.objectContaining({ kind: "pause", status: "Skipped" }),
+      ]) }),
+    ]);
+  });
+});

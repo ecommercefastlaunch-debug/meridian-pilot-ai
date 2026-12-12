@@ -43,9 +43,15 @@ export interface DecisionRow {
   brand_id: string;
   key: string;
   kind: string;
+  ad_account_meta_id: string | null;
   rationale: string;
   hypothesis: string;
   evidence: Record<string, unknown>;
+  baseline: Record<string, unknown> | null;
+  old_value: unknown;
+  new_value: unknown;
+  expected: string | null;
+  uncertainty: string | null;
   status: string;
   status_reason: string | null;
   budget_change_minor: bigint | null;
@@ -91,11 +97,17 @@ export async function recentDecisions(db: Db, brandId: string, limit = 10): Prom
   return db<DecisionRow[]>`select * from autopilot_decisions where brand_id = ${brandId} order by created_at desc, id desc limit ${limit}`;
 }
 
+/** The Notion entry for a decision. Aggregates only: windows, budgets and figures, never customer-level data. */
 function decisionPayload(r: DecisionRow): Record<string, unknown> {
+  const outcome = r.outcome ?? null;
+  const window = (w: unknown) => (w && typeof w === "object" && "from" in w && "to" in w ? `${String((w as { from: unknown }).from)} to ${String((w as { to: unknown }).to)}` : null);
+  const skillVersion = (outcome?.skill_version ?? r.evidence?.skill_version ?? null) as string | null;
   return jsonSafe({
     title: `${r.kind.replace(/_/g, " ")}: ${r.rationale.slice(0, 80)}`,
-    kind: r.kind, status: r.status, rationale: r.rationale, hypothesis: r.hypothesis, campaign: r.campaign_meta_id, adset: r.adset_meta_id, ad: r.ad_meta_id, post: r.post_id,
-    budget_change: r.budget_change_minor, currency: r.currency, evidence: r.evidence, outcome: r.outcome, outcome_label: r.outcome_label, next_evaluation: r.next_evaluation_at,
-    lessons_used: r.lessons_used, source: r.source, created_at: r.created_at, ads_pilot_id: r.id,
+    kind: r.kind, status: r.status, rationale: r.rationale, hypothesis: r.hypothesis, account: r.ad_account_meta_id ?? null, campaign: r.campaign_meta_id, adset: r.adset_meta_id, ad: r.ad_meta_id, post: r.post_id,
+    audience: (r.evidence?.audience ?? null) as string | null, baseline_window: window(r.baseline) ?? window(outcome?.before), old_value: r.old_value ?? null, new_value: r.new_value ?? null,
+    budget_change: r.budget_change_minor, currency: r.currency, expected: r.expected, uncertainty: (outcome?.uncertainty ?? r.uncertainty ?? null) as string | null,
+    evidence: r.evidence, outcome, outcome_text: typeof outcome?.explanation === "string" ? outcome.explanation : null, outcome_label: r.outcome_label, next_evaluation: r.next_evaluation_at,
+    skill_version: skillVersion, lessons_used: r.lessons_used, source: r.source, created_at: r.created_at, ads_pilot_id: r.id,
   }) as Record<string, unknown>;
 }
