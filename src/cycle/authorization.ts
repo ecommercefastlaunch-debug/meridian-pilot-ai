@@ -74,6 +74,8 @@ export async function saveCycleAuthorization(tx: Db, brandId: string, i: CycleAu
   if (acct.currency && acct.currency !== i.currency) throw new UserError(`Use the account's currency (${acct.currency})`);
   if (i.dailyBudgetMinor <= 0n) throw new UserError("Enter a daily budget above zero");
   if (i.testDailyMinor <= 0n) throw new UserError("Enter a daily amount for each test above zero");
+  const [settings] = await tx<{ reserve_minor: bigint; scale_step_pct: number }[]>`select reserve_minor, scale_step_pct from autopilot_settings where brand_id = ${brandId}`;
+  if (!settings) throw new UserError("Save your Autopilot limits first");
   const kinds = [...new Set(i.actions.flatMap((a) => POLICY_KINDS[a] ?? []))];
   if (kinds.length === 0) throw new UserError("Choose at least one action to allow");
   const now = await appNow(tx);
@@ -96,12 +98,18 @@ export async function saveCycleAuthorization(tx: Db, brandId: string, i: CycleAu
   const [{ total }] = await tx<{ total: bigint }[]>`
     select coalesce(sum(daily_budget_minor), 0)::bigint as total from cycle_authorizations
     where brand_id = ${brandId} and currency = ${i.currency} and revoked_at is null and (expires_at is null or expires_at > ${now})`;
-  const [settings] = await tx<{ reserve_minor: bigint }[]>`select reserve_minor from autopilot_settings where brand_id = ${brandId}`;
   const current = await loadPolicyVersion(tx, brandId, "brand");
+  // keep every other brand limit the owner set; only the fields below change
   const brandInput: PolicyInput = {
     mode: "approval", autopilotActions: [], currency: i.currency,
-    dailyEnvelopeMinor: total > 0n ? total : null, reserveMinor: settings?.reserve_minor ?? 0n, experimentAllocationMinor: (total * 20n) / 100n,
+    dailyEnvelopeMinor: total > 0n ? total : null, reserveMinor: settings.reserve_minor, experimentAllocationMinor: (total * 20n) / 100n,
     outcomeMetric: current?.outcome_metric ?? null, targetCostMinor: current?.target_cost_minor ?? null, targetRoasBp: current?.target_roas_bp ?? null,
+    lifetimeEnvelopeMinor: current?.lifetime_envelope_minor ?? null, maxIncreaseMinor: current?.max_increase_minor ?? null,
+    maxIncreasePctBp: current?.max_increase_pct_bp ?? settings.scale_step_pct * 100,
+    cooldownHours: current?.cooldown_hours, minSpendMinor: current?.min_spend_minor ?? null, minConversions: current?.min_conversions ?? null,
+    attributionMaturityHours: current?.attribution_maturity_hours, maxDataAgeMinutes: current?.max_data_age_minutes,
+    allowedOfferIds: current?.allowed_offer_ids, allowedPageIds: current?.allowed_page_ids, allowedIgIds: current?.allowed_ig_ids,
+    allowedDestinations: current?.allowed_destinations, expiresAt: current?.expires_at ?? null,
     notes: "Daily cycle: brand envelope from standing authorizations",
   };
   if (current?.mode === "observe") {
@@ -151,6 +159,7 @@ export async function cycleState(tx: Db, brandId: string, now: Date): Promise<{
     where g.brand_id = ${brandId} and g.kind = 'ad_account' order by g.meta_id`;
   const accounts = [];
   for (const g of grants) accounts.push({ id: g.meta_id, manila: g.timezone_name === MANILA, authorization: await activeAuthorization(tx, brandId, g.meta_id, now) });
+  const [ctl] = await tx<{ automation_stopped: boolean }[]>`select automation_stopped from automation_controls where brand_id = ${brandId}`;
   const enabled = !!cs?.enabled;
-  return { enabled, live: enabled && ap?.status !== "stopped" && accounts.some((a) => a.authorization), accounts };
+  return { enabled, live: enabled && ap?.status !== "stopped" && !ctl?.automation_stopped && accounts.some((a) => a.authorization), accounts };
 }

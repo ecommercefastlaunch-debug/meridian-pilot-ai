@@ -2,6 +2,7 @@ import { beforeAll, describe, expect, it } from "vitest";
 import { db, freshDemo, sys } from "./helpers";
 import type { DemoIds } from "@/demo/seed";
 import { activeAuthorization, cycleState, enableCycle, pauseCycle, saveCycleAuthorization, type CycleAuthorizationInput } from "@/cycle/authorization";
+import { stopAutomation, resumeAutomation } from "@/domain/emergency";
 import { effectivePolicy, loadPolicyVersion, savePolicyVersion } from "@/domain/policy";
 
 /** Standing authorization and live mode. Demo adapter only; nothing here touches Meta. */
@@ -20,6 +21,7 @@ beforeAll(async () => {
   shop = ids.brands.shop;
   owner = { id: ids.users.owner, role: "owner" };
   operator = { id: ids.users.owner, role: "operator" };
+  await db()`insert into autopilot_settings (brand_id, reserve_minor, scale_step_pct) values (${brand}, ${PHP(100)}, 20) on conflict (brand_id) do update set reserve_minor = excluded.reserve_minor`;
   base = {
     adAccountId: "act_demo_client", actions: ["pause", "budget_decrease", "launch_test"], campaignIds: null,
     dailyBudgetMinor: PHP(5000), currency: "PHP", testDailyMinor: PHP(300), stopCppMinor: null, stopCppDays: null, stopRoasBp: null,
@@ -66,7 +68,6 @@ describe("standing authorization", () => {
     expect(eff.mode).toBe("approval");
   });
   it("stores the test daily amount when the brand has autopilot settings", async () => {
-    await db()`insert into autopilot_settings (brand_id) values (${brand}) on conflict do nothing`;
     await sys((tx) => saveCycleAuthorization(tx, brand, { ...base, testDailyMinor: PHP(250) }, owner));
     const [s] = await db()<{ test_daily_minor: bigint }[]>`select test_daily_minor from autopilot_settings where brand_id = ${brand}`;
     expect(s.test_daily_minor).toBe(PHP(250));
@@ -91,5 +92,29 @@ describe("standing authorization", () => {
   it("an expired authorization is not active", async () => {
     await sys((tx) => saveCycleAuthorization(tx, brand, { ...base, expiresAt: new Date(now.getTime() - 60_000) }, owner));
     expect(await sys((tx) => activeAuthorization(tx, brand, "act_demo_client", now))).toBeNull();
+  });
+  it("keeps the owner's other brand limits", async () => {
+    await sys((tx) => savePolicyVersion(tx, brand, "brand", null, { mode: "approval", autopilotActions: [], currency: "PHP", allowedPageIds: ["demo_page_client"], maxIncreasePctBp: 1500, cooldownHours: 36, maxDataAgeMinutes: 90 }, owner.id));
+    await sys((tx) => saveCycleAuthorization(tx, brand, { ...base, expiresAt: new Date(now.getTime() + 30 * 86400_000) }, owner));
+    const b = (await sys((tx) => loadPolicyVersion(tx, brand, "brand")))!;
+    expect(b.allowed_page_ids).toEqual(["demo_page_client"]);
+    expect(b.max_increase_pct_bp).toBe(1500);
+    expect(b.cooldown_hours).toBe(36);
+    expect(b.max_data_age_minutes).toBe(90);
+    expect(b.reserve_minor).toBe(PHP(100));
+    expect(b.mode).toBe("approval");
+  });
+  it("is not live while automation is stopped", async () => {
+    await sys((tx) => enableCycle(tx, brand, owner));
+    expect((await sys((tx) => cycleState(tx, brand, now))).live).toBe(true);
+    await sys((tx) => stopAutomation(tx, brand, owner.id, "test"));
+    expect((await sys((tx) => cycleState(tx, brand, now))).live).toBe(false);
+    await sys((tx) => enableCycle(tx, brand, owner));
+    expect((await sys((tx) => cycleState(tx, brand, now))).live).toBe(false);
+    await sys((tx) => resumeAutomation(tx, brand, owner.id));
+  });
+  it("refuses when Autopilot limits were never saved", async () => {
+    await db()`delete from autopilot_settings where brand_id = ${brand}`;
+    await expect(sys((tx) => saveCycleAuthorization(tx, brand, base, owner))).rejects.toThrow("Save your Autopilot limits first");
   });
 });
