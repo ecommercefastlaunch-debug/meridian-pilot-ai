@@ -293,7 +293,7 @@ account, no spend.
 | An increase whose funding pause Meta asked to wait is never sent unfunded: it waits, runs after the pause, and is skipped (or expires) with the reason if the pause never runs. A finished plan with an unconfirmed change never says "nothing sent" | `tests/34-cycle-cutoff.test.ts`, `tests/35-cycle-learning.test.ts` | pass |
 | A chat budget change during the cutoff waits for the cycle lock (two real database connections), drops nothing already sent, and is made against the new budget | same file | pass |
 | The 6 PM refresh (and the housekeeping it queues) launches nothing | same file | pass |
-| The whole test suite, types, the build and the browser tests | `npm test`, `npm run typecheck`, `npm run build`, `npx playwright test` | Types clean. Build passes. 532 tests in 42 files: the first full run had 1 failure in an older 24/7 Autopilot test (`tests/22`, timing-dependent), which passed alone twice and in the next full run (532 of 532). Browser tests: 27 of 28 on the full run; the one known flaky phone test passed when run alone |
+| The whole test suite, types, the build and the browser tests | `npm test`, `npm run typecheck`, `npm run build`, `npx playwright test` | After the final fix wave: types clean. Build passes. 561 tests in 42 files, two full runs, 561 of 561 both times. Browser tests: 27 of 28 on the full run; the one known flaky phone test (`e2e/floating-assistant.spec.ts`, panel size read right after a window resize) passed in 2 of 4 runs alone |
 
 | Depends on you (not checked here) | What to do |
 | --- | --- |
