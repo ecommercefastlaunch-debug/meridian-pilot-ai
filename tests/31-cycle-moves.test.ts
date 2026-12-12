@@ -29,7 +29,7 @@ function line(o: { id?: string; budget?: number; before?: W; after?: W; recent?:
 
 function input(o: {
   currency?: string; revenue?: number; desired?: number; before?: W; after?: W; matured?: boolean; scaling?: ScalingLine[]; tests?: TestLine[]; candidates?: CandidateLine[];
-  authorized?: CycleAction[]; dailyBudget?: number; reserve?: number; testDaily?: number | null; committed?: number; allowReverse?: boolean;
+  authorized?: CycleAction[]; dailyBudget?: number; reserve?: number; testDaily?: number | null; committed?: number; allowReverse?: boolean; minPurchases?: number;
 } = {}): MovesInput {
   const currency = o.currency ?? "PHP";
   const revenue = o.revenue ?? 600;
@@ -38,7 +38,7 @@ function input(o: {
     testDailyMinor: o.testDaily === null ? null : m(o.testDaily ?? 300), thresholds: thresholds(econ(currency, revenue, o.desired ?? 200), currency),
     scaling: o.scaling ?? (o.before || o.after || o.matured !== undefined ? [line({ before: o.before, after: o.after, matured: o.matured, revenue })] : []),
     tests: o.tests ?? [], candidates: o.candidates ?? [], committedTestMinor: m(o.committed ?? 0), scaleStepPct: 20, scaleCooldownHours: 48,
-    allowReverse: o.allowReverse ?? false, now: NOW,
+    allowReverse: o.allowReverse ?? false, minPurchases: o.minPurchases ?? 3, now: NOW,
   };
 }
 
@@ -46,7 +46,7 @@ const cands = (n: number): CandidateLine[] => Array.from({ length: n }, (_, k) =
 
 function test(o: Partial<TestLine> = {}): TestLine {
   return {
-    testId: "t1", adsetMetaId: "as_test", campaignMetaId: "c_test", name: "Test 1", state: "testing", startedAt: daysAgo(1), spendMinor: m(250), dailyBudgetMinor: m(300),
+    testId: "t1", adsetMetaId: "as_test", campaignMetaId: "c_test", name: "Test 1", state: "testing", startedAt: daysAgo(1), pausedAt: null, spendMinor: m(250), dailyBudgetMinor: m(300),
     maxSpendMinor: m(900), maxDays: 3, evidence: { spendMinor: m(250), purchases: 0, valueMinor: 0n, impressions: 2000, linkClicks: 30, days: 1, lastDate: "2026-12-11", fetchedAt: NOW },
     verdict: null, ...o,
   };
@@ -152,5 +152,61 @@ describe("allowed moves and the profit rule", () => {
     const r = allowedMoves(input({ scaling: [line({ budget: 4000, previous: 3400 })] }));
     expect(r.moves.find((x) => x.kind === "budget_increase")).toBeUndefined();
     expect(r.holds[0].reason).toMatch(/scaling budget has PHP 0\.00 free/);
+  });
+});
+
+describe("fix round 1: paused winners, purchase volume, over-committed scaling", () => {
+  const winnerVerdict = { state: "ready_to_scale", reason: "Ready to scale after attribution: PHP 900.00 spent, 4 purchase(s), CPP PHP 225.00.", pause: false };
+  const pausedWinner = (o: Partial<TestLine> = {}) => test({
+    testId: "t_win", adsetMetaId: "as_tw", name: "Winner test", state: "awaiting_attribution", startedAt: daysAgo(4), pausedAt: daysAgo(1), spendMinor: m(900),
+    evidence: { ...test().evidence, spendMinor: m(900), purchases: 4, valueMinor: m(2400) }, verdict: winnerVerdict, ...o,
+  });
+  // PHP 4,000 scaling envelope; an ad set in cooldown holds PHP 3,640, leaving exactly PHP 360 = PHP 300 + 20%
+  const full = (budget: number) => line({ id: "as_full", budget, lastChange: daysAgo(1) });
+
+  it("a paused winner with room is resumed and raised, and the envelope is charged once", () => {
+    const r = allowedMoves(input({ scaling: [full(3640)], tests: [pausedWinner()] }));
+    const resume = r.moves.find((x) => x.kind === "resume");
+    const inc = r.moves.find((x) => x.kind === "budget_increase");
+    expect(resume).toMatchObject({ moveId: "resume:as_tw", level: "adset", priority: 25, previous: { status: "PAUSED" }, proposed: { status: "ACTIVE" }, fundedBy: [] });
+    expect(inc).toMatchObject({ moveId: "budget_increase:as_tw", priority: 30, previous: { dailyBudgetMinor: "30000" }, proposed: { dailyBudgetMinor: "36000" } });
+    expect(inc!.fundedBy).toEqual(["resume:as_tw"]);
+    expect(resume!.spendImpactMinor + inc!.spendImpactMinor).toBe(m(360));
+    expect(inc!.metrics.envelopeChargeMinor).toBe("36000");
+    expect(r.moves.find((x) => x.kind === "pause")).toBeUndefined();
+  });
+
+  it("resuming a paused winner needs resume in the standing authorization", () => {
+    const r = allowedMoves(input({ scaling: [full(3000)], tests: [pausedWinner()], authorized: ["pause", "budget_increase"] }));
+    expect(r.moves.filter((x) => x.metaId === "as_tw")).toEqual([]);
+    expect(r.holds.some((h) => h.subject === "Winner test" && /Not in your standing authorization: resume/.test(h.reason))).toBe(true);
+  });
+
+  it("a paused winner without room gets a hold, never a pause", () => {
+    const r = allowedMoves(input({ scaling: [full(4000)], tests: [pausedWinner()] }));
+    expect(r.moves.filter((x) => x.metaId === "as_tw")).toEqual([]);
+    const hold = r.holds.find((h) => h.subject === "Winner test");
+    expect(hold?.reason).toMatch(/Ready to scale, but the scaling budget has PHP 0\.00 free.*stays paused until there is room/);
+  });
+
+  it("an already-paused test at its limit is not paused again", () => {
+    const r = allowedMoves(input({ tests: [test({ state: "testing", startedAt: daysAgo(4), pausedAt: daysAgo(0.5) })] }));
+    expect(r.moves.find((x) => x.kind === "pause")).toBeUndefined();
+  });
+
+  it("scaling needs enough purchases since the last change", () => {
+    const r = allowedMoves(input({ before: { spend: 3000, purchases: 10 }, after: { spend: 4000, purchases: 15 }, minPurchases: 20 }));
+    expect(r.moves.find((x) => x.kind === "budget_increase")).toBeUndefined();
+    expect(r.holds[0].reason).toBe("Only 15 purchases since the last change; scaling needs at least 20.");
+  });
+
+  it("over-committed scaling: a pause first pays down the overage and does not fund an increase", () => {
+    // envelope PHP 4,000; committed PHP 6,000 (loser 1,000 + winner 5,000)
+    const loser = line({ id: "as_lose", budget: 1000, recent: { spend: 3000, purchases: 0 } });
+    const winner = line({ id: "as_win", budget: 5000, previous: 4200 });
+    const r = allowedMoves(input({ scaling: [loser, winner] }));
+    expect(r.moves.map((x) => x.moveId)).toEqual(["pause:as_lose"]);
+    const hold = r.holds.find((h) => h.subject === "Ad set as_win");
+    expect(hold?.reason).toMatch(/already use PHP 6,000\.00 of its PHP 4,000\.00, even counting the pauses offered today, so there is no room for the 20% step of PHP 1,000\.00/);
   });
 });

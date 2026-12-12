@@ -17,9 +17,11 @@ import type { CycleAction } from "./authorization";
  *   - pause a scaling ad set whose last matured days clearly lose money;
  *   - reverse the last increase when the extra spend lost contribution and reversing is allowed;
  *   - raise a budget only when the extra spend paid for itself (marginal() says expand AND the
- *     incremental cost per purchase is within the limit), the window is mature, the cooldown has passed,
- *     the step is at most scale_step_pct and the scaling envelope has the money;
- *   - promote a ready test into the scaling envelope under the same envelope rule;
+ *     incremental cost per purchase is within the limit), there were at least min_purchases since the
+ *     last change, the window is mature, the cooldown has passed, the step is at most scale_step_pct
+ *     and the scaling envelope has the money (pauses pay down any over-commitment before funding);
+ *   - promote a ready test into the scaling envelope under the same envelope rule, charged once; a
+ *     winner that is already paused gets a resume (and the increase depends on it), never a pause;
  *   - launch the top-ranked candidates into fully funded test slots only.
  *
  * Conventions: `previous`, `proposed` and `metrics` hold bigint amounts as decimal strings (minor units)
@@ -83,6 +85,8 @@ export interface TestLine {
   state: string;
   /** discovery_tests.started_at; null until delivery starts. */
   startedAt: Date | null;
+  /** discovery_tests.paused_at; set while the ad set is paused (e.g. a winner judged while awaiting attribution). */
+  pausedAt: Date | null;
   /** discovery_tests.spend_minor (lifetime spend recorded on the test). */
   spendMinor: bigint;
   /** discovery_tests.daily_budget_minor */
@@ -132,6 +136,8 @@ export interface MovesInput {
   scaleCooldownHours: number;
   /** autopilot_settings.allow_reverse */
   allowReverse: boolean;
+  /** autopilot_settings.min_purchases: purchase volume needed since the last change before another increase. */
+  minPurchases: number;
   now: Date;
 }
 
@@ -140,7 +146,7 @@ export interface Hold { subject: string; reason: string }
 export const TEST_ALLOCATION_PCT = 20n;
 /** Constraint: each test is PHP 300 a day unless the owner set another amount. */
 const PHP_TEST_DAILY_MINOR = 30_000n;
-const PRIORITY: Record<PlanActionKind, number> = { pause: 10, resume: 10, budget_decrease: 20, budget_increase: 30, launch_test: 40 };
+const PRIORITY: Record<PlanActionKind, number> = { pause: 10, resume: 25, budget_decrease: 20, budget_increase: 30, launch_test: 40 };
 const KIND_WORDS: Record<PlanActionKind, string> = { pause: "pause", resume: "resume", budget_decrease: "budget decrease", budget_increase: "budget increase", launch_test: "launch a test" };
 
 const s = (v: bigint | null | undefined) => (v === null || v === undefined ? null : v.toString());
@@ -172,31 +178,50 @@ export function allowedMoves(i: MovesInput): { moves: AllowedMove[]; holds: Hold
   const scalingTotalRaw = i.dailyBudgetMinor - i.reserveMinor - allocation;
   const scalingTotal = scalingTotalRaw > 0n ? scalingTotalRaw : 0n;
   const scalingCommitted = i.scaling.reduce((a, l) => a + l.dailyBudgetMinor, 0n);
-  let scalingFree = scalingTotal - scalingCommitted > 0n ? scalingTotal - scalingCommitted : 0n;
   /** Budgets freed by pause moves on scaling ad sets; an increase drawing on one lists it in fundedBy. */
   const freedByPauses: Array<{ moveId: string; leftMinor: bigint }> = [];
-  const envelopeMetrics = () => ({ scalingMinor: scalingTotal.toString(), scalingCommittedMinor: scalingCommitted.toString(), scalingFreeMinor: scalingFree.toString(), reserveMinor: i.reserveMinor.toString(), testAllocationMinor: allocation.toString() });
+  /** Money taken from pauses so far, and money reserved by funded moves so far. */
+  let consumedFromPauses = 0n;
+  let reserved = 0n;
+  /**
+   * Room in the scaling envelope without drawing on any more pauses. Negative when the ad sets already
+   * use more than the envelope (e.g. the owner lowered the daily budget): pauses pay that overage down
+   * first, so pause + increase never ends above daily - reserve - testing allocation.
+   */
+  const base = () => scalingTotal - scalingCommitted + consumedFromPauses - reserved;
+  const freeNow = () => (base() > 0n ? base() : 0n);
+  const envelopeMetrics = () => ({ scalingMinor: scalingTotal.toString(), scalingCommittedMinor: scalingCommitted.toString(), scalingFreeMinor: freeNow().toString(), reserveMinor: i.reserveMinor.toString(), testAllocationMinor: allocation.toString() });
 
-  /** Reserve `need` from the free scaling envelope, then from pauses. Returns the funding pause ids, or null. */
+  /** Reserve `need` from the free scaling envelope, then from pauses. Returns the funding pause ids, or null (nothing reserved). */
   const fund = (need: bigint): string[] | null => {
-    if (scalingFree >= need) { scalingFree -= need; return []; }
-    let have = scalingFree;
+    const b = base();
+    if (b >= need) { reserved += need; return []; }
+    const shortfall = need - b; // includes paying down any overage
+    let have = 0n;
     const used: typeof freedByPauses = [];
     for (const p of freedByPauses) {
-      if (have >= need) break;
+      if (have >= shortfall) break;
       if (p.leftMinor <= 0n) continue;
       used.push(p);
       have += p.leftMinor;
     }
-    if (have < need) return null;
-    let rest = need - scalingFree;
-    scalingFree = 0n;
+    if (have < shortfall) return null;
+    let rest = shortfall;
     for (const p of used) {
       const take = p.leftMinor < rest ? p.leftMinor : rest;
       p.leftMinor -= take;
       rest -= take;
     }
+    consumedFromPauses += shortfall;
+    reserved += need;
     return used.map((p) => p.moveId);
+  };
+  /** Plain reason when `need` cannot be funded. */
+  const noRoom = (need: bigint, what: string) => {
+    const pending = freedByPauses.some((p) => p.leftMinor > 0n) ? ", even counting the pauses offered today" : "";
+    return base() < 0n
+      ? `the ad sets on the scaling budget already use ${fmt(scalingCommitted)} of its ${fmt(scalingTotal)}${pending}, so there is no room for ${what} of ${fmt(need)}.`
+      : `the scaling budget has ${fmt(freeNow())} free (${fmt(scalingCommitted)} of ${fmt(scalingTotal)} committed${pending}) and ${what} needs ${fmt(need)}.`;
   };
 
   const th = i.thresholds;
@@ -235,6 +260,7 @@ export function allowedMoves(i: MovesInput): { moves: AllowedMove[]; holds: Hold
     const atLimit = t.startedAt !== null && (spent >= t.maxSpendMinor || hours >= t.maxDays * 24);
     if (effective === "ready_to_scale" && t.adsetMetaId) { promotions.push(t); continue; }
     if (t.state !== "testing" && t.state !== "ready_to_scale") continue; // launching has nothing on Meta; awaiting_attribution is already paused
+    if (t.pausedAt) continue; // never pause an ad set that is already paused
     const judgedPause = t.verdict?.pause === true;
     if (!atLimit && !judgedPause) continue;
     if (!t.adsetMetaId) { holds.push({ subject: t.name, reason: `Should be paused, but its ad set id is not known yet.` }); continue; }
@@ -277,6 +303,11 @@ export function allowedMoves(i: MovesInput): { moves: AllowedMove[]; holds: Hold
       }, l.name);
       continue;
     }
+    // purchase volume: too few purchases since the last change say nothing reliable about the next step
+    if (l.after.purchases < i.minPurchases) {
+      holds.push({ subject: l.name, reason: `Only ${l.after.purchases} purchases since the last change; scaling needs at least ${i.minPurchases}.` });
+      continue;
+    }
     // the profit rule: the extra spend must have earned contribution AND each extra purchase must cost no more than the limit
     const incOk = m.verdict === "expand" && m.incrementalCppMinor !== null && m.incrementalCppMinor <= limit;
     if (!incOk) { holds.push({ subject: l.name, reason: `Holding ${l.name} at ${fmt(l.dailyBudgetMinor)} a day: ${profit}` }); continue; }
@@ -302,7 +333,7 @@ export function allowedMoves(i: MovesInput): { moves: AllowedMove[]; holds: Hold
     const envBefore = envelopeMetrics();
     const fundedBy = fund(inc);
     if (fundedBy === null) {
-      holds.push({ subject: l.name, reason: `${m.explanation} It would scale, but the scaling budget has ${fmt(scalingFree)} free (${fmt(scalingCommitted)} of ${fmt(scalingTotal)} committed) and the ${i.scaleStepPct}% step needs ${fmt(inc)}.` });
+      holds.push({ subject: l.name, reason: `It would scale (${m.explanation}), but ${noRoom(inc, `the ${i.scaleStepPct}% step`)}` });
       continue;
     }
     offer({
@@ -317,30 +348,58 @@ export function allowedMoves(i: MovesInput): { moves: AllowedMove[]; holds: Hold
   for (const t of promotions) {
     const subject = t.name;
     const verdictText = t.verdict?.reason ?? "Ready to scale.";
+    const paused = t.pausedAt !== null;
     const spent = t.spendMinor > t.evidence.spendMinor ? t.spendMinor : t.evidence.spendMinor;
     const hours = t.startedAt ? hoursBetween(t.startedAt, i.now) : 0;
     const atLimit = t.startedAt !== null && (spent >= t.maxSpendMinor || hours >= t.maxDays * 24);
-    const pauseInstead = () => { if (atLimit) offer(testPause(t, true, spent, hours, fmt), subject); };
+    // a winner that cannot be promoted stops at its approved exposure, unless it is already paused
+    const pauseInstead = () => { if (atLimit && !paused) offer(testPause(t, true, spent, hours, fmt), subject); };
+    const waiting = paused ? "It stays paused until there is room." : atLimit ? "It reached its approved test limit, so it is paused until there is room." : `It keeps running at ${fmt(t.dailyBudgetMinor)} as a test.`;
     if (thProblem) { holds.push({ subject, reason: thProblem }); pauseInstead(); continue; }
     const inc = step(t.dailyBudgetMinor);
+    const raise = inc > 0n;
     const next = t.dailyBudgetMinor + inc;
-    const reason = `Promote ${t.name} to scaling and raise it from ${fmt(t.dailyBudgetMinor)} to ${fmt(next)} a day (+${i.scaleStepPct}%): ${verdictText}`;
-    if (!authorized.has("budget_increase")) { offer({ kind: "budget_increase", level: "adset", metaId: t.adsetMetaId, assetId: null, postId: null, previous: {}, proposed: {}, spendImpactMinor: inc, fundedBy: [], reason, metrics: {} }, subject); pauseInstead(); continue; }
-    if (inc <= 0n) { holds.push({ subject, reason: `A ${i.scaleStepPct}% step on ${fmt(t.dailyBudgetMinor)} is too small to make.` }); pauseInstead(); continue; }
-    const envBefore = envelopeMetrics();
-    // moving into the scaling envelope: the whole new budget must fit there (its test slot frees from tomorrow)
-    const fundedBy = fund(next);
-    if (fundedBy === null) {
-      holds.push({ subject, reason: `Ready to scale, but the scaling budget has ${fmt(scalingFree)} free and it needs ${fmt(next)}. ${atLimit ? "It reached its approved test limit, so it is paused until there is room." : `It keeps running at ${fmt(t.dailyBudgetMinor)} as a test.`}` });
+    if (!raise && !paused) { holds.push({ subject, reason: `A ${i.scaleStepPct}% step on ${fmt(t.dailyBudgetMinor)} is too small to make.` }); pauseInstead(); continue; }
+    const resumeReason = `Turn ${t.name} back on as a scaling ad set at ${fmt(t.dailyBudgetMinor)} a day: ${verdictText}`;
+    const raiseReason = `Promote ${t.name} to scaling and raise it from ${fmt(t.dailyBudgetMinor)} to ${fmt(next)} a day (+${i.scaleStepPct}%): ${verdictText}`;
+    // authorization before money, so a refused move never reserves part of the envelope
+    const refused: Array<[PlanActionKind, string]> = [];
+    if (paused && !authorized.has("resume")) refused.push(["resume", resumeReason]);
+    if (raise && !authorized.has("budget_increase")) refused.push(["budget_increase", raiseReason]);
+    if (refused.length) {
+      for (const [k, why] of refused) holds.push({ subject, reason: `Not in your standing authorization: ${KIND_WORDS[k]} is not allowed. ${why}` });
       pauseInstead();
       continue;
     }
-    offer({
-      kind: "budget_increase", level: "adset", metaId: t.adsetMetaId, assetId: null, postId: null,
-      previous: { dailyBudgetMinor: t.dailyBudgetMinor.toString() }, proposed: { dailyBudgetMinor: next.toString() }, spendImpactMinor: inc, fundedBy,
-      reason: fundedBy.length ? `${reason} Funded by pausing ${fundedBy.join(", ")}.` : reason,
-      metrics: { rule: "promote", testId: t.testId, spendMinor: spent.toString(), purchases: t.evidence.purchases, maxCppMinor: s(maxCpp), minRoas: th.minRoas, stepPct: i.scaleStepPct, ...envBefore },
-    }, subject);
+    const envBefore = envelopeMetrics();
+    // moving into the scaling envelope: the whole new budget must fit there (its test slot frees from tomorrow).
+    // Charged once, even when the promotion is a resume plus an increase.
+    const need = raise ? next : t.dailyBudgetMinor;
+    const pauseIds = fund(need);
+    if (pauseIds === null) {
+      holds.push({ subject, reason: `Ready to scale, but ${noRoom(need, "moving it onto the scaling budget")} ${waiting}` });
+      pauseInstead();
+      continue;
+    }
+    const funded = pauseIds.length ? ` Funded by pausing ${pauseIds.join(", ")}.` : "";
+    const metrics = { rule: "promote", testId: t.testId, spendMinor: spent.toString(), purchases: t.evidence.purchases, maxCppMinor: s(maxCpp), minRoas: th.minRoas, stepPct: i.scaleStepPct, envelopeChargeMinor: need.toString(), ...envBefore };
+    let resumeId: string | null = null;
+    if (paused) {
+      const r = offer({
+        kind: "resume", level: "adset", metaId: t.adsetMetaId, assetId: null, postId: null,
+        previous: { status: "PAUSED", dailyBudgetMinor: t.dailyBudgetMinor.toString() }, proposed: { status: "ACTIVE" }, spendImpactMinor: t.dailyBudgetMinor, fundedBy: pauseIds,
+        reason: `${resumeReason}${funded}`, metrics,
+      }, subject);
+      if (!r) continue;
+      resumeId = r.moveId;
+    }
+    if (raise) {
+      offer({
+        kind: "budget_increase", level: "adset", metaId: t.adsetMetaId, assetId: null, postId: null,
+        previous: { dailyBudgetMinor: t.dailyBudgetMinor.toString() }, proposed: { dailyBudgetMinor: next.toString() }, spendImpactMinor: inc,
+        fundedBy: resumeId ? [resumeId, ...pauseIds] : pauseIds, reason: `${raiseReason}${funded}`, metrics,
+      }, subject);
+    }
   }
 
   // ---------------------------------------------------------------- 5. launch tests into fully funded slots (slotView)
