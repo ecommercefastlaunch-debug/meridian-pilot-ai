@@ -1,6 +1,7 @@
 import { beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { db, sys } from "./helpers";
 import { at, cycleBrand, cycleSeed, setNow } from "./cycle-helpers";
+import { queueNotion } from "@/autopilot/notion-outbox";
 import { recordDecision } from "@/autopilot/decisions";
 import { COLLECTIONS, linkNotion, NotionHttpError, syncNotion, type NotionApi } from "@/autopilot/notion-sync";
 import { decisionEvidence } from "@/cycle/evidence";
@@ -17,7 +18,7 @@ const SCALE = "as_lr_scale";
 const SCALE_CAMPAIGN = "c_lr_scale";
 const PHP = (n: number) => BigInt(Math.round(n * 100));
 const PROPS = {
-  decisions: ["Account", "Campaign", "Ad set", "Post id", "Audience", "Hypothesis", "Baseline window", "Old settings", "New settings", "Budget change", "Expected outcome", "Outcome", "Label", "Next evaluation", "Skill version"],
+  decisions: ["Outcome summary", "Account", "Campaign", "Ad set", "Post id", "Audience", "Hypothesis", "Baseline window", "Old settings", "New settings", "Budget change", "Expected outcome", "Outcome", "Label", "Next evaluation", "Skill version"],
   research: ["Tactic", "Status", "Source video", "Timestamp", "Conditions", "Evidence strength", "Linked experiments", "Skill version"],
   offer_economics: ["Effective date", "Data source"],
   daily_summary: ["Changed", "Cost", "Earned", "Needs evidence", "Next"],
@@ -49,6 +50,7 @@ class FakeNotion implements NotionApi {
   }
 }
 
+const SELECT_OUTCOME = { select: {} };
 const richText = (p: Record<string, unknown> | undefined, name: string) => ((p?.[name] as { rich_text?: Array<{ text: { content: string } }> } | undefined)?.rich_text ?? []).map((t) => t.text.content).join("");
 const selectName = (p: Record<string, unknown> | undefined, name: string) => (p?.[name] as { select?: { name: string } | null } | undefined)?.select?.name ?? null;
 
@@ -102,23 +104,49 @@ describe("the Notion Brain schemas", () => {
       const schema = COLLECTIONS[collection as keyof typeof COLLECTIONS].schema;
       for (const n of names) expect(Object.keys(schema), `${collection}: ${n}`).toContain(n);
     }
+    // R19: the existing Outcome stays a select; the narrative lives in its own property
+    expect(COLLECTIONS.decisions.schema.Outcome).toEqual(SELECT_OUTCOME);
+    expect(COLLECTIONS.decisions.schema["Outcome summary"]).toEqual({ rich_text: {} });
   });
 });
 
 describe("databases made by an earlier version", () => {
-  it("get the new properties once, and a client without that call is left alone", async () => {
+  it("only gain properties: the patch holds additions, never a changed or renamed existing one", async () => {
     await sys((tx) => linkNotion(tx, brand, "0123456789abcdef0123456789abcdef", `user:${ids.users.owner}`));
     await syncNotion(brand, new FakeNotion()); // creates the four databases
-    const updated: string[] = [];
+    const patches: Array<Record<string, unknown>> = [];
     class Upgrading extends FakeNotion {
-      async updateDatabase(id: string, properties: Record<string, unknown>) { updated.push(`${id}:${Object.keys(properties).length}`); return { id }; }
+      async updateDatabase(id: string, properties: Record<string, unknown>) { patches.push(properties); return { id }; }
     }
     const fake = new Upgrading();
     await syncNotion(brand, fake);
-    expect(updated).toHaveLength(4);
-    expect(updated.every((u) => Number(u.split(":")[1]) >= 8)).toBe(true);
+    expect(patches).toHaveLength(4);
+    const existing = ["Name", "Key", "Kind", "Status", "Outcome", "Why", "Budget change", "Evidence", "Result", "Next check", "Source", "Created", "Date", "Version", "Price", "Link", "Lesson", "Tactics", "Effective"];
+    for (const p of patches) for (const n of existing) expect(Object.keys(p), n).not.toContain(n);
+    expect(patches.some((p) => "Outcome summary" in p && "Label" in p)).toBe(true);
     await syncNotion(brand, fake);
-    expect(updated).toHaveLength(4);
+    expect(patches).toHaveLength(4);
+  });
+
+  it("an upgrade that fails is recorded and never blocks the outbox", async () => {
+    await sys((tx) => linkNotion(tx, brand, "fedcba9876543210fedcba9876543210", `user:${ids.users.owner}`));
+    await sys((tx) => queueNotion(tx, brand, "daily_summary", "summary:upgrade-fails", { title: "Ads Pilot: upgrade fails", date: D, status: "running" }));
+    class Broken extends FakeNotion {
+      private k = 0;
+      async createDatabase() { return { id: `zz-${++this.k}` }; }
+      async updateDatabase(): Promise<{ id: string }> { throw new NotionHttpError("Notion 400 validation_error", 400, null); }
+    }
+    const fake = new Broken();
+    await syncNotion(brand, fake); // creates databases with ids zz-n
+    await db()`update notion_outbox set status = 'pending', next_attempt_at = now() where brand_id = ${brand}`;
+    const r = await syncNotion(brand, fake); // existing databases: the upgrade throws
+    expect(r.status).toBe("synced");
+    expect(r.written).toBeGreaterThan(0);
+    const [{ pending }] = await db()<{ pending: number }[]>`select count(*)::int as pending from notion_outbox where brand_id = ${brand} and status <> 'done'`;
+    expect(pending).toBe(0);
+    const [l] = await db()<{ status: string; last_error: string | null }[]>`select status, last_error from notion_links where brand_id = ${brand}`;
+    expect(l.status).toBe("connected");
+    expect(l.last_error).toMatch(/validation_error/);
   });
 });
 
@@ -159,7 +187,8 @@ describe("daily learning", () => {
     const page = [...fake.pages.values()].find((p) => richText(p.props, "Key") === `decision:${d.id}`);
     expect(selectName(page?.props, "Label")).toBe("contradicted");
     expect(richText(page?.props, "Ad set")).toBe(SCALE);
-    expect(richText(page?.props, "Outcome")).toMatch(/PHP 1,000\.00/);
+    expect(selectName(page?.props, "Outcome")).toBe("contradicted");
+    expect(richText(page?.props, "Outcome summary")).toMatch(/PHP 1,000\.00/);
 
     // a repeated call for the same slot does not revisit again
     const again = await runDailyLearning(brand, at(D, "23:00"), { caller: "test" });

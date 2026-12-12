@@ -20,6 +20,13 @@ const MAX_ATTEMPTS = 8;
 /** Bump when a collection gains properties, so databases made earlier are brought up to date. */
 const SCHEMA_VERSION = 2;
 const upgraded = new Set<string>();
+/** Property names databases made before SCHEMA_VERSION 2 already have. An upgrade adds only names outside these; it never changes, renames or removes one. */
+const LEGACY_PROPS: Record<string, string[]> = {
+  decisions: ["Name", "Key", "Kind", "Status", "Outcome", "Why", "Budget change", "Evidence", "Result", "Next check", "Source", "Created"],
+  daily_summary: ["Name", "Key", "Date", "Status", "Tests running", "Scaling", "Tests decided", "Decisions", "Testing", "Scaling budget", "Reserve"],
+  offer_economics: ["Name", "Key", "Version", "Price", "Before ads", "Profit wanted", "CPP limit", "ROAS floor", "Basis", "Source", "Effective"],
+  research: ["Name", "Key", "Link", "Status", "Watched", "Lesson", "Tactics", "Not done because", "Studied"],
+};
 
 export interface NotionApi {
   createDatabase(parentPageId: string, title: string, properties: Record<string, unknown>): Promise<{ id: string }>;
@@ -83,17 +90,17 @@ export const COLLECTIONS: Record<NotionCollection, CollectionDef> = {
   decisions: {
     title: "Ads Pilot: Decisions",
     schema: {
-      Name: { title: {} }, Key: { rich_text: {} }, Kind: { select: {} }, Status: { select: {} }, Why: { rich_text: {} }, Evidence: { rich_text: {} }, Source: { select: {} }, Created: { date: {} },
+      Name: { title: {} }, Key: { rich_text: {} }, Kind: { select: {} }, Status: { select: {} }, Why: { rich_text: {} }, Evidence: { rich_text: {} }, Source: { select: {} }, Created: { date: {} }, Result: { rich_text: {} }, "Next check": { date: {} },
       Account: { rich_text: {} }, Campaign: { rich_text: {} }, "Ad set": { rich_text: {} }, "Post id": { rich_text: {} }, Audience: { rich_text: {} }, Hypothesis: { rich_text: {} },
       "Baseline window": { rich_text: {} }, "Old settings": { rich_text: {} }, "New settings": { rich_text: {} }, "Budget change": { rich_text: {} }, "Expected outcome": { rich_text: {} },
-      Outcome: { rich_text: {} }, Label: { select: {} }, "Next evaluation": { date: {} }, "Skill version": { rich_text: {} },
+      Outcome: { select: {} }, "Outcome summary": { rich_text: {} }, Label: { select: {} }, "Next evaluation": { date: {} }, "Skill version": { rich_text: {} },
     },
     props: (p, key) => ({
       Name: title(p.title), Key: text(key), Kind: select(String(p.kind ?? "").replace(/_/g, " ")), Status: select(p.status), Why: text(p.rationale), Evidence: text(json(p.evidence)), Source: select(p.source), Created: date(p.created_at),
       Account: text(p.account), Campaign: text(p.campaign), "Ad set": text(p.adset), "Post id": text(p.post), Audience: text(p.audience), Hypothesis: text(p.hypothesis),
       "Baseline window": text(p.baseline_window), "Old settings": text(json(p.old_value)), "New settings": text(json(p.new_value)),
       "Budget change": text(p.budget_change ? `${p.currency ?? ""} ${(Number(p.budget_change) / 100).toFixed(2)}`.trim() : ""), "Expected outcome": text(p.expected),
-      Outcome: text(p.outcome_text ?? json(p.outcome)), Label: select(p.outcome_label), "Next evaluation": date(p.next_evaluation), "Skill version": text(p.skill_version),
+      Outcome: select(p.outcome_label), "Outcome summary": text(p.outcome_text ?? json(p.outcome)), Label: select(p.outcome_label), "Next evaluation": date(p.next_evaluation), "Skill version": text(p.skill_version),
     }),
   },
   daily_summary: {
@@ -140,18 +147,12 @@ export async function syncNotion(brandId: string, api?: NotionApi): Promise<Sync
 
   // 1. databases (created once, ids kept)
   const dbs = { ...link.databases };
+  const createdNow = new Set<string>();
   try {
     for (const [c, def] of Object.entries(COLLECTIONS)) {
-      if (dbs[c]) {
-        // a database made by an earlier version gets the properties added since (once per process; the write is idempotent)
-        const seen = `${dbs[c]}:${SCHEMA_VERSION}`;
-        if (notion.updateDatabase && !upgraded.has(seen)) {
-          await notion.updateDatabase(dbs[c], def.schema);
-          upgraded.add(seen);
-        }
-        continue;
-      }
+      if (dbs[c]) continue;
       dbs[c] = (await notion.createDatabase(link.parent_page_id, def.title, def.schema)).id;
+      createdNow.add(c);
       await withSystem((tx) => tx`update notion_links set databases = ${tx.json(dbs as never)}, updated_at = now() where brand_id = ${brandId}`);
     }
   } catch (e) {
@@ -160,6 +161,24 @@ export async function syncNotion(brandId: string, api?: NotionApi): Promise<Sync
       : (e as Error).message;
     await setLink(brandId, "error", msg);
     return { status: "error", written: 0, failed: 0, message: msg };
+  }
+
+  // 1b. databases made by an earlier version get the properties added since. Additions only, and never allowed to block the copy.
+  let upgradeError: string | null = null;
+  if (notion.updateDatabase) {
+    for (const [c, def] of Object.entries(COLLECTIONS)) {
+      const seen = `${dbs[c]}:${SCHEMA_VERSION}`;
+      if (!dbs[c] || upgraded.has(seen) || createdNow.has(c)) continue;
+      const legacy = new Set(LEGACY_PROPS[c] ?? []);
+      const added = Object.fromEntries(Object.entries(def.schema).filter(([name]) => !legacy.has(name)));
+      try {
+        await notion.updateDatabase(dbs[c], added);
+        upgraded.add(seen);
+      } catch (err) {
+        upgradeError = `Could not add new properties to the ${def.title} database: ${(err as Error).message.slice(0, 200)}`;
+        log.warn("notion schema upgrade failed", { brandId, collection: c, error: (err as Error).message.slice(0, 200) });
+      }
+    }
   }
 
   // 2. due entries
@@ -195,7 +214,7 @@ export async function syncNotion(brandId: string, api?: NotionApi): Promise<Sync
       if (err instanceof NotionHttpError && err.status === 429) break; // rate limited: stop this pass
     }
   }
-  await setLink(brandId, failed && !written ? "error" : "connected", failed ? `${failed} entr${failed === 1 ? "y" : "ies"} could not be written; retrying later` : null, true);
+  await setLink(brandId, failed && !written ? "error" : "connected", failed ? `${failed} entr${failed === 1 ? "y" : "ies"} could not be written; retrying later` : upgradeError, true);
   log.info("notion sync", { brandId, written, failed });
   return { status: "synced", written, failed, message: null };
 }

@@ -3,7 +3,6 @@ import { UserError } from "@/lib/errors";
 import { formatMoney } from "@/lib/money";
 import { log } from "@/lib/log";
 import { audit } from "@/domain/audit";
-import type { AdapterFactory } from "@/domain/executor";
 import { addDaysLocal, localDate } from "@/domain/slots";
 import { adsetWindow, type Window } from "@/autopilot/loop";
 import { marginal } from "@/autopilot/economics";
@@ -55,7 +54,7 @@ interface Revisit {
   after: WindowFigures | null;
 }
 
-export async function runDailyLearning(brandId: string, now: Date, opts: { caller: Caller; factory?: AdapterFactory }): Promise<LearningResult> {
+export async function runDailyLearning(brandId: string, now: Date, opts: { caller: Caller }): Promise<LearningResult> {
   const s = slotFor("learning", now);
   if ("refused" in s) throw new UserError(s.refused);
   const begun = await withSystem((tx) => beginRun(tx, brandId, "learning", s.slot, opts.caller));
