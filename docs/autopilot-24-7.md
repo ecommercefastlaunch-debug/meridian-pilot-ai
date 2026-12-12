@@ -1,5 +1,13 @@
 # Ads Pilot Autopilot: how to start, steer and stop it
 
+> **Replaced by the daily cycle.** The 24/7 loop described below no longer runs. There is no timer on the
+> Mac or on Vercel any more: Duet calls the app at fixed Manila times, Duet makes one plan per account at
+> noon, you review it from 8 PM, and only the 10 PM run changes ads. **Start Autopilot** and **Pause
+> Autopilot** are now **Turn on the daily cycle** and **Pause the daily cycle**, and they need an account
+> authorization. Recurring chat instructions ("every morning at 9...") are retired; the chat points you to
+> the daily plan. Set it up with [the daily cycle guide](daily-cycle.md). The limits, offer numbers, Notion
+> Brain and video study below still apply.
+
 Autopilot is the 24/7 media buyer. It finds new creatives, runs each one alone as a small test, scales
 the winners, and stops the ones that don't pay for themselves. It works only inside limits the owner
 agrees on the **Autopilot** page. Every change goes through the same checks as a person's: stop state,

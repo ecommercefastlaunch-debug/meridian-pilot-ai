@@ -315,6 +315,19 @@ describe("the 10 PM cutoff", () => {
     expect(c.writes).toEqual([`setStatus:${TEST}`]);
   });
 
+  it("a 10 PM call a few seconds before an on-time review closes waits for it, then runs the plan", async () => {
+    // Duet's 8 PM call landed 3 seconds late, so the two-hour review closes at 10:00:03 PM; the 10 PM call lands at 10:00:00
+    await published([moveOf("pause", TEST)], new Date(EIGHT.getTime() + 3000));
+    const c = countingFactory();
+    const started = Date.now();
+    const report = await cutoff(TEN, c.factory);
+    expect(Date.now() - started).toBeGreaterThanOrEqual(2900);
+    expect(report.plans[0].result).toBe("Ran: 1 ran, 0 skipped");
+    expect(c.writes).toEqual([`setStatus:${TEST}`]);
+    const [run] = await db()<{ status: string }[]>`select status from cycle_runs where brand_id = ${brand} and routine = 'cutoff'`;
+    expect(run.status).toBe("done");
+  });
+
   it("an object changed on Meta is skipped as stale", async () => {
     await published([moveOf("pause", TEST), moveOf("pause", LOSER)]);
     await DemoAdapter.humanEdit(db(), TEST, { daily_budget: PHP(250).toString() }); // someone edited it in Ads Manager

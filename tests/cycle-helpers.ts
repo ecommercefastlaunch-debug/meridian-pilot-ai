@@ -12,12 +12,15 @@ import type { DemoIds } from "@/demo/seed";
 const PHP = (n: number) => BigInt(n * 100);
 const WRITE = /^(set|create|update|upload|delete|cancel|archive|remove|add)/;
 
-/** Wraps the demo adapter and records every write call as "op:metaId". Reads pass straight through. */
-export function countingFactory(opts: { fail?: Record<string, () => Error> } = {}): { factory: AdapterFactory; writes: string[]; reads: string[] } {
+/**
+ * Wraps the demo adapter and records every write call as "op:metaId". Reads pass straight through.
+ * `inner` builds the wrapped adapter (default: the real adapterForConnection); a file that mocks "@/meta" passes the real one.
+ */
+export function countingFactory(opts: { fail?: Record<string, () => Error>; inner?: AdapterFactory } = {}): { factory: AdapterFactory; writes: string[]; reads: string[] } {
   const writes: string[] = [];
   const reads: string[] = [];
   const factory: AdapterFactory = async (connectionId, priority) => {
-    const inner = await adapterForConnection(connectionId, priority);
+    const inner = await (opts.inner ?? adapterForConnection)(connectionId, priority);
     return new Proxy(inner, {
       get(target, prop, receiver) {
         const v = Reflect.get(target, prop, receiver);

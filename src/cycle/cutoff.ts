@@ -526,10 +526,29 @@ async function close(brandId: string, plan: PlanRow, caller: Caller): Promise<st
 // ------------------------------------------------------------------------------------------ entry points
 
 /**
+ * Duet's 8 PM and 10 PM calls each land some seconds after their slot, so a review published on time can close a few
+ * seconds after 10 PM (it always lasts two full hours). A cutoff call that arrives at most this long before a review
+ * closes waits for it, instead of leaving an on-time plan for a manual run. Later reviews are left as before.
+ */
+export const REVIEW_CLOSE_WAIT_MS = 120_000;
+
+/** Waits for reviews that close within REVIEW_CLOSE_WAIT_MS, then returns the clock read again; otherwise returns now. */
+async function afterImminentClose(plans: PlanRow[], now: Date): Promise<Date> {
+  const soon = plans
+    .filter((p) => p.status === "published" && p.reviewClosesAt && p.reviewClosesAt > now && p.reviewClosesAt.getTime() - now.getTime() <= REVIEW_CLOSE_WAIT_MS)
+    .map((p) => p.reviewClosesAt!.getTime());
+  if (soon.length === 0) return now;
+  await new Promise((r) => setTimeout(r, Math.max(...soon) - now.getTime() + 50));
+  const later = await withSystem((tx) => appNow(tx));
+  return later > now ? later : now;
+}
+
+/**
  * The 10 PM run (and "Run approved actions now"). A repeat call for the same slot returns the stored result
  * once every plan is finished; until then it resumes: actions still not dispatched or deferred are picked up.
  */
-export async function runCutoff(brandId: string, now: Date, opts: { caller: Caller; factory?: AdapterFactory; user?: { id: string } }): Promise<CutoffReport> {
+export async function runCutoff(brandId: string, calledAt: Date, opts: { caller: Caller; factory?: AdapterFactory; user?: { id: string } }): Promise<CutoffReport> {
+  let now = calledAt;
   const s = slotFor("cutoff", now);
   if ("refused" in s) throw new UserError(s.refused);
   const factory = opts.factory ?? defaultFactory;
@@ -544,6 +563,7 @@ export async function runCutoff(brandId: string, now: Date, opts: { caller: Call
       await recoverDispatched(tx, brandId, now);
     });
     const plans = await withSystem((tx) => currentPlans(tx, brandId, s.cycleDate));
+    now = await afterImminentClose(plans, now);
     for (const p of plans) {
       const prep = await prepare(brandId, p.id, now);
       let result = prep.result ?? null;
