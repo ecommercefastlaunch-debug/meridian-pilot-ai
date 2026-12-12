@@ -145,7 +145,7 @@ export interface Hold { subject: string; reason: string }
 
 export const TEST_ALLOCATION_PCT = 20n;
 /** Constraint: each test is PHP 300 a day unless the owner set another amount. */
-const PHP_TEST_DAILY_MINOR = 30_000n;
+export const PHP_TEST_DAILY_MINOR = 30_000n;
 const PRIORITY: Record<PlanActionKind, number> = { pause: 10, resume: 25, budget_decrease: 20, budget_increase: 30, launch_test: 40 };
 const KIND_WORDS: Record<PlanActionKind, string> = { pause: "pause", resume: "resume", budget_decrease: "budget decrease", budget_increase: "budget increase", launch_test: "launch a test" };
 

@@ -88,7 +88,7 @@ export async function recordOutcome(db: Db, brandId: string, decisionId: string,
 }
 
 export async function recentDecisions(db: Db, brandId: string, limit = 10): Promise<DecisionRow[]> {
-  return db<DecisionRow[]>`select * from autopilot_decisions where brand_id = ${brandId} order by created_at desc limit ${limit}`;
+  return db<DecisionRow[]>`select * from autopilot_decisions where brand_id = ${brandId} order by created_at desc, id desc limit ${limit}`;
 }
 
 function decisionPayload(r: DecisionRow): Record<string, unknown> {
