@@ -5,7 +5,7 @@ import { makeDemoVideo } from "@/demo/seed";
 import type { DemoIds } from "@/demo/seed";
 import { FixtureDriveClient } from "@/drive/fixture";
 import { createGoogleConnection } from "@/drive/inbox";
-import { createFolderBatch } from "@/launch/batch";
+import { approveStandingBatch, createFolderBatch, getFolderBatch } from "@/launch/batch";
 import { syncLocalAssets } from "@/library/sync";
 import { refreshCandidates, testCreative } from "@/autopilot/discovery";
 import { stopAutomation, resumeAutomation } from "@/domain/emergency";
@@ -14,6 +14,8 @@ import { optInManagement } from "@/domain/workflow";
 import { adapterForConnection } from "@/meta";
 import type { MetaAdapter } from "@/meta/types";
 import type { AdapterFactory } from "@/domain/executor";
+import { MetaApiError } from "@/meta/errors";
+import { LaneDeferred } from "@/meta/lanes";
 import { CYCLE_ACTIONS, saveCycleAuthorization } from "@/cycle/authorization";
 import { decisionEvidence } from "@/cycle/evidence";
 import { currentPlans, editAction, publishPlans, reviewAction, submitPlan, type PlanActionRow } from "@/cycle/plans";
@@ -69,7 +71,8 @@ async function resetMeta() {
   }
   // the re-sync above is our own reset, not a person's edit on Meta
   await db()`update meta_objects set manual_override_until = null, pause_reason = null where brand_id = ${brand}`;
-  // fresh data for both clocks the guards use: the wall clock (executor) and the simulated 10 PM (launch checks)
+  // fresh data for both clocks the guards use: the wall clock (executor, executeFolderBatch; syncs stamp the
+  // wall clock too) and the simulated 10 PM (the launch approval checks). See the fix-round-1 report, item 4.
   for (const kind of ["structure", "insights"]) {
     await db()`insert into sync_state (brand_id, ad_account_meta_id, kind, last_success_at) values (${brand}, ${acct}, ${kind}, greatest(now(), ${TEN}))
       on conflict (brand_id, ad_account_meta_id, kind) do update set last_success_at = excluded.last_success_at`;
@@ -101,6 +104,33 @@ async function published(moveIds: string[], publishAt = EIGHT) {
 const byMove = (rows: PlanActionRow[], moveId: string) => rows.find((r) => r.moveId === moveId)!;
 const review = (a: PlanActionRow, choice: "approve" | "disapprove", now = at(D, "21:00")) => sys((tx) => reviewAction(tx, brand, owner, a.id, choice, "app", now));
 const actionsNow = async () => (await plans())[0].actions;
+
+/** The demo adapter with a hook before every call; counts status and budget writes. */
+function hookFactory(before: (prop: string, args: unknown[], writes: string[]) => Promise<void> | void): { factory: AdapterFactory; writes: string[] } {
+  const writes: string[] = [];
+  const factory: AdapterFactory = async (connectionId, priority) => {
+    const inner = await adapterForConnection(connectionId, priority);
+    return new Proxy(inner, {
+      get(target, prop, receiver) {
+        const v = Reflect.get(target, prop, receiver);
+        if (typeof prop !== "string" || typeof v !== "function") return v;
+        return async (...args: unknown[]) => {
+          await before(prop, args, writes);
+          if (prop === "setStatus" || prop === "setDailyBudget") writes.push(`${prop}:${String(args[1])}`);
+          return v.apply(target, args);
+        };
+      },
+    }) as MetaAdapter;
+  };
+  return { factory, writes };
+}
+
+/** Meta asks the cutoff to wait whenever it reads this object (the action is deferred, nothing is sent). */
+const busyOn = (metaId: string) => hookFactory((prop, args) => {
+  if (prop === "getObject" && args[1] === metaId) throw new MetaApiError("throttled", "Meta asked us to slow down");
+});
+
+const standingAuth = async () => (await db()<{ id: string; approved_by: string }[]>`select id, approved_by from cycle_authorizations where brand_id = ${brand} and revoked_at is null`)[0];
 
 async function cutoff(now = TEN, factory?: AdapterFactory) {
   await setNow(now);
@@ -143,6 +173,7 @@ beforeEach(async () => {
   await db()`truncate plan_review_events`;
   await db()`delete from daily_plans where brand_id = ${brand}`;
   await db()`delete from cycle_runs where brand_id = ${brand}`;
+  await db()`delete from meta_calls`; // each case starts with Meta's hourly call budget unused
   await db()`delete from autopilot_decisions where brand_id = ${brand} and key like 'cycle:%'`;
   await db()`update automation_controls set automation_stopped = false, reason = null where brand_id = ${brand}`;
   // earlier cases' cycle writes: their cooldowns and reservations must not leak into the next case
@@ -212,7 +243,9 @@ describe("the 10 PM cutoff", () => {
     // a decision per executed action, looked at again after the conversion lag, and queued for Notion
     const decisions = await db()<{ key: string; next_evaluation_at: Date }[]>`select key, next_evaluation_at from autopilot_decisions where brand_id = ${brand} and key like 'cycle:%' order by key`;
     expect(decisions).toHaveLength(2);
-    for (const d of decisions) expect(d.next_evaluation_at).toEqual(new Date(TEN.getTime() + 72 * 3_600_000));
+    // timed from when each action ran (the simulated clock keeps moving during the run)
+    for (const d of decisions) expect(d.next_evaluation_at.getTime() - (TEN.getTime() + 72 * 3_600_000)).toBeGreaterThanOrEqual(0);
+    for (const d of decisions) expect(d.next_evaluation_at.getTime() - (TEN.getTime() + 72 * 3_600_000)).toBeLessThan(60_000);
     const [notion] = await db()<{ n: number }[]>`select count(*)::int as n from notion_outbox n join autopilot_decisions d on n.stable_key = 'decision:' || d.id::text
       where n.brand_id = ${brand} and n.collection = 'decisions' and d.key like 'cycle:%'`;
     expect(notion.n).toBe(2);
@@ -480,6 +513,9 @@ describe("new tests at the cutoff", () => {
       const [auth] = await db()<{ id: string; approved_by: string }[]>`select id, approved_by from cycle_authorizations where brand_id = ${brand} and revoked_at is null`;
       const [ap] = await db()<{ decided_by: string; note: string }[]>`select decided_by, note from approvals where proposal_id = ${r.proposal_id}`;
       expect(ap).toEqual({ decided_by: auth.approved_by, note: `Standing authorization ${auth.id}, plan v2, review closed 10:00 PM` });
+      // the test's settings are saved in the name of that owner, never of nobody
+      const [tmpl] = await db()<{ created_by: string | null }[]>`select l.created_by from launch_templates l join schedule_batches b on b.template_id = l.id where b.id = (select batch_id from discovery_tests where id = ${r.test_id})`;
+      expect(tmpl.created_by).toBe(auth.approved_by);
       // a repeat call never launches it again
       const before = c.writes.length;
       await cutoff(at(D, "22:20"), c.factory);
@@ -538,6 +574,168 @@ describe("new tests at the cutoff", () => {
       expect(n).toEqual({ tests: 0, approved: 0 });
     } finally {
       await db()`update variants set internal_screening = 'passed' where video_id = ${cand.video_id}`;
+    }
+  });
+});
+
+describe("one sender, one clock (review fix round 1)", () => {
+  it("a cutoff test launch leaves no worker job behind (R17)", async () => {
+    const launch = await launchMove();
+    await published([moveOf("pause", TEST), launch]);
+    const c = countingFactory();
+    await cutoff(TEN, c.factory);
+    const a = byMove(await actionsNow(), launch);
+    expect(a.execStatus).toBe("executed");
+    const batch = (a.receipt as { batch_id: string }).batch_id;
+    const [jobs] = await db()<{ n: number }[]>`select count(*)::int as n from jobs where kind = 'launch_batch_execute' and payload->>'batchId' = ${batch}`;
+    expect(jobs.n).toBe(0);
+    const before = c.writes.length;
+    await drain(c.factory, 20, ["launch_batch_execute"]);
+    expect(c.writes.length).toBe(before);
+  });
+
+  it("a deferred cycle test is sent by nothing else, and is withdrawn when its plan expires", async () => {
+    const launch = await launchMove();
+    await published([moveOf("pause", TEST), launch]);
+    // Meta's write lane is busy when the test is about to be created: the launch waits
+    const lane = countingFactory({ fail: { [acct]: () => new LaneDeferred(`meta:${acct}`, Date.now() + 60_000, "Meta asked us to wait") } });
+    await cutoff(TEN, lane.factory);
+    const a = byMove(await actionsNow(), launch);
+    expect(a.execStatus).toBe("deferred");
+    const [t] = await db()<{ id: string; batch_id: string }[]>`select id, batch_id from discovery_tests where brand_id = ${brand} and idempotency_key = ${a.idempotencyKey}`;
+    const [jobs] = await db()<{ n: number }[]>`select count(*)::int as n from jobs where kind = 'launch_batch_execute' and payload->>'batchId' = ${t.batch_id}`;
+    expect(jobs.n).toBe(0);
+    const c = countingFactory();
+    await setNow(at(D, "22:05"));
+    await drain(c.factory, 20, ["launch_batch_execute"]);
+    expect(c.writes).toEqual([]);
+    // midnight passes without another cutoff call: the plan expires, and the test, its batch and its approval are withdrawn
+    await setNow(at(NEXT, "00:05"));
+    expect(await sys((tx) => expireStalePlans(tx, brand, at(NEXT, "00:05")))).toBe(1);
+    const [row] = await db()<{ exec_status: string; skip_reason: string }[]>`select exec_status, skip_reason from plan_actions where id = ${a.id}`;
+    expect(row).toEqual({ exec_status: "expired", skip_reason: "Not run by 11:59 PM" });
+    const [after] = await db()<{ state: string; batch: string; proposal: string }[]>`
+      select t.state, b.status as batch, p.status as proposal from discovery_tests t join schedule_batches b on b.id = t.batch_id join proposals p on p.id = b.proposal_id where t.id = ${t.id}`;
+    expect(after).toEqual({ state: "cancelled", batch: "cancelled", proposal: "cancelled" });
+    await drain(c.factory, 20, ["launch_batch_execute"]);
+    expect(c.writes).toEqual([]);
+  });
+
+  it("each claim reads the clock again: past 11:59 PM the rest expire, with no write", async () => {
+    await published([moveOf("pause", TEST), moveOf("pause", LOSER)]);
+    let moved = false;
+    // the first change is read back from Meta just as the clock passes midnight
+    const h = hookFactory(async (prop, _args, writes) => {
+      if (prop === "getObject" && writes.length === 1 && !moved) {
+        moved = true;
+        await setNow(at(NEXT, "00:00"));
+      }
+    });
+    await setNow(at(D, "23:58"));
+    await runApprovedNow(brand, owner, at(D, "23:58"), h.factory);
+    expect(moved).toBe(true);
+    expect(h.writes).toHaveLength(1);
+    const rows = await actionsNow();
+    expect(rows.filter((r) => r.execStatus === "executed")).toHaveLength(1);
+    expect(rows.filter((r) => r.execStatus !== "executed").map((r) => [r.execStatus, r.skipReason, r.proposalId])).toEqual([["expired", "Not run by 11:59 PM", null]]);
+  });
+
+  it("a stop right after the proposal was made cancels that proposal too", async () => {
+    await published([moveOf("pause", TEST)]);
+    // the stop lands while the cutoff records its proposal (after the last check before it)
+    await db().unsafe(`create or replace function test_stop_on_cycle_proposal() returns trigger language plpgsql as $$
+      begin update automation_controls set automation_stopped = true, reason = 'Owner pressed stop' where brand_id = new.brand_id; return new; end $$`);
+    await db().unsafe(`create trigger test_stop_on_cycle_proposal after insert on proposals for each row when (new.proposed_by = 'agent:cycle') execute function test_stop_on_cycle_proposal()`);
+    try {
+      const c = countingFactory();
+      await cutoff(TEN, c.factory);
+      const [a] = await actionsNow();
+      expect(a).toMatchObject({ execStatus: "cancelled", skipReason: "Automation stopped" });
+      expect(a.proposalId).toBeTruthy();
+      const [p] = await db()<{ status: string; status_reason: string }[]>`select status, status_reason from proposals where id = ${a.proposalId}`;
+      expect(p).toEqual({ status: "cancelled", status_reason: "Automation stopped" });
+      expect(c.writes).toEqual([]);
+    } finally {
+      await db().unsafe(`drop trigger if exists test_stop_on_cycle_proposal on proposals`);
+      await db().unsafe(`drop function if exists test_stop_on_cycle_proposal()`);
+      await sys((tx) => resumeAutomation(tx, brand, owner.id));
+    }
+  });
+
+  it("an action left dispatched by a crash is settled from its proposal, or marked unconfirmed, and never sent again", async () => {
+    const p = await published([moveOf("pause", TEST), moveOf("pause", LOSER)]);
+    // the first run sends TEST; Meta asks it to wait on LOSER
+    await cutoff(TEN, busyOn(LOSER).factory);
+    const sent = byMove(await actionsNow(), moveOf("pause", TEST));
+    expect(sent.execStatus).toBe("executed");
+    expect(byMove(await actionsNow(), moveOf("pause", LOSER)).execStatus).toBe("deferred");
+    // the Mac died mid-send: both rows were claimed at 10 PM and never settled
+    await db()`update plan_actions set exec_status = 'dispatched', dispatched_at = ${TEN}, proposal_id = null, receipt = null, skip_reason = null where plan_id = ${p.id}`;
+    const c = countingFactory();
+    await cutoff(at(D, "22:05"), c.factory);
+    // five minutes on, they may still be on their way: left alone
+    expect((await actionsNow()).map((r) => r.execStatus)).toEqual(["dispatched", "dispatched"]);
+    await cutoff(at(D, "22:20"), c.factory);
+    const rows = await actionsNow();
+    const loser = byMove(rows, moveOf("pause", LOSER));
+    expect(byMove(rows, moveOf("pause", TEST))).toMatchObject({ execStatus: "executed", proposalId: sent.proposalId });
+    expect(byMove(rows, moveOf("pause", TEST)).receipt).toMatchObject({ proposal_id: sent.proposalId, outcome: "executed" });
+    expect(loser.execStatus).toBe("ambiguous");
+    expect(c.writes).toEqual([]);
+    const [alert] = await db()<{ title: string }[]>`select title from alerts where brand_id = ${brand} and dedupe_key = ${`cycle_unconfirmed:${loser.id}`}`;
+    expect(alert.title).toBe("A planned change may or may not have reached Meta; check it");
+  });
+
+  it("an object changed on Meta after the plan was made is skipped even when the mirror already caught up", async () => {
+    await published([moveOf("pause", TEST), moveOf("pause", LOSER)]);
+    await cutoff(TEN, busyOn(LOSER).factory);
+    expect(byMove(await actionsNow(), moveOf("pause", LOSER)).execStatus).toBe("deferred");
+    // someone renames it in Ads Manager and a sync picks that up before the cutoff resumes (no re-check runs on a resumed plan)
+    await DemoAdapter.humanEdit(db(), LOSER, { name: "Renamed by hand" });
+    await syncStructure(brand, acct);
+    await db()`update meta_objects set manual_override_until = null where meta_id = ${LOSER}`; // the plan's own check, not the override guard
+    const c = countingFactory();
+    await cutoff(at(D, "22:20"), c.factory);
+    expect(byMove(await actionsNow(), moveOf("pause", LOSER))).toMatchObject({ execStatus: "skipped", skipReason: "Changed on Meta since the plan was made" });
+    expect(c.writes).toEqual([]);
+  });
+
+  it("the standing approval refuses a batch in another account, or after the authorization ended", async () => {
+    const auth = await standingAuth();
+    const standing = { authorizationId: auth.id, adAccountId: acct, approvedBy: auth.approved_by, note: "n", ruleRef: "cycle:direct" };
+    await setNow(TEN);
+    const ROLLBACK = "rolled back on purpose";
+    await expect(sys(async (tx) => {
+      await tx`update meta_objects set status = 'PAUSED' where meta_id = ${TEST}`; // room for one more test
+      const { test } = await testCreative(tx, brand, { assetId: launchAsset, dailyMinor: PHP(300), key: "direct:standing-checks", actor: "agent:cycle", standing });
+      // the batch goes back to waiting for approval, as before the cycle approved it
+      const [b] = await tx<{ proposal_id: string }[]>`select proposal_id from schedule_batches where id = ${test.batch_id}`;
+      await tx`update proposals set status = 'cancelled' where id = ${b.proposal_id}`;
+      await tx`update schedule_batches set status = 'awaiting_approval', proposal_id = null where id = ${test.batch_id}`;
+      await tx`update schedule_items set status = 'review_pending', proposal_id = null where batch_id = ${test.batch_id}`;
+      const v = (await getFolderBatch(tx, test.batch_id!)).version;
+      await expect(approveStandingBatch(tx, brand, test.batch_id!, v, { ...standing, adAccountId: "act_demo_us" })).rejects.toThrow("This test is not in the account the standing authorization covers");
+      await expect(approveStandingBatch(tx, brand, test.batch_id!, v, { ...standing, authorizationId: crypto.randomUUID() })).rejects.toThrow("This account's standing authorization changed or ended");
+      throw new Error(ROLLBACK);
+    })).rejects.toThrow(ROLLBACK);
+  });
+
+  it("a decision record that fails after a change ran raises an alert instead of vanishing", async () => {
+    await published([moveOf("pause", TEST)]);
+    await db().unsafe(`create or replace function test_fail_cycle_decision() returns trigger language plpgsql as $$ begin raise exception 'decision log is down'; end $$`);
+    await db().unsafe(`create trigger test_fail_cycle_decision before insert on autopilot_decisions for each row when (new.key like 'cycle:%') execute function test_fail_cycle_decision()`);
+    try {
+      const c = countingFactory();
+      await cutoff(TEN, c.factory);
+      const [a] = await actionsNow();
+      expect(a.execStatus).toBe("executed");
+      expect(c.writes).toEqual([`setStatus:${TEST}`]);
+      const [alert] = await db()<{ title: string; body: string }[]>`select title, body from alerts where brand_id = ${brand} and dedupe_key = ${`cycle_decision:${a.id}`}`;
+      expect(alert.title).toBe("A planned change ran, but its decision record was not saved");
+      expect(alert.body).toContain("decision log is down");
+    } finally {
+      await db().unsafe(`drop trigger if exists test_fail_cycle_decision on autopilot_decisions`);
+      await db().unsafe(`drop function if exists test_fail_cycle_decision()`);
     }
   });
 });

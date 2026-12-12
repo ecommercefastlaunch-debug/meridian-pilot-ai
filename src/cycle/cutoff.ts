@@ -1,4 +1,5 @@
 import { withSystem, type Db } from "@/lib/db";
+import { appNow } from "@/lib/clock";
 import { UserError } from "@/lib/errors";
 import { jsonSafe } from "@/lib/json";
 import { audit, raiseAlert } from "@/domain/audit";
@@ -19,8 +20,8 @@ import { MetaApiError } from "@/meta/errors";
 import { LaneDeferred } from "@/meta/lanes";
 import type { ObjectLevel } from "@/meta/types";
 import { activeAuthorization, cycleState, type CycleAuthorization } from "./authorization";
-import { MANILA, slotFor } from "./clock";
-import { NOT_RUN_BY_CUTOFF } from "./expire";
+import { MANILA, manilaAt, slotFor } from "./clock";
+import { NOT_RUN_BY_CUTOFF, recoverDispatched, withdrawAction, type ActionRef } from "./expire";
 import { cycleLock } from "./invalidate";
 import { currentPlans, toAction, toPlan, type PlanActionRow, type PlanRow } from "./plans";
 import { recheckPlans } from "./refresh";
@@ -37,7 +38,11 @@ export { expireStalePlans } from "./expire";
  *   the owner who gave the standing authorization, bound to that exact proposal. Envelopes, guards and the
  *   budget ledger still apply in executeProposal / executeFolderBatch.
  * - An action is claimed with a conditional update before any Meta call, so two overlapping calls can never
- *   both send it, and dispatched, executed, failed or ambiguous actions are never touched again.
+ *   both send it, and dispatched, executed, failed or ambiguous actions are never touched again. Each claim
+ *   reads the clock again: past the action's 11:59 PM nothing is claimed. A claim interrupted for more than
+ *   10 minutes is settled from its proposal or marked unconfirmed, never sent again.
+ * - It is the only sender (Ruling R17): no worker job is queued for what it approves, and whatever it prepared
+ *   for an action that does not run (a proposal, a test and its batch) is withdrawn.
  * - The per-brand cycle lock is held only for short bookkeeping, never during a Meta call (stopAutomation takes
  *   its rows first and the cycle lock last). The stop state is read again right before every Meta call.
  */
@@ -196,18 +201,35 @@ async function stopReason(brandId: string, account: string, authId: string, now:
   });
 }
 
-type Finish = { status: "executed" | "failed" | "ambiguous" | "skipped" | "cancelled" | "deferred"; reason: string | null; proposalId?: string | null; receipt?: Record<string, unknown> | null; invalidate?: boolean };
+type Finish = { status: "executed" | "failed" | "ambiguous" | "skipped" | "cancelled" | "deferred" | "expired"; reason: string | null; proposalId?: string | null; receipt?: Record<string, unknown> | null; invalidate?: boolean };
 
-/** Settles a claimed action. Only an action still dispatched (claimed by this call) is changed. */
+/** Final states in which nothing reached Meta: whatever was prepared for the action is withdrawn. */
+const NOT_RUN = ["skipped", "cancelled", "expired"];
+const REF_COLS = "id, brand_id, kind, idempotency_key, proposal_id";
+
+/**
+ * Settles a claimed action. Only an action still dispatched (claimed by this call) is changed. When it ends
+ * without running, its proposal (and for a test, the test and its batch) is withdrawn in the same transaction.
+ */
 async function settle(a: PlanActionRow, f: Finish): Promise<void> {
   await withSystem(async (tx) => {
-    await tx`update plan_actions set exec_status = ${f.status}, skip_reason = ${f.reason}, proposal_id = coalesce(${f.proposalId ?? null}, proposal_id),
+    const [row] = await tx<ActionRef[]>`update plan_actions set exec_status = ${f.status}, skip_reason = ${f.reason}, proposal_id = coalesce(${f.proposalId ?? null}, proposal_id),
         receipt = coalesce(${f.receipt ? tx.json(jsonSafe(f.receipt) as never) : null}, receipt),
         review_status = case when ${!!f.invalidate} then 'invalidated' else review_status end,
         invalid_reason = case when ${!!f.invalidate} then ${f.reason} else invalid_reason end
-      where id = ${a.id} and exec_status = 'dispatched'`;
+      where id = ${a.id} and exec_status = 'dispatched'
+      returning ${tx.unsafe(REF_COLS)}`;
+    if (row && NOT_RUN.includes(f.status)) await withdrawAction(tx, row, f.reason ?? f.status);
   });
 }
+
+/** Records an action that was never claimed as not run (skipped, cancelled or expired), and withdraws what was prepared for it. */
+async function closeUnclaimed<R extends ActionRef>(tx: Db, rows: R[], reasonOf: (r: R) => string): Promise<void> {
+  for (const r of rows) await withdrawAction(tx, r, reasonOf(r));
+}
+
+/** The last moment an action may be claimed: its own expiry, or 23:59:59 Manila on the plan's cycle date. */
+const deadlineOf = (plan: PlanRow) => new Date(manilaAt(plan.cycleDate, "24:00").getTime() - 1000);
 
 function fromOutcome(o: ExecOutcome): Pick<Finish, "status" | "reason"> {
   switch (o.status) {
@@ -233,17 +255,32 @@ function proposalShape(a: PlanActionRow): { action: Action; params: Record<strin
 
 interface RunCtx { brandId: string; plan: PlanRow; auth: CycleAuthorization; note: string; factory: AdapterFactory; now: Date; caller: Caller }
 
-async function runAction(c: RunCtx, a: PlanActionRow): Promise<void> {
+async function runActionAt(run: RunCtx, a: PlanActionRow): Promise<void> {
+  // one clock per action: the run may outlast its start, and nothing is claimed past the action's 11:59 PM
+  const now = await withSystem((tx) => appNow(tx));
+  const c: RunCtx = { ...run, now };
+  const deadline = deadlineOf(c.plan);
   // the claim: only one caller ever gets a row back, and only then may it call Meta
   const claimed = await withSystem((tx) => tx`
-    update plan_actions set exec_status = 'dispatched'
+    update plan_actions set exec_status = 'dispatched', dispatched_at = ${now}
     where id = ${a.id} and exec_status in ('not_dispatched', 'deferred') and review_status in ('pending', 'approved') and not (material_edit and review_status = 'pending')
+      and coalesce(expires_at, ${deadline}) > ${now} and ${now}::timestamptz <= ${deadline}
     returning *`);
   if (claimed.length === 0) {
-    // invalidated after the eligibility pass (a manual change or a stop): it does not run, and says why
-    await withSystem((tx) => tx`
-      update plan_actions set exec_status = case when invalid_reason = ${AUTOMATION_STOPPED} then 'cancelled' else 'skipped' end, skip_reason = invalid_reason
-      where id = ${a.id} and exec_status in ('not_dispatched', 'deferred') and review_status = 'invalidated'`);
+    await withSystem(async (tx) => {
+      // past its time: it expires, unsent
+      const late = await tx<ActionRef[]>`
+        update plan_actions set exec_status = 'expired', skip_reason = ${NOT_RUN_BY_CUTOFF}
+        where id = ${a.id} and exec_status in ('not_dispatched', 'deferred') and (coalesce(expires_at, ${deadline}) <= ${now} or ${now}::timestamptz > ${deadline})
+        returning ${tx.unsafe(REF_COLS)}`;
+      await closeUnclaimed(tx, late, () => NOT_RUN_BY_CUTOFF);
+      // invalidated after the eligibility pass (a manual change or a stop): it does not run, and says why
+      const gone = await tx<(ActionRef & { skip_reason: string | null })[]>`
+        update plan_actions set exec_status = case when invalid_reason = ${AUTOMATION_STOPPED} then 'cancelled' else 'skipped' end, skip_reason = invalid_reason
+        where id = ${a.id} and exec_status in ('not_dispatched', 'deferred') and review_status = 'invalidated'
+        returning ${tx.unsafe(REF_COLS)}, skip_reason`;
+      await closeUnclaimed(tx, gone, (r) => r.skip_reason ?? "No longer applies");
+    });
     return;
   }
   const action = toAction(claimed[0]);
@@ -289,7 +326,9 @@ async function liveCheck(c: RunCtx, a: PlanActionRow): Promise<Finish | null> {
     await withSystem((tx) => applySnapshot(tx, c.brandId, live, { kind: "sync" }));
     return { status: "skipped", reason: gone(a.level), invalidate: true };
   }
-  if (stateHash(live) !== stored.state_hash) {
+  // R8: compared with the state the plan was made against, not only with our mirror (a sync may have caught up since)
+  const planned = typeof (a.preconditions ?? {}).stateHash === "string" ? String((a.preconditions ?? {}).stateHash) : stored.state_hash;
+  if (stateHash(live) !== planned || stateHash(live) !== stored.state_hash) {
     await withSystem((tx) => applySnapshot(tx, c.brandId, live, { kind: "sync" }));
     return { status: "skipped", reason: CHANGED_ON_META, invalidate: true };
   }
@@ -366,17 +405,15 @@ async function runLaunch(c: RunCtx, a: PlanActionRow, markSent: () => void): Pro
   if (!["approved", "scheduling"].includes(b.status)) return settle(a, { status: "skipped", reason: `The launch is ${b.status}`, proposalId: b.proposal_id });
 
   const stop = await stopReason(c.brandId, c.plan.adAccountMetaId, c.auth.id, c.now);
-  if (stop) {
-    await cancelTest(t.id, b.id, stop);
-    return settle(a, { status: "cancelled", reason: stop, proposalId: b.proposal_id });
-  }
+  if (stop) return settle(a, { status: "cancelled", reason: stop, proposalId: b.proposal_id }); // settle withdraws the test
   markSent();
   let out;
   try {
     out = await executeFolderBatch(b.id, b.version, c.factory);
   } catch (e) {
     if (e instanceof LaneDeferred || (e instanceof MetaApiError && (e.errorClass === "throttled" || e.errorClass === "transient"))) {
-      // executeFolderBatch put the batch back to approved; a later call picks it up under the same key
+      // executeFolderBatch put the batch back to approved. No job sends it: only a later cutoff call, under the
+      // same key, before 11:59 PM; at expiry the test and its batch are withdrawn.
       return settle(a, { status: "deferred", reason: (e as Error).message, proposalId: b.proposal_id });
     }
     throw e;
@@ -387,24 +424,30 @@ async function runLaunch(c: RunCtx, a: PlanActionRow, markSent: () => void): Pro
     return;
   }
   if (out.status === "failed") return settle(a, { status: "failed", reason: out.detail, proposalId: b.proposal_id, receipt: await receipt(out.status, out.detail) });
-  // held, stale or missed: nothing reached Meta; the test is withdrawn so nothing else sends it later
-  await cancelTest(t.id, b.id, out.detail);
+  // held, stale or missed: nothing reached Meta; settle withdraws the test so nothing else sends it later
   return settle(a, { status: "skipped", reason: out.detail, proposalId: b.proposal_id });
-}
-
-async function cancelTest(testId: string, batchId: string, reason: string) {
-  await withSystem(async (tx) => {
-    const [t] = await tx<{ candidate_id: string | null }[]>`update discovery_tests set state = 'cancelled', state_reason = ${reason}, updated_at = now() where id = ${testId} and state = 'launching' returning candidate_id`;
-    await tx`update schedule_batches set status = 'cancelled', updated_at = now() where id = ${batchId} and status in ('awaiting_approval', 'approved')`;
-    await tx`update proposals set status = 'cancelled', status_reason = ${reason.slice(0, 500)} where id = (select proposal_id from schedule_batches where id = ${batchId}) and status in ('pending', 'approved')`;
-    if (t?.candidate_id) await tx`update discovery_candidates set status = 'eligible' where id = ${t.candidate_id} and status = 'testing'`;
-  });
 }
 
 const DECISION_KIND: Record<string, DecisionInput["kind"]> = { pause: "pause", resume: "resume", budget_decrease: "reduce", budget_increase: "increase", launch_test: "launch_test" };
 
-/** A decision per executed action, looked at again after the conversion lag; queued for Notion by recordDecision. */
+/**
+ * A decision per executed action, looked at again after the conversion lag; queued for Notion by recordDecision.
+ * The change already ran: if the record cannot be saved the owner is told, and the action stays executed.
+ */
 async function decide(c: RunCtx, a: PlanActionRow, proposalId: string | null, testId: string | null) {
+  try {
+    await recordCycleDecision(c, a, proposalId, testId);
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : String(e);
+    await withSystem((tx) => raiseAlert(tx, {
+      brandId: c.brandId, severity: "warning", kind: "cycle_decision_missing", title: "A planned change ran, but its decision record was not saved",
+      body: `The ${a.kind.replace(/_/g, " ")}${a.metaId ? ` on ${a.metaId}` : ""} ran on Meta. Saving its decision record failed: ${msg.slice(0, 300)}`,
+      dedupeKey: `cycle_decision:${a.id}`, adAccountMetaId: c.plan.adAccountMetaId, link: "/autopilot", evidence: { planId: c.plan.id, actionId: a.id, proposalId, testId },
+    })).catch(() => undefined);
+  }
+}
+
+async function recordCycleDecision(c: RunCtx, a: PlanActionRow, proposalId: string | null, testId: string | null) {
   await withSystem(async (tx) => {
     const s = await getSettings(tx, c.brandId);
     await recordDecision(tx, {
@@ -450,8 +493,10 @@ async function prepare(brandId: string, planId: string, now: Date): Promise<{ pl
     });
     const priced = await reprice(tx, brandId, plan, actions, run, skipped);
     for (const sk of skipped) {
-      await tx`update plan_actions set exec_status = ${sk.reason === AUTOMATION_STOPPED ? "cancelled" : "skipped"}, skip_reason = ${sk.reason}
-        where id = ${sk.id} and exec_status in ('not_dispatched', 'deferred')`;
+      const status = sk.reason === AUTOMATION_STOPPED ? "cancelled" : sk.reason === NOT_RUN_BY_CUTOFF ? "expired" : "skipped";
+      const rows = await tx<ActionRef[]>`update plan_actions set exec_status = ${status}, skip_reason = ${sk.reason}
+        where id = ${sk.id} and exec_status in ('not_dispatched', 'deferred') returning ${tx.unsafe(REF_COLS)}`;
+      await closeUnclaimed(tx, rows, () => sk.reason); // a test deferred earlier tonight is withdrawn
     }
     return { plan, run: priced, auth };
   });
@@ -493,6 +538,11 @@ export async function runCutoff(brandId: string, now: Date, opts: { caller: Call
 
   const report: CutoffReport = { slot: s.slot.toISOString(), plans: [] };
   try {
+    // a claim an earlier, interrupted run never settled: settled from what it left, never sent again
+    await withSystem(async (tx) => {
+      await cycleLock(tx, brandId);
+      await recoverDispatched(tx, brandId, now);
+    });
     const plans = await withSystem((tx) => currentPlans(tx, brandId, s.cycleDate));
     for (const p of plans) {
       const prep = await prepare(brandId, p.id, now);
@@ -502,7 +552,7 @@ export async function runCutoff(brandId: string, now: Date, opts: { caller: Call
         else {
           const note = `Standing authorization ${prep.auth.id}, plan v${prep.plan.version}, review closed ${clockLabel(prep.plan.reviewClosesAt ?? now)}`;
           const ctx: RunCtx = { brandId, plan: prep.plan, auth: prep.auth, note, factory, now, caller: opts.caller };
-          for (const a of prep.run) await runAction(ctx, a);
+          for (const a of prep.run) await runActionAt(ctx, a);
           result = await close(brandId, prep.plan, opts.caller);
         }
       }

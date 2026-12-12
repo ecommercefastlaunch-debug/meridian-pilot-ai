@@ -10,6 +10,7 @@ import { audit, raiseAlert, resolveAlert } from "@/domain/audit";
 import { accountContext, preflight } from "@/domain/guards";
 import { reserveBudget } from "@/domain/budget";
 import { effectivePolicy } from "@/domain/policy";
+import { activeAuthorization } from "@/cycle/authorization";
 import { localDate } from "@/domain/slots";
 import { presetDef, type Preset } from "@/domain/measurement";
 import { createProposal, decideProposal, type ProposalRow } from "@/domain/proposals";
@@ -537,9 +538,15 @@ export interface StandingApproval {
   ruleRef: string;
 }
 
+/**
+ * Never queues a worker job (Ruling R17): the cutoff that approves the batch is its only sender, and sends it
+ * itself right after this transaction commits.
+ */
 export async function approveStandingBatch(tx: Db, brandId: string, batchId: string, seenVersion: number, standing: StandingApproval): Promise<{ proposalId: string; ads: number }> {
-  return approveFolderBatchAs(tx, brandId, batchId, seenVersion, { kind: "standing", standing }, standing.note);
+  return approveFolderBatchAs(tx, brandId, batchId, seenVersion, { kind: "standing", standing }, standing.note, { enqueue: false });
 }
+export const STANDING_OTHER_ACCOUNT = "This test is not in the account the standing authorization covers";
+export const STANDING_AUTH_ENDED = "This account's standing authorization changed or ended";
 
 /** The approver must still be the brand's owner when the standing authorization is used. */
 export async function requireStandingOwner(tx: Db, brandId: string, userId: string): Promise<void> {
@@ -550,7 +557,8 @@ export const STANDING_OWNER_GONE = "The owner who gave the standing authorizatio
 
 type Approver = { kind: "user"; user: { id: string; role: string } } | { kind: "autopilot"; policyVersionKey: string } | { kind: "standing"; standing: StandingApproval };
 
-async function approveFolderBatchAs(tx: Db, brandId: string, batchId: string, seenVersion: number, who: Approver, note: string): Promise<{ proposalId: string; ads: number }> {
+/** opts.enqueue false: the caller sends the batch itself; no launch_batch_execute job is queued. */
+async function approveFolderBatchAs(tx: Db, brandId: string, batchId: string, seenVersion: number, who: Approver, note: string, opts: { enqueue: boolean } = { enqueue: true }): Promise<{ proposalId: string; ads: number }> {
   const [locked] = await tx<FolderBatchRow[]>`select * from schedule_batches where id = ${batchId} and brand_id = ${brandId} and kind in ('folder', 'reuse') for update`;
   if (!locked) throw new LaunchError("Launch batch not found");
   if (locked.version !== seenVersion) throw new LaunchError("This batch changed after you opened it. Review it again before approving.");
@@ -558,6 +566,11 @@ async function approveFolderBatchAs(tx: Db, brandId: string, batchId: string, se
   if (who.kind === "standing") {
     if (locked.purpose !== "discovery" || locked.requested_by !== "agent:cycle") throw new LaunchError("The daily cycle can only approve its own tests");
     await requireStandingOwner(tx, brandId, who.standing.approvedBy);
+    // the authorization covers one account, and only while it is the account's active one
+    const [tmpl] = await tx<{ ad_account_meta_id: string }[]>`select ad_account_meta_id from launch_templates where id = ${locked.template_id}`;
+    if (tmpl?.ad_account_meta_id !== who.standing.adAccountId) throw new LaunchError(STANDING_OTHER_ACCOUNT);
+    const auth = await activeAuthorization(tx, brandId, who.standing.adAccountId, await appNow(tx));
+    if (!auth || auth.id !== who.standing.authorizationId || auth.approved_by !== who.standing.approvedBy) throw new LaunchError(STANDING_AUTH_ENDED);
   }
   const sum = await approvalSummary(tx, batchId);
   if (sum.blockers.length) throw new LaunchError(sum.blockers.join(". "));
@@ -615,7 +628,7 @@ async function approveFolderBatchAs(tx: Db, brandId: string, batchId: string, se
     await tx`insert into schedule_events (item_id, brand_id, from_status, to_status, version, reason, actor) values (${r.id}, ${brandId}, 'review_pending', 'queued', ${r.version}, 'Approved', ${actor})`;
   }
   await tx`update schedule_batches set status = 'approved', proposal_id = ${proposal.id}, approved_by = ${who.kind === "user" ? who.user.id : who.kind === "standing" ? who.standing.approvedBy : null}, approved_at = now(), approval_note = ${note}, updated_at = now() where id = ${batchId}`;
-  await enqueue(tx, { kind: "launch_batch_execute", lane: laneForAccount(t.ad_account_meta_id), brandId, isWrite: true, priority: 45, payload: { batchId, version: locked.version }, idempotencyKey: `launch_exec:${batchId}:v${locked.version}`, maxAttempts: 8 });
+  if (opts.enqueue) await enqueue(tx, { kind: "launch_batch_execute", lane: laneForAccount(t.ad_account_meta_id), brandId, isWrite: true, priority: 45, payload: { batchId, version: locked.version }, idempotencyKey: `launch_exec:${batchId}:v${locked.version}`, maxAttempts: 8 });
   await resolveAlert(tx, brandId, `launch_review:${batchId}`);
   await audit(tx, { brandId, actor, action: "launch.batch_approved", target: batchId, proposalId: proposal.id, detail: { ads: sum.ready.length, version: locked.version, max: formatMoney(sum.maxCommitmentMinor, t.currency), by: who.kind } });
   return { proposalId: proposal.id, ads: sum.ready.length };

@@ -106,8 +106,11 @@ create table if not exists plan_actions (
   proposal_id uuid references proposals(id) on delete set null,
   idempotency_key text unique,
   receipt jsonb,
+  -- when the cutoff claimed it (app clock): a row still dispatched long after this was interrupted
+  dispatched_at timestamptz,
   created_at timestamptz not null default now()
 );
+alter table plan_actions add column if not exists dispatched_at timestamptz;
 create index if not exists plan_actions_plan on plan_actions (plan_id, priority);
 create index if not exists plan_actions_brand on plan_actions (brand_id, exec_status);
 

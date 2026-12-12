@@ -392,7 +392,7 @@ async function launchTest(tx: Db, s: AutopilotSettings, t: TestRow, o: { pageId:
     await prepareItem(tx, b.id, cand.video_id!, "Autopilot discovery test");
   }
   await tx`update discovery_tests set batch_id = ${batchId}, updated_at = now() where id = ${t.id}`;
-  await saveTestSettings(tx, s, t, batchId, o);
+  await saveTestSettings(tx, s, t, batchId, { ...o, approvedBy: o.standing?.approvedBy });
   const r = await tryApprove(tx, s, t.id, o.policyKey, { standing: o.standing, startAt: o.startAt });
   if (o.standing && r !== "approved") {
     // a cycle test is approved now or not at all: the caller's transaction rolls back and nothing is kept
@@ -401,7 +401,8 @@ async function launchTest(tx: Db, s: AutopilotSettings, t: TestRow, o: { pageId:
   }
 }
 
-async function saveTestSettings(tx: Db, s: AutopilotSettings, t: TestRow, batchId: string, o: { pageId: string; igId: string | null; destination: string; markets: string[]; now: Date; startAt?: Date | null }) {
+/** o.approvedBy: under a standing authorization, the owner who gave it saves the settings (never nobody). */
+async function saveTestSettings(tx: Db, s: AutopilotSettings, t: TestRow, batchId: string, o: { pageId: string; igId: string | null; destination: string; markets: string[]; now: Date; startAt?: Date | null; approvedBy?: string }) {
   const ctx = await accountContext(tx, s.brandId, t.ad_account_meta_id);
   const tz = ctx!.timezone!;
   // start 30 minutes from now (account-local), so Meta can review the ad, or at the planned start if that is later; run for the test's max days
@@ -413,7 +414,7 @@ async function saveTestSettings(tx: Db, s: AutopilotSettings, t: TestRow, batchI
     adAccountId: t.ad_account_meta_id, pageId: o.pageId, igId: o.igId, destinationUrl: o.destination, countries: o.markets, ageMin: 18, ageMax: 65, placements: "advantage",
     budgetBasis: "daily", budgetMinor: BigInt(t.daily_budget_minor), startDate, startTime, endDate: addDaysLocal(startDate, t.max_days), endTime: startTime,
     campaignMode: "new", namingPattern: `{offer} · Discovery ${t.id.slice(0, 8)} · {date}`,
-  }, (await ownerId(tx, s))!);
+  }, o.approvedBy ?? (await ownerId(tx, s))!);
 }
 
 async function ownerId(tx: Db, s: AutopilotSettings): Promise<string | null> {
@@ -434,7 +435,7 @@ export async function tryApprove(tx: Db, s: AutopilotSettings, testId: string, p
     // the row took longer to get ready than the start allowed: move the start, then try again next tick
     const [offer] = await tx<{ default_page_meta_id: string | null; default_ig_meta_id: string | null; markets: string[] }[]>`select default_page_meta_id, default_ig_meta_id, markets from offers where id = ${t.offer_id}`;
     const [tmpl] = await tx<{ page_meta_id: string; ig_meta_id: string | null; destination_url: string; countries: string[] }[]>`select page_meta_id, ig_meta_id, destination_url, countries from launch_templates where id = ${b.template_id}`;
-    await saveTestSettings(tx, s, t, t.batch_id, { pageId: tmpl?.page_meta_id ?? offer.default_page_meta_id!, igId: tmpl?.ig_meta_id ?? offer.default_ig_meta_id, destination: tmpl.destination_url, markets: tmpl.countries, now: await appNow(tx), startAt: opts.startAt });
+    await saveTestSettings(tx, s, t, t.batch_id, { pageId: tmpl?.page_meta_id ?? offer.default_page_meta_id!, igId: tmpl?.ig_meta_id ?? offer.default_ig_meta_id, destination: tmpl.destination_url, markets: tmpl.countries, now: await appNow(tx), startAt: opts.startAt, approvedBy: opts.standing?.approvedBy });
     return "waiting";
   }
   if (sum.blockers.length) {
