@@ -108,7 +108,7 @@ function Authorization({ c, a, isOwner, hidden }: { c: CycleView; a: CycleView["
                 <label className="block text-sm" htmlFor={fid("roas")}>
                   <span className="font-medium">Stop below ROAS</span>
                   <input id={fid("roas")} name="stopRoas" inputMode="decimal" autoComplete="off" className={`${inputCls} mt-1`} />
-                  <span className="mt-0.5 block text-xs text-ink-soft">Optional, like 1.5</span>
+                  <span className="mt-0.5 block text-xs text-ink-soft">Optional, like 1.5. On a breach tonight&rsquo;s plan offers only pauses.</span>
                 </label>
                 <label className="block text-sm" htmlFor={fid("until")}>
                   <span className="font-medium">Last day it lasts</span>

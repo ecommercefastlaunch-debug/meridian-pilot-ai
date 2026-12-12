@@ -11,6 +11,7 @@ import { manilaDate, slotFor } from "./clock";
 import { beginRun, finishRun, type Caller } from "./runs";
 import { cycleState } from "./authorization";
 import { expireStalePlans } from "./expire";
+import { cycleLock } from "./invalidate";
 
 export type AccountStatus = "done" | "partial" | "deferred" | "failed";
 export interface RefreshReport {
@@ -81,13 +82,22 @@ export async function refreshData(brandId: string, now: Date, opts: { caller: Ca
 
 const slotHm = (slot: Date) => new Intl.DateTimeFormat("en-GB", { timeZone: "Asia/Manila", hour: "2-digit", hourCycle: "h23" }).format(slot);
 
-/** Flags today's open actions whose object changed or vanished on Meta since the plan was made. Reads only our own tables. */
+/**
+ * Flags today's open actions whose object changed or vanished on Meta since the plan was made. Reads only our own tables.
+ * At 18:00 tonight's plan is still a draft (it is published at 20:00), so drafts are checked too. Takes the cycle lock,
+ * like every other change to tonight's plan, so it never races a submit, an edit or the cutoff.
+ */
 export async function recheckPlans(tx: Db, brandId: string, now: Date): Promise<Array<{ actionId: string; reason: string }>> {
+  await cycleLock(tx, brandId);
+  // "present": the structure sync lists only live objects (an archived or deleted one is simply not returned), so an
+  // object that the latest complete sync of its account did not see is gone from Meta
   const rows = await tx<{ id: string; level: string | null; pre: { stateHash?: string | null } | null; o_hash: string | null; o_status: string | null; present: boolean }[]>`
-    select a.id, a.level, a.preconditions as pre, o.state_hash as o_hash, o.status as o_status, (o.id is not null) as present
+    select a.id, a.level, a.preconditions as pre, o.state_hash as o_hash, o.status as o_status,
+      (o.id is not null and not coalesce(ss.last_success_at >= ss.last_attempt_at and o.last_synced_at < ss.last_attempt_at, false)) as present
     from plan_actions a join daily_plans p on p.id = a.plan_id
     left join meta_objects o on o.brand_id = a.brand_id and o.meta_id = a.meta_id
-    where a.brand_id = ${brandId} and p.cycle_date = ${manilaDate(now)} and p.status in ('published', 'review_closed')
+    left join sync_state ss on ss.brand_id = a.brand_id and ss.ad_account_meta_id = a.ad_account_meta_id and ss.kind = 'structure'
+    where a.brand_id = ${brandId} and p.cycle_date = ${manilaDate(now)} and p.status in ('draft', 'published', 'review_closed')
       and a.review_status in ('pending', 'approved') and a.exec_status in ('not_dispatched', 'deferred') and a.meta_id is not null`;
   const flagged: Array<{ actionId: string; reason: string }> = [];
   for (const r of rows) {

@@ -175,7 +175,13 @@ On the brand's **Autopilot** page (owner only):
    - **Existing campaigns it may change**. Leave all unticked to allow only the campaigns Autopilot manages;
    - **Daily budget**, in the account's currency: the most all of tonight's changes may add up to each day;
    - **Each test, a day**, for example PHP 300;
-   - optional stop conditions: **Stop above cost per purchase** for **this many days**, **Stop below ROAS**;
+   - optional stop conditions: **Stop above cost per purchase** for **this many days** (1 if left empty),
+     **Stop below ROAS**. They are checked every noon on the account's managed ad sets combined, on
+     matured days only: cost per purchase above the stop on each of the last N matured days, or ROAS
+     below the stop from the day the authorization was saved. On a breach the plan offers only pauses
+     of the managed spend, with the reason ("Stopped: cost per purchase above PHP 400.00 for 2 days"),
+     and no budget increase, resume or new test until results recover or you change the authorization.
+     Saving the authorization again restarts the ROAS count;
    - **Last day it lasts**. The 10 PM run stops after it.
 
    Press **Save authorization**.

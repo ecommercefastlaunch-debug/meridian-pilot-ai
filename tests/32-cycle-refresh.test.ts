@@ -1,6 +1,11 @@
 import { beforeAll, describe, expect, it, vi } from "vitest";
 import { db, DemoAdapter, sys } from "./helpers";
-import { at, countingFactory, cycleBrand, setNow } from "./cycle-helpers";
+import { at, countingFactory, cycleBrand, cycleSeed, setNow } from "./cycle-helpers";
+import { currentPlans, publishPlans, submitPlan } from "@/cycle/plans";
+import { syncStructure } from "@/domain/sync";
+import { optInManagement } from "@/domain/workflow";
+import { chip } from "@/ui/cycle/labels";
+import type { DemoIds } from "@/demo/seed";
 import { refreshData, recheckPlans } from "@/cycle/refresh";
 import { LaneDeferred } from "@/meta/lanes";
 import * as schedule from "@/domain/schedule";
@@ -15,10 +20,12 @@ const D = "2026-12-12";
 const D2 = "2026-12-14";
 let brand: string;
 let acct: string;
+let owner: { id: string; role: "owner" };
+let ids: DemoIds;
 const count = async (sql: string) => (await db().unsafe<{ n: number }[]>(sql))[0].n;
 
 beforeAll(async () => {
-  ({ brand, acct } = await cycleBrand());
+  ({ brand, acct, owner, ids } = await cycleBrand());
 });
 
 describe("refresh", () => {
@@ -101,37 +108,66 @@ describe("one account failing", () => {
 });
 
 describe("18:00 recheck", () => {
-  it("flags actions whose object changed on Meta, and ones that vanished", async () => {
-    await setNow(at(D2, "12:00"));
-    await refreshData(brand, at(D2, "12:00"), { caller: "test" }); // make sure meta_objects is synced
-    const [as] = await db()<{ meta_id: string; campaign_meta_id: string; state_hash: string; daily_budget_minor: bigint }[]>`
-      select meta_id, campaign_meta_id, state_hash, daily_budget_minor from meta_objects
-      where brand_id = ${brand} and ad_account_meta_id = ${acct} and level = 'adset' and daily_budget_minor is not null order by meta_id limit 1`;
-    const [ca] = await db()<{ meta_id: string; state_hash: string }[]>`
-      select meta_id, state_hash from meta_objects where brand_id = ${brand} and ad_account_meta_id = ${acct} and level = 'campaign' and meta_id <> ${as.campaign_meta_id} order by meta_id limit 1`;
-    const [p] = await db()<{ id: string }[]>`
-      insert into daily_plans (brand_id, ad_account_meta_id, cycle_date, status, published_at, currency) values (${brand}, ${acct}, ${D2}, 'published', ${at(D2, "20:00")}, 'PHP') returning id`;
-    const mk = async (level: string, metaId: string, hash: string) => (await db()<{ id: string }[]>`
-      insert into plan_actions (plan_id, brand_id, ad_account_meta_id, kind, level, meta_id, preconditions, review_status)
-      values (${p.id}, ${brand}, ${acct}, 'budget_increase', ${level}, ${metaId}, ${db().json({ level, metaId, stateHash: hash, status: "ACTIVE", dailyBudgetMinor: null, dataAgeLimitMinutes: 360 })}, 'approved') returning id`)[0].id;
-    const changed = await mk("adset", as.meta_id, as.state_hash);
-    const untouched = ca ? await mk("campaign", ca.meta_id, ca.state_hash) : null;
-    const gone = await mk("ad", "demo_ad_does_not_exist", "x");
+  // I4: at 18:00 tonight's plan is still a draft (it is published at 20:00). This runs the real day: the noon plan
+  // is submitted, an ad set is changed and another archived in Ads Manager, the 6 PM refresh flags both, and the
+  // 8 PM review shows them as Skipped with the reason.
+  const CHANGED = "demo_rc_changed";
+  const GONE = "demo_rc_gone";
+  const KEPT = "demo_rc_kept";
+  it("flags draft-plan actions whose object changed on Meta or vanished, and the published plan shows them Skipped", async () => {
+    await setNow(at(D2, "11:00"));
+    const seed = cycleSeed(brand, acct, ids, at(D2, "10:30"));
+    for (const [adset, name] of [[CHANGED, "Recheck changed"], [GONE, "Recheck gone"], [KEPT, "Recheck kept"]] as const) {
+      const campaign = `${adset}_c`;
+      for (const row of [
+        { id: campaign, account: acct, level: "campaign", name: `${name} campaign`, objective: "OUTCOME_SALES", status: "ACTIVE", special_ad_categories: [], updated_time: new Date().toISOString() },
+        { id: adset, account: acct, level: "adset", name, campaign_id: campaign, status: "ACTIVE", daily_budget: "370000", optimization_goal: "OFFSITE_CONVERSIONS", updated_time: new Date().toISOString() },
+      ]) {
+        await db()`insert into demo_meta_state (account_meta_id, kind, meta_id, data) values (${acct}, ${row.level}, ${row.id}, ${db().json(row as never)})
+          on conflict (account_meta_id, kind, meta_id) do update set data = excluded.data`;
+      }
+    }
+    await syncStructure(brand, acct);
+    for (const adset of [CHANGED, GONE, KEPT]) {
+      await sys((tx) => optInManagement(tx, brand, `${adset}_c`, owner));
+      // a losing scaling ad set: three matured days of PHP 1,000 with no purchase, so the rules offer a pause
+      await seed.discoveryTest({ adset, campaign: `${adset}_c`, state: "scaling", daily: 370_000n, startedAt: at("2026-11-20", "10:00"), key: `rc:${adset}` });
+      for (const d of ["2026-12-09", "2026-12-10", "2026-12-11"]) await seed.insight(adset, d, 100_000n, 0);
+    }
+    await db()`update meta_objects set manual_override_until = null, pause_reason = null where brand_id = ${brand}`;
 
-    // an edit made in Ads Manager, outside this app
-    await new DemoAdapter().setDailyBudget("adset", as.meta_id, BigInt(as.daily_budget_minor) + 10_000n);
+    await setNow(at(D2, "12:00"));
+    await refreshData(brand, at(D2, "12:00"), { caller: "test" });
+    const { plan, rejected } = await sys((tx) => submitPlan(tx, brand, { account: acct, summary: "Pause what lost money.", actions: [CHANGED, GONE, KEPT].map((x) => ({ move_id: `pause:${x}` })) }, at(D2, "12:00"), "test"));
+    expect(rejected).toEqual([]);
+    expect(plan.status).toBe("draft");
+    const ids3 = new Map((await db()<{ id: string; meta_id: string }[]>`select id, meta_id from plan_actions where plan_id = ${plan.id}`).map((r) => [r.meta_id, r.id]));
+
+    // edits made in Ads Manager, outside this app, in the afternoon
+    await setNow(at(D2, "15:00"));
+    const changedRow = (await db()<{ data: { daily_budget: string } }[]>`select data from demo_meta_state where meta_id = ${CHANGED}`)[0];
+    await new DemoAdapter().setDailyBudget("adset", CHANGED, BigInt(changedRow.data.daily_budget) + 10_000n);
+    await db()`update demo_meta_state set data = data || '{"status":"ARCHIVED"}'::jsonb where meta_id = ${GONE}`;
 
     await setNow(at(D2, "18:00"));
     const c = countingFactory();
     const r = await refreshData(brand, at(D2, "18:00"), { caller: "test", factory: c.factory });
     expect(c.writes).toEqual([]);
     const byId = new Map(r.flagged.map((f) => [f.actionId, f.reason]));
-    expect(byId.get(changed)).toMatch(/changed on Meta/i);
-    expect(byId.get(gone)).toBe("This ad no longer exists on Meta");
-    if (untouched) expect(byId.has(untouched)).toBe(false);
-    const [row] = await db()<{ review_status: string; invalid_reason: string }[]>`select review_status, invalid_reason from plan_actions where id = ${changed}`;
-    expect(row.review_status).toBe("invalidated");
-    expect(row.invalid_reason).toBe("Changed on Meta since the plan was made");
+    expect(byId.get(ids3.get(CHANGED)!)).toBe("Changed on Meta since the plan was made");
+    expect(byId.get(ids3.get(GONE)!)).toBe("This ad set no longer exists on Meta");
+    expect(byId.has(ids3.get(KEPT)!)).toBe(false);
+
+    await setNow(at(D2, "20:00"));
+    await sys((tx) => publishPlans(tx, brand, at(D2, "20:00"), "test"));
+    const [shown] = await sys((tx) => currentPlans(tx, brand, D2));
+    expect(shown.status).toBe("published");
+    const row = (metaId: string) => shown.actions.find((x) => x.metaId === metaId)!;
+    expect(chip(row(CHANGED), "review")).toEqual({ label: "Skipped", tone: "neutral" });
+    expect(row(CHANGED).invalidReason).toBe("Changed on Meta since the plan was made");
+    expect(chip(row(GONE), "review").label).toBe("Skipped");
+    expect(row(GONE).invalidReason).toBe("This ad set no longer exists on Meta");
+    expect(chip(row(KEPT), "review").label).toBe("Pending review");
   });
 
   it("does not look at a plan from another day or one already closed out", async () => {

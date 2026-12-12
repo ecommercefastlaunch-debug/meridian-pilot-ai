@@ -608,6 +608,28 @@ describe("a Manila day", () => {
     expect(m.writes).toEqual([`setStatus:${LOSER}`, `setDailyBudget:${READY}`, `setDailyBudget:${READY}`]);
   });
 
+  it("the 6 PM refresh flags tonight's draft plan when an ad set changed in Ads Manager; the 10 PM run skips it", async () => {
+    await noonPlan(() => [PAUSE_LOSER, RAISE_READY]);
+    // RD raises READY by hand in Ads Manager in the afternoon
+    await setNow(at(D, "15:00"));
+    await new DemoAdapter().setDailyBudget("adset", READY, PHP(350));
+    const m = countMeta();
+    const r = await routine("18:00", "refresh_data");
+    let [plan] = await plans();
+    expect(plan.status).toBe("draft");
+    expect(r.flagged).toEqual([{ actionId: byMove(plan.actions, RAISE_READY).id, reason: "Changed on Meta since the plan was made" }]);
+    expect(m.writes).toEqual([]);
+    await routine("20:00", "publish_evening_review");
+    [plan] = await plans();
+    expect(byMove(plan.actions, RAISE_READY)).toMatchObject({ reviewStatus: "invalidated", invalidReason: "Changed on Meta since the plan was made" });
+    expect(byMove(plan.actions, PAUSE_LOSER).reviewStatus).toBe("pending");
+    await routine("22:01", "run_cutoff");
+    // only the untouched pause ran; RD's own budget stays
+    expect(m.writes).toEqual([`setStatus:${LOSER}`]);
+    const [o] = await db()<{ daily_budget_minor: bigint }[]>`select daily_budget_minor from meta_objects where meta_id = ${READY}`;
+    expect(BigInt(o.daily_budget_minor)).toBe(PHP(350));
+  });
+
   it("the 6 PM refresh can't launch a test, even with tonight's plan holding one", async () => {
     const m = countMeta();
     let launch = "";

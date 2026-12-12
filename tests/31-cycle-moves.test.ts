@@ -255,3 +255,53 @@ describe("task 7 fix round 2: ready tests of another offer", () => {
     expect(r.holds.find((h) => h.subject === "Shop test")?.reason).toBe("Economics for this offer differ from the plan's offer; set them per offer first.");
   });
 });
+
+describe("the standing authorization's stop conditions (I5)", () => {
+  const day = (date: string, spend: number, purchases: number) => ({ date, spendMinor: m(spend), purchases });
+  // a winner that would otherwise be raised, a running test, a paused test and two candidates for launch
+  const world = (stop: MovesInput["stop"]) => ({
+    ...input({ before: { spend: 3000, purchases: 10 }, after: { spend: 4000, purchases: 20 }, tests: [test({ testId: "t_run", adsetMetaId: "as_run", name: "Running test" }), test({ testId: "t_off", adsetMetaId: "as_off", name: "Paused test", pausedAt: daysAgo(1) })], candidates: cands(2) }),
+    stop,
+  });
+  const kinds = (r: ReturnType<typeof allowedMoves>) => r.moves.map((x) => `${x.kind}:${x.metaId ?? x.assetId}`).sort();
+
+  it("without a breach the account plans as usual", () => {
+    const r = allowedMoves(world({ cppMinor: m(400), cppDays: 2, roasBp: null, days: [day("2026-12-08", 800, 4), day("2026-12-09", 900, 1)], window: null }));
+    expect(kinds(r)).toEqual(["budget_increase:as_win", "launch_test:asset_1", "launch_test:asset_2"]);
+  });
+
+  it("cost per purchase above the stop for the set number of days: pauses only, and the reason says why", () => {
+    const r = allowedMoves(world({ cppMinor: m(400), cppDays: 2, roasBp: null, days: [day("2026-12-08", 900, 2), day("2026-12-09", 500, 0)], window: null }));
+    expect(kinds(r)).toEqual(["pause:as_run", "pause:as_win"]);
+    expect(r.moves.every((x) => x.reason.startsWith("Stopped: cost per purchase above PHP 400.00 for 2 days."))).toBe(true);
+    expect(r.moves.every((x) => x.metrics.rule === "stop_condition")).toBe(true);
+    expect(r.holds[0]).toEqual({ subject: "Stopped", reason: "Stopped: cost per purchase above PHP 400.00 for 2 days. No budget increase, resume or new test is offered for this account until results recover or you change the authorization." });
+  });
+
+  it("one good day inside the window is not a breach", () => {
+    const r = allowedMoves(world({ cppMinor: m(400), cppDays: 2, roasBp: null, days: [day("2026-12-08", 900, 2), day("2026-12-09", 800, 2)], window: null }));
+    expect(r.moves.some((x) => x.kind === "budget_increase")).toBe(true);
+  });
+
+  it("a day with no spend is not a breach (nothing ran)", () => {
+    const r = allowedMoves(world({ cppMinor: m(400), cppDays: 2, roasBp: null, days: [day("2026-12-08", 900, 0), day("2026-12-09", 0, 0)], window: null }));
+    expect(r.moves.some((x) => x.kind === "launch_test")).toBe(true);
+  });
+
+  it("ROAS below the stop over the authorization window: pauses only", () => {
+    const r = allowedMoves(world({ cppMinor: null, cppDays: 1, roasBp: 15_000, days: [], window: { from: "2026-12-05", to: "2026-12-09", spendMinor: m(10_000), valueMinor: m(12_000) } }));
+    expect(kinds(r)).toEqual(["pause:as_run", "pause:as_win"]);
+    expect(r.moves[0].reason).toMatch(/^Stopped: ROAS 1\.2 since 2026-12-05 is below 1\.5\./);
+  });
+
+  it("ROAS at the stop is not a breach, and a window with no spend is not judged", () => {
+    expect(allowedMoves(world({ cppMinor: null, cppDays: 1, roasBp: 15_000, days: [], window: { from: "2026-12-05", to: "2026-12-09", spendMinor: m(10_000), valueMinor: m(15_000) } })).moves.some((x) => x.kind === "budget_increase")).toBe(true);
+    expect(allowedMoves(world({ cppMinor: null, cppDays: 1, roasBp: 15_000, days: [], window: { from: "2026-12-05", to: "2026-12-09", spendMinor: 0n, valueMinor: 0n } })).moves.some((x) => x.kind === "budget_increase")).toBe(true);
+  });
+
+  it("a breach never offers a resume of a paused winner", () => {
+    const winner = test({ testId: "t_win", adsetMetaId: "as_ready", name: "Paused winner", state: "ready_to_scale", pausedAt: daysAgo(1), verdict: { state: "ready_to_scale", reason: "Ready.", pause: false } as never });
+    const r = allowedMoves({ ...input({ tests: [winner] }), stop: { cppMinor: m(400), cppDays: 1, roasBp: null, days: [day("2026-12-09", 900, 1)], window: null } });
+    expect(r.moves).toEqual([]);
+  });
+});

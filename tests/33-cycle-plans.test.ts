@@ -10,6 +10,7 @@ import {
   type PlanActionRow, type PlanSubmission,
 } from "@/cycle/plans";
 import type { DemoIds } from "@/demo/seed";
+import { decisionEvidence } from "@/cycle/evidence";
 
 /** Chat answers in the request here (the agent runtime), not on the Mac. */
 const useApiChat = () => { process.env.CHAT_PROVIDER = "api"; resetEnvCache(); };
@@ -176,6 +177,40 @@ describe("submitting the noon plan", () => {
   });
 });
 
+describe("the standing authorization's stop conditions (I5)", () => {
+  const setStop = (cpp: bigint | null, days: number | null, roasBp: number | null, from = "2026-12-01") => db()`
+    update cycle_authorizations set stop_cpp_minor = ${cpp}, stop_cpp_days = ${days}, stop_roas_bp = ${roasBp}, created_at = ${at(from, "09:00")}
+    where brand_id = ${brand} and ad_account_meta_id = ${acct} and revoked_at is null`;
+  afterEach(() => setStop(null, null, null));
+  const moveIds = async () => ((await sys((tx) => decisionEvidence(tx, brand, acct, NOON))).allowedMoves.map((m) => m.moveId)).sort();
+
+  // matured days here end 2026-12-09: on 12-08 and 12-09 the managed ad sets spent PHP 1,400 for 2 purchases (PHP 700 each)
+  it("cost per purchase above the stop for N days: the evidence offers only pauses, and submit refuses the rest", async () => {
+    await setStop(PHP(400), 2, null);
+    const ev = await sys((tx) => decisionEvidence(tx, brand, acct, NOON));
+    expect(ev.allowedMoves.map((m) => m.moveId).sort()).toEqual([`pause:${LOSER}`, `pause:${READY}`, `pause:${TEST}`].sort());
+    expect(ev.holds).toContainEqual({ subject: "Stopped", reason: "Stopped: cost per purchase above PHP 400.00 for 2 days. No budget increase, resume or new test is offered for this account until results recover or you change the authorization." });
+    const { rejected } = await submit([`pause:${TEST}`, `budget_increase:${READY}`, `launch_test:${asset}`]);
+    expect(rejected.map((r) => r.move_id).sort()).toEqual([`budget_increase:${READY}`, `launch_test:${asset}`].sort());
+  });
+
+  it("a stop the results stay inside changes nothing", async () => {
+    const before = await moveIds();
+    await setStop(PHP(800), 2, null);
+    expect(await moveIds()).toEqual(before);
+    expect(before).toContain(`launch_test:${asset}`);
+  });
+
+  it("ROAS below the stop since the authorization started: only pauses", async () => {
+    // 12-07..12-09: PHP 3,600 + 1,400 + 1,400 spent; 4 purchases at PHP 600 = PHP 2,400 of value, ROAS 0.37
+    await setStop(null, null, 15_000, "2026-12-07");
+    const ev = await sys((tx) => decisionEvidence(tx, brand, acct, NOON));
+    expect(ev.allowedMoves.every((m) => m.kind === "pause")).toBe(true);
+    expect(ev.holds[0]?.subject === "Stopped" || ev.holds.some((h) => h.subject === "Stopped")).toBe(true);
+    expect(ev.holds.find((h) => h.subject === "Stopped")!.reason).toMatch(/^Stopped: ROAS 0\.\d+ since 2026-12-07 is below 1\.5\./);
+  });
+});
+
 describe("publishing at 8 PM", () => {
   it("publishes today's draft, raises the alert and writes the evening summary", async () => {
     await expect(publish(at(D, "19:59"))).rejects.toThrow("The evening publish opens at 8:00 PM Manila time.");
@@ -268,6 +303,18 @@ describe("review", () => {
 });
 
 describe("edits and cancel", () => {
+  it("a new start can't be later than the standing authorization lasts (M7)", async () => {
+    const p = await publishedPlan();
+    const B = byMove(p.actions, `launch_test:${asset}`);
+    const [auth] = await db()<{ expires_at: Date }[]>`select expires_at from cycle_authorizations where brand_id = ${brand} and ad_account_meta_id = ${acct} and revoked_at is null order by created_at desc limit 1`;
+    const after = new Date(auth.expires_at.getTime() + 60_000);
+    await expect(sys((tx) => editAction(tx, brand, owner, B.id, { startAt: after }, at(D, "20:30")))).rejects.toThrow(/after your standing authorization ends/);
+    expect((await db()<{ status: string }[]>`select status from daily_plans where id = ${p.id}`)[0].status).toBe("published");
+    // the last moment it covers is fine
+    const v2 = await sys((tx) => editAction(tx, brand, owner, B.id, { startAt: auth.expires_at }, at(D, "20:30")));
+    expect(v2.version).toBe(2);
+  });
+
   it("a material edit needs explicit approval and keeps other choices", async () => {
     const p = await publishedPlan();
     const A = byMove(p.actions, `pause:${TEST}`);

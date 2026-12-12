@@ -120,6 +120,17 @@ describe("Autopilot page actions refuse on the server", () => {
     expect(after[0].n).toBe(before[0].n);
   });
 
+  it("a number of days without a cost per purchase to stop above is refused (I5)", async () => {
+    await signInAs(users.owner);
+    const before = await db()<{ n: number }[]>`select count(*)::int as n from cycle_authorizations where brand_id = ${brand}`;
+    const r = await post(actions.saveAuthorizationAction, {
+      adAccountId: "act_demo_ph", actions: ["pause"], dailyBudget: "5000", testDaily: "300", stopCppDays: "3", expiresOn: "2099-01-01",
+    });
+    expect(r.error).toBe("Set the cost per purchase to stop above, or leave the number of days empty");
+    const after = await db()<{ n: number }[]>`select count(*)::int as n from cycle_authorizations where brand_id = ${brand}`;
+    expect(after[0].n).toBe(before[0].n);
+  });
+
   it("an owner of one brand in a multi-brand tenant cannot change the global media-buyer guidance", async () => {
     await sys((tx) => seedSkillFromRepo(tx));
     const ref = "references/reporting.md";

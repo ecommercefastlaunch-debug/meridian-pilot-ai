@@ -7,7 +7,7 @@ import { audit, raiseAlert } from "@/domain/audit";
 import { effectivePolicy } from "@/domain/policy";
 import { localTime } from "@/domain/slots";
 import { activeAuthorization } from "./authorization";
-import { MANILA, manilaAt, reviewClose, slotFor } from "./clock";
+import { MANILA, manilaAt, manilaDate, reviewClose, slotFor } from "./clock";
 import { decisionEvidence, type DecisionEvidence, type EvidenceMove } from "./evidence";
 import { expireStalePlans } from "./expire";
 import { cycleLock } from "./invalidate";
@@ -421,6 +421,12 @@ export async function editAction(tx: Db, brandId: string, user: User, actionId: 
   if (change.startAt !== undefined) {
     if (action.kind !== "launch_test") throw new UserError("Only a new test can have a start time");
     if (change.startAt && change.startAt <= now) throw new UserError("Pick a start time in the future");
+    if (change.startAt) {
+      // a later start never stretches the owner's grant: the test must start while the authorization still lasts (M7)
+      const auth = await activeAuthorization(tx, brandId, plan.adAccountMetaId, now);
+      if (!auth) throw new UserError("This account has no standing authorization");
+      if (auth.expires_at && change.startAt > auth.expires_at) throw new UserError(`That start is after your standing authorization ends (${manilaDate(auth.expires_at)})`);
+    }
     startAt = change.startAt;
   }
 

@@ -207,6 +207,7 @@ export async function saveAuthorizationAction(fd: FormData) {
       if (roasNum !== null && !(roasNum > 0 && roasNum < 100)) throw new UserError("Stop below ROAS must be a number like 1.5");
       const daysNum = days ? Number(days) : null;
       if (daysNum !== null && !(Number.isInteger(daysNum) && daysNum >= 1 && daysNum <= 30)) throw new UserError("Days above the cost per purchase must be a whole number from 1 to 30");
+      if (daysNum !== null && !field(fd, "stopCpp")) throw new UserError("Set the cost per purchase to stop above, or leave the number of days empty");
       const until = field(fd, "expiresOn");
       if (!/^\d{4}-\d{2}-\d{2}$/.test(until)) throw new UserError("Choose the last day this authorization lasts");
       const expiresAt = new Date(manilaAt(until, "24:00").getTime() - 1000);

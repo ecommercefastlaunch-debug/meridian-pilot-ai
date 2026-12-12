@@ -10,8 +10,9 @@ import { recentDecisions } from "@/autopilot/decisions";
 import { getSettings, type AutopilotSettings } from "@/autopilot/settings";
 import { loadPromotedMediaBuyerSkill } from "@/audience/skill";
 import { activeAuthorization, type CycleAction, type CycleAuthorization } from "./authorization";
-import { allowedMoves, OTHER_OFFER, PHP_TEST_DAILY_MINOR, TEST_ALLOCATION_PCT, type AllowedMove, type CandidateLine, type Hold, type MovesInput, type ScalingLine, type TestLine } from "./moves";
+import { allowedMoves, OTHER_OFFER, PHP_TEST_DAILY_MINOR, TEST_ALLOCATION_PCT, type AllowedMove, type CandidateLine, type Hold, type MovesInput, type ScalingLine, type StopInput, type TestLine } from "./moves";
 import { manilaDate } from "./clock";
+import { EVENT_ACTION_TYPE } from "@/domain/measurement";
 
 /**
  * The noon evidence bundle for one ad account: what Duet reads before it picks moves, and what
@@ -295,13 +296,51 @@ async function collect(tx: Db, brandId: string, adAccountId: string, now: Date) 
   const [{ committed }] = await tx<{ committed: bigint }[]>`
     select coalesce(sum(daily_budget_minor), 0)::bigint as committed from discovery_tests
     where brand_id = ${brandId} and ad_account_meta_id = ${adAccountId} and currency = ${currency} and state = any(${FUNDED_STATES})`;
+  const stop = auth ? await stopInput(tx, auth, adAccountId, tz, maturedBy, s.goalEvent) : null;
   const input: MovesInput = {
     currency, authorized, dailyBudgetMinor: auth?.daily_budget_minor != null ? BigInt(auth.daily_budget_minor) : 0n, reserveMinor: s.reserveMinor, testDailyMinor: s.testDailyMinor,
     thresholds: th, scaling, tests: testLines, candidates: testsStopped ? [] : candidates, committedTestMinor: BigInt(committed),
     otherScalingCommittedMinor: otherScaling, scalingExposureUnknown: exposureUnknown, scaleStepPct: s.scaleStepPct,
-    scaleCooldownHours: s.scaleCooldownHours, allowReverse: s.allowReverse, minPurchases: s.minPurchases, now,
+    scaleCooldownHours: s.scaleCooldownHours, allowReverse: s.allowReverse, minPurchases: s.minPurchases, now, stop,
   };
   return { acct: { id: adAccountId, name: acct.name, currency, timezone: tz }, s, auth, th, offerId, input, holds, windows, shownTests, candidates, fmt };
+}
+
+/**
+ * The results the authorization's stop conditions are judged on (I5): this account's managed ad sets (every
+ * discovery test that reached Meta, scaling ones included) combined, matured account-local days only. Null when the
+ * authorization sets no stop. A cost per purchase stop without a number of days counts one day.
+ */
+async function stopInput(tx: Db, auth: CycleAuthorization, adAccountId: string, tz: string, maturedBy: string, goalEvent: string): Promise<StopInput | null> {
+  const cppMinor = big(auth.stop_cpp_minor);
+  const roasBp = auth.stop_roas_bp ?? null;
+  if (cppMinor === null && roasBp === null) return null;
+  const cppDays = Math.max(1, auth.stop_cpp_days ?? 1);
+  const start = localDate(tz, new Date(auth.created_at));
+  const from = cppMinor !== null ? [addDaysLocal(maturedBy, -(cppDays - 1)), start].sort()[0] : start;
+  const action = EVENT_ACTION_TYPE[goalEvent.toLowerCase()] ?? "purchase";
+  const rows = maturedBy < from ? [] : await tx<{ date: string; spend: bigint; purchases: string; value: string }[]>`
+    select to_char(i.date, 'YYYY-MM-DD') as date, sum(i.spend_minor)::bigint as spend, sum(coalesce((i.actions->>${action})::numeric, 0))::text as purchases,
+      sum(coalesce((i.action_values->>${action})::numeric, 0))::text as value
+    from insights_daily i
+    where i.ad_account_meta_id = ${adAccountId} and i.level = 'adset' and i.date between ${from}::date and ${maturedBy}::date
+      and i.object_meta_id in (select adset_meta_id from discovery_tests where brand_id = ${auth.brand_id} and ad_account_meta_id = ${adAccountId} and adset_meta_id is not null)
+    group by i.date order by i.date`;
+  const byDate = new Map(rows.map((r) => [r.date, r]));
+  const days: StopInput["days"] = [];
+  if (cppMinor !== null) {
+    for (let k = cppDays - 1; k >= 0; k--) {
+      const date = addDaysLocal(maturedBy, -k);
+      const r = byDate.get(date);
+      days.push({ date, spendMinor: BigInt(r?.spend ?? 0), purchases: Number(r?.purchases ?? 0) });
+    }
+  }
+  let window: StopInput["window"] = null;
+  if (roasBp !== null && start <= maturedBy) {
+    const inWindow = rows.filter((r) => r.date >= start);
+    window = { from: start, to: maturedBy, spendMinor: inWindow.reduce((a, r) => a + BigInt(r.spend), 0n), valueMinor: BigInt(Math.round(inWindow.reduce((a, r) => a + Number(r.value), 0))) };
+  }
+  return { cppMinor, cppDays, roasBp, days, window };
 }
 
 /** What allowedMoves sees for this account today. submitPlan can call allowedMoves(await movesInputFor(...)) to get the bigint moves. */

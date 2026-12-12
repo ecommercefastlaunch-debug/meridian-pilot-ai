@@ -152,6 +152,25 @@ export interface MovesInput {
   /** autopilot_settings.min_purchases: purchase volume needed since the last change before another increase. */
   minPurchases: number;
   now: Date;
+  /** The standing authorization's stop conditions with this account's managed results; null or absent when none are set. */
+  stop?: StopInput | null;
+}
+
+/**
+ * Stop conditions the owner set on the standing authorization (Ruling R31, I5), with the results they are judged on.
+ * Results are this account's managed ad sets (its discovery tests and scaling ad sets) combined, matured days only.
+ */
+export interface StopInput {
+  /** Stop when cost per purchase is above this, in the account currency; null = no cost per purchase stop. */
+  cppMinor: bigint | null;
+  /** ...on each of this many consecutive matured days (at least 1). */
+  cppDays: number;
+  /** Stop when ROAS over the authorization window is below this (basis points: 15000 = 1.5); null = no ROAS stop. */
+  roasBp: number | null;
+  /** The last cppDays matured account-local days, oldest first; a day without data has zero spend. */
+  days: Array<{ date: string; spendMinor: bigint; purchases: number }>;
+  /** From the authorization's first day through the last matured day; null when no day of it has matured. */
+  window: { from: string; to: string; spendMinor: bigint; valueMinor: bigint } | null;
 }
 
 export interface Hold { subject: string; reason: string }
@@ -167,6 +186,22 @@ const KIND_WORDS: Record<PlanActionKind, string> = { pause: "pause", resume: "re
 const s = (v: bigint | null | undefined) => (v === null || v === undefined ? null : v.toString());
 const win = (w: Window & { days: number }) => ({ days: w.days, spendMinor: w.spendMinor.toString(), purchases: w.purchases, valueMinor: w.valueMinor.toString(), matured: w.matured });
 const hoursBetween = (a: Date, b: Date) => (b.getTime() - a.getTime()) / 3_600_000;
+
+/** Plain reason when a stop condition is breached, e.g. "Stopped: cost per purchase above PHP 400.00 for 2 days"; null otherwise. */
+export function stopBreach(stop: StopInput | null | undefined, currency: string): string | null {
+  if (!stop) return null;
+  if (stop.cppMinor !== null && stop.cppDays >= 1 && stop.days.length >= stop.cppDays) {
+    const last = stop.days.slice(-stop.cppDays);
+    // each day spent money and each purchase cost more than the stop (no purchase at all counts once spend passes it)
+    const over = last.every((d) => d.spendMinor > 0n && d.spendMinor > stop.cppMinor! * BigInt(Math.max(d.purchases, 1)));
+    if (over) return `Stopped: cost per purchase above ${formatMoney(stop.cppMinor, currency)} for ${stop.cppDays} ${stop.cppDays === 1 ? "day" : "days"}`;
+  }
+  if (stop.roasBp !== null && stop.window && stop.window.spendMinor > 0n && stop.window.valueMinor * 10_000n < BigInt(stop.roasBp) * stop.window.spendMinor) {
+    const roas = Math.floor(Number((stop.window.valueMinor * 100n) / stop.window.spendMinor)) / 100;
+    return `Stopped: ROAS ${roas} since ${stop.window.from} is below ${stop.roasBp / 10_000}`;
+  }
+  return null;
+}
 
 export function allowedMoves(i: MovesInput): { moves: AllowedMove[]; holds: Hold[] } {
   const c = i.currency;
@@ -187,6 +222,25 @@ export function allowedMoves(i: MovesInput): { moves: AllowedMove[]; holds: Hold
     moves.push(move);
     return move;
   };
+
+  // ---------------------------------------------------------------- 0. the owner's stop conditions (I5)
+  // On a breach nothing that adds spend is offered (no increase, resume or launch); the spend that is running is
+  // offered for a pause instead, and every move and the hold give the reason.
+  const breach = stopBreach(i.stop, c);
+  if (breach) {
+    holds.push({ subject: "Stopped", reason: `${breach}. No budget increase, resume or new test is offered for this account until results recover or you change the authorization.` });
+    const pause = (metaId: string, name: string, budget: bigint) => offer({
+      kind: "pause", level: "adset", metaId, assetId: null, postId: null,
+      previous: { status: "ACTIVE", dailyBudgetMinor: budget.toString() }, proposed: { status: "PAUSED" }, spendImpactMinor: -budget, fundedBy: [],
+      reason: `${breach}. Pause ${name}.`, metrics: { rule: "stop_condition", stop: breach },
+    }, name);
+    for (const l of i.scaling) pause(l.adsetMetaId, l.name, l.dailyBudgetMinor);
+    for (const t of i.tests) {
+      if ((t.state !== "testing" && t.state !== "ready_to_scale") || t.pausedAt || !t.adsetMetaId) continue;
+      pause(t.adsetMetaId, t.name, t.dailyBudgetMinor);
+    }
+    return { moves, holds };
+  }
 
   // ---------------------------------------------------------------- envelopes (copied from slotView / scalingEnvelope)
   const allocation = (i.dailyBudgetMinor * TEST_ALLOCATION_PCT) / 100n;
