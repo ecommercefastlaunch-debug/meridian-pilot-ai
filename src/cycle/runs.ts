@@ -39,7 +39,8 @@ export async function finishRun(tx: Db, runId: string, status: "done" | "partial
   await tx`update cycle_runs set status = ${status}, result = ${tx.json(result as never)}, error = ${error ?? null}, finished_at = now() where id = ${runId}`;
 }
 
-const DAILY: Array<{ routine: Routine; time: string }> = [
+/** Every routine slot of one day, in Manila wall-clock time. */
+export const DAILY: Array<{ routine: Routine; time: string }> = [
   { routine: "refresh", time: "00:00" }, { routine: "refresh", time: "06:00" }, { routine: "refresh", time: "12:00" }, { routine: "refresh", time: "18:00" },
   { routine: "morning_summary", time: "08:00" }, { routine: "plan", time: "12:00" }, { routine: "publish", time: "20:00" },
   { routine: "cutoff", time: "22:00" }, { routine: "learning", time: "23:00" },

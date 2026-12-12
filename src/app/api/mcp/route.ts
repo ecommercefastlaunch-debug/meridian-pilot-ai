@@ -1,12 +1,12 @@
 import { NextResponse } from "next/server";
 import { handleRpc } from "@/mcp/server";
-import { principalFor, resourceUrl } from "@/mcp/oauth";
+import { principalFor, resourceUrl, SCOPES } from "@/mcp/oauth";
 import { baseUrl } from "@/mcp/oauth";
 
 export const dynamic = "force-dynamic";
-export const maxDuration = 60;
+export const maxDuration = 300; // refresh and the 10 PM cutoff run inline (refresh stops itself at about 240 s)
 
-const challenge = () => ({ "WWW-Authenticate": `Bearer resource_metadata="${baseUrl()}/.well-known/oauth-protected-resource/api/mcp", scope="schedule:read schedule:request"` });
+const challenge = () => ({ "WWW-Authenticate": `Bearer resource_metadata="${baseUrl()}/.well-known/oauth-protected-resource/api/mcp", scope="${SCOPES.join(" ")}"` });
 
 /** Streamable HTTP MCP endpoint: one JSON-RPC message (or a batch) per POST, JSON response. */
 export async function POST(req: Request) {

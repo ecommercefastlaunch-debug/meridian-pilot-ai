@@ -25,7 +25,7 @@ export default async function Authorize({ searchParams }: { searchParams: Promis
       {problem ? <Notice tone="stop" title={problem} /> : (
         <form action={approveMcpAction} className="mt-4 grid gap-4 rounded-md border border-rule bg-card p-5 text-sm">
           {["client_id", "redirect_uri", "state", "code_challenge", "resource"].map((k) => <input key={k} type="hidden" name={k} value={sp[k] ?? ""} />)}
-          <p>Signed in as {user.email}. This lets the chat read schedules and agent runs, and ask the dashboard to prepare scheduled tests, for the brands you tick. It cannot approve spend, change limits or reach Meta; approvals stay in the dashboard.</p>
+          <p>Signed in as {user.email}. This lets the chat read schedules and agent runs, and ask the dashboard to prepare scheduled tests, for the brands you tick. It cannot approve spend or change limits; approvals and plan review stay in the dashboard. Only if you tick &quot;Run the daily cycle&quot; can it start the 10 PM run, which changes ads on Meta only within your standing authorization and only for actions you didn&apos;t disapprove.</p>
           <fieldset className="grid gap-1"><legend className="font-medium">Brands</legend>
             {brands.map((b) => <label key={b.id} className="flex gap-2"><input type="checkbox" name="brand" value={b.id} defaultChecked={brands.length === 1} /> {b.name} <span className="text-ink-soft">({b.role})</span></label>)}
           </fieldset>
@@ -33,6 +33,7 @@ export default async function Authorize({ searchParams }: { searchParams: Promis
             <label className="flex gap-2"><input type="checkbox" name="scope" value="schedule:read" defaultChecked disabled /> Read schedules, videos and agent runs</label>
             <input type="hidden" name="scope" value="schedule:read" />
             {requested.includes("schedule:request") ? <label className="flex gap-2"><input type="checkbox" name="scope" value="schedule:request" defaultChecked /> Ask for batches to be prepared (owner or operator role needed)</label> : null}
+            {requested.includes("cycle:operate") ? <label className="flex gap-2"><input type="checkbox" name="scope" value="cycle:operate" /> Run the daily cycle: refresh data, make the noon plan, publish it for your review, and run what you didn&apos;t disapprove at 10 PM (owner role needed)</label> : null}
           </fieldset>
           <p className="text-xs text-ink-soft">Will return to {sp.redirect_uri ? new URL(sp.redirect_uri).host : ""}. You can disconnect it anytime from Connections.</p>
           <div className="flex gap-2"><Button>Allow</Button><button name="deny" value="1" className="rounded border border-rule px-3 py-1.5">Deny</button></div>
