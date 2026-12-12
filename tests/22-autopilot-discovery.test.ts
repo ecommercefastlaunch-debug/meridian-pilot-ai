@@ -235,7 +235,7 @@ describe("the Autopilot cycle over simulated days (no money moves)", () => {
 
   it("the brief's case: an extra PHP 1,000 for 1 extra purchase holds, even though the pooled CPP is under PHP 400", async () => {
     // 5 days later the increase is due for review; the two matured days after it spent PHP 1,600 for 5 purchases
-    const [inc] = await db()<{ id: string }[]>`select id from autopilot_decisions where brand_id = ${brand} and kind = 'promote'`;
+    const [inc] = await db()<{ id: string }[]>`select id from autopilot_decisions where brand_id = ${brand} and kind = 'promote' and key like 'promote:%'`; // the loop's scaling decision, not the judge's verdict row (test:<id>:ready_to_scale)
     const incDay = await today(); // the promotion ran on this simulated day
     // advance to the moment the review falls due (cooldown plus conversion lag after the promotion), not a fixed
     // number of hours from "now": the review must land on incDay + 5 whatever time of day the suite runs (I9)
