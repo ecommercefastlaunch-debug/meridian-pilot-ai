@@ -66,7 +66,7 @@ export default async function AutopilotPage({ params, searchParams }: { params: 
             <div className="space-y-6">
               {c.plans.map((p) => (
                 <PlanBlock
-                  key={p.id} p={p} state={planState(p, c.now, c.today)} role={ctx.role} today={c.today} now={c.now} hidden={hidden} thumbs={thumbs}
+                  key={p.id} p={p} state={planState(p, c.now, c.today, c.live)} role={ctx.role} today={c.today} now={c.now} hidden={hidden} thumbs={thumbs}
                   accountName={c.accounts.find((a) => a.id === p.adAccountMetaId)?.name ?? p.adAccountMetaId} many={many}
                 />
               ))}
@@ -80,7 +80,7 @@ export default async function AutopilotPage({ params, searchParams }: { params: 
 
         <Activity c={c} tests={v.tests} maxCppMinor={maxCpp} brandId={brandId} />
 
-        <Setup c={c} v={v} ctx={ctx} offers={offers} videos={videos} tactics={tactics} hidden={hidden} />
+        <Setup c={c} v={v} ctx={ctx} offers={offers} videos={videos} tactics={tactics} hidden={hidden} canChangeGuidance={user.isTenantAdmin && ctx.role === "owner"} />
       </div>
     </>
   );

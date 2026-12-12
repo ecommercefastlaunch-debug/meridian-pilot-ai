@@ -1,0 +1,226 @@
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { randomUUID } from "node:crypto";
+import { db, sys } from "./helpers";
+import { at, cycleBrand, setNow } from "./cycle-helpers";
+import { loadCycle } from "@/ui/autopilot-data";
+import { describeCutoff, settledReason } from "@/ui/cycle/labels";
+import { manilaDate } from "@/cycle/clock";
+import { resetSimClock } from "@/lib/clock";
+import { sha256Hex } from "@/lib/crypto";
+import { proposeSkill, seedSkillFromRepo } from "@/skills/versions";
+import { readFileSync } from "node:fs";
+import path from "node:path";
+
+/**
+ * The Autopilot page's server actions refuse on the server, whatever the form posts. Each call goes through
+ * runAction with a real session cookie; the role is read live from the database, never from a form field.
+ * Demo data only; nothing here reaches Meta.
+ */
+
+let token = "";
+class Redirected extends Error {
+  constructor(readonly url: string) {
+    super(`redirect ${url}`);
+  }
+}
+vi.mock("next/headers", () => ({ cookies: async () => ({ get: () => (token ? { value: token } : undefined) }) }));
+vi.mock("next/navigation", () => ({
+  redirect: (url: string) => {
+    throw new Redirected(url);
+  },
+}));
+vi.mock("next/cache", () => ({ revalidatePath: () => undefined }));
+// lets one test stand in for the cutoff run (to stop it partway); every other call runs the real function
+const cutoffHook = vi.hoisted(() => ({ fn: null as null | ((...a: unknown[]) => Promise<unknown>) }));
+vi.mock("@/cycle/cutoff", async (orig) => {
+  const real = await orig<typeof import("@/cycle/cutoff")>();
+  return { ...real, runApprovedNow: (...a: Parameters<typeof real.runApprovedNow>) => (cutoffHook.fn ? cutoffHook.fn(...a) : real.runApprovedNow(...a)) };
+});
+
+const actions = await import("@/app/b/[brandId]/autopilot/actions");
+
+let brand = "";
+let users: Record<string, string> = {};
+let solo = "";
+
+async function signInAs(userId: string) {
+  token = randomUUID() + randomUUID();
+  await db()`insert into sessions (user_id, token_hash, expires_at) values (${userId}, ${sha256Hex(token)}, ${new Date(Date.now() + 3_600_000)})`;
+}
+
+/** Posts the form and returns the error the page would show (the redirect's ?error=), or null. */
+async function post(fn: (fd: FormData) => Promise<unknown>, fields: Record<string, string | string[]>): Promise<{ error: string | null; msg: string | null }> {
+  const fd = new FormData();
+  fd.set("brandId", brand);
+  fd.set("returnTo", `/b/${brand}/autopilot`);
+  for (const [k, v] of Object.entries(fields)) for (const x of Array.isArray(v) ? v : [v]) fd.append(k, x);
+  try {
+    await fn(fd);
+  } catch (e) {
+    if (!(e instanceof Redirected)) throw e;
+    const q = new URL(e.url, "http://x").searchParams;
+    return { error: q.get("error"), msg: q.get("msg") };
+  }
+  throw new Error("the action did not redirect");
+}
+
+beforeAll(async () => {
+  const c = await cycleBrand();
+  brand = c.brand;
+  users = c.ids.users;
+  // an owner of this one brand only, in a tenant with several brands, and not the workspace admin
+  const [u] = await db()<{ id: string }[]>`insert into users (tenant_id, email, name, password_hash, is_tenant_admin)
+    values (${c.ids.tenantId}, 'solo-owner@demo.local', 'Solo owner', 'scrypt$AAAAAAAAAAAAAAAAAAAAAA==$AAAA', false) returning id`;
+  solo = u.id;
+  await db()`insert into brand_memberships (brand_id, user_id, role) values (${brand}, ${solo}, 'owner')`;
+  const [{ n }] = await db()<{ n: number }[]>`select count(*)::int as n from brands where tenant_id = ${c.ids.tenantId}`;
+  expect(n).toBeGreaterThan(1);
+});
+
+beforeEach(() => {
+  token = "";
+});
+
+describe("Autopilot page actions refuse on the server", () => {
+  it("a viewer posting approve is refused and nothing is recorded", async () => {
+    await signInAs(users.viewer);
+    const before = await db()<{ n: number }[]>`select count(*)::int as n from plan_review_events where brand_id = ${brand}`;
+    const r = await post(actions.approveAction, { actionId: randomUUID(), role: "owner" });
+    expect(r.error).toBe("Viewers can't review plans");
+    const after = await db()<{ n: number }[]>`select count(*)::int as n from plan_review_events where brand_id = ${brand}`;
+    expect(after[0].n).toBe(before[0].n);
+  });
+
+  it("an operator posting enableCycle is refused and the cycle stays paused", async () => {
+    await db()`update cycle_settings set enabled = false where brand_id = ${brand}`;
+    await signInAs(users.operator);
+    const r = await post(actions.enableCycleAction, { role: "owner" });
+    expect(r.error).toMatch(/^Only the owner can turn on the daily cycle/);
+    const [s] = await db()<{ enabled: boolean }[]>`select enabled from cycle_settings where brand_id = ${brand}`;
+    expect(s.enabled).toBe(false);
+    await db()`update cycle_settings set enabled = true where brand_id = ${brand}`;
+  });
+
+  it("an operator posting runApprovedNow is refused", async () => {
+    await signInAs(users.operator);
+    const r = await post(actions.runApprovedNowAction, { role: "owner" });
+    expect(r.error).toBe("Only the owner can run approved actions now");
+  });
+
+  it("an operator posting saveAuthorization is refused and no authorization is added", async () => {
+    await signInAs(users.operator);
+    const before = await db()<{ n: number }[]>`select count(*)::int as n from cycle_authorizations where brand_id = ${brand}`;
+    const r = await post(actions.saveAuthorizationAction, {
+      role: "owner", adAccountId: "act_demo_ph", actions: ["pause"], dailyBudget: "999999", testDaily: "1", expiresOn: "2099-01-01",
+    });
+    expect(r.error).toBe("Only the owner can grant spending authority");
+    const after = await db()<{ n: number }[]>`select count(*)::int as n from cycle_authorizations where brand_id = ${brand}`;
+    expect(after[0].n).toBe(before[0].n);
+  });
+
+  it("an owner of one brand in a multi-brand tenant cannot change the global media-buyer guidance", async () => {
+    await sys((tx) => seedSkillFromRepo(tx));
+    const ref = "references/reporting.md";
+    const text = readFileSync(path.join(process.cwd(), "skills", "media-buyer", ref), "utf8");
+    const v = await sys((tx) => proposeSkill(tx, "media-buyer", { [ref]: `${text}\nSpend at most 5 percent more.\n` }, "agent:research"));
+    expect(v.status).toBe("proposed");
+    await signInAs(solo);
+    const r = await post(actions.promoteSkillAction, { versionId: v.id, role: "owner" });
+    expect(r.error).toBe("Only an owner of every brand can change the media-buyer guidance");
+    const [row] = await db()<{ status: string }[]>`select status from skill_versions where id = ${v.id}`;
+    expect(row.status).toBe("proposed");
+    // the workspace admin (owner of every demo brand) may
+    await signInAs(users.owner);
+    const ok = await post(actions.promoteSkillAction, { versionId: v.id });
+    expect(ok.error).toBeNull();
+    expect(ok.msg).toMatch(/is now in use from the next noon plan/);
+  });
+});
+
+describe("Refresh now and missed refresh slots", () => {
+  const D = "2027-01-20";
+  const run = (routine: string, hhmm: string, finished: string | null, date = D) =>
+    db()`insert into cycle_runs (brand_id, routine, slot, caller, status, started_at, finished_at, result)
+      values (${brand}, ${routine}, ${at(date, hhmm)}, 'duet', ${finished ? "done" : "running"}, ${at(date, hhmm)}, ${finished ? at(date, finished) : null}, ${db().json({ slot: at(date, hhmm).toISOString(), accounts: [{ id: "act_demo_ph", status: "done" }], partial: false, flagged: [] })})
+      on conflict (brand_id, routine, slot) do nothing`;
+
+  beforeAll(async () => {
+    await db()`update cycle_settings set enabled_at = ${at("2027-01-19", "20:00")}, enabled = true where brand_id = ${brand}`;
+    for (const [r, t, d] of [["publish", "20:00", "2027-01-19"], ["cutoff", "22:00", "2027-01-19"], ["learning", "23:00", "2027-01-19"]] as const) await run(r, t, t.replace(/:00$/, ":03"), d);
+    // 12:00 refresh and the noon plan never ran; the 6 PM refresh did
+    for (const [r, t] of [["refresh", "00:00"], ["refresh", "06:00"], ["morning_summary", "08:00"], ["refresh", "18:00"]] as const) await run(r, t, t.replace(/:00$/, ":03"));
+    await setNow(at(D, "20:30"));
+  });
+  afterAll(async () => {
+    await resetSimClock(db());
+  });
+
+  it("a later finished refresh hides the missed noon refresh; the missed noon plan stays", async () => {
+    const c = await sys((tx) => loadCycle(tx, brand, at(D, "20:30")));
+    const missed = c.missed.map((m) => `${m.routine}@${m.slot.toISOString()}`);
+    expect(missed).toContain(`plan@${at(D, "12:00").toISOString()}`);
+    expect(missed).not.toContain(`refresh@${at(D, "12:00").toISOString()}`);
+  });
+
+  it("Refresh now in a slot that already finished says when, and when the next one is", async () => {
+    await signInAs(users.owner);
+    const r = await post(actions.refreshNowAction, {});
+    expect(r.error).toBeNull();
+    expect(r.msg).toBe("Already refreshed at 6:03 PM. The next refresh is at 12:00 AM.");
+  });
+});
+
+describe("Run approved actions now: what the owner is told", () => {
+  it("counts not-confirmed and awaiting read-back apart from sent and failed", () => {
+    const a = (exec_status: string, reason: string | null = null) => ({ id: randomUUID(), kind: "pause", exec_status, reason });
+    const text = describeCutoff({ slot: "x", plans: [{ planId: "p", account: "act", version: 1, result: "partial", actions: [
+      a("executed"), a("dispatched"), a("ambiguous", "Meta did not answer in time"), a("failed", "Ad set not found"), a("skipped", "Changed on Meta"), a("deferred", "Rate limited"),
+    ] }] });
+    expect(text).toBe("Tonight's plan: 1 sent; 1 sent, awaiting read-back; 1 not confirmed (Meta did not answer in time); 1 skipped (Changed on Meta); 1 failed (Ad set not found); 1 waiting to retry before 11:59 PM (Rate limited).");
+  });
+
+  describe("a run that throws", () => {
+    const D = "2027-02-03";
+    let actionId = "";
+    beforeAll(async () => {
+      await setNow(at(D, "22:30"));
+      const [p] = await db()<{ id: string }[]>`insert into daily_plans (brand_id, ad_account_meta_id, cycle_date, version, status, currency, published_at, review_closes_at, submitted_by)
+        values (${brand}, 'act_demo_ph', ${D}::date, 1, 'executing', 'PHP', ${at(D, "20:00")}, ${at(D, "22:00")}, 'test') returning id`;
+      const [x] = await db()<{ id: string }[]>`insert into plan_actions (plan_id, brand_id, ad_account_meta_id, kind, level, meta_id, idempotency_key)
+        values (${p.id}, ${brand}, 'act_demo_ph', 'pause', 'adset', 'demo_adset_legacy', ${`plan:test:${randomUUID()}`}) returning id`;
+      actionId = x.id;
+      expect(manilaDate(at(D, "22:30"))).toBe(D);
+    });
+    afterAll(async () => {
+      cutoffHook.fn = null;
+      await resetSimClock(db());
+    });
+
+    it("before sending anything: nothing was changed", async () => {
+      cutoffHook.fn = async () => { throw new Error("connection reset"); };
+      await signInAs(users.owner);
+      const r = await post(actions.runApprovedNowAction, {});
+      expect(r.error).toBe("That did not work. Nothing was changed.");
+    });
+
+    it("after some actions were sent: the run stopped partway", async () => {
+      cutoffHook.fn = async () => {
+        await db()`update plan_actions set exec_status = 'executed' where id = ${actionId}`;
+        throw new Error("connection reset");
+      };
+      await signInAs(users.owner);
+      const r = await post(actions.runApprovedNowAction, {});
+      expect(r.error).toBe("The run stopped partway. Check each action's receipt below.");
+    });
+  });
+});
+
+describe("an action whose day is over", () => {
+  it("drops the promise to try again before 11:59 PM and keeps the cause", () => {
+    const r = "Meta asked us to slow down. It is tried again before 11:59 PM.";
+    expect(settledReason(r, true)).toBe("Meta asked us to slow down.");
+    expect(settledReason(r, false)).toBe(r);
+    expect(settledReason("It is tried again before 11:59 PM.", true)).toBeNull();
+    expect(settledReason("Changed on Meta since the plan was made.", true)).toBe("Changed on Meta since the plan was made.");
+  });
+});

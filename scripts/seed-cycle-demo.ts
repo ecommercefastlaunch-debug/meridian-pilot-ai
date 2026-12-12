@@ -4,6 +4,8 @@
  *
  *   npx tsx scripts/seed-cycle-demo.ts                  plan with 3 actions, review open (demo clock at 8:45 PM Manila)
  *   npx tsx scripts/seed-cycle-demo.ts --after-cutoff   the same plan after the 10 PM cutoff, with receipts (10:20 PM)
+ *   npx tsx scripts/seed-cycle-demo.ts --done           the cutoff finished: two actions ran at 10:01 PM, the test was skipped
+ *   npx tsx scripts/seed-cycle-demo.ts --nothing-sent   the cutoff finished and sent nothing (everything disapproved)
  *   npx tsx scripts/seed-cycle-demo.ts --restore-clock=<ms>   put the demo clock offset back
  *
  * Each run uses the next cycle date that has no plan yet (a published plan never changes), and moves the demo
@@ -24,7 +26,9 @@ import { promotedSkill, seedSkillFromRepo } from "@/skills/versions";
 
 const ACCOUNT = "act_demo_ph";
 const args = process.argv.slice(2);
-const afterCutoff = args.includes("--after-cutoff");
+const nothingSent = args.includes("--nothing-sent");
+const done = args.includes("--done") || nothingSent;
+const afterCutoff = args.includes("--after-cutoff") || done;
 const restore = args.find((a) => a.startsWith("--restore-clock="));
 
 function guard() {
@@ -164,13 +168,13 @@ async function seedPlan(tx: Tx, B: string, date: string, authId: string, policyV
   const [plan] = await tx<{ id: string }[]>`
     insert into daily_plans (brand_id, ad_account_meta_id, cycle_date, version, status, summary, projected_spend_minor, currency, published_at, review_closes_at,
       policy_version_id, authorization_id, submitted_by)
-    values (${B}, ${ACCOUNT}, ${date}::date, 1, ${afterCutoff ? "executing" : "published"},
+    values (${B}, ${ACCOUNT}, ${date}::date, 1, ${done ? "done" : afterCutoff ? "executing" : "published"},
       'Raise the broad ad set that keeps buying under the limit, pause the retargeting ad set that does not, and test one new creative.',
       ${projected}, 'PHP', ${at("20:00")}, ${at("22:00")}, ${policyVersionId}, ${authId}, 'duet')
     returning id`;
 
   for (const a of actions) {
-    const ran = afterCutoff && a.kind !== "launch_test";
+    const ran = afterCutoff && !nothingSent && a.kind !== "launch_test";
     const receipt = ran
       ? { proposal_id: null, outcome: "executed", meta_id: a.metaId, level: a.level, at: at("22:01").toISOString(),
           detail: a.kind === "pause" ? "Paused on Meta and read back (simulated)" : `Daily budget set and read back from Meta (simulated)` }
@@ -183,16 +187,17 @@ async function seedPlan(tx: Tx, B: string, date: string, authId: string, policyV
       values (${a.id}, ${plan.id}, ${B}, ${ACCOUNT}, ${provenance.moveId}, ${a.kind}, ${a.level}, ${a.metaId}, ${a.campaign}, ${a.adset}, ${a.assetId},
         ${tx.json(a.previous as never)}, ${tx.json(a.proposed as never)}, ${a.impact}, ${a.priority}, ${a.reason}, ${tx.json(a.evidence as never)}, ${tx.json(a.preconditions as never)},
         ${tx.json(provenance as never)}, ${at("22:00")}, ${new Date(manilaAt(addDaysLocal(date, 1), "00:00").getTime() - 1000)},
-        ${afterCutoff && a.kind === "budget_increase" ? "approved" : "pending"},
-        ${!afterCutoff ? "not_dispatched" : ran ? "executed" : "deferred"},
-        ${afterCutoff && !ran ? "Meta asked us to slow down. It is tried again before 11:59 PM." : null},
+        ${nothingSent ? "disapproved" : afterCutoff && a.kind === "budget_increase" ? "approved" : "pending"},
+        ${!afterCutoff ? "not_dispatched" : ran ? "executed" : done ? "skipped" : "deferred"},
+        ${nothingSent ? "You disapproved it." : done && !ran ? "This creative is not ready to test" : afterCutoff && !ran ? "Meta asked us to slow down. It is tried again before 11:59 PM." : null},
         ${receipt ? tx.json(receipt as never) : null}, ${`plan:${a.id}:v1`})`;
   }
   if (afterCutoff) {
     await tx`insert into plan_review_events (brand_id, plan_id, action_id, plan_version, user_id, choice, via, at)
-      values (${B}, ${plan.id}, ${ids.raise}, 1, ${users.owner}, 'approve', 'app', ${at("20:31")})`;
-    await tx`insert into cycle_runs (brand_id, routine, slot, caller, status, started_at, result)
-      values (${B}, 'cutoff', ${at("22:00")}, 'duet', 'partial', ${at("22:00")}, ${tx.json({ seeded: true } as never)}) on conflict (brand_id, routine, slot) do nothing`;
+      values (${B}, ${plan.id}, ${ids.raise}, 1, ${users.owner}, ${nothingSent ? "disapprove" : "approve"}, 'app', ${at("20:31")})`;
+    await tx`insert into cycle_runs (brand_id, routine, slot, caller, status, started_at, finished_at, result)
+      values (${B}, 'cutoff', ${at("22:00")}, 'duet', ${done ? "done" : "partial"}, ${at("22:00")}, ${done ? at("22:03") : null}, ${tx.json({ seeded: true } as never)})
+      on conflict (brand_id, routine, slot) do nothing`;
   }
   return plan.id;
 }

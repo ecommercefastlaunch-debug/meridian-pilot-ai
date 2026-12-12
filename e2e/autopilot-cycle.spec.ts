@@ -1,10 +1,12 @@
 import { execFileSync } from "node:child_process";
 import { expect, test, type Locator, type Page } from "@playwright/test";
+import postgres from "postgres";
 
 /**
  * The Autopilot page: tonight's plan and its review. Each test seeds its own published plan (simulated Meta, no
  * spend) on a fresh cycle date with scripts/seed-cycle-demo.ts, which moves the demo clock to that evening. The
- * clock is put back when the file is done, so the other e2e files see the time they expect.
+ * clock is put back when the file is done, so the other e2e files see the time they expect. The seeded demo workflow
+ * ends with automation stopped on this brand (so the cycle is not live); these tests lift that stop and put it back.
  */
 
 const PASSWORD = "demo-password-not-for-production"; // seeded demo accounts only (src/demo/seed.ts)
@@ -23,8 +25,20 @@ function seedPlan(...args: string[]): Seeded {
   return s;
 }
 
-test.afterAll(() => {
+const db = postgres(process.env.DATABASE_URL!, { max: 1, onnotice: () => {} });
+let stopped: boolean | null = null;
+const setStopped = (v: boolean) => db`update automation_controls set automation_stopped = ${v} where brand_id = (select id from brands where slug = 'masterclass' and is_demo)`;
+
+test.beforeAll(async () => {
+  const [c] = await db<{ automation_stopped: boolean }[]>`select automation_stopped from automation_controls where brand_id = (select id from brands where slug = 'masterclass' and is_demo)`;
+  stopped = c?.automation_stopped ?? null;
+  await setStopped(false);
+});
+
+test.afterAll(async () => {
   if (firstOffset !== null) seed(`--restore-clock=${firstOffset}`);
+  if (stopped !== null) await setStopped(stopped);
+  await db.end();
 });
 
 async function signIn(page: Page, who: "owner" | "operator" | "approver" | "viewer") {
@@ -126,4 +140,46 @@ test("a viewer sees the plan but no Approve or Disapprove buttons", async ({ pag
   await page.goto(`/b/${s.brandId}/autopilot`);
   await expect(card(page, RAISE)).toBeVisible();
   await expect(page.getByRole("button", { name: /Approve|Disapprove|Turn on the daily cycle|Pause the daily cycle|Cancel|Run approved/ })).toHaveCount(0);
+});
+
+test("while the cycle is not live the notice says nothing runs, and review still works", async ({ page }) => {
+  const s = seedPlan();
+  await setStopped(true);
+  try {
+    await signIn(page, "owner");
+    await page.goto(`/b/${s.brandId}/autopilot`);
+    await expect(page.getByText("The daily cycle is not live, so nothing runs at 10:00 PM.")).toBeVisible();
+    await expect(page.getByText("Pending actions run automatically at 10:00 PM unless you disapprove them.")).toHaveCount(0);
+    await card(page, RAISE).getByRole("button", { name: "Approve", exact: true }).click();
+    await expect(card(page, RAISE).getByText("Approved", { exact: true })).toBeVisible();
+  } finally {
+    await setStopped(false);
+  }
+});
+
+test("after the cutoff finished, the notice gives the real time and what was sent", async ({ page }) => {
+  const sent = seedPlan("--done");
+  await signIn(page, "owner");
+  await page.goto(`/b/${sent.brandId}/autopilot`);
+  await expect(page.getByText("Ran at 10:01 PM", { exact: true })).toBeVisible();
+  await expect(page.getByText(/^Ran at 10:00 PM/)).toHaveCount(0);
+
+  seedPlan("--nothing-sent");
+  await page.reload();
+  await expect(page.getByText("Review closed at 10:00 PM. Nothing was sent.")).toBeVisible();
+  await expect(page.getByText(/^Ran at/)).toHaveCount(0);
+});
+
+test("the authorization form is never prefilled and the old stop date is gone", async ({ page }) => {
+  const s = seedPlan();
+  await signIn(page, "owner");
+  await page.goto(`/b/${s.brandId}/autopilot`);
+  await page.waitForLoadState("networkidle"); // hydrated first, so opening the sections is not a server/client mismatch
+  await page.locator("details").evaluateAll((ds) => ds.forEach((d) => ((d as HTMLDetailsElement).open = true)));
+  const form = page.locator("form").filter({ has: page.getByRole("button", { name: "Save authorization" }) }).first();
+  for (const name of ["dailyBudget", "testDaily", "stopCpp", "stopCppDays", "stopRoas", "expiresOn"]) await expect(form.locator(`input[name="${name}"]`)).toHaveValue("");
+  await expect(form.locator('input[name="actions"]:checked')).toHaveCount(0);
+  await expect(form.getByText(/^The authorization.s last day is when the 10 PM run stops\.$/)).toBeVisible();
+  await expect(page.locator('input[name="stopAt"]')).toHaveCount(0);
+  await expect(page.getByText("Stop Autopilot on")).toHaveCount(0);
 });

@@ -1,7 +1,7 @@
 import { Panel, Tag } from "@/ui/components";
 import { TestLine } from "@/ui/autopilot";
 import type { ActivityPlanView, AutopilotTest, CycleView } from "@/ui/autopilot-data";
-import { CALLER_LABEL, chip, clock, dayLabel, headline, notionUrl, perDay, planState, PLAN_STATE_LABEL, PLAN_STATE_TONE, when } from "./labels";
+import { CALLER_LABEL, chip, clock, dayLabel, headline, notionUrl, perDay, planState, settledReason, PLAN_STATE_LABEL, PLAN_STATE_TONE, when } from "./labels";
 
 const CHOICE: Record<string, string> = { approve: "approved", disapprove: "disapproved", edit: "edited", cancel: "cancelled" };
 const RUN: Record<string, string> = { done: "finished", partial: "partly finished", failed: "failed", refused: "refused", running: "running" };
@@ -13,7 +13,7 @@ function titleFor(p: ActivityPlanView, actionId: string | null): string | null {
 }
 
 function PlanLine({ p, c, many }: { p: ActivityPlanView; c: CycleView; many: boolean }) {
-  const state = planState(p, c.now, c.today);
+  const state = planState(p, c.now, c.today, c.live);
   const silent = p.actions.filter((a) => a.execStatus === "executed" && a.reviewStatus === "pending").length;
   const account = c.accounts.find((a) => a.id === p.adAccountMetaId)?.name ?? p.adAccountMetaId;
   return (
@@ -54,13 +54,14 @@ function PlanLine({ p, c, many }: { p: ActivityPlanView; c: CycleView; many: boo
             const ch = chip(a, state);
             const r = (a.receipt ?? {}) as Record<string, unknown>;
             const ids = [...new Set([a.metaId, r.meta_id, r.campaign, r.adset, r.ad].filter((x): x is string => typeof x === "string" && !!x))];
+            const reason = settledReason(a.skipReason, true); // every day here is over
             return (
               <li key={a.id} className="rounded-md bg-raised/40 px-2 py-1.5">
                 <p className="flex flex-wrap items-baseline gap-x-2"><Tag tone={ch.tone}>{ch.label}</Tag><span className="min-w-0 break-words">{headline(a, a.kind === "launch_test" ? a.names.asset ?? a.names.target : a.names.target)}</span></p>
                 <p className="mt-0.5 break-words text-ink-soft">
                   {ids.length ? `Meta ${ids.join(", ")}` : null}
                   {typeof r.detail === "string" ? `${ids.length ? " · " : ""}${r.detail}` : null}
-                  {a.skipReason ? `${ids.length || r.detail ? " · " : ""}${a.skipReason}` : null}
+                  {reason ? `${ids.length || r.detail ? " · " : ""}${reason}` : null}
                   {a.decision?.nextEvaluationAt ? ` · checked again ${when(a.decision.nextEvaluationAt, c.today)}` : null}
                   {a.decision?.notionPageId ? <> · <a className="text-steel underline" href={notionUrl(a.decision.notionPageId)} target="_blank" rel="noreferrer">Notion</a></> : null}
                 </p>

@@ -51,7 +51,6 @@ export async function saveAutopilotSettingsAction(fd: FormData) {
     if (!/^[A-Z]{3}$/.test(currency)) throw new UserError("Choose the budget currency");
     const markets = field(fd, "markets").toUpperCase().split(/[\s,]+/).filter(Boolean);
     if (markets.some((m) => !/^[A-Z]{2}$/.test(m))) throw new UserError("Markets are two-letter country codes, like PH or PH, SG");
-    const stop = field(fd, "stopAt");
     const patch: SettingsPatch = {
       accountIds: list(fd, "accountIds"), offerIds: list(fd, "offerIds"), creativeSources: list(fd, "creativeSources"), currency, markets,
       dailyBudgetMinor: money(fd, "dailyBudget", currency, "Total daily budget", true), reserveMinor: money(fd, "reserve", currency, "Reserve") ?? 0n,
@@ -59,10 +58,10 @@ export async function saveAutopilotSettingsAction(fd: FormData) {
       testMaxSpendMinor: money(fd, "testMaxSpend", currency, "Most one test may spend"), testMaxDays: int(fd, "testMaxDays", "Days per test", 2, 30),
       minPurchases: int(fd, "minPurchases", "Purchases needed to scale", 1, 50), conversionLagHours: int(fd, "lagHours", "Hours to wait for late purchases", 0, 168),
       scaleStepPct: int(fd, "scaleStep", "Increase per step", 5, 50), scaleCooldownHours: int(fd, "cooldown", "Hours between increases", 24, 168),
-      allowReverse: field(fd, "allowReverse") === "on", stopAt: stop ? new Date(`${stop}T23:59:00`) : null,
+      allowReverse: field(fd, "allowReverse") === "on", // stop_at is no longer set here: the authorization's last day ends the 10 PM run
     };
     await withSystem((tx) => wrap(() => saveSettings(tx, brandId, patch, `user:${u.id}`)));
-    return "Limits saved. The next noon plan uses them; a plan already published keeps the amounts it was made with.";
+    return "Limits saved. The next noon plan uses them. Tonight's plan keeps the amounts it was made with; disapprove anything you no longer want.";
   });
 }
 

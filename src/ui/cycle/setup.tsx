@@ -41,7 +41,7 @@ function Section({ title, children, aside }: { title: string; children: React.Re
 }
 
 /** One ad account's standing authorization: what the 10 PM run may do there, and up to how much. Owner only. */
-function Authorization({ c, a, isOwner, hidden, testDailyMinor }: { c: CycleView; a: CycleView["accounts"][number]; isOwner: boolean; hidden: React.ReactNode; testDailyMinor: bigint | null }) {
+function Authorization({ c, a, isOwner, hidden }: { c: CycleView; a: CycleView["accounts"][number]; isOwner: boolean; hidden: React.ReactNode }) {
   const au = a.authorization;
   const cur = a.currency;
   const campaigns = c.campaigns.filter((x) => x.account === a.id);
@@ -69,7 +69,7 @@ function Authorization({ c, a, isOwner, hidden, testDailyMinor }: { c: CycleView
                 <legend className="text-sm font-medium">What the 10 PM run may do</legend>
                 {Object.entries(ACTION_LABEL).map(([k, label]) => (
                   <label key={k} className="mt-1 flex min-h-11 items-center gap-2 text-[14px]">
-                    <input type="checkbox" name="actions" value={k} defaultChecked={au?.actions.includes(k) ?? false} /> {label}
+                    <input type="checkbox" name="actions" value={k} /> {label}
                   </label>
                 ))}
               </fieldset>
@@ -79,7 +79,7 @@ function Authorization({ c, a, isOwner, hidden, testDailyMinor }: { c: CycleView
                   <p className="text-xs text-ink-soft">Leave all unticked to allow only the campaigns Autopilot manages. New tests make their own campaign.</p>
                   {campaigns.map((x) => (
                     <label key={x.metaId} className="mt-1 flex min-h-11 items-center gap-2 text-[14px]">
-                      <input type="checkbox" name="campaignIds" value={x.metaId} defaultChecked={au?.campaign_ids?.includes(x.metaId) ?? false} />
+                      <input type="checkbox" name="campaignIds" value={x.metaId} />
                       <span className="min-w-0 break-words">{x.name}</span>
                     </label>
                   ))}
@@ -88,31 +88,32 @@ function Authorization({ c, a, isOwner, hidden, testDailyMinor }: { c: CycleView
               <div className="grid gap-3 sm:grid-cols-2">
                 <label className="block text-sm" htmlFor={fid("budget")}>
                   <span className="font-medium">Daily budget, in {cur}</span>
-                  <input id={fid("budget")} name="dailyBudget" inputMode="decimal" required autoComplete="off" defaultValue={typed(au?.daily_budget_minor, cur)} className={`${inputCls} mt-1`} />
+                  <input id={fid("budget")} name="dailyBudget" inputMode="decimal" required autoComplete="off" className={`${inputCls} mt-1`} />
                   <span className="mt-0.5 block text-xs text-ink-soft">The most all of tonight&rsquo;s changes on this account may add up to each day.</span>
                 </label>
                 <label className="block text-sm" htmlFor={fid("test")}>
                   <span className="font-medium">Each test, a day, in {cur}</span>
-                  <input id={fid("test")} name="testDaily" inputMode="decimal" required autoComplete="off" defaultValue={typed(testDailyMinor, cur)} className={`${inputCls} mt-1`} />
+                  <input id={fid("test")} name="testDaily" inputMode="decimal" required autoComplete="off" className={`${inputCls} mt-1`} />
                 </label>
                 <label className="block text-sm" htmlFor={fid("cpp")}>
                   <span className="font-medium">Stop above cost per purchase, in {cur}</span>
-                  <input id={fid("cpp")} name="stopCpp" inputMode="decimal" autoComplete="off" defaultValue={typed(au?.stop_cpp_minor, cur)} className={`${inputCls} mt-1`} />
+                  <input id={fid("cpp")} name="stopCpp" inputMode="decimal" autoComplete="off" className={`${inputCls} mt-1`} />
                   <span className="mt-0.5 block text-xs text-ink-soft">Optional</span>
                 </label>
                 <label className="block text-sm" htmlFor={fid("days")}>
                   <span className="font-medium">For this many days</span>
-                  <input id={fid("days")} name="stopCppDays" type="number" min={1} max={30} defaultValue={au?.stop_cpp_days ?? ""} className={`${inputCls} mt-1`} />
+                  <input id={fid("days")} name="stopCppDays" type="number" min={1} max={30} className={`${inputCls} mt-1`} />
                   <span className="mt-0.5 block text-xs text-ink-soft">Optional</span>
                 </label>
                 <label className="block text-sm" htmlFor={fid("roas")}>
                   <span className="font-medium">Stop below ROAS</span>
-                  <input id={fid("roas")} name="stopRoas" inputMode="decimal" autoComplete="off" defaultValue={au?.stop_roas_bp != null ? String(au.stop_roas_bp / 10_000) : ""} className={`${inputCls} mt-1`} />
+                  <input id={fid("roas")} name="stopRoas" inputMode="decimal" autoComplete="off" className={`${inputCls} mt-1`} />
                   <span className="mt-0.5 block text-xs text-ink-soft">Optional, like 1.5</span>
                 </label>
                 <label className="block text-sm" htmlFor={fid("until")}>
                   <span className="font-medium">Last day it lasts</span>
-                  <input id={fid("until")} name="expiresOn" type="date" required defaultValue={au?.expires_at ? manilaDate(au.expires_at) : ""} className={`${inputCls} mt-1`} />
+                  <input id={fid("until")} name="expiresOn" type="date" required className={`${inputCls} mt-1`} />
+                  <span className="mt-0.5 block text-xs text-ink-soft">The authorization&rsquo;s last day is when the 10 PM run stops.</span>
                 </label>
               </div>
               <SubmitButton className={BTN.primary} pendingLabel="Saving">Save authorization</SubmitButton>
@@ -129,9 +130,11 @@ function Authorization({ c, a, isOwner, hidden, testDailyMinor }: { c: CycleView
  * Setup, collapsed once the cycle is live: account authorizations, the limits and offer numbers, protective controls,
  * the Notion Brain, research status and the media-buyer guidance version.
  */
-export function Setup({ c, v, ctx, offers, videos, tactics, hidden }: {
+export function Setup({ c, v, ctx, offers, videos, tactics, hidden, canChangeGuidance }: {
   c: CycleView; v: AutopilotView; ctx: BrandContext; offers: Array<{ id: string; name: string }>; videos: StudyRow[];
   tactics: Array<{ key: string; topic: string; claim: string; evidence_strength: string; n: number }>; hidden: React.ReactNode;
+  /** The guidance is shared by every brand: only the workspace admin who owns this brand may change it. */
+  canChangeGuidance: boolean;
 }) {
   const s = v.settings;
   const isOwner = ctx.role === "owner";
@@ -148,7 +151,7 @@ export function Setup({ c, v, ctx, offers, videos, tactics, hidden }: {
         <Section title="Account authorizations">
           <p className="mb-2 text-[14px] text-ink-soft">The 10 PM run acts only inside what you authorize here, per ad account. Nothing is filled in for you: type each amount yourself.</p>
           <div className="space-y-3">
-            {c.accounts.length ? c.accounts.map((a) => <Authorization key={a.id} c={c} a={a} isOwner={isOwner} hidden={hidden} testDailyMinor={s.testDailyMinor} />) : <p className="text-[14px] text-ink-soft">No ad account is connected to this brand.</p>}
+            {c.accounts.length ? c.accounts.map((a) => <Authorization key={a.id} c={c} a={a} isOwner={isOwner} hidden={hidden} />) : <p className="text-[14px] text-ink-soft">No ad account is connected to this brand.</p>}
           </div>
           {!isOwner ? <p className="mt-2 text-[13px] text-ink-soft">Only the owner can grant spending authority.</p> : null}
         </Section>
@@ -195,7 +198,6 @@ export function Setup({ c, v, ctx, offers, videos, tactics, hidden }: {
                 <Field label="Between increases" hint="Hours"><input name="cooldown" type="number" min={24} max={168} defaultValue={s.scaleCooldownHours} className={inputCls} /></Field>
               </div>
               <label className="flex min-h-11 items-center gap-2 text-[14px]"><input type="checkbox" name="allowReverse" defaultChecked={s.allowReverse} /> Undo an increase that lost money (otherwise it only stops raising)</label>
-              <Field label="Stop Autopilot on" hint="Optional"><input name="stopAt" type="date" defaultValue={s.stopAt ? s.stopAt.toISOString().slice(0, 10) : ""} className={inputCls} /></Field>
             </fieldset>
             {isOwner ? <Button tone="quiet">Save limits</Button> : <p className="text-[13px] text-ink-soft">Only the owner can change spending limits.</p>}
             <p className="text-[13px] text-ink-soft">The noon plan uses these. A plan already published keeps the amounts it was made with.</p>
@@ -339,9 +341,9 @@ export function Setup({ c, v, ctx, offers, videos, tactics, hidden }: {
                 <li key={p.id} className="rounded-[10px] border border-rule p-3 text-[14px]">
                   <p className="font-medium">Proposed {p.label} <span className="font-normal text-ink-soft">· {dayLabel(manilaDate(p.createdAt))}</span></p>
                   {p.reasons.length ? <ul className="mt-1 list-disc pl-5 text-[13px] text-ink-soft">{p.reasons.map((x) => <li key={x}>{x}</li>)}</ul> : null}
-                  {isOwner ? (
+                  {canChangeGuidance ? (
                     <form action={promoteSkillAction} className="mt-2">{hidden}<input type="hidden" name="versionId" value={p.id} /><Button tone="quiet" pendingLabel="Promoting">Use this version</Button></form>
-                  ) : <p className="mt-1 text-[13px] text-ink-soft">Waiting for the owner.</p>}
+                  ) : <p className="mt-1 text-[13px] text-ink-soft">Waiting for an owner of every brand.</p>}
                 </li>
               ))}
             </ul>

@@ -24,7 +24,7 @@ import { currentPlans, disapprovedToday, DISAPPROVED_TODAY, editAction, reviewAc
 import { findYouTubeLinks } from "@/study/links";
 import { addStudyLinks, describeAdd } from "@/study/study";
 import { getSettings, liftTestSuppression, resumeDiscovery, saveSettings, SettingsError, stopDiscovery, suppressTests, type SettingsPatch } from "./settings";
-import { startTests, slotView, testCreative, rankedCandidates, refreshCandidates, DiscoveryError } from "./discovery";
+import { slotView, testCreative, rankedCandidates, refreshCandidates, DiscoveryError } from "./discovery";
 import { describeRoutine, listRoutines, routineCard, stopRoutine } from "./routines";
 import { scalingEnvelope } from "./loop";
 import { currentEconomics, saveEconomics, thresholds } from "./economics";
@@ -320,8 +320,7 @@ export function fixtureReply(text: string, f: Record<string, unknown>): ChatRepl
   const words: Record<string, number> = { one: 1, two: 2, three: 3, four: 4, five: 5 };
   if (/start|launch|run/.test(t) && (n || /one more/.test(t))) {
     const count = n ? (words[n[1]] ?? Number(n[1])) : 1;
-    const free = Number(ap.free_test_slots ?? 0);
-    return { reply: free >= count ? `Starting ${count} test(s) inside the ${ap.testing_budget} testing budget.` : `Only ${free} test slot(s) are free in the ${ap.testing_budget} testing budget, so ${count - free} will wait in the queue for the next free slot.`, actions: [{ type: "start_tests", count }], question: null };
+    return { reply: TESTS_FROM_PLAN, actions: [{ type: "start_tests", count }], question: null };
   }
   if (/stop (all )?testing|no (more )?tests/.test(t)) {
     const now = String(f.now_local).slice(0, 10);
@@ -576,6 +575,9 @@ async function bindAccount(tx: Db, brandId: string, a: ChatAction, sel: ChatCont
 }
 
 const RECURRING_MOVED = "Recurring tasks now run in the daily cycle. Tonight's plan is on the Autopilot page.";
+export const LIMITS_SAVED = "Limits saved. The next noon plan uses them. Tonight's plan keeps the amounts it was made with; disapprove anything you no longer want.";
+/** Tests launch only through the plan's approved launch actions, never straight from chat. */
+export const TESTS_FROM_PLAN = "Tests start from tonight's plan. Approve the launch actions there.";
 
 const NEEDS_ACCOUNT: ChatAction["type"][] = ["test_creative"];
 
@@ -592,6 +594,7 @@ async function decide(tx: Db, brandId: string, user: ChatUser, threadId: string,
   };
   // recurring tasks moved to the daily cycle: the model may still emit this action, but it never creates a routine
   if (a.type === "schedule_find_test") return set("refused", RECURRING_MOVED);
+  if (a.type === "start_tests") return set("refused", TESTS_FROM_PLAN);
   if (user.role === "viewer") return set("refused", "Viewers can ask questions but not change anything");
   if (NEEDS_ACCOUNT.includes(a.type)) {
     if (!account) return set("needs_clarification", "Which ad account? Choose one in the top bar and ask again.");
@@ -649,12 +652,6 @@ async function execute(tx: Db, brandId: string, user: ChatUser, actionId: string
         const r = await stopRoutine(tx, brandId, a.routineId, actor);
         if (!r) return set("refused", "That recurring job is not in this brand");
         return set("done", null, { routine: r.id });
-      }
-      case "start_tests": {
-        const r = await startTests(tx, brandId, { count: a.count, key: `chataction:${actionId}`, actor });
-        const c = r.slots.currency;
-        await recordDecision(tx, { brandId, key: `chat-tests:${actionId}`, kind: "launch_test", rationale: `Asked in chat: start ${a.count} test(s). ${r.started.length} launching, ${r.queued.length} queued. ${r.constraint ?? ""}`.trim(), ruleRef: "chat.start_tests", source: "chat", status: "executed", currency: c });
-        return set("done", r.constraint, { started: r.started.length, queued: r.queued.length, committed: formatMoney(r.slots.committedMinor, c), allocation: formatMoney(r.slots.allocationMinor, c), left: formatMoney(r.slots.allocationMinor - r.slots.committedMinor, c) });
       }
       case "stop_testing": {
         const until = await localToUtc(tx, brandId, a.untilDate, a.untilTime);
@@ -733,9 +730,8 @@ export async function confirmAction(brandId: string, user: ChatUser, actionId: s
           if (a.testMaxSpend) patch.testMaxSpendMinor = m(a.testMaxSpend);
           if (a.testMaxDays) patch.testMaxDays = a.testMaxDays;
           if (a.scaleStepPct) patch.scaleStepPct = a.scaleStepPct;
-          const before = await getSettings(tx, brandId);
-          const after = await saveSettings(tx, brandId, patch, actor);
-          return set("done", before.status === "running" && after.status === "paused" ? "Saved. Autopilot is paused until you start it again with the new limits on the Autopilot page." : null);
+          await saveSettings(tx, brandId, patch, actor);
+          return set("done", LIMITS_SAVED);
         }
         case "set_offer_numbers": {
           if (user.role !== "owner") return set("refused", "Only the owner can change an offer's numbers");

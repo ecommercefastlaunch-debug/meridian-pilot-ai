@@ -1,6 +1,7 @@
 import { formatMoney } from "@/lib/money";
 import { manilaAt, manilaDate, MANILA } from "@/cycle/clock";
 import type { PlanActionRow, PlanRow } from "@/cycle/plans";
+import type { CutoffReport } from "@/cycle/cutoff";
 
 /** Shared wording for the daily cycle on the Autopilot page. Every time shown is Manila time. */
 
@@ -66,11 +67,29 @@ const UNDISPATCHED = ["not_dispatched", "deferred"];
 export const undispatched = (a: PlanActionRow) => UNDISPATCHED.includes(a.execStatus);
 
 /** A plan of an earlier day that never finished is shown as expired (the page itself changes nothing). */
-export function planState(p: PlanRow, now: Date, today: string): string {
+export function planState(p: PlanRow, now: Date, today: string, live: boolean): string {
   if (p.status === "done" || p.status === "expired" || p.status === "no_authority" || p.status === "superseded") return p.status;
   if (p.cycleDate < today) return "expired";
   if (p.status === "draft") return "draft";
+  // paused, stopped or not authorized: nothing runs at the cutoff, so never say it will (review stays open while it is)
+  if (!live && p.status === "published") return reviewOpen(p, now) ? "not_live_review" : "not_live";
   return reviewOpen(p, now) ? "review" : "locked";
+}
+
+/** States in which RD can still approve, disapprove or edit. */
+export const isReviewState = (state: string) => state === "review" || state === "not_live_review";
+
+/**
+ * What a finished cutoff did, at the time it really happened: the latest receipt's time (else the cutoff run's
+ * finish) when at least one action was sent, otherwise when review closed and that nothing was sent.
+ */
+export function ranNotice(p: PlanRow & { actions: PlanActionRow[]; cutoffFinishedAt?: Date | null }): string {
+  const sent = p.actions.filter((a) => a.receipt || ["executed", "dispatched", "ambiguous"].includes(a.execStatus));
+  if (!sent.length) return `Review closed at ${p.reviewClosesAt ? clock(p.reviewClosesAt) : "10:00 PM"}. Nothing was sent.`;
+  const times = sent.map((a) => (a.receipt as Record<string, unknown> | null)?.at).filter((x): x is string => typeof x === "string")
+    .map((x) => new Date(x)).filter((d) => !Number.isNaN(d.getTime()));
+  const at = times.length ? new Date(Math.max(...times.map((d) => d.getTime()))) : p.cutoffFinishedAt ?? null;
+  return at ? `Ran at ${clock(at)}` : "Ran";
 }
 
 /** The status chip of one action. */
@@ -88,14 +107,15 @@ export function chip(a: PlanActionRow, state: string): { label: string; tone: To
   if (a.reviewStatus === "disapproved") return { label: "Disapproved", tone: "stop" };
   if (state === "expired") return { label: "Expired", tone: "neutral" };
   if (a.execStatus === "deferred") return { label: "Waiting for cutoff", tone: "warn" };
-  if (state === "review" || state === "draft") return a.reviewStatus === "approved" ? { label: "Approved", tone: "ok" } : { label: "Pending review", tone: "warn" };
+  if (isReviewState(state) || state === "draft") return a.reviewStatus === "approved" ? { label: "Approved", tone: "ok" } : { label: "Pending review", tone: "warn" };
   return { label: "Locked", tone: "neutral" };
 }
 
 export const PLAN_STATE_LABEL: Record<string, string> = {
   done: "Ran", expired: "Expired", no_authority: "Skipped: no standing authorization", draft: "Not published yet", review: "Pending review", locked: "Locked", superseded: "Replaced",
+  not_live_review: "Pending review", not_live: "Not live",
 };
-export const PLAN_STATE_TONE: Record<string, Tone> = { done: "ok", expired: "neutral", no_authority: "warn", draft: "neutral", review: "warn", locked: "neutral", superseded: "neutral" };
+export const PLAN_STATE_TONE: Record<string, Tone> = { done: "ok", expired: "neutral", no_authority: "warn", draft: "neutral", review: "warn", locked: "neutral", superseded: "neutral", not_live_review: "warn", not_live: "warn" };
 
 export const ROUTINE_LABEL: Record<string, string> = {
   refresh: "data refresh", morning_summary: "morning summary", plan: "noon plan", publish: "evening publish", cutoff: "10 PM cutoff", learning: "learning pass",
@@ -103,3 +123,37 @@ export const ROUTINE_LABEL: Record<string, string> = {
 export const CALLER_LABEL: Record<string, string> = { duet: "Duet", owner_manual: "you, by hand", test: "a test" };
 
 export const notionUrl = (pageId: string) => `https://www.notion.so/${pageId.replace(/-/g, "")}`;
+
+/**
+ * What a cutoff run did, from its report: sent (read back), sent but awaiting read-back, not confirmed, skipped and
+ * failed apart, with the reasons. "Not confirmed" is never counted as failed: Meta may have applied it.
+ */
+export function describeCutoff(r: CutoffReport): string {
+  const all = r.plans.flatMap((p) => p.actions);
+  const count = (s: string[]) => all.filter((a) => s.includes(a.exec_status));
+  const reasons = (xs: typeof all) => [...new Set(xs.map((a) => a.reason).filter((x): x is string => !!x))].join("; ");
+  const why = (xs: typeof all) => (xs.length && reasons(xs) ? ` (${reasons(xs)})` : "");
+  const sent = count(["executed"]);
+  const awaiting = count(["dispatched"]);
+  const unconfirmed = count(["ambiguous"]);
+  const skipped = count(["skipped", "cancelled", "expired"]);
+  const failed = count(["failed"]);
+  const waiting = count(["not_dispatched", "deferred"]);
+  const parts = [`${sent.length} sent`];
+  if (awaiting.length) parts.push(`${awaiting.length} sent, awaiting read-back`);
+  if (unconfirmed.length) parts.push(`${unconfirmed.length} not confirmed${why(unconfirmed)}`);
+  parts.push(`${skipped.length} skipped${why(skipped)}`);
+  parts.push(`${failed.length} failed${why(failed)}`);
+  if (waiting.length) parts.push(`${waiting.length} waiting to retry before 11:59 PM${why(waiting)}`);
+  return `Tonight's plan: ${parts.join("; ")}.`;
+}
+
+/**
+ * An action's skip reason as shown once its day is over (or it expired): a promise to try again before 11:59 PM no
+ * longer holds, so that sentence is dropped and only the cause stays.
+ */
+export function settledReason(reason: string | null, over: boolean): string | null {
+  if (!reason || !over) return reason;
+  const kept = reason.split(/(?<=\.)\s+/).filter((x) => !/\b(tried|try|retried|retry)\b[^.]*\bagain\b|\bbefore 11:59 PM\b/i.test(x)).join(" ").trim();
+  return kept || null;
+}

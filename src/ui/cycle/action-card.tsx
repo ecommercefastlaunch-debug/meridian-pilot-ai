@@ -3,7 +3,7 @@ import { ThumbImg } from "@/ui/thumb-img";
 import { SubmitButton } from "@/ui/submit-button";
 import type { CycleActionView, CyclePlanView } from "@/ui/autopilot-data";
 import { approveAction, approveAll, cancelAction, disapproveAction, disapproveAll, editPlanAction, runApprovedNowAction } from "@/app/b/[brandId]/autopilot/actions";
-import { amount, change, chip, clock, effect, headline, notionUrl, undispatched, when } from "./labels";
+import { amount, change, chip, clock, effect, headline, isReviewState, notionUrl, ranNotice, settledReason, undispatched, when } from "./labels";
 
 const LEVEL = { campaign: "Campaign", adset: "Ad set", ad: "Ad" } as const;
 
@@ -45,12 +45,13 @@ export function ActionCard({ a, plan, state, role, today, now, hidden, thumbSrc 
   const before = change(a, cur);
   const figures = metrics(a.evidence, cur);
   const id = `act-${a.id}`;
-  const open = state === "review";
+  const open = isReviewState(state);
   const live = undispatched(a) && a.reviewStatus !== "invalidated";
   const canReview = open && live && ["owner", "operator", "approver"].includes(role);
   const canEdit = open && live && ["owner", "approver"].includes(role) && ["budget_increase", "budget_decrease", "launch_test"].includes(a.kind);
   const canCancel = state === "locked" && live && a.reviewStatus !== "disapproved" && ["owner", "operator"].includes(role);
   const receipt = a.receipt as Record<string, unknown> | null;
+  const reason = settledReason(a.skipReason, state === "expired" || a.execStatus === "expired");
   const ids = metaIds(a);
   const schedule = a.startAt ? `Starts ${when(a.startAt, today)}` : a.requestedAt ? (plan.cycleDate === today ? `Tonight at ${clock(a.requestedAt)}` : when(a.requestedAt, today)) : "At the cutoff";
   const fields = <>{hidden}<input type="hidden" name="actionId" value={a.id} /></>;
@@ -87,10 +88,10 @@ export function ActionCard({ a, plan, state, role, today, now, hidden, thumbSrc 
             {a.reviewStatus === "invalidated" && a.invalidReason ? <div className="sm:col-span-2 text-amber">{a.invalidReason}</div> : null}
           </dl>
 
-          {receipt || a.skipReason || (!open && ids.length && !undispatched(a)) ? (
+          {receipt || reason || (!open && ids.length && !undispatched(a)) ? (
             <div className="mt-3 rounded-md border border-rule px-3 py-2 text-[13px]">
               <p className="font-medium">Receipt</p>
-              {a.skipReason ? <p className={a.execStatus === "failed" ? "text-stop" : "text-ink-soft"}>{a.skipReason}</p> : null}
+              {reason ? <p className={a.execStatus === "failed" ? "text-stop" : "text-ink-soft"}>{reason}</p> : null}
               {receipt && typeof receipt.detail === "string" ? <p>{receipt.detail}</p> : null}
               {ids.length ? <p className="break-words text-ink-soft">Meta id{ids.length > 1 ? "s" : ""}: {ids.join(", ")}</p> : null}
               {receipt && typeof receipt.at === "string" ? <p className="text-ink-soft">Sent {when(new Date(receipt.at), today)}</p> : null}
@@ -152,18 +153,22 @@ export function ActionCard({ a, plan, state, role, today, now, hidden, thumbSrc 
   );
 }
 
+const NOT_LIVE = "The daily cycle is not live, so nothing runs at 10:00 PM.";
+
 /** Tonight's plan for one ad account: the sentence, version, projected spend, the 10 PM notice, the buttons and the cards. */
 export function PlanBlock({ p, state, role, today, now, hidden, thumbs, accountName, many }: {
   p: CyclePlanView; state: string; role: string; today: string; now: Date; hidden: React.ReactNode; thumbs: Map<string, string | null>; accountName: string; many: boolean;
 }) {
   const closes = p.reviewClosesAt ? clock(p.reviewClosesAt) : "10:00 PM";
   const reviewable = p.actions.some((a) => undispatched(a) && a.reviewStatus !== "invalidated");
-  const canReview = state === "review" && reviewable && ["owner", "operator", "approver"].includes(role);
+  const canReview = isReviewState(state) && reviewable && ["owner", "operator", "approver"].includes(role);
   const canRun = state === "locked" && role === "owner" && p.actions.some((a) => undispatched(a) && !["disapproved", "invalidated"].includes(a.reviewStatus));
   const notice: Record<string, { text: string; tone: string }> = {
     review: { text: `Pending actions run automatically at ${closes} unless you disapprove them.`, tone: "border-amber" },
     locked: { text: "Locked. Running now", tone: "border-steel" },
-    done: { text: `Ran at ${closes}`, tone: "border-ledger" },
+    done: { text: ranNotice(p), tone: "border-ledger" },
+    not_live_review: { text: NOT_LIVE, tone: "border-amber" },
+    not_live: { text: NOT_LIVE, tone: "border-amber" },
     expired: { text: "Expired at 11:59 PM. Nothing that was still waiting was sent.", tone: "border-rule" },
     no_authority: { text: "This account has no standing authorization, so nothing in this plan runs.", tone: "border-amber" },
     draft: { text: "Duet made this plan at noon. It is published for your review at 8:00 PM.", tone: "border-rule" },

@@ -53,7 +53,7 @@ describe("Ask Ads Pilot", () => {
     await db()`update autopilot_settings set suppress_tests_until = null where brand_id = ${brand}`;
   });
 
-  it("a new budget waits for the owner's Confirm; an operator's confirm is refused; confirming pauses Autopilot until restarted", async () => {
+  it("a new budget waits for the owner's Confirm; an operator's confirm is refused; confirming says the next noon plan uses the limits", async () => {
     setAgentProvider(scripted({ reply: "I can raise the total to PHP 4,500 a day.", question: null, actions: [{ type: "set_limits", currency: "PHP", dailyBudget: "4500" }] }));
     const t = await msg("Raise the budget to 4500 a day");
     expect(t.actions[0].status).toBe("needs_confirmation");
@@ -67,7 +67,7 @@ describe("Ask Ads Pilot", () => {
     const s = await sys((tx) => getSettings(tx, brand));
     expect(s.dailyBudgetMinor).toBe(PHP(4500));
     expect(s.status).toBe("paused");
-    expect(ok.statusReason).toMatch(/paused until you start it again/);
+    expect(ok.statusReason).toBe("Limits saved. The next noon plan uses them. Tonight's plan keeps the amounts it was made with; disapprove anything you no longer want.");
     // confirming twice does nothing more
     expect((await confirmAction(brand, owner, t2.actions[0].id)).statusReason).toBe("Already handled");
     await sys((tx) => startAutopilot(tx, brand, owner));
@@ -103,11 +103,13 @@ describe("Ask Ads Pilot", () => {
     expect(after[0].n).toBe(before[0].n);
   });
 
-  it("'start three tests' with fewer creatives ready says so instead of pretending", async () => {
+  it("'start three tests' refuses: tests start from tonight's plan, never outside it", async () => {
+    const before = await db()<{ n: number }[]>`select count(*)::int as n from discovery_tests where brand_id = ${brand}`;
     const t = await msg("Start three tests");
     expect(t.actions[0].kind).toBe("start_tests");
-    expect(t.actions[0].status).toBe("done");
-    expect(Number(t.actions[0].receipt.started)).toBeLessThan(3);
-    expect(t.actions[0].statusReason).toMatch(/Only \d+ eligible creative\(s\) were available for the 3 test\(s\) asked for/);
+    expect(t.actions[0].status).toBe("refused");
+    expect(t.actions[0].statusReason).toBe("Tests start from tonight's plan. Approve the launch actions there.");
+    const after = await db()<{ n: number }[]>`select count(*)::int as n from discovery_tests where brand_id = ${brand}`;
+    expect(after[0].n).toBe(before[0].n);
   });
 });

@@ -5,7 +5,7 @@ import { scalingEnvelope, type Envelope } from "@/autopilot/loop";
 import { currentEconomics, thresholds, type Economics, type Thresholds } from "@/autopilot/economics";
 import { recentDecisions, type DecisionRow } from "@/autopilot/decisions";
 import { cycleState, type CycleAuthorization } from "@/cycle/authorization";
-import { manilaDate } from "@/cycle/clock";
+import { manilaAt, manilaDate } from "@/cycle/clock";
 import { currentPlans, toAction, toPlan, type PlanActionRow, type PlanRow } from "@/cycle/plans";
 import { missedSlots, type MissedSlot } from "@/cycle/runs";
 import type { MorningSummary } from "@/cycle/summary";
@@ -102,7 +102,11 @@ export interface CycleActionView extends PlanActionRow {
   thumb: { key: string | null; url: string | null } | null;
   decision: { nextEvaluationAt: Date | null; notionPageId: string | null } | null;
 }
-export type CyclePlanView = PlanRow & { actions: CycleActionView[] };
+export type CyclePlanView = PlanRow & {
+  actions: CycleActionView[];
+  /** When this day's cutoff run finished, if it has (the fallback for "Ran at" when no receipt carries a time). */
+  cutoffFinishedAt: Date | null;
+};
 
 export interface ReviewEventView { planId: string; actionId: string | null; version: number; choice: string; via: string; at: Date; who: string | null }
 
@@ -171,9 +175,15 @@ export async function loadCycle(tx: Db, brandId: string, now: Date): Promise<Cyc
     if (au?.daily_budget_minor != null && au.currency) budgets.set(au.currency, (budgets.get(au.currency) ?? 0n) + BigInt(au.daily_budget_minor));
   }
   const [duet] = await tx<{ started_at: Date }[]>`select started_at from cycle_runs where brand_id = ${brandId} and caller = 'duet' order by started_at desc limit 1`;
-  const missed = await missedSlots(tx, brandId, now);
+  // a later finished refresh supersedes the refreshes missed before it; missed plan, publish and cutoff slots stay
+  const [lastRefresh] = await tx<{ slot: Date }[]>`
+    select slot from cycle_runs where brand_id = ${brandId} and routine = 'refresh' and status = 'done' and finished_at is not null order by slot desc limit 1`;
+  const missed = (await missedSlots(tx, brandId, now)).filter((m) => m.routine !== "refresh" || !lastRefresh || m.slot >= lastRefresh.slot);
 
-  const plans = await withDetails(tx, brandId, await currentPlans(tx, brandId, today));
+  const [todayCut] = await tx<{ finished_at: Date | null }[]>`
+    select finished_at from cycle_runs where brand_id = ${brandId} and routine = 'cutoff' and slot >= ${manilaAt(today, "00:00")} and slot < ${manilaAt(today, "24:00")}
+    order by started_at desc limit 1`;
+  const plans = (await withDetails(tx, brandId, await currentPlans(tx, brandId, today))).map((p) => ({ ...p, cutoffFinishedAt: todayCut?.finished_at ?? null }));
 
   const [m] = await tx<{ cycle_date: string | Date; body: MorningSummary }[]>`
     select cycle_date, body from cycle_summaries where brand_id = ${brandId} and kind = 'morning' and cycle_date <= ${today}::date order by cycle_date desc limit 1`;
@@ -191,8 +201,8 @@ export async function loadCycle(tx: Db, brandId: string, now: Date): Promise<Cyc
     select p.cycle_date, p.ad_account_meta_id, e.plan_id, e.action_id, e.plan_version, e.choice, e.via, e.at, u.name as who
     from plan_review_events e join daily_plans p on p.id = e.plan_id left join users u on u.id = e.user_id
     where e.brand_id = ${brandId} and p.cycle_date >= ${from}::date and p.cycle_date < ${today}::date order by e.at`;
-  const cutoffs = await tx<{ slot: Date; status: string; caller: string | null; error: string | null }[]>`
-    select slot, status, caller, error from cycle_runs where brand_id = ${brandId} and routine = 'cutoff' and slot >= ${new Date(now.getTime() - 15 * 86_400_000)}`;
+  const cutoffs = await tx<{ slot: Date; status: string; caller: string | null; error: string | null; finished_at: Date | null }[]>`
+    select slot, status, caller, error, finished_at from cycle_runs where brand_id = ${brandId} and routine = 'cutoff' and slot >= ${new Date(now.getTime() - 15 * 86_400_000)}`;
   const authIds = [...new Set(detailed.map((p) => p.authorizationId).filter((x): x is string => !!x))];
   const auths = authIds.length ? await tx<{ id: string; daily_budget_minor: bigint | null; currency: string | null; who: string | null }[]>`
     select a.id, a.daily_budget_minor, a.currency, u.name as who from cycle_authorizations a left join users u on u.id = a.approved_by where a.id = any(${authIds})` : [];
@@ -204,6 +214,7 @@ export async function loadCycle(tx: Db, brandId: string, now: Date): Promise<Cyc
     const au = auths.find((a) => a.id === p.authorizationId);
     return {
       ...p,
+      cutoffFinishedAt: cut?.finished_at ?? null,
       versions: versions.find((v) => dateKey(v.cycle_date) === p.cycleDate && v.ad_account_meta_id === p.adAccountMetaId)?.n ?? p.version,
       events: events.filter((e) => dateKey(e.cycle_date) === p.cycleDate && e.ad_account_meta_id === p.adAccountMetaId)
         .map((e) => ({ planId: e.plan_id, actionId: e.action_id, version: e.plan_version, choice: e.choice, via: e.via, at: e.at, who: e.who })),
@@ -235,7 +246,7 @@ export async function loadCycle(tx: Db, brandId: string, now: Date): Promise<Cyc
 /** Names of the campaign, ad set and ad behind each action, its thumbnail, and the decision recorded after it ran. */
 async function withDetails(tx: Db, brandId: string, plans: Array<PlanRow & { actions: PlanActionRow[] }>): Promise<CyclePlanView[]> {
   const actions = plans.flatMap((p) => p.actions);
-  if (actions.length === 0) return plans.map((p) => ({ ...p, actions: [] }));
+  if (actions.length === 0) return plans.map((p) => ({ ...p, actions: [], cutoffFinishedAt: null }));
   const ids = [...new Set(actions.flatMap((a) => [a.metaId, a.campaignMetaId, a.adsetMetaId]).filter((x): x is string => !!x))];
   const names = new Map((await tx<{ meta_id: string; name: string }[]>`select meta_id, name from meta_objects where brand_id = ${brandId} and meta_id = any(${ids})`).map((o) => [o.meta_id, o.name]));
   const thumbs = await tx<{ id: string; asset_name: string | null; thumbnail_key: string | null; thumbnail_url: string | null; ad_name: string | null }[]>`
@@ -253,6 +264,7 @@ async function withDetails(tx: Db, brandId: string, plans: Array<PlanRow & { act
     left join notion_outbox n on n.brand_id = d.brand_id and n.collection = 'decisions' and n.stable_key = 'decision:' || d.id::text
     where d.brand_id = ${brandId} and d.key = any(${actions.map((a) => `cycle:${a.id}`)})`;
   return plans.map((p) => ({
+    cutoffFinishedAt: null,
     ...p,
     actions: p.actions.map((a) => {
       const t = thumbs.find((x) => x.id === a.id);

@@ -7,13 +7,13 @@ import { parseDecimalToMinor } from "@/lib/money";
 import type { Role, SessionUser } from "@/server/auth";
 import { field, runAction } from "@/server/action-runner";
 import { CYCLE_ACTIONS, enableCycle, pauseCycle, saveCycleAuthorization, type CycleAction } from "@/cycle/authorization";
-import { manilaAt, slotFor } from "@/cycle/clock";
-import { runApprovedNow, type CutoffReport } from "@/cycle/cutoff";
+import { manilaAt, manilaDate, slotFor } from "@/cycle/clock";
+import { runApprovedNow } from "@/cycle/cutoff";
 import { cancelAction as cancelPlanAction, editAction, publishPlans, reviewAction, reviewAll } from "@/cycle/plans";
 import { refreshData } from "@/cycle/refresh";
 import { beginRun, finishRun } from "@/cycle/runs";
 import { promote } from "@/skills/versions";
-import { clock } from "@/ui/cycle/labels";
+import { clock, describeCutoff } from "@/ui/cycle/labels";
 
 /**
  * Server actions of the Autopilot page. Each one loads the signed-in user live (runAction reads the session and the
@@ -23,6 +23,7 @@ import { clock } from "@/ui/cycle/labels";
  * own function, and refreshNowAction, which only reads.
  */
 
+const GUIDANCE_ADMIN_ONLY = "Only an owner of every brand can change the media-buyer guidance";
 const MEMBERS: Role[] = ["owner", "operator", "approver", "viewer"];
 const who = (u: SessionUser, brandId: string) => ({ id: u.id, role: u.roles[brandId] as string });
 
@@ -101,28 +102,22 @@ export async function cancelAction(fd: FormData) {
 
 // ------------------------------------------------------------------------------------------ running
 
-/** What a cutoff run did, from its report: sent, skipped and failed, with the reasons. */
-function describeCutoff(r: CutoffReport): string {
-  const all = r.plans.flatMap((p) => p.actions);
-  const count = (s: string[]) => all.filter((a) => s.includes(a.exec_status));
-  const reasons = (xs: typeof all) => [...new Set(xs.map((a) => a.reason).filter((x): x is string => !!x))].join("; ");
-  const sent = count(["executed", "dispatched"]).length;
-  const skipped = count(["skipped", "cancelled", "expired"]);
-  const failed = count(["failed", "ambiguous"]);
-  const waiting = count(["not_dispatched", "deferred"]);
-  const parts = [`${sent} sent`];
-  parts.push(`${skipped.length} skipped${skipped.length ? ` (${reasons(skipped) || "no reason given"})` : ""}`);
-  parts.push(`${failed.length} failed${failed.length ? ` (${reasons(failed) || "no reason given"})` : ""}`);
-  if (waiting.length) parts.push(`${waiting.length} waiting to retry before 11:59 PM${reasons(waiting) ? ` (${reasons(waiting)})` : ""}`);
-  return `Tonight's plan: ${parts.join(", ")}.`;
-}
-
 /** "Run approved actions now": the cutoff's own function, under the same rules and keys, once review has closed. Owner only. */
 export async function runApprovedNowAction(fd: FormData) {
   return runAction(fd, MEMBERS, async (u, brandId) => {
     const now = await withSystem((tx) => appNow(tx));
-    const report = await runApprovedNow(brandId, who(u, brandId), now);
-    return describeCutoff(report);
+    const statuses = () => withSystem((tx) => tx<{ id: string; exec_status: string }[]>`
+      select a.id, a.exec_status from plan_actions a join daily_plans p on p.id = a.plan_id where p.brand_id = ${brandId} and p.cycle_date = ${manilaDate(now)}::date`);
+    const before = new Map((await statuses()).map((a) => [a.id, a.exec_status]));
+    try {
+      return describeCutoff(await runApprovedNow(brandId, who(u, brandId), now));
+    } catch (e) {
+      if (e instanceof UserError) throw e; // a refusal, before anything was sent
+      // some actions may already have gone to Meta: never claim nothing changed
+      const moved = (await statuses()).some((a) => before.get(a.id) !== a.exec_status);
+      if (moved) throw new UserError("The run stopped partway. Check each action's receipt below.");
+      throw e;
+    }
   });
 }
 
@@ -131,6 +126,13 @@ export async function refreshNowAction(fd: FormData) {
   return runAction(fd, MEMBERS, async (u, brandId) => {
     ownerOnly(u, brandId, "refresh the data by hand");
     const now = await withSystem((tx) => appNow(tx));
+    // this six-hour slot already finished: refreshData would only hand back that stored result, so say so plainly
+    const s = slotFor("refresh", now);
+    if ("slot" in s) {
+      const [done] = await withSystem((tx) => tx<{ finished_at: Date | null }[]>`
+        select finished_at from cycle_runs where brand_id = ${brandId} and routine = 'refresh' and slot = ${s.slot} and status in ('done', 'refused') and finished_at is not null`);
+      if (done?.finished_at) return `Already refreshed at ${clock(done.finished_at)}. The next refresh is at ${clock(new Date(s.slot.getTime() + 6 * 3_600_000))}.`;
+    }
     const r = await refreshData(brandId, now, { caller: "owner_manual" });
     const done = r.accounts.filter((a) => a.status === "done").length;
     const problems = r.accounts.filter((a) => a.status !== "done").map((a) => `${a.id}: ${a.error ?? a.status}`);
@@ -219,9 +221,14 @@ export async function saveAuthorizationAction(fd: FormData) {
   });
 }
 
-/** Promotes a proposed media-buyer guidance version that the gate left for the owner. */
+/**
+ * Promotes a proposed media-buyer guidance version that the gate left for the owner. The guidance is shared by every
+ * brand, so only the workspace admin (users.is_tenant_admin, read live with the session) may change it, and promote()
+ * still checks the owner role on this brand.
+ */
 export async function promoteSkillAction(fd: FormData) {
   return runAction(fd, MEMBERS, async (u, brandId) => {
+    if (!u.isTenantAdmin) throw new UserError(GUIDANCE_ADMIN_ONLY);
     const v = await withSystem(async (tx) => {
       try {
         return await promote(tx, field(fd, "versionId"), who(u, brandId));
