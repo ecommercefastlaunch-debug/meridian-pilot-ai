@@ -1,6 +1,7 @@
 import type { Db } from "@/lib/db";
 import { jsonSafe } from "@/lib/json";
 import { audit, raiseAlert } from "@/domain/audit";
+import { launchFootprint } from "@/launch/publish";
 import { manilaDate } from "./clock";
 
 /** Plans that could still have run. Done, expired and superseded plans are left as they are. */
@@ -10,6 +11,12 @@ export const FUNDING_DID_NOT_RUN = "Its funding action did not run";
 export const UNCONFIRMED_TITLE = "A planned change may or may not have reached Meta; check it";
 /** A claimed action still dispatched this long after its claim was interrupted (the Mac slept or the run died). */
 const STALE_DISPATCH_MS = 10 * 60_000;
+
+/** What the launch behind a test batch already created on Meta (see launchFootprint). */
+export async function batchFootprint(tx: Db, batchId: string): Promise<{ ids: string[]; unsure: string[] }> {
+  const [b] = await tx<{ launch_id: string | null }[]>`select launch_id from schedule_batches where id = ${batchId}`;
+  return launchFootprint(tx, b?.launch_id ?? null);
+}
 
 export interface ActionRef { id: string; brand_id: string; kind: string; idempotency_key: string | null; proposal_id: string | null }
 
@@ -28,6 +35,17 @@ export async function withdrawAction(tx: Db, a: ActionRef, reason: string): Prom
       where t.brand_id = ${a.brand_id} and t.idempotency_key = ${a.idempotency_key} and t.created_by = 'agent:cycle' and t.state = 'launching'
       for update of t`;
     if (!t || (t.batch_id && !["awaiting_approval", "approved"].includes(t.batch_status ?? ""))) return;
+    // an interrupted send may have left objects on Meta (possibly active): never cancel the test or its money then (C1)
+    const made = t.batch_id ? await batchFootprint(tx, t.batch_id) : { ids: [], unsure: [] };
+    if (made.ids.length || made.unsure.length) {
+      const named = [...made.ids, ...made.unsure.map((k) => `${k} (unknown)`)].join(", ");
+      await raiseAlert(tx, {
+        brandId: a.brand_id, severity: "warning", kind: "cycle_unconfirmed", title: UNCONFIRMED_TITLE,
+        body: `A test of tonight's plan did not finish (${why}), but Meta already has ${named}. Ads Pilot left it as it is. Check it in Ads Manager.`,
+        dedupeKey: `cycle_unconfirmed:${a.id}`, link: "/autopilot", evidence: { actionId: a.id, testId: t.id, batchId: t.batch_id, created: made.ids, unsure: made.unsure },
+      });
+      return;
+    }
     await tx`update discovery_tests set state = 'cancelled', state_reason = ${why}, updated_at = now() where id = ${t.id}`;
     if (t.batch_id) {
       await tx`update schedule_batches set status = 'cancelled', updated_at = now() where id = ${t.batch_id} and status in ('awaiting_approval', 'approved')`;

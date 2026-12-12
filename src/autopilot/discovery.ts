@@ -414,7 +414,7 @@ async function saveTestSettings(tx: Db, s: AutopilotSettings, t: TestRow, batchI
     adAccountId: t.ad_account_meta_id, pageId: o.pageId, igId: o.igId, destinationUrl: o.destination, countries: o.markets, ageMin: 18, ageMax: 65, placements: "advantage",
     budgetBasis: "daily", budgetMinor: BigInt(t.daily_budget_minor), startDate, startTime, endDate: addDaysLocal(startDate, t.max_days), endTime: startTime,
     campaignMode: "new", namingPattern: `{offer} · Discovery ${t.id.slice(0, 8)} · {date}`,
-  }, o.approvedBy ?? (await ownerId(tx, s))!);
+  }, o.approvedBy ?? (await ownerId(tx, s))!, { system: true });
 }
 
 async function ownerId(tx: Db, s: AutopilotSettings): Promise<string | null> {

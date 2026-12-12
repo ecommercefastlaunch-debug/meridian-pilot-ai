@@ -21,7 +21,7 @@ import { LaneDeferred } from "@/meta/lanes";
 import type { ObjectLevel } from "@/meta/types";
 import { activeAuthorization, cycleState, type CycleAuthorization } from "./authorization";
 import { MANILA, manilaAt, slotFor } from "./clock";
-import { FUNDING_DID_NOT_RUN, NOT_RUN_BY_CUTOFF, recoverDispatched, withdrawAction, type ActionRef } from "./expire";
+import { batchFootprint, FUNDING_DID_NOT_RUN, NOT_RUN_BY_CUTOFF, recoverDispatched, UNCONFIRMED_TITLE, withdrawAction, type ActionRef } from "./expire";
 import { finishedOutcome, NOTHING_SENT } from "./outcome";
 import { cycleLock } from "./invalidate";
 import { currentPlans, toAction, toPlan, type PlanActionRow, type PlanRow } from "./plans";
@@ -427,8 +427,21 @@ async function runLaunch(c: RunCtx, a: PlanActionRow, markSent: () => void): Pro
     out = await executeFolderBatch(b.id, b.version, c.factory);
   } catch (e) {
     if (e instanceof LaneDeferred || (e instanceof MetaApiError && (e.errorClass === "throttled" || e.errorClass === "transient"))) {
-      // executeFolderBatch put the batch back to approved. No job sends it: only a later cutoff call, under the
-      // same key, before 11:59 PM; at expiry the test and its batch are withdrawn.
+      const made = await withSystem((tx) => batchFootprint(tx, b.id));
+      if (made.ids.length || made.unsure.length) {
+        // part of the test is already on Meta (it may even be active): never sent again, never withdrawn; the owner checks it (C1)
+        const named = [...made.ids, ...made.unsure.map((k) => `${k} (unknown)`)].join(", ");
+        const reason = `Meta stopped answering after part of this test was created (${named}); it will not be sent again. Check it in Ads Manager.`;
+        await settle(a, { status: "ambiguous", reason, proposalId: b.proposal_id, receipt: await receipt("ambiguous", (e as Error).message) });
+        await withSystem((tx) => raiseAlert(tx, {
+          brandId: c.brandId, severity: "warning", kind: "cycle_unconfirmed", title: UNCONFIRMED_TITLE,
+          body: `Tonight's test launch was interrupted after Meta created ${named}. Ads Pilot will not send it again or remove it. Check it in Ads Manager.`,
+          dedupeKey: `cycle_unconfirmed:${a.id}`, adAccountMetaId: c.plan.adAccountMetaId, link: "/autopilot", evidence: { planId: c.plan.id, actionId: a.id, batchId: b.id, created: made.ids, unsure: made.unsure },
+        }));
+        return;
+      }
+      // nothing reached Meta: executeFolderBatch put the batch back to approved. No job sends it: only a later cutoff
+      // call, under the same key, before 11:59 PM; at expiry the test and its batch are withdrawn.
       return settle(a, { status: "deferred", reason: (e as Error).message, proposalId: b.proposal_id });
     }
     throw e;

@@ -116,7 +116,9 @@ export async function executeFolderBatch(batchId: string, version: number, facto
       await raiseAlert(tx, { brandId: batch.brand_id, severity: "warning", kind: "launch_missed", title: "Launch missed its start time", body: reason, dedupeKey: `launch_missed:${batchId}:${version}`, link: `/b/${batch.brand_id}/creatives/launch/${batchId}` });
       return { done: { status: "missed", detail: reason } };
     }
-    if (p.status === "approved" && !t.existing_adset_meta_id) {
+    // a held reservation means an earlier attempt already created objects on Meta and kept the money counted (C1)
+    const [held] = p.status === "approved" ? await tx`select 1 from budget_reservations where proposal_id = ${p.id} and status = 'held'` : [];
+    if (p.status === "approved" && !t.existing_adset_meta_id && !held) {
       const days = Math.ceil((t.end_at.getTime() - t.start_at.getTime()) / 86_400_000);
       const r = await reserveBudget(tx, {
         tenantId: ctx.tenantId, brandId: batch.brand_id, proposalId: p.id, adAccountId: t.ad_account_meta_id, budgetOwnerMetaId: null, currency: t.currency,
@@ -199,10 +201,14 @@ export async function executeFolderBatch(batchId: string, version: number, facto
     });
   } catch (err) {
     if (err instanceof LaneDeferred || err instanceof VideoNotReadyError || (err instanceof MetaApiError && (err.errorClass === "throttled" || err.errorClass === "transient"))) {
-      // try again later: completed steps are reused, the reservation is taken again on the next run
+      // try again later: completed steps are reused. With nothing on Meta yet the reservation is taken again on the
+      // next run; once anything was created (it may even be active) the reservation is kept, so that money stays counted.
       await withSystem(async (tx) => {
-        await settleReservation(tx, p.id, "released");
-        await tx`delete from budget_reservations where proposal_id = ${p.id} and status = 'released'`;
+        const made = await launchFootprint(tx, launchId);
+        if (!made.ids.length && !made.unsure.length) {
+          await settleReservation(tx, p.id, "released");
+          await tx`delete from budget_reservations where proposal_id = ${p.id} and status = 'released'`;
+        }
         await tx`update proposals set status = 'approved' where id = ${p.id}`;
         await tx`update schedule_batches set status = 'approved' where id = ${batch.id}`;
       });
@@ -218,6 +224,21 @@ export async function executeFolderBatch(batchId: string, version: number, facto
     const ambiguous = err instanceof MetaApiError && err.errorClass === "ambiguous";
     return failBatch(batch, p, items, `${(err as Error).message}${ambiguous ? ". The outcome of the last step is unknown: check Ads Manager before launching again." : ""}`, !ambiguous);
   }
+}
+
+/**
+ * What a launch already put on Meta: the campaign, ad sets and ads it created (ids), and the ones whose create call
+ * may have reached Meta without an answer (unsure, by step). Images, videos and creatives are left out: they cannot spend.
+ */
+export async function launchFootprint(tx: Db, launchId: string | null): Promise<{ ids: string[]; unsure: string[] }> {
+  if (!launchId) return { ids: [], unsure: [] };
+  const steps = await tx<{ step_key: string; status: string; meta_id: string | null }[]>`
+    select step_key, status, meta_id from launch_steps
+    where launch_id = ${launchId} and (step_key in ('campaign', 'adset') or step_key like 'adset:%' or step_key like 'ad:%') order by step_key`;
+  return {
+    ids: steps.filter((x) => x.meta_id).map((x) => x.meta_id!),
+    unsure: steps.filter((x) => !x.meta_id && ["in_flight", "ambiguous"].includes(x.status)).map((x) => x.step_key),
+  };
 }
 
 const fmtLocal = (d: Date, tz: string) => d.toLocaleString("en-PH", { timeZone: tz, weekday: "short", month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });

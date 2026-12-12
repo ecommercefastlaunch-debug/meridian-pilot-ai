@@ -5,7 +5,7 @@ import { makeDemoVideo } from "@/demo/seed";
 import type { DemoIds } from "@/demo/seed";
 import { FixtureDriveClient } from "@/drive/fixture";
 import { createGoogleConnection } from "@/drive/inbox";
-import { approveStandingBatch, createFolderBatch, getFolderBatch } from "@/launch/batch";
+import { approveFolderBatch, approveStandingBatch, chooseCover, createFolderBatch, getFolderBatch, redraftCopy, saveFolderSettings, saveItemCopy, setExcluded } from "@/launch/batch";
 import { syncLocalAssets } from "@/library/sync";
 import { refreshCandidates, testCreative } from "@/autopilot/discovery";
 import { stopAutomation, resumeAutomation } from "@/domain/emergency";
@@ -21,6 +21,7 @@ import { decisionEvidence } from "@/cycle/evidence";
 import { currentPlans, editAction, publishPlans, reviewAction, submitPlan, type PlanActionRow } from "@/cycle/plans";
 import { refreshData } from "@/cycle/refresh";
 import { CUTOFF_DEADLINE_MS, eligibleActions, expireStalePlans, runApprovedNow, runCutoff } from "@/cycle/cutoff";
+import { withdrawAction } from "@/cycle/expire";
 import { describeCutoff } from "@/ui/cycle/labels";
 
 /**
@@ -903,5 +904,97 @@ describe("one sender, one clock (review fix round 1)", () => {
       await db().unsafe(`drop trigger if exists test_fail_cycle_decision on autopilot_decisions`);
       await db().unsafe(`drop function if exists test_fail_cycle_decision()`);
     }
+  });
+});
+
+describe("fix wave (R31)", () => {
+  it("C1: Meta stops answering after a test was switched on: unconfirmed, alerted, never withdrawn, money kept counted", async () => {
+    const launch = await launchMove();
+    await published([moveOf("pause", TEST), launch]);
+    let activated = false;
+    // the ads, ad set and campaign are switched on, then Meta stops answering when the ad set is read back
+    const h = hookFactory((prop, args) => {
+      if (prop === "setStatus" && args[2] === "ACTIVE") activated = true;
+      if (prop === "getObject" && args[0] === "adset" && activated) throw new MetaApiError("transient", "Meta is temporarily unavailable");
+    });
+    let created: string[] = [];
+    try {
+      await cutoff(TEN, h.factory);
+      expect(activated).toBe(true);
+      const a = byMove(await actionsNow(), launch);
+      const [t] = await db()<{ id: string; state: string; batch_id: string; launch_id: string; batch_status: string; proposal_id: string }[]>`
+        select t.id, t.state, t.batch_id, b.launch_id, b.status as batch_status, b.proposal_id from discovery_tests t join schedule_batches b on b.id = t.batch_id
+        where t.brand_id = ${brand} and t.idempotency_key = ${a.idempotencyKey}`;
+      created = (await db()<{ meta_id: string }[]>`select meta_id from launch_steps where launch_id = ${t.launch_id} and meta_id is not null and (step_key in ('campaign','adset') or step_key like 'adset:%' or step_key like 'ad:%')`).map((r) => r.meta_id);
+      expect(created.length).toBeGreaterThanOrEqual(3);
+      // never "deferred": a later call must not send it, and expiry must not withdraw it
+      expect(a.execStatus).toBe("ambiguous");
+      for (const id of created) expect(a.skipReason).toContain(id);
+      const [alert] = await db()<{ kind: string; title: string; body: string }[]>`select kind, title, body from alerts where brand_id = ${brand} and dedupe_key = ${`cycle_unconfirmed:${a.id}`}`;
+      expect(alert).toMatchObject({ kind: "cycle_unconfirmed", title: "A planned change may or may not have reached Meta; check it" });
+      for (const id of created) expect(alert.body).toContain(id);
+      // the objects exist on Meta (switched on): their money stays counted
+      const [res] = await db()<{ status: string }[]>`select status from budget_reservations where proposal_id = ${t.proposal_id}`;
+      expect(res?.status).toBe("held");
+      // a later call never sends it again
+      const writes = h.writes.length;
+      await cutoff(at(D, "22:30"), h.factory);
+      expect(h.writes.length).toBe(writes);
+      // midnight: nothing withdraws the test, its batch or its approval
+      await setNow(at(NEXT, "00:05"));
+      await sys((tx) => expireStalePlans(tx, brand, at(NEXT, "00:05")));
+      const [after] = await db()<{ state: string; batch: string; proposal: string; reservation: string }[]>`
+        select t.state, b.status as batch, p.status as proposal, (select status from budget_reservations where proposal_id = p.id) as reservation
+        from discovery_tests t join schedule_batches b on b.id = t.batch_id join proposals p on p.id = b.proposal_id where t.id = ${t.id}`;
+      expect(after.state).toBe("launching");
+      expect(after.batch).not.toBe("cancelled");
+      expect(after.proposal).not.toBe("cancelled");
+      expect(after.reservation).toBe("held");
+      // and withdrawing it directly (any other path) refuses too, and tells the owner
+      await db()`delete from alerts where dedupe_key = ${`cycle_unconfirmed:${a.id}`}`;
+      await sys((tx) => withdrawAction(tx, { id: a.id, brand_id: brand, kind: "launch_test", idempotency_key: a.idempotencyKey, proposal_id: t.proposal_id }, "Not run by 11:59 PM"));
+      const [still] = await db()<{ state: string }[]>`select state from discovery_tests where id = ${t.id}`;
+      expect(still.state).toBe("launching");
+      const [again] = await db()<{ body: string }[]>`select body from alerts where brand_id = ${brand} and dedupe_key = ${`cycle_unconfirmed:${a.id}`}`;
+      expect(again.body).toContain(created[0]);
+    } finally {
+      // what this case left on the simulated Meta must not count against the next case
+      await db()`update demo_meta_state set data = data || '{"status":"ARCHIVED"}'::jsonb where meta_id = any(${created})`;
+      await db()`update meta_objects set status = 'ARCHIVED', effective_status = 'ARCHIVED' where meta_id = any(${created})`;
+    }
+  });
+
+  it("C1: a wait before anything reached Meta is still only deferred", async () => {
+    const launch = await launchMove();
+    await published([moveOf("pause", TEST), launch]);
+    const lane = countingFactory({ fail: { [acct]: () => new LaneDeferred(`meta:${acct}`, Date.now() + 60_000, "Meta asked us to wait") } });
+    await cutoff(TEN, lane.factory);
+    const a = byMove(await actionsNow(), launch);
+    expect(a.execStatus).toBe("deferred");
+    const [n] = await db()<{ n: number }[]>`select count(*)::int as n from alerts where brand_id = ${brand} and dedupe_key = ${`cycle_unconfirmed:${a.id}`}`;
+    expect(n.n).toBe(0);
+  });
+  it("I3: a person can neither edit nor approve a test the daily cycle prepared", async () => {
+    const launch = await launchMove();
+    await published([moveOf("pause", TEST), launch]);
+    const lane = countingFactory({ fail: { [acct]: () => new LaneDeferred(`meta:${acct}`, Date.now() + 60_000, "Meta asked us to wait") } });
+    await cutoff(TEN, lane.factory);
+    const a = byMove(await actionsNow(), launch);
+    expect(a.execStatus).toBe("deferred");
+    const [b] = await db()<{ id: string; version: number; status: string; proposal_id: string; template_id: string }[]>`
+      select b.id, b.version, b.status, b.proposal_id, b.template_id from discovery_tests t join schedule_batches b on b.id = t.batch_id where t.brand_id = ${brand} and t.idempotency_key = ${a.idempotencyKey}`;
+    const [item] = await db()<{ id: string }[]>`select id from schedule_items where batch_id = ${b.id} limit 1`;
+    const person = { id: owner.id, role: "owner" };
+    const LOCKED = "This test belongs to tonight's plan; review it on the Autopilot page";
+    await expect(sys((tx) => approveFolderBatch(tx, brand, b.id, b.version, person))).rejects.toThrow(LOCKED);
+    await expect(sys((tx) => setExcluded(tx, brand, item.id, true, owner.id))).rejects.toThrow(LOCKED);
+    await expect(sys((tx) => saveItemCopy(tx, brand, item.id, { primaryText: "Changed by hand", headline: "Changed", ctaType: "LEARN_MORE" }, owner.id))).rejects.toThrow(LOCKED);
+    await expect(sys((tx) => chooseCover(tx, brand, item.id, { ms: 0 }, owner.id))).rejects.toThrow(LOCKED);
+    await expect(sys((tx) => redraftCopy(tx, brand, item.id, owner.id))).rejects.toThrow(LOCKED);
+    const [tmpl] = await db()<{ ad_account_meta_id: string; page_meta_id: string }[]>`select ad_account_meta_id, page_meta_id from launch_templates where id = ${b.template_id}`;
+    await expect(sys((tx) => saveFolderSettings(tx, brand, b.id, { adAccountId: tmpl.ad_account_meta_id, pageId: tmpl.page_meta_id } as never, owner.id))).rejects.toThrow(LOCKED);
+    // nothing about the batch moved
+    const [same] = await db()<{ version: number; status: string; proposal_id: string }[]>`select version, status, proposal_id from schedule_batches where id = ${b.id}`;
+    expect(same).toEqual({ version: b.version, status: b.status, proposal_id: b.proposal_id });
   });
 });

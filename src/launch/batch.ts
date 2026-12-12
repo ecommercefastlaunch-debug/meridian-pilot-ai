@@ -198,9 +198,18 @@ export async function bumpBatch(tx: Db, batchId: string, actor: string, reason: 
   }
 }
 
+/** A test the daily cycle prepared is reviewed on the Autopilot page and sent only by the 10 PM run (R17), never edited or approved here. */
+export const CYCLE_BATCH_LOCKED = "This test belongs to tonight's plan; review it on the Autopilot page";
+export function refuseCycleBatch(b: { requested_by: string | null }): void {
+  if (b.requested_by === "agent:cycle") throw new LaunchError(CYCLE_BATCH_LOCKED);
+}
+
 async function itemForEdit(tx: Db, itemId: string, brandId: string) {
-  const [it] = await tx<{ id: string; batch_id: string; brand_id: string; video_id: string; status: string; version: number; variant_id: string | null }[]>`select id, batch_id, brand_id, video_id, status, version, variant_id from schedule_items where id = ${itemId} and brand_id = ${brandId}`;
+  const [it] = await tx<{ id: string; batch_id: string; brand_id: string; video_id: string; status: string; version: number; variant_id: string | null; requested_by: string | null }[]>`
+    select i.id, i.batch_id, i.brand_id, i.video_id, i.status, i.version, i.variant_id, b.requested_by from schedule_items i join schedule_batches b on b.id = i.batch_id
+    where i.id = ${itemId} and i.brand_id = ${brandId}`;
   if (!it) throw new LaunchError("Row not found");
+  refuseCycleBatch(it);
   if (!["draft", "review_pending", "excluded", "queued", "missed", "failed"].includes(it.status)) throw new LaunchError(`This ad is ${it.status.replace(/_/g, " ")} and can no longer be edited here`);
   return it;
 }
@@ -318,8 +327,10 @@ function toInstant(date: string, time: string, tz: string, label: string): Date 
 }
 
 /** Save the batch settings as a versioned launch template of kind 'batch'. Every value is checked against mapped, verified assets. */
-export async function saveFolderSettings(tx: Db, brandId: string, batchId: string, s: FolderSettings, userId: string): Promise<{ templateId: string; version: number }> {
+/** opts.system: Autopilot or the daily cycle saving the settings of its own test (never a person's edit). */
+export async function saveFolderSettings(tx: Db, brandId: string, batchId: string, s: FolderSettings, userId: string, opts: { system?: boolean } = {}): Promise<{ templateId: string; version: number }> {
   const b = await getFolderBatch(tx, batchId, brandId);
+  if (!opts.system) refuseCycleBatch(b);
   if (!b.offer_id) throw new LaunchError("Choose the offer first");
   const [offer] = await tx<{ id: string; name: string; approved_urls: string[]; markets: string[]; dataset_meta_id: string | null; conversion_event: string | null; special_ad_category: string }[]>`
     select id, name, approved_urls, markets, dataset_meta_id, conversion_event, special_ad_category from offers where id = ${b.offer_id}`;
@@ -561,6 +572,7 @@ type Approver = { kind: "user"; user: { id: string; role: string } } | { kind: "
 async function approveFolderBatchAs(tx: Db, brandId: string, batchId: string, seenVersion: number, who: Approver, note: string, opts: { enqueue: boolean } = { enqueue: true }): Promise<{ proposalId: string; ads: number }> {
   const [locked] = await tx<FolderBatchRow[]>`select * from schedule_batches where id = ${batchId} and brand_id = ${brandId} and kind in ('folder', 'reuse') for update`;
   if (!locked) throw new LaunchError("Launch batch not found");
+  if (who.kind === "user") refuseCycleBatch(locked);
   if (locked.version !== seenVersion) throw new LaunchError("This batch changed after you opened it. Review it again before approving.");
   if (who.kind === "autopilot" && (locked.purpose !== "discovery" || locked.requested_by !== "agent:autopilot")) throw new LaunchError("Autopilot can only approve its own discovery tests");
   if (who.kind === "standing") {

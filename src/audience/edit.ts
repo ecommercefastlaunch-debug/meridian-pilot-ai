@@ -2,7 +2,7 @@ import type { Db } from "@/lib/db";
 import { enqueue } from "@/jobs/queue";
 import { laneForAccount } from "@/meta/lanes";
 import { audit } from "@/domain/audit";
-import { bumpBatch, getFolderBatch, LaunchError, refreshReadiness } from "@/launch/batch";
+import { bumpBatch, getFolderBatch, LaunchError, refreshReadiness, refuseCycleBatch } from "@/launch/batch";
 
 /**
  * Edits to proposed audiences. Every edit raises the audience's version and the batch version, so an
@@ -16,6 +16,7 @@ async function audienceForEdit(tx: Db, brandId: string, audienceId: string) {
   if (!a) throw new LaunchError("Audience not found");
   if (!["proposed", "failed"].includes(a.status)) throw new LaunchError(`This audience is ${a.status.replace(/_/g, " ")} and can no longer be changed here`);
   const b = await getFolderBatch(tx, a.batch_id, brandId);
+  refuseCycleBatch(b);
   return { a, b };
 }
 
