@@ -27,7 +27,7 @@ import { recordDecision } from "./decisions";
 
 export const OPEN_STATES = ["launching", "testing", "awaiting_attribution", "ready_to_scale", "scaling"] as const;
 /** States whose daily budget still counts against the testing allocation. */
-const FUNDED_STATES = ["launching", "testing", "ready_to_scale"];
+export const FUNDED_STATES: string[] = ["launching", "testing", "ready_to_scale"];
 
 export interface SlotView {
   currency: string | null;

@@ -4,7 +4,7 @@ import { formatMoney } from "@/lib/money";
 import { effectivePolicy } from "@/domain/policy";
 import { addDaysLocal, localDate } from "@/domain/slots";
 import { adsetWindow, type Window } from "@/autopilot/loop";
-import { judge, OPEN_STATES, rankedCandidates, slotView, testEvidence, type TestEvidence, type TestRow, type Verdict } from "@/autopilot/discovery";
+import { FUNDED_STATES, judge, OPEN_STATES, rankedCandidates, testEvidence, type TestEvidence, type TestRow, type Verdict } from "@/autopilot/discovery";
 import { CurrencyError, currentEconomics, thresholds, type Thresholds } from "@/autopilot/economics";
 import { recentDecisions } from "@/autopilot/decisions";
 import { getSettings, type AutopilotSettings } from "@/autopilot/settings";
@@ -119,9 +119,10 @@ async function collect(tx: Db, brandId: string, adAccountId: string, now: Date) 
     where g.brand_id = ${brandId} and g.kind = 'ad_account' and g.meta_id = ${adAccountId}`;
   if (!acct) throw new UserError("That ad account is not connected to this brand");
   const s = await getSettings(tx, brandId);
-  const currency = acct.currency ?? s.currency;
-  if (!currency) throw new UserError("The ad account's currency is unknown: sync it first");
-  const tz = acct.timezone_name ?? "UTC";
+  // no fallbacks: money and days are only meaningful in the account's own currency and time zone (Ruling R10)
+  if (!acct.currency || !acct.timezone_name) throw new UserError("Sync this ad account first");
+  const currency = acct.currency;
+  const tz = acct.timezone_name;
   const fmt = (v: bigint) => formatMoney(v, currency);
   const auth = await activeAuthorization(tx, brandId, adAccountId, now);
   const [ctl] = await tx<{ stopped: boolean }[]>`select automation_stopped as stopped from automation_controls where brand_id = ${brandId}`;
@@ -177,7 +178,27 @@ async function collect(tx: Db, brandId: string, adAccountId: string, now: Date) 
   // ---------------------------------------------------------------- scaling ad sets
   const scaling: ScalingLine[] = [];
   const scalingIds = new Set<string>();
-  for (const t of tests.filter((x) => x.state === "scaling" && x.adset_meta_id)) {
+  const scalingTests = tests.filter((x) => x.state === "scaling" && x.adset_meta_id);
+  const campaignIds = [...new Set(scalingTests.map((t) => adsets.get(t.adset_meta_id!)?.campaign_meta_id ?? t.campaign_meta_id).filter((x): x is string => !!x))];
+  const campaigns = new Map((await tx<AdsetRow[]>`
+    select meta_id, campaign_meta_id, name, status, daily_budget_minor from meta_objects
+    where brand_id = ${brandId} and ad_account_meta_id = ${adAccountId} and level = 'campaign' and meta_id = any(${campaignIds})`).map((r) => [r.meta_id, r]));
+  // managed scaling ad sets that are not lines still spend from the scaling envelope
+  let otherScaling = 0n;
+  let exposureUnknown = false;
+  const countedCampaigns = new Set<string>();
+  const stillSpends = (o: AdsetRow | undefined, campaign: string | null) => {
+    if (o && o.status !== "ACTIVE") return; // a paused ad set spends nothing
+    if (o && o.daily_budget_minor !== null) { otherScaling += BigInt(o.daily_budget_minor); return; }
+    const c = campaign ? campaigns.get(campaign) : undefined;
+    if (c && c.status !== "ACTIVE") return;
+    if (c && c.daily_budget_minor !== null) {
+      if (!countedCampaigns.has(c.meta_id)) { countedCampaigns.add(c.meta_id); otherScaling += BigInt(c.daily_budget_minor); }
+      return;
+    }
+    exposureUnknown = true; // not synced, or no daily budget we can see
+  };
+  for (const t of scalingTests) {
     const id = t.adset_meta_id!;
     const name = nameOf(t);
     if (scalingIds.has(id)) continue;
@@ -186,11 +207,17 @@ async function collect(tx: Db, brandId: string, adAccountId: string, now: Date) 
     const campaign = o?.campaign_meta_id ?? t.campaign_meta_id;
     if (auth?.campaign_ids && !(campaign && auth.campaign_ids.includes(campaign))) {
       holds.push({ subject: name, reason: `Not in the campaigns your standing authorization covers, so Autopilot leaves ${name} alone.` });
+      stillSpends(o, campaign);
       continue;
     }
-    if (!o) { holds.push({ subject: name, reason: `${name} was not found in the last sync of this account; nothing changes until it is.` }); continue; }
-    if (o.daily_budget_minor === null) { holds.push({ subject: name, reason: `${name} has no ad set daily budget, so its budget is not managed here.` }); continue; }
+    if (!o) { holds.push({ subject: name, reason: `${name} was not found in the last sync of this account; nothing changes until it is.` }); stillSpends(o, campaign); continue; }
     if (o.status !== "ACTIVE") { holds.push({ subject: name, reason: `${name} is ${String(o.status ?? "not active").toLowerCase()} on Meta, so it is left as it is.` }); continue; }
+    if (o.daily_budget_minor === null) { holds.push({ subject: name, reason: `${name} has no ad set daily budget, so its budget is not managed here.` }); stillSpends(o, campaign); continue; }
+    if ((t.offer_id ?? null) !== offerId) {
+      holds.push({ subject: name, reason: "Economics for this offer differ from the plan's offer; set them per offer first." });
+      stillSpends(o, campaign);
+      continue;
+    }
     const change = changes.get(id) ?? null;
     const startDay = t.started_at ? localDate(tz, t.started_at) : today;
     // the change day mixes the old and new budgets, so both windows leave it out (loop.ts does the same)
@@ -264,10 +291,14 @@ async function collect(tx: Db, brandId: string, adAccountId: string, now: Date) 
   const testsStopped = s.discoveryStopped || (s.suppressTestsUntil !== null && s.suppressTestsUntil > now);
   if (testsStopped && candidates.length) holds.push({ subject: "Testing", reason: `New tests are stopped${s.discoveryStoppedReason || s.suppressReason ? ` (${s.discoveryStoppedReason ?? s.suppressReason})` : ""}, so no test is launched.` });
 
-  const slots = await slotView(tx, s);
+  // this account's funded tests in its currency (slotView is brand-wide)
+  const [{ committed }] = await tx<{ committed: bigint }[]>`
+    select coalesce(sum(daily_budget_minor), 0)::bigint as committed from discovery_tests
+    where brand_id = ${brandId} and ad_account_meta_id = ${adAccountId} and currency = ${currency} and state = any(${FUNDED_STATES})`;
   const input: MovesInput = {
     currency, authorized, dailyBudgetMinor: auth?.daily_budget_minor != null ? BigInt(auth.daily_budget_minor) : 0n, reserveMinor: s.reserveMinor, testDailyMinor: s.testDailyMinor,
-    thresholds: th, scaling, tests: testLines, candidates: testsStopped ? [] : candidates, committedTestMinor: slots.committedMinor, scaleStepPct: s.scaleStepPct,
+    thresholds: th, scaling, tests: testLines, candidates: testsStopped ? [] : candidates, committedTestMinor: BigInt(committed),
+    otherScalingCommittedMinor: otherScaling, scalingExposureUnknown: exposureUnknown, scaleStepPct: s.scaleStepPct,
     scaleCooldownHours: s.scaleCooldownHours, allowReverse: s.allowReverse, minPurchases: s.minPurchases, now,
   };
   return { acct: { id: adAccountId, name: acct.name, currency, timezone: tz }, s, auth, th, offerId, input, holds, windows, shownTests, candidates, fmt };

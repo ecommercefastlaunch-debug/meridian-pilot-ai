@@ -128,8 +128,16 @@ export interface MovesInput {
   scaling: ScalingLine[];
   tests: TestLine[];
   candidates: CandidateLine[];
-  /** Daily budget of tests already funded (slotView().committedMinor). */
+  /** Daily budget of this account's funded tests (launching, testing, ready_to_scale) in its currency; per account, never brand-wide. */
   committedTestMinor: bigint;
+  /**
+   * Daily budgets of managed scaling ad sets that still spend but are not lines here (outside the authorized
+   * campaigns, a different offer, budget set on the campaign): counted as committed in the scaling envelope,
+   * so nothing offered here can eat into the testing allocation. Paused ones count 0.
+   */
+  otherScalingCommittedMinor: bigint;
+  /** True when what some managed ad set spends is unknown (not synced, no known budget): every increase and promotion is held. */
+  scalingExposureUnknown: boolean;
   /** autopilot_settings.scale_step_pct */
   scaleStepPct: number;
   /** autopilot_settings.scale_cooldown_hours: minimum time between budget changes on one ad set. */
@@ -147,6 +155,7 @@ export const TEST_ALLOCATION_PCT = 20n;
 /** Constraint: each test is PHP 300 a day unless the owner set another amount. */
 export const PHP_TEST_DAILY_MINOR = 30_000n;
 const PRIORITY: Record<PlanActionKind, number> = { pause: 10, resume: 25, budget_decrease: 20, budget_increase: 30, launch_test: 40 };
+export const EXPOSURE_UNKNOWN = "Spending on some managed ad sets is unknown; sync first.";
 const KIND_WORDS: Record<PlanActionKind, string> = { pause: "pause", resume: "resume", budget_decrease: "budget decrease", budget_increase: "budget increase", launch_test: "launch a test" };
 
 const s = (v: bigint | null | undefined) => (v === null || v === undefined ? null : v.toString());
@@ -177,7 +186,7 @@ export function allowedMoves(i: MovesInput): { moves: AllowedMove[]; holds: Hold
   const allocation = (i.dailyBudgetMinor * TEST_ALLOCATION_PCT) / 100n;
   const scalingTotalRaw = i.dailyBudgetMinor - i.reserveMinor - allocation;
   const scalingTotal = scalingTotalRaw > 0n ? scalingTotalRaw : 0n;
-  const scalingCommitted = i.scaling.reduce((a, l) => a + l.dailyBudgetMinor, 0n);
+  const scalingCommitted = i.scaling.reduce((a, l) => a + l.dailyBudgetMinor, i.otherScalingCommittedMinor);
   /** Budgets freed by pause moves on scaling ad sets; an increase drawing on one lists it in fundedBy. */
   const freedByPauses: Array<{ moveId: string; leftMinor: bigint }> = [];
   /** Money taken from pauses so far, and money reserved by funded moves so far. */
@@ -329,6 +338,7 @@ export function allowedMoves(i: MovesInput): { moves: AllowedMove[]; holds: Hold
   for (const { l, m, inc } of increases) {
     const next = l.dailyBudgetMinor + inc;
     const reason = `Raise ${l.name} from ${fmt(l.dailyBudgetMinor)} to ${fmt(next)} a day (+${i.scaleStepPct}%): ${m.explanation}`;
+    if (i.scalingExposureUnknown) { holds.push({ subject: l.name, reason: `${EXPOSURE_UNKNOWN} It would scale otherwise (${m.explanation})` }); continue; }
     if (!authorized.has("budget_increase")) { offer({ kind: "budget_increase", level: "adset", metaId: l.adsetMetaId, assetId: null, postId: null, previous: {}, proposed: {}, spendImpactMinor: inc, fundedBy: [], reason, metrics: {} }, l.name); continue; }
     const envBefore = envelopeMetrics();
     const fundedBy = fund(inc);
@@ -356,6 +366,7 @@ export function allowedMoves(i: MovesInput): { moves: AllowedMove[]; holds: Hold
     const pauseInstead = () => { if (atLimit && !paused) offer(testPause(t, true, spent, hours, fmt), subject); };
     const waiting = paused ? "It stays paused until there is room." : atLimit ? "It reached its approved test limit, so it is paused until there is room." : `It keeps running at ${fmt(t.dailyBudgetMinor)} as a test.`;
     if (thProblem) { holds.push({ subject, reason: thProblem }); pauseInstead(); continue; }
+    if (i.scalingExposureUnknown) { holds.push({ subject, reason: `${EXPOSURE_UNKNOWN} ${t.name} is ready to scale. ${waiting}` }); pauseInstead(); continue; }
     const inc = step(t.dailyBudgetMinor);
     const raise = inc > 0n;
     const next = t.dailyBudgetMinor + inc;

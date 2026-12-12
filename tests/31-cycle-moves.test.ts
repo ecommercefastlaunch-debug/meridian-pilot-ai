@@ -30,6 +30,7 @@ function line(o: { id?: string; budget?: number; before?: W; after?: W; recent?:
 function input(o: {
   currency?: string; revenue?: number; desired?: number; before?: W; after?: W; matured?: boolean; scaling?: ScalingLine[]; tests?: TestLine[]; candidates?: CandidateLine[];
   authorized?: CycleAction[]; dailyBudget?: number; reserve?: number; testDaily?: number | null; committed?: number; allowReverse?: boolean; minPurchases?: number;
+  otherScaling?: number; exposureUnknown?: boolean;
 } = {}): MovesInput {
   const currency = o.currency ?? "PHP";
   const revenue = o.revenue ?? 600;
@@ -37,7 +38,7 @@ function input(o: {
     currency, authorized: o.authorized ?? ALL, dailyBudgetMinor: m(o.dailyBudget ?? 5000), reserveMinor: m(o.reserve ?? 0),
     testDailyMinor: o.testDaily === null ? null : m(o.testDaily ?? 300), thresholds: thresholds(econ(currency, revenue, o.desired ?? 200), currency),
     scaling: o.scaling ?? (o.before || o.after || o.matured !== undefined ? [line({ before: o.before, after: o.after, matured: o.matured, revenue })] : []),
-    tests: o.tests ?? [], candidates: o.candidates ?? [], committedTestMinor: m(o.committed ?? 0), scaleStepPct: 20, scaleCooldownHours: 48,
+    tests: o.tests ?? [], candidates: o.candidates ?? [], committedTestMinor: m(o.committed ?? 0), otherScalingCommittedMinor: m(o.otherScaling ?? 0), scalingExposureUnknown: o.exposureUnknown ?? false, scaleStepPct: 20, scaleCooldownHours: 48,
     allowReverse: o.allowReverse ?? false, minPurchases: o.minPurchases ?? 3, now: NOW,
   };
 }
@@ -208,5 +209,30 @@ describe("fix round 1: paused winners, purchase volume, over-committed scaling",
     expect(r.moves.map((x) => x.moveId)).toEqual(["pause:as_lose"]);
     const hold = r.holds.find((h) => h.subject === "Ad set as_win");
     expect(hold?.reason).toMatch(/already use PHP 6,000\.00 of its PHP 4,000\.00, even counting the pauses offered today, so there is no room for the 20% step of PHP 1,000\.00/);
+  });
+});
+
+describe("task 7 fix round 1: scaling money outside the lines", () => {
+  const winner = test({
+    testId: "t_ready", adsetMetaId: "as_ready", name: "Ready test", state: "ready_to_scale", startedAt: daysAgo(4), spendMinor: m(900), maxSpendMinor: m(1500), maxDays: 7,
+    evidence: { ...test().evidence, spendMinor: m(900), purchases: 4, valueMinor: m(2400) }, verdict: { state: "ready_to_scale", reason: "Ready to scale.", pause: false },
+  });
+
+  it("budgets of managed ad sets outside the lines count against the scaling envelope", () => {
+    // envelope PHP 4,000: the line holds PHP 1,200, an excluded active ad set PHP 2,800, so nothing is free
+    const ok = allowedMoves(input({ before: { spend: 3000, purchases: 10 }, after: { spend: 4000, purchases: 15 }, tests: [winner] }));
+    expect(ok.moves.map((x) => x.moveId).sort()).toEqual(["budget_increase:as_ready", "budget_increase:as_win"]);
+    const r = allowedMoves(input({ before: { spend: 3000, purchases: 10 }, after: { spend: 4000, purchases: 15 }, tests: [winner], otherScaling: 2800 }));
+    expect(r.moves.filter((x) => x.kind === "budget_increase" || x.kind === "resume")).toEqual([]);
+    expect(r.holds.find((h) => h.subject === "Ad set as_win")?.reason).toMatch(/PHP 0\.00 free \(PHP 4,000\.00 of PHP 4,000\.00 committed\)/);
+    expect(r.holds.find((h) => h.subject === "Ready test")?.reason).toMatch(/^Ready to scale, but/);
+  });
+
+  it("unknown spending on a managed ad set holds every increase and promotion, but not protective pauses", () => {
+    const loser = line({ id: "as_lose", budget: 500, recent: { spend: 3000, purchases: 0 } });
+    const r = allowedMoves(input({ scaling: [loser, line()], tests: [winner], exposureUnknown: true }));
+    expect(r.moves.map((x) => x.moveId)).toEqual(["pause:as_lose"]);
+    expect(r.holds.find((h) => h.subject === "Ad set as_win")?.reason).toMatch(/^Spending on some managed ad sets is unknown; sync first\./);
+    expect(r.holds.find((h) => h.subject === "Ready test")?.reason).toMatch(/^Spending on some managed ad sets is unknown; sync first\./);
   });
 });

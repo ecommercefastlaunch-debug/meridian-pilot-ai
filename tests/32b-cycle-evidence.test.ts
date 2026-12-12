@@ -1,7 +1,7 @@
 import { beforeAll, describe, expect, it } from "vitest";
 import { db, sys } from "./helpers";
 import { at, cycleBrand, setNow } from "./cycle-helpers";
-import { decisionEvidence } from "@/cycle/evidence";
+import { decisionEvidence, movesInputFor } from "@/cycle/evidence";
 import { recordDecision } from "@/autopilot/decisions";
 import type { DemoIds } from "@/demo/seed";
 
@@ -24,16 +24,16 @@ async function insight(adset: string, date: string, spend: bigint, purchases: nu
     values (${brand}, ${acct}, 'adset', ${adset}, ${date}, 'PHP', ${spend}, 1000, 20, ${db().json({ purchase: purchases })}, ${db().json({ purchase: purchases * 60_000 })}, ${at(D, "11:30")})`; // fresh: within the 180-minute data age limit at noon
 }
 
-async function adset(metaId: string, campaign: string, name: string, budget: bigint) {
+async function adset(metaId: string, campaign: string, name: string, budget: bigint | null) {
   await db()`insert into meta_objects (brand_id, ad_account_meta_id, level, meta_id, parent_meta_id, campaign_meta_id, name, status, effective_status, daily_budget_minor, is_budget_owner)
     values (${brand}, ${acct}, 'adset', ${metaId}, ${campaign}, ${campaign}, ${name}, 'ACTIVE', 'ACTIVE', ${budget}, true)`;
 }
 
-async function discoveryTest(o: { adset: string; campaign: string; state: string; daily: bigint; startedAt: Date; key: string }) {
+async function discoveryTest(o: { adset: string; campaign: string; state: string; daily: bigint; startedAt: Date; key: string; offer?: string; account?: string }) {
   const [t] = await db()<{ id: string }[]>`
     insert into discovery_tests (brand_id, offer_id, ad_account_meta_id, currency, source, source_ref, hypothesis, slot_reason, daily_budget_minor, max_spend_minor, max_days,
       campaign_meta_id, adset_meta_id, state, started_at, idempotency_key, created_by)
-    values (${brand}, ${ids.offers.masterclass}, ${acct}, 'PHP', 'drive', 'video_ev', 'A Drive creative can sell the masterclass at or below the limit', 'test', ${o.daily}, ${PHP(1200)}, 5,
+    values (${brand}, ${o.offer ?? ids.offers.masterclass}, ${o.account ?? acct}, 'PHP', 'drive', 'video_ev', 'A Drive creative can sell the masterclass at or below the limit', 'test', ${o.daily}, ${PHP(1200)}, 5,
       ${o.campaign}, ${o.adset}, ${o.state}, ${o.startedAt}, ${o.key}, 'test')
     returning id`;
   return t.id;
@@ -123,9 +123,84 @@ describe("evidence", () => {
       expect(e.allowedMoves.some((m) => m.metaId === SCALE)).toBe(false);
       expect(e.windows.some((w) => w.metaId === SCALE)).toBe(false);
       expect(e.holds.find((h) => h.subject === "Masterclass winner")?.reason).toMatch(/not in the campaigns your standing authorization covers/i);
+      // still spending, so it still counts against the scaling envelope
+      expect((await sys((tx) => movesInputFor(tx, brand, acct, NOW))).otherScalingCommittedMinor).toBe(PHP(1200));
     } finally {
       await db()`update cycle_authorizations set campaign_ids = null where brand_id = ${brand} and revoked_at is null`;
     }
+  });
+
+  describe("fix round 1", () => {
+    const cleanup = async () => {
+      await db()`delete from discovery_tests where brand_id = ${brand} and idempotency_key like 'fx:%'`;
+      await db()`delete from meta_objects where brand_id = ${brand} and meta_id like 'as_fx_%'`;
+      await db()`delete from insights_daily where brand_id = ${brand} and object_meta_id like 'as_fx_%'`;
+      await db()`update cycle_authorizations set campaign_ids = null where brand_id = ${brand} and revoked_at is null`;
+    };
+
+    it("a second account's running tests do not reduce this account's open slots", async () => {
+      try {
+        await discoveryTest({ adset: "as_fx_other", campaign: "c_fx_other", state: "testing", daily: PHP(300), startedAt: at("2026-12-10", "10:00"), key: "fx:other1", account: "act_demo_us" });
+        await discoveryTest({ adset: "as_fx_other2", campaign: "c_fx_other2", state: "testing", daily: PHP(300), startedAt: at("2026-12-10", "10:00"), key: "fx:other2", account: "act_demo_us" });
+        const e = await sys((tx) => decisionEvidence(tx, brand, acct, NOW));
+        expect(e.ledger).toMatchObject({ committedMinor: String(PHP(300)), openSlots: 2 });
+      } finally { await cleanup(); }
+    });
+
+    it("excluded scaling ad sets still count against the envelope; unknown spending holds promotions", async () => {
+      try {
+        // a winner ready to scale: PHP 800 for 8 purchases since Dec 8
+        await adset("as_fx_ready", "c_fx_ready", "Masterclass ready test", PHP(300));
+        await discoveryTest({ adset: "as_fx_ready", campaign: "c_fx_ready", state: "ready_to_scale", daily: PHP(300), startedAt: at("2026-12-08", "10:00"), key: "fx:ready" });
+        for (const d of ["2026-12-08", "2026-12-09", "2026-12-10", "2026-12-11"]) await insight("as_fx_ready", d, PHP(200), 2);
+        const promoted = await sys((tx) => decisionEvidence(tx, brand, acct, NOW));
+        expect(promoted.allowedMoves.find((m) => m.moveId === "budget_increase:as_fx_ready")).toBeTruthy();
+
+        // a PHP 3,000 scaling ad set outside the authorized campaigns: 1,200 + 3,000 > the PHP 3,900 envelope
+        await adset("as_fx_big", "c_fx_big", "Big winner elsewhere", PHP(3000));
+        await discoveryTest({ adset: "as_fx_big", campaign: "c_fx_big", state: "scaling", daily: PHP(3000), startedAt: at("2026-11-20", "10:00"), key: "fx:big" });
+        await db()`update cycle_authorizations set campaign_ids = ${[SCALE_CAMPAIGN]} where brand_id = ${brand} and revoked_at is null`;
+        const input = await sys((tx) => movesInputFor(tx, brand, acct, NOW));
+        expect(input.otherScalingCommittedMinor).toBe(PHP(3000));
+        expect(input.scalingExposureUnknown).toBe(false);
+        const full = await sys((tx) => decisionEvidence(tx, brand, acct, NOW));
+        expect(full.allowedMoves.filter((m) => m.metaId === "as_fx_ready" && (m.kind === "budget_increase" || m.kind === "resume"))).toEqual([]);
+        expect(full.holds.find((h) => h.subject === "Masterclass ready test")?.reason).toMatch(/^Ready to scale, but the ad sets on the scaling budget already use PHP 4,200\.00/);
+
+        // a campaign-budget scaling ad set whose campaign is not synced: what it spends is unknown
+        await db()`update cycle_authorizations set campaign_ids = null where brand_id = ${brand} and revoked_at is null`;
+        await db()`delete from discovery_tests where brand_id = ${brand} and idempotency_key = 'fx:big'`;
+        await adset("as_fx_cbo", "c_fx_cbo", "Campaign budget winner", null);
+        await discoveryTest({ adset: "as_fx_cbo", campaign: "c_fx_cbo", state: "scaling", daily: PHP(500), startedAt: at("2026-11-20", "10:00"), key: "fx:cbo" });
+        const unknown = await sys((tx) => decisionEvidence(tx, brand, acct, NOW));
+        expect((await sys((tx) => movesInputFor(tx, brand, acct, NOW))).scalingExposureUnknown).toBe(true);
+        expect(unknown.allowedMoves.filter((m) => m.kind === "budget_increase" || m.kind === "resume")).toEqual([]);
+        expect(unknown.holds.find((h) => h.subject === "Masterclass ready test")?.reason).toMatch(/^Spending on some managed ad sets is unknown; sync first\./);
+        expect(unknown.allowedMoves.find((m) => m.moveId === `pause:${TEST}`)).toBeTruthy(); // protective pauses still offered
+      } finally { await cleanup(); }
+    });
+
+    it("a scaling ad set of another offer is held, and its budget still counts", async () => {
+      try {
+        await adset("as_fx_shop", "c_fx_shop", "Shop winner", PHP(500));
+        await discoveryTest({ adset: "as_fx_shop", campaign: "c_fx_shop", state: "scaling", daily: PHP(500), startedAt: at("2026-11-20", "10:00"), key: "fx:shop", offer: ids.offers.shop });
+        const e = await sys((tx) => decisionEvidence(tx, brand, acct, NOW));
+        expect(e.holds.find((h) => h.subject === "Shop winner")?.reason).toBe("Economics for this offer differ from the plan's offer; set them per offer first.");
+        expect(e.allowedMoves.some((m) => m.metaId === "as_fx_shop")).toBe(false);
+        expect((await sys((tx) => movesInputFor(tx, brand, acct, NOW))).otherScalingCommittedMinor).toBe(PHP(500));
+      } finally { await cleanup(); }
+    });
+
+    it("an account without a known currency or time zone must be synced first", async () => {
+      const restore = () => db()`update meta_assets set currency = 'PHP', timezone_name = 'Asia/Manila' where kind = 'ad_account' and meta_id = ${acct}`;
+      try {
+        await db()`update meta_assets set timezone_name = null where kind = 'ad_account' and meta_id = ${acct}`;
+        await expect(sys((tx) => decisionEvidence(tx, brand, acct, NOW))).rejects.toThrow("Sync this ad account first");
+        await restore();
+        await db()`update meta_assets set currency = null where kind = 'ad_account' and meta_id = ${acct}`;
+        await expect(sys((tx) => decisionEvidence(tx, brand, acct, NOW))).rejects.toThrow("Sync this ad account first");
+      } finally { await restore(); }
+    });
   });
 
   it("without an authorization the bundle still returns, with holds only", async () => {
