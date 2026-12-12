@@ -2,7 +2,7 @@ import type { Db } from "@/lib/db";
 import { audit } from "@/domain/audit";
 import { formatMoney } from "@/lib/money";
 import { UserError } from "@/lib/errors";
-import { loadMediaBuyerSkill } from "./skill";
+import { loadPromotedMediaBuyerSkill } from "./skill";
 import { audienceTests, perUnit, RESULT_LABEL } from "./monitor";
 
 /**
@@ -29,7 +29,7 @@ export async function recordLearning(tx: Db, brandId: string, batchId: string, u
     audiences: g.prospecting.map((r) => ({ name: r.name, strategy: r.strategy, adset_id: r.adsetId, currency: r.currency, spend_minor: String(r.spend), impressions: String(r.impressions), link_clicks: String(r.linkClicks), results: String(r.purchases), days: r.days, decision: r.decision.label })),
   };
   const [{ v }] = await tx<{ v: number }[]>`select coalesce(max(version), 0) + 1 as v from media_learnings where brand_id = ${brandId}`;
-  await tx`insert into media_learnings (brand_id, version, batch_id, finding, evidence, skill_version, created_by) values (${brandId}, ${v}, ${batchId}, ${finding}, ${tx.json(evidence as never)}, ${loadMediaBuyerSkill().version}, ${`user:${userId}`})`;
+  await tx`insert into media_learnings (brand_id, version, batch_id, finding, evidence, skill_version, created_by) values (${brandId}, ${v}, ${batchId}, ${finding}, ${tx.json(evidence as never)}, ${(await loadPromotedMediaBuyerSkill(tx)).version}, ${`user:${userId}`})`;
   await audit(tx, { brandId, actor: `user:${userId}`, action: "audience.learning_saved", target: batchId, detail: { version: v } });
   return { version: v, finding };
 }

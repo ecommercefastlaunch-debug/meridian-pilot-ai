@@ -3,15 +3,24 @@
  *
  *   npm run research -- --brand <id> --bootstrap   50 videos, once per brand
  *   npm run research -- --brand <id> --daily       up to 10 for today's Manila date
+ *   npm run research -- --propose-skill            propose media-buyer reference changes from the latest lessons
  *
  * Only queues videos; the Mac worker reads them one at a time. Prints counts, never the key.
  */
 import { closeDb, withSystem } from "@/lib/db";
 import { manilaDate } from "@/cycle/clock";
+import { proposeFromLessons } from "@/skills/propose";
 import { queueResearchSplit, researchReport } from "@/research/daily";
 
 async function main() {
   const a = process.argv.slice(2);
+  if (a.includes("--propose-skill")) {
+    // owner-run; never writes repo files and never edits SKILL.md. A wording change may pass the gate; anything else waits for the owner.
+    const r = await withSystem((tx) => proposeFromLessons(tx));
+    console.log(`Skill proposal: ${r.note}${r.proposal ? ` (version ${r.proposal.versionLabel}, ${r.proposal.status})` : ""}`);
+    await closeDb();
+    return;
+  }
   const i = a.indexOf("--brand");
   const brand = i >= 0 ? a[i + 1] : undefined;
   const mode = a.includes("--bootstrap") ? "bootstrap" : a.includes("--daily") ? "daily" : null;

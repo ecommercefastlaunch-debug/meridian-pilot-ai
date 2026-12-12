@@ -8,7 +8,7 @@ import { FUNDED_STATES, judge, OPEN_STATES, rankedCandidates, testEvidence, type
 import { CurrencyError, currentEconomics, thresholds, type Thresholds } from "@/autopilot/economics";
 import { recentDecisions } from "@/autopilot/decisions";
 import { getSettings, type AutopilotSettings } from "@/autopilot/settings";
-import { loadMediaBuyerSkill } from "@/audience/skill";
+import { loadPromotedMediaBuyerSkill } from "@/audience/skill";
 import { activeAuthorization, type CycleAction, type CycleAuthorization } from "./authorization";
 import { allowedMoves, OTHER_OFFER, PHP_TEST_DAILY_MINOR, TEST_ALLOCATION_PCT, type AllowedMove, type CandidateLine, type Hold, type MovesInput, type ScalingLine, type TestLine } from "./moves";
 import { manilaDate } from "./clock";
@@ -330,7 +330,7 @@ export async function decisionEvidence(tx: Db, brandId: string, adAccountId: str
     ...tactics.map((t) => ({ kind: "tactic", when: iso(t.updated_at)!, outcome: "supported", lesson: clip(clean(`${t.topic}: ${t.claim}`), LESSON_MAX) })),
   ];
 
-  const skill = loadMediaBuyerSkill();
+  const skill = await loadPromotedMediaBuyerSkill(tx);
   const body = skill.text.split(/\n--- references\//)[0].replace(/^--- SKILL\.md ---\n/, "").trim();
 
   const th = c.th;

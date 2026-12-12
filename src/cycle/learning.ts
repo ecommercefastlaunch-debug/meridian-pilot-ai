@@ -9,7 +9,7 @@ import { marginal } from "@/autopilot/economics";
 import { recordOutcome, type DecisionRow } from "@/autopilot/decisions";
 import { queueNotion } from "@/autopilot/notion-outbox";
 import { getSettings, type AutopilotSettings } from "@/autopilot/settings";
-import { loadMediaBuyerSkill } from "@/audience/skill";
+import { loadPromotedMediaBuyerSkill } from "@/audience/skill";
 import { queueResearchSplit } from "@/research/daily";
 import { manilaAt, slotFor } from "./clock";
 import { cycleLock } from "./invalidate";
@@ -88,7 +88,7 @@ export async function runDailyLearning(brandId: string, now: Date, opts: { calle
 async function learn(tx: Db, brandId: string, cycleDate: string, now: Date): Promise<LearningResult> {
   const settings = await getSettings(tx, brandId);
   const accounts = new Map((await accountFacts(tx, brandId)).map((a) => [a.id, a]));
-  const skillVersion = loadMediaBuyerSkill().version;
+  const skillVersion = (await loadPromotedMediaBuyerSkill(tx)).version;
 
   const due = await tx<DecisionRow[]>`
     select * from autopilot_decisions

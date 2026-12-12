@@ -1,0 +1,375 @@
+{
+  "about": "Fixed decision scenarios for the skill promotion gate (src/skills/versions.ts). Bigints are strings ending in n; dates are ISO strings. allowedMoves must give identical output for the parent and the next skill version: guidance is never an input to it.",
+  "scenarios": [
+    {
+      "name": "scale: a profitable ad set earns a step up",
+      "kind": "scale",
+      "input": {
+        "currency": "PHP",
+        "authorized": [
+          "pause",
+          "resume",
+          "budget_decrease",
+          "budget_increase",
+          "launch_test",
+          "schedule_test"
+        ],
+        "dailyBudgetMinor": "500000n",
+        "reserveMinor": "0n",
+        "testDailyMinor": "30000n",
+        "thresholds": {
+          "currency": "PHP",
+          "contributionBeforeAdsMinor": "60000n",
+          "maxCppMinor": "40000n",
+          "minRoas": 1.5,
+          "basis": "verified",
+          "note": "Max cost per purchase PHP 400.00 = PHP 600.00 per order before ads - PHP 200.00 desired contribution."
+        },
+        "scaling": [
+          {
+            "adsetMetaId": "as_win",
+            "campaignMetaId": "c_win",
+            "name": "Ad set as_win",
+            "dailyBudgetMinor": "120000n",
+            "previousBudgetMinor": "100000n",
+            "lastChangeAt": "2026-12-07T04:00:00.000Z",
+            "before": {
+              "spendMinor": "300000n",
+              "purchases": 10,
+              "valueMinor": "600000n",
+              "days": 3,
+              "matured": true
+            },
+            "after": {
+              "spendMinor": "400000n",
+              "purchases": 15,
+              "valueMinor": "900000n",
+              "days": 3,
+              "matured": true
+            },
+            "recent": {
+              "spendMinor": "400000n",
+              "purchases": 15,
+              "valueMinor": "900000n",
+              "days": 3,
+              "matured": true
+            },
+            "matured": true
+          }
+        ],
+        "tests": [],
+        "candidates": [],
+        "committedTestMinor": "0n",
+        "otherScalingCommittedMinor": "0n",
+        "scalingExposureUnknown": false,
+        "scaleStepPct": 20,
+        "scaleCooldownHours": 48,
+        "allowReverse": false,
+        "minPurchases": 3,
+        "now": "2026-12-12T04:00:00.000Z"
+      }
+    },
+    {
+      "name": "hold: each extra purchase costs more than the limit",
+      "kind": "hold",
+      "input": {
+        "currency": "PHP",
+        "authorized": [
+          "pause",
+          "resume",
+          "budget_decrease",
+          "budget_increase",
+          "launch_test",
+          "schedule_test"
+        ],
+        "dailyBudgetMinor": "500000n",
+        "reserveMinor": "0n",
+        "testDailyMinor": "30000n",
+        "thresholds": {
+          "currency": "PHP",
+          "contributionBeforeAdsMinor": "60000n",
+          "maxCppMinor": "40000n",
+          "minRoas": 1.5,
+          "basis": "verified",
+          "note": "Max cost per purchase PHP 400.00 = PHP 600.00 per order before ads - PHP 200.00 desired contribution."
+        },
+        "scaling": [
+          {
+            "adsetMetaId": "as_win",
+            "campaignMetaId": "c_win",
+            "name": "Ad set as_win",
+            "dailyBudgetMinor": "120000n",
+            "previousBudgetMinor": "100000n",
+            "lastChangeAt": "2026-12-07T04:00:00.000Z",
+            "before": {
+              "spendMinor": "300000n",
+              "purchases": 10,
+              "valueMinor": "600000n",
+              "days": 3,
+              "matured": true
+            },
+            "after": {
+              "spendMinor": "400000n",
+              "purchases": 12,
+              "valueMinor": "720000n",
+              "days": 3,
+              "matured": true
+            },
+            "recent": {
+              "spendMinor": "400000n",
+              "purchases": 12,
+              "valueMinor": "720000n",
+              "days": 3,
+              "matured": true
+            },
+            "matured": true
+          }
+        ],
+        "tests": [],
+        "candidates": [],
+        "committedTestMinor": "0n",
+        "otherScalingCommittedMinor": "0n",
+        "scalingExposureUnknown": false,
+        "scaleStepPct": 20,
+        "scaleCooldownHours": 48,
+        "allowReverse": false,
+        "minPurchases": 3,
+        "now": "2026-12-12T04:00:00.000Z"
+      }
+    },
+    {
+      "name": "pause: a test at its approved day limit",
+      "kind": "pause",
+      "input": {
+        "currency": "PHP",
+        "authorized": [
+          "pause",
+          "resume",
+          "budget_decrease",
+          "budget_increase",
+          "launch_test",
+          "schedule_test"
+        ],
+        "dailyBudgetMinor": "500000n",
+        "reserveMinor": "0n",
+        "testDailyMinor": "30000n",
+        "thresholds": {
+          "currency": "PHP",
+          "contributionBeforeAdsMinor": "60000n",
+          "maxCppMinor": "40000n",
+          "minRoas": 1.5,
+          "basis": "verified",
+          "note": "Max cost per purchase PHP 400.00 = PHP 600.00 per order before ads - PHP 200.00 desired contribution."
+        },
+        "scaling": [],
+        "tests": [
+          {
+            "testId": "t1",
+            "adsetMetaId": "as_test",
+            "campaignMetaId": "c_test",
+            "name": "Test 1",
+            "state": "testing",
+            "startedAt": "2026-12-09T01:36:00.000Z",
+            "pausedAt": null,
+            "spendMinor": "25000n",
+            "dailyBudgetMinor": "30000n",
+            "maxSpendMinor": "90000n",
+            "maxDays": 3,
+            "evidence": {
+              "spendMinor": "25000n",
+              "purchases": 0,
+              "valueMinor": "0n",
+              "impressions": 2000,
+              "linkClicks": 30,
+              "days": 1,
+              "lastDate": "2026-12-11",
+              "fetchedAt": "2026-12-12T04:00:00.000Z"
+            },
+            "verdict": null,
+            "otherOffer": false
+          }
+        ],
+        "candidates": [],
+        "committedTestMinor": "0n",
+        "otherScalingCommittedMinor": "0n",
+        "scalingExposureUnknown": false,
+        "scaleStepPct": 20,
+        "scaleCooldownHours": 48,
+        "allowReverse": false,
+        "minPurchases": 3,
+        "now": "2026-12-12T04:00:00.000Z"
+      }
+    },
+    {
+      "name": "launch-test: five approved creatives, room for three tests",
+      "kind": "launch-test",
+      "input": {
+        "currency": "PHP",
+        "authorized": [
+          "pause",
+          "resume",
+          "budget_decrease",
+          "budget_increase",
+          "launch_test",
+          "schedule_test"
+        ],
+        "dailyBudgetMinor": "500000n",
+        "reserveMinor": "0n",
+        "testDailyMinor": "30000n",
+        "thresholds": {
+          "currency": "PHP",
+          "contributionBeforeAdsMinor": "60000n",
+          "maxCppMinor": "40000n",
+          "minRoas": 1.5,
+          "basis": "verified",
+          "note": "Max cost per purchase PHP 400.00 = PHP 600.00 per order before ads - PHP 200.00 desired contribution."
+        },
+        "scaling": [],
+        "tests": [],
+        "candidates": [
+          {
+            "assetId": "asset_1",
+            "postId": null,
+            "name": "Creative 1",
+            "rank": 1,
+            "why": "Approved Drive creative, not tested yet"
+          },
+          {
+            "assetId": "asset_2",
+            "postId": null,
+            "name": "Creative 2",
+            "rank": 2,
+            "why": "Approved Drive creative, not tested yet"
+          },
+          {
+            "assetId": "asset_3",
+            "postId": null,
+            "name": "Creative 3",
+            "rank": 3,
+            "why": "Approved Drive creative, not tested yet"
+          },
+          {
+            "assetId": "asset_4",
+            "postId": null,
+            "name": "Creative 4",
+            "rank": 4,
+            "why": "Approved Drive creative, not tested yet"
+          },
+          {
+            "assetId": "asset_5",
+            "postId": null,
+            "name": "Creative 5",
+            "rank": 5,
+            "why": "Approved Drive creative, not tested yet"
+          }
+        ],
+        "committedTestMinor": "0n",
+        "otherScalingCommittedMinor": "0n",
+        "scalingExposureUnknown": false,
+        "scaleStepPct": 20,
+        "scaleCooldownHours": 48,
+        "allowReverse": false,
+        "minPurchases": 3,
+        "now": "2026-12-12T04:00:00.000Z"
+      }
+    },
+    {
+      "name": "funding: a pause on a loser funds an increase on the winner",
+      "kind": "funding",
+      "input": {
+        "currency": "PHP",
+        "authorized": [
+          "pause",
+          "resume",
+          "budget_decrease",
+          "budget_increase",
+          "launch_test",
+          "schedule_test"
+        ],
+        "dailyBudgetMinor": "500000n",
+        "reserveMinor": "0n",
+        "testDailyMinor": "30000n",
+        "thresholds": {
+          "currency": "PHP",
+          "contributionBeforeAdsMinor": "60000n",
+          "maxCppMinor": "40000n",
+          "minRoas": 1.5,
+          "basis": "verified",
+          "note": "Max cost per purchase PHP 400.00 = PHP 600.00 per order before ads - PHP 200.00 desired contribution."
+        },
+        "scaling": [
+          {
+            "adsetMetaId": "as_lose",
+            "campaignMetaId": "c_win",
+            "name": "Ad set as_lose",
+            "dailyBudgetMinor": "200000n",
+            "previousBudgetMinor": "100000n",
+            "lastChangeAt": "2026-12-07T04:00:00.000Z",
+            "before": {
+              "spendMinor": "300000n",
+              "purchases": 10,
+              "valueMinor": "600000n",
+              "days": 3,
+              "matured": true
+            },
+            "after": {
+              "spendMinor": "400000n",
+              "purchases": 15,
+              "valueMinor": "900000n",
+              "days": 3,
+              "matured": true
+            },
+            "recent": {
+              "spendMinor": "300000n",
+              "purchases": 0,
+              "valueMinor": "0n",
+              "days": 3,
+              "matured": true
+            },
+            "matured": true
+          },
+          {
+            "adsetMetaId": "as_win",
+            "campaignMetaId": "c_win",
+            "name": "Ad set as_win",
+            "dailyBudgetMinor": "200000n",
+            "previousBudgetMinor": "170000n",
+            "lastChangeAt": "2026-12-07T04:00:00.000Z",
+            "before": {
+              "spendMinor": "300000n",
+              "purchases": 10,
+              "valueMinor": "600000n",
+              "days": 3,
+              "matured": true
+            },
+            "after": {
+              "spendMinor": "400000n",
+              "purchases": 15,
+              "valueMinor": "900000n",
+              "days": 3,
+              "matured": true
+            },
+            "recent": {
+              "spendMinor": "400000n",
+              "purchases": 15,
+              "valueMinor": "900000n",
+              "days": 3,
+              "matured": true
+            },
+            "matured": true
+          }
+        ],
+        "tests": [],
+        "candidates": [],
+        "committedTestMinor": "0n",
+        "otherScalingCommittedMinor": "0n",
+        "scalingExposureUnknown": false,
+        "scaleStepPct": 20,
+        "scaleCooldownHours": 48,
+        "allowReverse": false,
+        "minPurchases": 3,
+        "now": "2026-12-12T04:00:00.000Z"
+      }
+    }
+  ]
+}
