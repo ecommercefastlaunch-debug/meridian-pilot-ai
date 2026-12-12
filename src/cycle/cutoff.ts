@@ -1,0 +1,541 @@
+import { withSystem, type Db } from "@/lib/db";
+import { UserError } from "@/lib/errors";
+import { jsonSafe } from "@/lib/json";
+import { audit, raiseAlert } from "@/domain/audit";
+import { budgetHeadroom } from "@/domain/budget";
+import { executeProposal, type AdapterFactory, type ExecOutcome } from "@/domain/executor";
+import { accountContext } from "@/domain/guards";
+import { applySnapshot, getStoredObject, stateHash } from "@/domain/objects";
+import { effectivePolicy, type Action } from "@/domain/policy";
+import { ApprovalError, createProposal, decideProposal, getProposal, type ProposalRow } from "@/domain/proposals";
+import { localTime } from "@/domain/slots";
+import { DiscoveryError, testCreative } from "@/autopilot/discovery";
+import { recordDecision, type DecisionInput } from "@/autopilot/decisions";
+import { getSettings } from "@/autopilot/settings";
+import { LaunchError, requireStandingOwner, type StandingApproval } from "@/launch/batch";
+import { executeFolderBatch } from "@/launch/publish";
+import { adapterForConnection } from "@/meta";
+import { MetaApiError } from "@/meta/errors";
+import { LaneDeferred } from "@/meta/lanes";
+import type { ObjectLevel } from "@/meta/types";
+import { activeAuthorization, cycleState, type CycleAuthorization } from "./authorization";
+import { MANILA, slotFor } from "./clock";
+import { NOT_RUN_BY_CUTOFF } from "./expire";
+import { cycleLock } from "./invalidate";
+import { currentPlans, toAction, toPlan, type PlanActionRow, type PlanRow } from "./plans";
+import { recheckPlans } from "./refresh";
+import { beginRun, finishRun, type Caller } from "./runs";
+
+export { expireStalePlans } from "./expire";
+
+/**
+ * The 10 PM cutoff: the only place the daily cycle writes to Meta. It runs the published plan's approved
+ * actions and pending actions without an objection, once, inside the owner's standing authorization.
+ *
+ * - No model is asked anything. Only the stored, reviewed values run; re-pricing can only skip.
+ * - The brand stays in approval mode (Ruling R1): each proposal (and each test launch) gets an approval by
+ *   the owner who gave the standing authorization, bound to that exact proposal. Envelopes, guards and the
+ *   budget ledger still apply in executeProposal / executeFolderBatch.
+ * - An action is claimed with a conditional update before any Meta call, so two overlapping calls can never
+ *   both send it, and dispatched, executed, failed or ambiguous actions are never touched again.
+ * - The per-brand cycle lock is held only for short bookkeeping, never during a Meta call (stopAutomation takes
+ *   its rows first and the cycle lock last). The stop state is read again right before every Meta call.
+ */
+
+export const AUTOMATION_STOPPED = "Automation stopped";
+export const CYCLE_PAUSED = "The daily cycle is paused";
+export const DISAPPROVED = "You disapproved this";
+export const EDITED_NOT_APPROVED = "Edited after publication and not approved";
+export const NO_AUTHORIZATION = "This account has no standing authorization";
+export const OUTSIDE_AUTHORIZATION = "Outside your standing authorization";
+export const LIMITS_CHANGED = "Your limits changed after this plan was published";
+export const TESTS_STOPPED = "New tests are stopped";
+export const FUNDING_DID_NOT_RUN = "Its funding action did not run";
+export const NO_ROOM = "Not enough room in today's budget";
+export const CHANGED_ON_META = "Changed on Meta since the plan was made";
+const AUTH_CHANGED = "This account's standing authorization changed or ended";
+
+const RUNNABLE = ["not_dispatched", "deferred"];
+/** Reductions first, then what adds spend (a resume before the increase it enables), then new tests. */
+const KIND_ORDER: Record<string, number> = { pause: 0, budget_decrease: 1, resume: 2, budget_increase: 3, launch_test: 4 };
+const SPEND_KINDS = ["resume", "budget_increase", "launch_test"];
+const SAVING_KINDS = ["pause", "budget_decrease"];
+const LEVEL_WORD: Record<string, string> = { campaign: "campaign", adset: "ad set", ad: "ad" };
+const gone = (level: string | null) => `This ${LEVEL_WORD[level ?? ""] ?? "object"} no longer exists on Meta`;
+
+const defaultFactory: AdapterFactory = (id, p) => adapterForConnection(id, p);
+
+export interface CutoffReport {
+  slot: string;
+  plans: Array<{ planId: string; account: string; version: number; result: string; actions: Array<{ id: string; kind: string; exec_status: string; reason: string | null }> }>;
+}
+
+export interface EligibilityContext {
+  authorization: CycleAuthorization | null;
+  /** The account's current policy version (the standing authorization's). */
+  policyVersionId: string;
+  /** The version the plan was made under. */
+  planPolicyVersionId: string;
+  stopped: boolean;
+  discoveryStopped: boolean;
+  now: Date;
+  /** The daily cycle was turned off (not an emergency stop). */
+  cyclePaused?: boolean;
+}
+
+// ------------------------------------------------------------------------------------------ eligibility (pure)
+
+function covers(auth: CycleAuthorization, a: PlanActionRow): boolean {
+  const kinds = a.kind === "launch_test" ? (a.startAt ? ["launch_test", "schedule_test"] : ["launch_test"]) : [a.kind];
+  if (!kinds.some((k) => auth.actions.includes(k))) return false;
+  // a campaign list limits which existing campaigns may change; a new test makes its own campaign
+  if (a.kind !== "launch_test" && auth.campaign_ids !== null && !(a.campaignMetaId && auth.campaign_ids.includes(a.campaignMetaId))) return false;
+  return true;
+}
+
+function dropReason(a: PlanActionRow, c: EligibilityContext): string | null {
+  if (a.reviewStatus === "disapproved") return DISAPPROVED;
+  if (a.reviewStatus === "invalidated") return a.invalidReason ?? "No longer applies";
+  if (a.reviewStatus === "pending" && a.materialEdit) return EDITED_NOT_APPROVED;
+  if (!c.authorization) return NO_AUTHORIZATION;
+  if (c.policyVersionId !== c.planPolicyVersionId) return LIMITS_CHANGED;
+  if (!covers(c.authorization, a)) return OUTSIDE_AUTHORIZATION;
+  if (c.stopped) return AUTOMATION_STOPPED;
+  if (c.cyclePaused) return CYCLE_PAUSED;
+  if (a.kind === "launch_test" && c.discoveryStopped) return TESTS_STOPPED;
+  if (a.expiresAt && c.now > a.expiresAt) return NOT_RUN_BY_CUTOFF;
+  return null;
+}
+
+/** Drops, until nothing changes, every action whose funding action was dropped or did not run. */
+function dropUnfunded(all: PlanActionRow[], run: PlanActionRow[], skipped: Array<{ id: string; reason: string }>): PlanActionRow[] {
+  const byId = new Map(all.map((a) => [a.id, a]));
+  let keep = run;
+  for (let changed = true; changed;) {
+    changed = false;
+    const kept = new Set(keep.map((a) => a.id));
+    const ok = (id: string) => kept.has(id) || ["executed", "dispatched"].includes(byId.get(id)?.execStatus ?? "");
+    const next = keep.filter((a) => a.fundedBy.every(ok));
+    if (next.length !== keep.length) {
+      for (const a of keep) if (!next.includes(a)) skipped.push({ id: a.id, reason: FUNDING_DID_NOT_RUN });
+      keep = next;
+      changed = true;
+    }
+  }
+  return keep;
+}
+
+/**
+ * Which of a plan's actions run at the cutoff, and in what order. Only actions not yet dispatched are looked
+ * at; the rest are never touched again. Pure: no database, no clock.
+ */
+export function eligibleActions(actions: PlanActionRow[], ctx: EligibilityContext): { run: PlanActionRow[]; skipped: Array<{ id: string; reason: string }> } {
+  const skipped: Array<{ id: string; reason: string }> = [];
+  const run: PlanActionRow[] = [];
+  for (const a of actions.filter((x) => RUNNABLE.includes(x.execStatus))) {
+    const reason = dropReason(a, ctx);
+    if (reason) skipped.push({ id: a.id, reason });
+    else run.push(a);
+  }
+  const kept = dropUnfunded(actions, run, skipped);
+  kept.sort((x, y) => (KIND_ORDER[x.kind] ?? 9) - (KIND_ORDER[y.kind] ?? 9) || x.priority - y.priority || x.id.localeCompare(y.id));
+  return { run: kept, skipped };
+}
+
+// ------------------------------------------------------------------------------------------ helpers
+
+/** "11:10 PM" (Manila). */
+function clockLabel(d: Date): string {
+  const [hh, mm] = localTime(MANILA, d).split(":").map(Number);
+  return `${hh % 12 === 0 ? 12 : hh % 12}:${String(mm).padStart(2, "0")} ${hh < 12 ? "AM" : "PM"}`;
+}
+
+const minor = (v: unknown): bigint | null => (typeof v === "string" && /^-?\d+$/.test(v)) || (typeof v === "number" && Number.isInteger(v)) ? BigInt(v) : null;
+
+/** Skip the lowest-priority spend actions that no longer fit today's ledger. Savings from reductions that run first count. */
+async function reprice(tx: Db, brandId: string, plan: PlanRow, all: PlanActionRow[], run: PlanActionRow[], skipped: Array<{ id: string; reason: string }>): Promise<PlanActionRow[]> {
+  const spend = run.filter((a) => SPEND_KINDS.includes(a.kind) && a.spendImpactMinor > 0n);
+  if (spend.length === 0) return run;
+  const drop = (a: PlanActionRow, reason: string) => skipped.push({ id: a.id, reason });
+  const ctx = await accountContext(tx, brandId, plan.adAccountMetaId);
+  if (!ctx?.currency) {
+    for (const a of spend) drop(a, "This ad account's currency is unknown");
+    return dropUnfunded(all, run.filter((a) => !spend.includes(a)), skipped);
+  }
+  const policy = await effectivePolicy(tx, brandId, plan.adAccountMetaId);
+  const req = { tenantId: ctx.tenantId, brandId, adAccountId: plan.adAccountMetaId, budgetOwnerMetaId: null, currency: ctx.currency, policy };
+  const general = await budgetHeadroom(tx, req);
+  const tests = await budgetHeadroom(tx, { ...req, isExperiment: true });
+  const savings = run.filter((a) => SAVING_KINDS.includes(a.kind) && a.spendImpactMinor < 0n).reduce((s, a) => s - a.spendImpactMinor, 0n);
+
+  let room = general.ok ? general.checks.reduce((m, c) => (c.limit - c.used < m ? c.limit - c.used : m), BigInt(Number.MAX_SAFE_INTEGER)) + savings : null;
+  const alloc = tests.ok ? tests.checks.find((c) => c.scope === "experiment allocation") : undefined;
+  let testRoom = alloc ? alloc.limit - alloc.used : null;
+  const out = new Set<string>();
+  for (const a of spend) {
+    const isTest = a.kind === "launch_test";
+    if (!general.ok) { drop(a, `${NO_ROOM}: ${general.reason}`); out.add(a.id); continue; }
+    if (isTest && !tests.ok) { drop(a, `${NO_ROOM}: ${tests.reason}`); out.add(a.id); continue; }
+    if (a.spendImpactMinor > room! || (isTest && testRoom !== null && a.spendImpactMinor > testRoom)) { drop(a, NO_ROOM); out.add(a.id); continue; }
+    room = room! - a.spendImpactMinor;
+    if (isTest && testRoom !== null) testRoom -= a.spendImpactMinor;
+  }
+  return dropUnfunded(all, run.filter((a) => !out.has(a.id)), skipped);
+}
+
+async function stopReason(brandId: string, account: string, authId: string, now: Date): Promise<string | null> {
+  return withSystem(async (tx) => {
+    const [ctl] = await tx<{ automation_stopped: boolean }[]>`select automation_stopped from automation_controls where brand_id = ${brandId}`;
+    if (ctl?.automation_stopped) return AUTOMATION_STOPPED;
+    const state = await cycleState(tx, brandId, now);
+    if (!state.enabled) return CYCLE_PAUSED;
+    if (!state.live) return AUTOMATION_STOPPED;
+    const auth = await activeAuthorization(tx, brandId, account, now);
+    if (auth?.id !== authId) return AUTH_CHANGED;
+    return null;
+  });
+}
+
+type Finish = { status: "executed" | "failed" | "ambiguous" | "skipped" | "cancelled" | "deferred"; reason: string | null; proposalId?: string | null; receipt?: Record<string, unknown> | null; invalidate?: boolean };
+
+/** Settles a claimed action. Only an action still dispatched (claimed by this call) is changed. */
+async function settle(a: PlanActionRow, f: Finish): Promise<void> {
+  await withSystem(async (tx) => {
+    await tx`update plan_actions set exec_status = ${f.status}, skip_reason = ${f.reason}, proposal_id = coalesce(${f.proposalId ?? null}, proposal_id),
+        receipt = coalesce(${f.receipt ? tx.json(jsonSafe(f.receipt) as never) : null}, receipt),
+        review_status = case when ${!!f.invalidate} then 'invalidated' else review_status end,
+        invalid_reason = case when ${!!f.invalidate} then ${f.reason} else invalid_reason end
+      where id = ${a.id} and exec_status = 'dispatched'`;
+  });
+}
+
+function fromOutcome(o: ExecOutcome): Pick<Finish, "status" | "reason"> {
+  switch (o.status) {
+    case "executed": return { status: "executed", reason: null };
+    case "ambiguous": return { status: "ambiguous", reason: o.detail };
+    case "failed": return { status: "failed", reason: o.detail };
+    case "retry": return { status: "deferred", reason: o.detail };
+    default: return { status: "skipped", reason: o.detail }; // blocked, expired, needs_approval: nothing was written
+  }
+}
+
+function proposalShape(a: PlanActionRow): { action: Action; params: Record<string, unknown> } | null {
+  if (a.kind === "pause") return { action: "pause", params: {} };
+  if (a.kind === "resume") return { action: "resume", params: {} };
+  if (a.kind === "budget_increase" || a.kind === "budget_decrease") {
+    const next = minor((a.proposed ?? {}).dailyBudgetMinor);
+    return next === null || next <= 0n ? null : { action: "change_budget", params: { new_daily_budget_minor: next.toString() } };
+  }
+  return null;
+}
+
+// ------------------------------------------------------------------------------------------ one action
+
+interface RunCtx { brandId: string; plan: PlanRow; auth: CycleAuthorization; note: string; factory: AdapterFactory; now: Date; caller: Caller }
+
+async function runAction(c: RunCtx, a: PlanActionRow): Promise<void> {
+  // the claim: only one caller ever gets a row back, and only then may it call Meta
+  const claimed = await withSystem((tx) => tx`
+    update plan_actions set exec_status = 'dispatched'
+    where id = ${a.id} and exec_status in ('not_dispatched', 'deferred') and review_status in ('pending', 'approved') and not (material_edit and review_status = 'pending')
+    returning *`);
+  if (claimed.length === 0) {
+    // invalidated after the eligibility pass (a manual change or a stop): it does not run, and says why
+    await withSystem((tx) => tx`
+      update plan_actions set exec_status = case when invalid_reason = ${AUTOMATION_STOPPED} then 'cancelled' else 'skipped' end, skip_reason = invalid_reason
+      where id = ${a.id} and exec_status in ('not_dispatched', 'deferred') and review_status = 'invalidated'`);
+    return;
+  }
+  const action = toAction(claimed[0]);
+  let sent = false; // true once a Meta write may have started
+  try {
+    const funders = action.fundedBy.length ? await withSystem((tx) => tx<{ exec_status: string }[]>`select exec_status from plan_actions where id = any(${action.fundedBy})`) : [];
+    if (funders.length !== action.fundedBy.length || funders.some((f) => f.exec_status !== "executed")) return await settle(action, { status: "skipped", reason: FUNDING_DID_NOT_RUN });
+    const stop = await stopReason(c.brandId, c.plan.adAccountMetaId, c.auth.id, c.now);
+    if (stop) return await settle(action, { status: "cancelled", reason: stop });
+    if (!c.auth.approved_by) return await settle(action, { status: "skipped", reason: "The standing authorization has no owner on record" });
+    try {
+      await withSystem((tx) => requireStandingOwner(tx, c.brandId, c.auth.approved_by!));
+    } catch (e) {
+      if (e instanceof LaunchError) return await settle(action, { status: "skipped", reason: e.message });
+      throw e;
+    }
+    if (action.kind === "launch_test") return await runLaunch(c, action, () => { sent = true; });
+    return await runChange(c, action, () => { sent = true; });
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : String(e);
+    if (e instanceof LaneDeferred) return settle(action, { status: "deferred", reason: msg });
+    // after a write may have started, the outcome is unknown: never send it again
+    await settle(action, sent ? { status: "ambiguous", reason: `Outcome unknown: ${msg}` } : { status: "failed", reason: msg });
+  }
+}
+
+/** Live check of the object before anything is proposed: it must still exist and match what we know. */
+async function liveCheck(c: RunCtx, a: PlanActionRow): Promise<Finish | null> {
+  const stored = a.metaId ? await withSystem((tx) => getStoredObject(tx, a.metaId!)) : null;
+  if (!stored || stored.brand_id !== c.brandId) return { status: "skipped", reason: gone(a.level), invalidate: true };
+  const ctx = await withSystem((tx) => accountContext(tx, c.brandId, c.plan.adAccountMetaId));
+  if (!ctx) return { status: "skipped", reason: "This ad account is not mapped to the brand" };
+  let live;
+  try {
+    const adapter = await c.factory(ctx.connectionId, "read");
+    live = await adapter.getObject(stored.level as ObjectLevel, stored.meta_id);
+  } catch (e) {
+    if (e instanceof MetaApiError && e.errorClass === "not_found") return { status: "skipped", reason: gone(a.level), invalidate: true };
+    if (e instanceof LaneDeferred || (e instanceof MetaApiError && (e.errorClass === "throttled" || e.errorClass === "transient"))) return { status: "deferred", reason: (e as Error).message };
+    return { status: "skipped", reason: (e as Error).message };
+  }
+  if (live.status === "ARCHIVED" || live.status === "DELETED") {
+    await withSystem((tx) => applySnapshot(tx, c.brandId, live, { kind: "sync" }));
+    return { status: "skipped", reason: gone(a.level), invalidate: true };
+  }
+  if (stateHash(live) !== stored.state_hash) {
+    await withSystem((tx) => applySnapshot(tx, c.brandId, live, { kind: "sync" }));
+    return { status: "skipped", reason: CHANGED_ON_META, invalidate: true };
+  }
+  return null;
+}
+
+async function runChange(c: RunCtx, a: PlanActionRow, markSent: () => void): Promise<void> {
+  const shape = proposalShape(a);
+  if (!shape || !a.metaId) return settle(a, { status: "skipped", reason: "This action has nothing to run" });
+  const check = await liveCheck(c, a);
+  if (check) return settle(a, check);
+  const stop = await stopReason(c.brandId, c.plan.adAccountMetaId, c.auth.id, c.now);
+  if (stop) return settle(a, { status: "cancelled", reason: stop });
+
+  // the stored, reviewed values only; the plan key makes the proposal this action version's own
+  const made = await withSystem(async (tx) => {
+    const { proposal } = await createProposal(tx, {
+      brandId: c.brandId, action: shape.action, targetLevel: a.level as "campaign" | "adset" | "ad" | null, targetMetaId: a.metaId, adAccountId: c.plan.adAccountMetaId,
+      params: { ...shape.params, plan_action_key: a.idempotencyKey ?? `plan:${a.id}:v${c.plan.version}` },
+      rationale: a.reason ?? a.kind, evidence: { plan_id: c.plan.id, plan_action_id: a.id, move_id: a.moveId }, dataWindow: {},
+      spendAtRiskMinor: a.spendImpactMinor > 0n ? a.spendImpactMinor : 0n, currency: c.plan.currency, ruleRef: `cycle:${a.id}`, proposedBy: "agent:cycle",
+    });
+    if (proposal.status === "pending") {
+      // R1: the standing authorization is recorded as the owner's approval of this exact proposal version
+      await requireStandingOwner(tx, c.brandId, c.auth.approved_by!);
+      return { proposal: await decideProposal(tx, proposal.id, { id: c.auth.approved_by!, role: "owner" }, "approve", proposal.input_hash, c.note) };
+    }
+    return { proposal };
+  }).catch((e) => ({ error: e as Error }));
+  if ("error" in made) {
+    if (made.error instanceof LaunchError || made.error instanceof UserError || made.error instanceof ApprovalError) return settle(a, { status: "skipped", reason: made.error.message });
+    throw made.error;
+  }
+  const p = made.proposal;
+  if (p.status === "executed") return settle(a, { status: "executed", reason: null, proposalId: p.id, receipt: receiptOf(a, p, "executed", "Already executed") });
+  if (p.status !== "approved") return settle(a, { status: "skipped", reason: p.status_reason ?? `The proposal is ${p.status}`, proposalId: p.id });
+
+  const stopAgain = await stopReason(c.brandId, c.plan.adAccountMetaId, c.auth.id, c.now);
+  if (stopAgain) return settle(a, { status: "cancelled", reason: stopAgain, proposalId: p.id });
+  markSent();
+  const outcome = await executeProposal(p.id, { kind: "agent", id: "cycle" }, c.factory);
+  const after = (await withSystem((tx) => getProposal(tx, p.id)))!;
+  const f = fromOutcome(outcome);
+  await settle(a, { ...f, proposalId: p.id, receipt: receiptOf(a, after, outcome.status, outcome.detail) });
+  if (f.status === "executed") await decide(c, a, p.id, null);
+}
+
+function receiptOf(a: PlanActionRow, p: ProposalRow, outcome: string, detail: string): Record<string, unknown> {
+  return { proposal_id: p.id, outcome, detail, meta_id: a.metaId, level: a.level, readback: p.result ?? null, at: new Date().toISOString() };
+}
+
+async function runLaunch(c: RunCtx, a: PlanActionRow, markSent: () => void): Promise<void> {
+  const assetId = a.assetId ?? ((a.proposed ?? {}).assetId as string | undefined) ?? null;
+  const daily = minor((a.proposed ?? {}).dailyBudgetMinor) ?? a.spendImpactMinor;
+  if (!assetId) return settle(a, { status: "skipped", reason: "This creative is not ready to test" });
+  const standing: StandingApproval = { authorizationId: c.auth.id, adAccountId: c.plan.adAccountMetaId, approvedBy: c.auth.approved_by!, note: c.note, ruleRef: `cycle:${a.id}` };
+  let made;
+  try {
+    made = await withSystem((tx) => testCreative(tx, c.brandId, { assetId, dailyMinor: daily, key: a.idempotencyKey ?? `plan:${a.id}:v${c.plan.version}`, actor: "agent:cycle", startAt: a.startAt, standing }));
+  } catch (e) {
+    if (e instanceof DiscoveryError || e instanceof UserError) return settle(a, { status: "skipped", reason: e.message });
+    throw e;
+  }
+  const t = made.test;
+  const [b] = t.batch_id ? await withSystem((tx) => tx<{ id: string; version: number; status: string; proposal_id: string | null }[]>`select id, version, status, proposal_id from schedule_batches where id = ${t.batch_id}`) : [];
+  if (!b) return settle(a, { status: "failed", reason: "The test has no launch batch" });
+  const receipt = async (outcome: string, detail: string) => {
+    const [it] = await withSystem((tx) => tx<{ campaign_meta_id: string | null; adset_meta_id: string | null; ad_meta_id: string | null; status: string; slot_start: Date | null }[]>`
+      select campaign_meta_id, adset_meta_id, ad_meta_id, status, slot_start from schedule_items where batch_id = ${b.id} order by created_at limit 1`);
+    return { proposal_id: b.proposal_id, test_id: t.id, batch_id: b.id, campaign: it?.campaign_meta_id ?? null, adset: it?.adset_meta_id ?? null, ad: it?.ad_meta_id ?? null,
+      item_status: it?.status ?? null, start: it?.slot_start?.toISOString() ?? null, outcome, detail, at: new Date().toISOString() };
+  };
+  if (["scheduled", "partially_failed"].includes(b.status)) return settle(a, { status: "executed", reason: null, proposalId: b.proposal_id, receipt: await receipt(b.status, "Already sent") });
+  if (!["approved", "scheduling"].includes(b.status)) return settle(a, { status: "skipped", reason: `The launch is ${b.status}`, proposalId: b.proposal_id });
+
+  const stop = await stopReason(c.brandId, c.plan.adAccountMetaId, c.auth.id, c.now);
+  if (stop) {
+    await cancelTest(t.id, b.id, stop);
+    return settle(a, { status: "cancelled", reason: stop, proposalId: b.proposal_id });
+  }
+  markSent();
+  let out;
+  try {
+    out = await executeFolderBatch(b.id, b.version, c.factory);
+  } catch (e) {
+    if (e instanceof LaneDeferred || (e instanceof MetaApiError && (e.errorClass === "throttled" || e.errorClass === "transient"))) {
+      // executeFolderBatch put the batch back to approved; a later call picks it up under the same key
+      return settle(a, { status: "deferred", reason: (e as Error).message, proposalId: b.proposal_id });
+    }
+    throw e;
+  }
+  if (out.status === "scheduled" || out.status === "partially_failed") {
+    await settle(a, { status: "executed", reason: out.status === "partially_failed" ? out.detail : null, proposalId: b.proposal_id, receipt: await receipt(out.status, out.detail) });
+    await decide(c, a, b.proposal_id, t.id);
+    return;
+  }
+  if (out.status === "failed") return settle(a, { status: "failed", reason: out.detail, proposalId: b.proposal_id, receipt: await receipt(out.status, out.detail) });
+  // held, stale or missed: nothing reached Meta; the test is withdrawn so nothing else sends it later
+  await cancelTest(t.id, b.id, out.detail);
+  return settle(a, { status: "skipped", reason: out.detail, proposalId: b.proposal_id });
+}
+
+async function cancelTest(testId: string, batchId: string, reason: string) {
+  await withSystem(async (tx) => {
+    const [t] = await tx<{ candidate_id: string | null }[]>`update discovery_tests set state = 'cancelled', state_reason = ${reason}, updated_at = now() where id = ${testId} and state = 'launching' returning candidate_id`;
+    await tx`update schedule_batches set status = 'cancelled', updated_at = now() where id = ${batchId} and status in ('awaiting_approval', 'approved')`;
+    await tx`update proposals set status = 'cancelled', status_reason = ${reason.slice(0, 500)} where id = (select proposal_id from schedule_batches where id = ${batchId}) and status in ('pending', 'approved')`;
+    if (t?.candidate_id) await tx`update discovery_candidates set status = 'eligible' where id = ${t.candidate_id} and status = 'testing'`;
+  });
+}
+
+const DECISION_KIND: Record<string, DecisionInput["kind"]> = { pause: "pause", resume: "resume", budget_decrease: "reduce", budget_increase: "increase", launch_test: "launch_test" };
+
+/** A decision per executed action, looked at again after the conversion lag; queued for Notion by recordDecision. */
+async function decide(c: RunCtx, a: PlanActionRow, proposalId: string | null, testId: string | null) {
+  await withSystem(async (tx) => {
+    const s = await getSettings(tx, c.brandId);
+    await recordDecision(tx, {
+      brandId: c.brandId, key: `cycle:${a.id}`, kind: DECISION_KIND[a.kind] ?? "no_action", adAccountId: c.plan.adAccountMetaId, campaignMetaId: a.campaignMetaId, adsetMetaId: a.adsetMetaId,
+      postId: a.postId, testId, rationale: a.reason ?? a.kind, evidence: { ...(a.evidence ?? {}), plan_id: c.plan.id, plan_version: c.plan.version, move_id: a.moveId },
+      oldValue: a.previous, newValue: a.proposed, budgetChangeMinor: a.spendImpactMinor, currency: c.plan.currency, ruleRef: `cycle:${a.moveId ?? a.kind}`,
+      policyVersion: c.plan.policyVersionId, source: "loop", status: "executed", proposalId, nextEvaluationAt: new Date(c.now.getTime() + s.conversionLagHours * 3_600_000),
+    });
+  });
+}
+
+// ------------------------------------------------------------------------------------------ one plan
+
+const TERMINAL_PLAN = ["done", "expired", "no_authority", "draft", "superseded"];
+const PLAN_RESULT: Record<string, string> = { done: "Ran", expired: "Expired", no_authority: NO_AUTHORIZATION, draft: "Not published", superseded: "Replaced by a newer version" };
+
+/** Short, under the cycle lock, no Meta call: close review, re-check, decide what runs and record what does not. */
+async function prepare(brandId: string, planId: string, now: Date): Promise<{ plan: PlanRow; run: PlanActionRow[]; auth: CycleAuthorization | null; result?: string }> {
+  return withSystem(async (tx) => {
+    await cycleLock(tx, brandId);
+    const [row] = await tx`select * from daily_plans where id = ${planId} and brand_id = ${brandId} for update`;
+    const plan = toPlan(row);
+    if (!["published", "review_closed", "executing"].includes(plan.status)) return { plan, run: [], auth: null, result: PLAN_RESULT[plan.status] ?? plan.status };
+    if (plan.status === "published" && (!plan.reviewClosesAt || now < plan.reviewClosesAt)) {
+      return { plan, run: [], auth: null, result: plan.reviewClosesAt ? `Review still open until ${clockLabel(plan.reviewClosesAt)}` : "Review still open" };
+    }
+    if (plan.status !== "executing") {
+      await recheckPlans(tx, brandId, now); // objects that changed or vanished since the plan was made
+      await tx`update daily_plans set status = 'review_closed' where id = ${plan.id}`;
+      await tx`update daily_plans set status = 'executing' where id = ${plan.id}`;
+      plan.status = "executing";
+    }
+    const actions = (await tx`select * from plan_actions where plan_id = ${plan.id} order by priority, created_at, id`).map(toAction);
+    const auth = await activeAuthorization(tx, brandId, plan.adAccountMetaId, now);
+    const policy = await effectivePolicy(tx, brandId, plan.adAccountMetaId);
+    const [ctl] = await tx<{ automation_stopped: boolean }[]>`select automation_stopped from automation_controls where brand_id = ${brandId}`;
+    const s = await getSettings(tx, brandId);
+    const state = await cycleState(tx, brandId, now);
+    const { run, skipped } = eligibleActions(actions, {
+      authorization: auth, policyVersionId: policy.account?.id ?? "none", planPolicyVersionId: plan.policyVersionId ?? "missing",
+      stopped: !!ctl?.automation_stopped || s.status === "stopped", cyclePaused: !state.enabled,
+      discoveryStopped: s.discoveryStopped || !!(s.suppressTestsUntil && s.suppressTestsUntil > now), now,
+    });
+    const priced = await reprice(tx, brandId, plan, actions, run, skipped);
+    for (const sk of skipped) {
+      await tx`update plan_actions set exec_status = ${sk.reason === AUTOMATION_STOPPED ? "cancelled" : "skipped"}, skip_reason = ${sk.reason}
+        where id = ${sk.id} and exec_status in ('not_dispatched', 'deferred')`;
+    }
+    return { plan, run: priced, auth };
+  });
+}
+
+/** Marks the plan done once nothing is left to send, and says what happened. */
+async function close(brandId: string, plan: PlanRow, caller: Caller): Promise<string> {
+  return withSystem(async (tx) => {
+    await cycleLock(tx, brandId);
+    const rows = await tx<{ exec_status: string; n: number }[]>`select exec_status, count(*)::int as n from plan_actions where plan_id = ${plan.id} group by exec_status`;
+    const n = (s: string) => rows.find((r) => r.exec_status === s)?.n ?? 0;
+    const open = n("not_dispatched") + n("deferred") + n("dispatched");
+    const summary = `${n("executed")} ran, ${n("skipped") + n("cancelled")} skipped${n("failed") ? `, ${n("failed")} failed` : ""}${n("ambiguous") ? `, ${n("ambiguous")} unconfirmed` : ""}`;
+    if (open > 0) return `Running: ${summary}, ${open} waiting`;
+    const [done] = await tx`update daily_plans set status = 'done' where id = ${plan.id} and status = 'executing' returning id`;
+    if (done) {
+      await raiseAlert(tx, {
+        brandId, severity: n("failed") || n("ambiguous") ? "warning" : "info", kind: "cycle_result", title: "Tonight's plan ran", body: `${summary}.`,
+        dedupeKey: `cycle_result:${plan.id}`, adAccountMetaId: plan.adAccountMetaId, link: "/autopilot", evidence: { planId: plan.id, version: plan.version, counts: Object.fromEntries(rows.map((r) => [r.exec_status, r.n])) },
+      });
+      await audit(tx, { brandId, actor: `system:cycle:${caller}`, action: "cycle.plan_ran", target: `plan:${plan.id}`, detail: { counts: Object.fromEntries(rows.map((r) => [r.exec_status, r.n])) } });
+    }
+    return `Ran: ${summary}`;
+  });
+}
+
+// ------------------------------------------------------------------------------------------ entry points
+
+/**
+ * The 10 PM run (and "Run approved actions now"). A repeat call for the same slot returns the stored result
+ * once every plan is finished; until then it resumes: actions still not dispatched or deferred are picked up.
+ */
+export async function runCutoff(brandId: string, now: Date, opts: { caller: Caller; factory?: AdapterFactory; user?: { id: string } }): Promise<CutoffReport> {
+  const s = slotFor("cutoff", now);
+  if ("refused" in s) throw new UserError(s.refused);
+  const factory = opts.factory ?? defaultFactory;
+  const begun = await withSystem((tx) => beginRun(tx, brandId, "cutoff", s.slot, opts.caller));
+  if (begun.finished && begun.run.result) return begun.run.result as unknown as CutoffReport;
+
+  const report: CutoffReport = { slot: s.slot.toISOString(), plans: [] };
+  try {
+    const plans = await withSystem((tx) => currentPlans(tx, brandId, s.cycleDate));
+    for (const p of plans) {
+      const prep = await prepare(brandId, p.id, now);
+      let result = prep.result ?? null;
+      if (!result) {
+        if (!prep.auth) result = await close(brandId, prep.plan, opts.caller);
+        else {
+          const note = `Standing authorization ${prep.auth.id}, plan v${prep.plan.version}, review closed ${clockLabel(prep.plan.reviewClosesAt ?? now)}`;
+          const ctx: RunCtx = { brandId, plan: prep.plan, auth: prep.auth, note, factory, now, caller: opts.caller };
+          for (const a of prep.run) await runAction(ctx, a);
+          result = await close(brandId, prep.plan, opts.caller);
+        }
+      }
+      const rows = (await withSystem((tx) => tx`select * from plan_actions where plan_id = ${p.id} order by priority, created_at, id`)).map(toAction);
+      report.plans.push({
+        planId: p.id, account: p.adAccountMetaId, version: p.version, result,
+        actions: rows.map((r) => ({ id: r.id, kind: r.kind, exec_status: r.execStatus, reason: r.skipReason })),
+      });
+    }
+    const statuses = await withSystem((tx) => tx<{ status: string }[]>`select status from daily_plans where brand_id = ${brandId} and cycle_date = ${s.cycleDate} and status <> 'superseded'`);
+    const finished = statuses.every((x) => TERMINAL_PLAN.includes(x.status));
+    await withSystem(async (tx) => {
+      await finishRun(tx, begun.run.id, finished ? "done" : "partial", report as unknown as Record<string, unknown>);
+      await audit(tx, { brandId, actor: opts.user ? `user:${opts.user.id}` : `system:cycle:${opts.caller}`, action: "cycle.cutoff", detail: { slot: report.slot, caller: opts.caller, plans: report.plans.map((p) => ({ planId: p.planId, result: p.result })) } });
+    });
+    return report;
+  } catch (e) {
+    await withSystem((tx) => finishRun(tx, begun.run.id, "failed", report as unknown as Record<string, unknown>, e instanceof Error ? e.message : String(e)));
+    throw e;
+  }
+}
+
+/** "Run approved actions now": the owner runs the same cutoff, under the same keys, once review has closed and before 11:59 PM. */
+export async function runApprovedNow(brandId: string, user: { id: string; role: string }, now: Date, factory?: AdapterFactory): Promise<CutoffReport> {
+  if (user.role !== "owner") throw new UserError("Only the owner can run approved actions now");
+  const s = slotFor("cutoff", now);
+  if ("refused" in s) throw new UserError("Approved actions can run only after review closes and before 11:59 PM");
+  const plans = (await withSystem((tx) => currentPlans(tx, brandId, s.cycleDate))).filter((p) => ["published", "review_closed", "executing"].includes(p.status));
+  if (plans.length === 0) throw new UserError("There is no plan to run tonight");
+  const open = plans.filter((p) => p.status === "published" && (!p.reviewClosesAt || now < p.reviewClosesAt));
+  if (open.length === plans.length) {
+    const first = open.map((p) => p.reviewClosesAt).filter((d): d is Date => !!d).sort((x, y) => x.getTime() - y.getTime())[0];
+    throw new UserError(first ? `Review is still open until ${clockLabel(first)}` : "Review is still open");
+  }
+  return runCutoff(brandId, now, { caller: "owner_manual", factory, user });
+}

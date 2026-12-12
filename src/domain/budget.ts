@@ -80,7 +80,7 @@ interface OwnerRow {
  * Objects that can spend: budget owners that are active, or scheduled to start, in accounts of
  * the given currency within the tenant. Includes unmanaged (imported, monitor-only) objects.
  */
-async function liveOwners(tx: Tx, tenantId: string, currency: string): Promise<OwnerRow[]> {
+async function liveOwners(tx: Db, tenantId: string, currency: string): Promise<OwnerRow[]> {
   return tx<OwnerRow[]>`
     select o.id, o.brand_id, o.ad_account_meta_id, o.meta_id, o.campaign_meta_id, o.management, o.daily_budget_minor,
       o.lifetime_budget_minor, o.budget_remaining_minor, o.end_time, o.start_time, o.effective_status, o.status, a.currency
@@ -112,6 +112,54 @@ export async function reserveBudget(tx: Tx, r: ReservationRequest, now = new Dat
     if (locked.length === 0) return { ok: false, reason: `Budget owner ${r.budgetOwnerMetaId} is not in the local mirror; sync first` };
   }
 
+  const measured = await ledgerChecks(tx, r, now);
+  if (!measured.ok) return measured;
+  const { checks, exposure } = measured;
+
+  let minHeadroom: bigint | null = null;
+  for (const c of checks) {
+    const headroom = c.limit - c.used;
+    if (minHeadroom === null || headroom < minHeadroom) minHeadroom = headroom;
+    if (c.used + r.dailyDeltaMinor > c.limit) {
+      return { ok: false, reason: `${c.scope} limit: ${formatMoney(c.used, r.currency)} a day already committed + ${formatMoney(r.dailyDeltaMinor, r.currency)} new is more than the ${formatMoney(c.limit, r.currency)} daily limit`, exposure };
+    }
+  }
+
+  // (3) insert; the UNIQUE(proposal_id) makes a second reservation for the same proposal fail
+  const [row] = await tx<{ id: string }[]>`
+    insert into budget_reservations (brand_id, tenant_id, proposal_id, ad_account_meta_id, budget_owner_meta_id, currency, daily_delta_minor, account_date,
+      window_start, window_end, schedule_item_id, schedule_version)
+    values (${r.brandId}, ${r.tenantId}, ${r.proposalId}, ${r.adAccountId}, ${r.budgetOwnerMetaId}, ${r.currency}, ${r.dailyDeltaMinor}, ${r.accountDate},
+      ${windowOf(r)?.start ?? null}, ${windowOf(r)?.end ?? null}, ${r.scheduleItemId ?? null}, ${r.scheduleVersion ?? null})
+    on conflict do nothing returning id`;
+  if (!row) return { ok: false, reason: "This proposal already holds a reservation", exposure };
+  return { ok: true, reservationId: row.id, exposure, headroomMinor: (minHeadroom ?? 0n) - r.dailyDeltaMinor };
+}
+
+const windowOf = (r: { window?: { start: Date; end: Date } | null }) => r.window ?? null;
+
+/** What a headroom check needs: a reservation request without the money, the proposal and the dates. */
+export type HeadroomRequest = Omit<ReservationRequest, "proposalId" | "dailyDeltaMinor" | "accountDate"> & { dailyDeltaMinor?: bigint };
+
+export interface LedgerCheck { scope: string; limit: bigint; used: bigint }
+
+/**
+ * Read-only: the same limits reserveBudget enforces (brand envelope minus reserve, experiment allocation,
+ * account and campaign envelopes, portfolio), each with what is already committed. Takes no lock and
+ * writes nothing; a later reservation still decides. Used to re-price a plan before it runs.
+ */
+export async function budgetHeadroom(tx: Db, r: HeadroomRequest, now = new Date()): Promise<{ ok: true; checks: LedgerCheck[] } | { ok: false; reason: string }> {
+  try {
+    minorUnitDigits(r.currency);
+  } catch (e) {
+    if (e instanceof UnknownCurrencyError) return { ok: false, reason: e.message };
+    throw e;
+  }
+  const m = await ledgerChecks(tx, r, now);
+  return m.ok ? { ok: true, checks: m.checks } : { ok: false, reason: m.reason };
+}
+
+async function ledgerChecks(tx: Db, r: HeadroomRequest, now: Date): Promise<{ ok: true; checks: LedgerCheck[]; exposure: Record<string, ExposureLine[]> } | { ok: false; reason: string; exposure?: Record<string, ExposureLine[]> }> {
   const p = r.policy;
   const brandEnvelope = p.brand?.daily_envelope_minor ?? null;
   if (brandEnvelope === null) return { ok: false, reason: "No brand daily envelope: blank limits never grant spend authority" };
@@ -119,7 +167,7 @@ export async function reserveBudget(tx: Tx, r: ReservationRequest, now = new Dat
   if (p.account && p.account.daily_envelope_minor !== null && p.account.currency !== r.currency) return { ok: false, reason: "Account envelope currency differs from account currency" };
 
   // per-change caps
-  if (r.budgetOwnerMetaId && !r.isExperiment) {
+  if (r.budgetOwnerMetaId && !r.isExperiment && r.dailyDeltaMinor !== undefined) {
     const [cur] = await tx<{ daily_budget_minor: bigint | null }[]>`select daily_budget_minor from meta_objects where meta_id = ${r.budgetOwnerMetaId}`;
     const base = cur?.daily_budget_minor ?? 0n;
     const capAbs = p.brand?.max_increase_minor ?? null;
@@ -205,25 +253,7 @@ export async function reserveBudget(tx: Tx, r: ReservationRequest, now = new Dat
   if (!portfolio) return { ok: false, reason: `No portfolio daily limit for ${r.currency}: blank limits never grant spend authority`, exposure };
   checks.push({ scope: "portfolio", limit: portfolio.daily_limit_minor, lines: exposure.portfolio });
 
-  let minHeadroom: bigint | null = null;
-  for (const c of checks) {
-    const used = sum(c.lines);
-    const headroom = c.limit - used;
-    if (minHeadroom === null || headroom < minHeadroom) minHeadroom = headroom;
-    if (used + r.dailyDeltaMinor > c.limit) {
-      return { ok: false, reason: `${c.scope} limit: ${formatMoney(used, r.currency)} a day already committed + ${formatMoney(r.dailyDeltaMinor, r.currency)} new is more than the ${formatMoney(c.limit, r.currency)} daily limit`, exposure };
-    }
-  }
-
-  // (3) insert; the UNIQUE(proposal_id) makes a second reservation for the same proposal fail
-  const [row] = await tx<{ id: string }[]>`
-    insert into budget_reservations (brand_id, tenant_id, proposal_id, ad_account_meta_id, budget_owner_meta_id, currency, daily_delta_minor, account_date,
-      window_start, window_end, schedule_item_id, schedule_version)
-    values (${r.brandId}, ${r.tenantId}, ${r.proposalId}, ${r.adAccountId}, ${r.budgetOwnerMetaId}, ${r.currency}, ${r.dailyDeltaMinor}, ${r.accountDate},
-      ${w?.start ?? null}, ${w?.end ?? null}, ${r.scheduleItemId ?? null}, ${r.scheduleVersion ?? null})
-    on conflict do nothing returning id`;
-  if (!row) return { ok: false, reason: "This proposal already holds a reservation", exposure };
-  return { ok: true, reservationId: row.id, exposure, headroomMinor: (minHeadroom ?? 0n) - r.dailyDeltaMinor };
+  return { ok: true, checks: checks.map((c) => ({ scope: c.scope, limit: c.limit, used: sum(c.lines) })), exposure };
 }
 
 export async function settleReservation(db: Db, proposalId: string, outcome: "committed" | "released"): Promise<void> {

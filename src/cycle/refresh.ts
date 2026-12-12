@@ -10,6 +10,7 @@ import type { AdapterFactory } from "@/domain/executor";
 import { manilaDate, slotFor } from "./clock";
 import { beginRun, finishRun, type Caller } from "./runs";
 import { cycleState } from "./authorization";
+import { expireStalePlans } from "./expire";
 
 export type AccountStatus = "done" | "partial" | "deferred" | "failed";
 export interface RefreshReport {
@@ -35,6 +36,7 @@ export async function refreshData(brandId: string, now: Date, opts: { caller: Ca
 
   const s = slotFor("refresh", now);
   if ("refused" in s) throw new Error(s.refused); // refresh has no closed window
+  await withSystem((tx) => expireStalePlans(tx, brandId, now));
   const begun = await withSystem((tx) => beginRun(tx, brandId, "refresh", s.slot, opts.caller));
   if (begun.finished && begun.run.result) return begun.run.result as unknown as RefreshReport;
 

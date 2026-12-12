@@ -9,6 +9,7 @@ import { localTime } from "@/domain/slots";
 import { activeAuthorization } from "./authorization";
 import { MANILA, manilaAt, reviewClose, slotFor } from "./clock";
 import { decisionEvidence, type DecisionEvidence, type EvidenceMove } from "./evidence";
+import { expireStalePlans } from "./expire";
 import { cycleLock } from "./invalidate";
 import type { Caller } from "./runs";
 
@@ -115,7 +116,7 @@ const REVIEWERS = ["owner", "operator", "approver"];
 /* eslint-disable @typescript-eslint/no-explicit-any */
 const day = (v: unknown): string => (typeof v === "string" ? v.slice(0, 10) : (v as Date).toISOString().slice(0, 10));
 
-function toPlan(r: any): PlanRow {
+export function toPlan(r: any): PlanRow {
   return {
     id: r.id, brandId: r.brand_id, adAccountMetaId: r.ad_account_meta_id, cycleDate: day(r.cycle_date), version: r.version, status: r.status, summary: r.summary,
     projectedSpendMinor: r.projected_spend_minor === null ? null : BigInt(r.projected_spend_minor), currency: r.currency, publishedAt: r.published_at, reviewClosesAt: r.review_closes_at,
@@ -123,7 +124,7 @@ function toPlan(r: any): PlanRow {
   };
 }
 
-function toAction(r: any): PlanActionRow {
+export function toAction(r: any): PlanActionRow {
   return {
     id: r.id, planId: r.plan_id, brandId: r.brand_id, adAccountMetaId: r.ad_account_meta_id, moveId: r.move_id, kind: r.kind, level: r.level, metaId: r.meta_id,
     campaignMetaId: r.campaign_meta_id, adsetMetaId: r.adset_meta_id, assetId: r.asset_id, postId: r.post_id, previous: r.previous, proposed: r.proposed, startAt: r.start_at,
@@ -166,6 +167,7 @@ interface MetaRow { level: string; meta_id: string; parent_meta_id: string | nul
 export async function submitPlan(tx: Db, brandId: string, input: PlanSubmission, now: Date, caller: Caller): Promise<{ plan: PlanRow; rejected: Array<{ move_id: string; reason: string }> }> {
   const sub = PlanSubmission.parse(input);
   await lock(tx, brandId);
+  await expireStalePlans(tx, brandId, now);
   const slot = slotFor("plan", now);
   if ("refused" in slot) throw new UserError(slot.refused);
   const cycleDate = slot.cycleDate;

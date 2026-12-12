@@ -521,20 +521,51 @@ export async function approveDiscoveryBatch(tx: Db, brandId: string, batchId: st
   return approveFolderBatchAs(tx, brandId, batchId, seenVersion, { kind: "autopilot", policyVersionKey }, "Autopilot discovery test");
 }
 
-type Approver = { kind: "user"; user: { id: string; role: string } } | { kind: "autopilot"; policyVersionKey: string };
+/**
+ * The daily cycle's 10 PM run (Ruling R1): the owner's standing authorization for the account stands in for
+ * the click, recorded as an approval by the owner who gave it, bound to this exact proposal. Only for a
+ * discovery batch the cycle itself prepared; copy the claims check flagged for a person is never approved.
+ */
+export interface StandingApproval {
+  authorizationId: string;
+  adAccountId: string;
+  /** The owner who saved the authorization (cycle_authorizations.approved_by). */
+  approvedBy: string;
+  /** "Standing authorization <id>, plan v<n>, review closed <time>". */
+  note: string;
+  /** "cycle:<plan action id>". */
+  ruleRef: string;
+}
+
+export async function approveStandingBatch(tx: Db, brandId: string, batchId: string, seenVersion: number, standing: StandingApproval): Promise<{ proposalId: string; ads: number }> {
+  return approveFolderBatchAs(tx, brandId, batchId, seenVersion, { kind: "standing", standing }, standing.note);
+}
+
+/** The approver must still be the brand's owner when the standing authorization is used. */
+export async function requireStandingOwner(tx: Db, brandId: string, userId: string): Promise<void> {
+  const [m] = await tx<{ role: string }[]>`select role from brand_memberships where brand_id = ${brandId} and user_id = ${userId}`;
+  if (m?.role !== "owner") throw new LaunchError(STANDING_OWNER_GONE);
+}
+export const STANDING_OWNER_GONE = "The owner who gave the standing authorization is no longer the owner";
+
+type Approver = { kind: "user"; user: { id: string; role: string } } | { kind: "autopilot"; policyVersionKey: string } | { kind: "standing"; standing: StandingApproval };
 
 async function approveFolderBatchAs(tx: Db, brandId: string, batchId: string, seenVersion: number, who: Approver, note: string): Promise<{ proposalId: string; ads: number }> {
   const [locked] = await tx<FolderBatchRow[]>`select * from schedule_batches where id = ${batchId} and brand_id = ${brandId} and kind in ('folder', 'reuse') for update`;
   if (!locked) throw new LaunchError("Launch batch not found");
   if (locked.version !== seenVersion) throw new LaunchError("This batch changed after you opened it. Review it again before approving.");
   if (who.kind === "autopilot" && (locked.purpose !== "discovery" || locked.requested_by !== "agent:autopilot")) throw new LaunchError("Autopilot can only approve its own discovery tests");
+  if (who.kind === "standing") {
+    if (locked.purpose !== "discovery" || locked.requested_by !== "agent:cycle") throw new LaunchError("The daily cycle can only approve its own tests");
+    await requireStandingOwner(tx, brandId, who.standing.approvedBy);
+  }
   const sum = await approvalSummary(tx, batchId);
   if (sum.blockers.length) throw new LaunchError(sum.blockers.join(". "));
-  if (who.kind === "autopilot") {
+  if (who.kind !== "user") {
     const flagged = await tx`select 1 from schedule_items i join variants v on v.id = i.variant_id where i.batch_id = ${batchId} and v.internal_screening = 'needs_review'`;
-    if (flagged.length) throw new LaunchError("The claims check asked a person to read this copy; Autopilot does not approve it");
+    if (flagged.length) throw new LaunchError(who.kind === "standing" ? "The claims check asked a person to read this copy; the daily cycle does not approve it" : "The claims check asked a person to read this copy; Autopilot does not approve it");
   }
-  const actor = who.kind === "user" ? `user:${who.user.id}` : "agent:autopilot";
+  const actor = who.kind === "user" ? `user:${who.user.id}` : who.kind === "standing" ? "agent:cycle" : "agent:autopilot";
   const [t] = await tx<{ id: string; version: number; ad_account_meta_id: string; currency: string; timezone: string; start_at: Date; end_at: Date; budget_basis: string; test_daily_budget_minor: bigint; lifetime_budget_minor: bigint | null; existing_adset_meta_id: string | null; parent_campaign_meta_id: string | null }[]>`
     select * from launch_templates where id = ${locked.template_id}`;
   const audSets = sum.audiences.filter((a) => sum.ready.some((r) => r.audience_row_id === a.id));
@@ -561,8 +592,8 @@ async function approveFolderBatchAs(tx: Db, brandId: string, batchId: string, se
     dataWindow: {},
     spendAtRiskMinor: sum.maxCommitmentMinor,
     currency: t.currency,
-    ruleRef: who.kind === "user" ? "launch.folder_batch" : "autopilot.discovery_test",
-    proposedBy: who.kind === "user" ? "system:launch" : "agent:autopilot",
+    ruleRef: who.kind === "user" ? "launch.folder_batch" : who.kind === "standing" ? who.standing.ruleRef : "autopilot.discovery_test",
+    proposedBy: who.kind === "user" ? "system:launch" : who.kind === "standing" ? "agent:cycle" : "agent:autopilot",
   });
   if (who.kind === "user") {
     // a person who approves copy the claims check flagged takes that decision on record
@@ -571,6 +602,11 @@ async function approveFolderBatchAs(tx: Db, brandId: string, batchId: string, se
     }
     const ttl = Math.max(24, Math.ceil((t.start_at.getTime() - Date.now()) / 3_600_000) + 24);
     await decideProposal(tx, proposal.id, who.user, "approve", (proposal as ProposalRow).input_hash, note, ttl);
+  } else if (who.kind === "standing") {
+    // R1: an approval by the owner who gave the standing authorization, bound to this exact proposal version
+    const ttl = Math.max(24, Math.ceil((t.start_at.getTime() - Date.now()) / 3_600_000) + 24);
+    if (proposal.status !== "pending") throw new LaunchError(`This launch was already ${proposal.status}`);
+    await decideProposal(tx, proposal.id, { id: who.standing.approvedBy, role: "owner" }, "approve", (proposal as ProposalRow).input_hash, note, ttl);
   } else {
     await tx`update proposals set status = 'approved', decided_at = now(), status_reason = ${`Covered by the owner's Autopilot policy ${who.policyVersionKey}`} where id = ${proposal.id} and status = 'pending'`;
   }
@@ -578,7 +614,7 @@ async function approveFolderBatchAs(tx: Db, brandId: string, batchId: string, se
     await tx`update schedule_items set status = 'queued', status_reason = 'Approved: waiting to be sent to Meta', proposal_id = ${proposal.id}, updated_at = now() where id = ${r.id}`;
     await tx`insert into schedule_events (item_id, brand_id, from_status, to_status, version, reason, actor) values (${r.id}, ${brandId}, 'review_pending', 'queued', ${r.version}, 'Approved', ${actor})`;
   }
-  await tx`update schedule_batches set status = 'approved', proposal_id = ${proposal.id}, approved_by = ${who.kind === "user" ? who.user.id : null}, approved_at = now(), approval_note = ${note}, updated_at = now() where id = ${batchId}`;
+  await tx`update schedule_batches set status = 'approved', proposal_id = ${proposal.id}, approved_by = ${who.kind === "user" ? who.user.id : who.kind === "standing" ? who.standing.approvedBy : null}, approved_at = now(), approval_note = ${note}, updated_at = now() where id = ${batchId}`;
   await enqueue(tx, { kind: "launch_batch_execute", lane: laneForAccount(t.ad_account_meta_id), brandId, isWrite: true, priority: 45, payload: { batchId, version: locked.version }, idempotencyKey: `launch_exec:${batchId}:v${locked.version}`, maxAttempts: 8 });
   await resolveAlert(tx, brandId, `launch_review:${batchId}`);
   await audit(tx, { brandId, actor, action: "launch.batch_approved", target: batchId, proposalId: proposal.id, detail: { ads: sum.ready.length, version: locked.version, max: formatMoney(sum.maxCommitmentMinor, t.currency), by: who.kind } });
