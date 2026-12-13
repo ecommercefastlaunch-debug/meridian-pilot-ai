@@ -25,8 +25,8 @@ import { batchFootprint, FUNDING_DID_NOT_RUN, NOT_RUN_BY_CUTOFF, recoverDispatch
 import { finishedOutcome, NOTHING_SENT } from "./outcome";
 import { cycleLock } from "./invalidate";
 import { currentPlans, toAction, toPlan, type PlanActionRow, type PlanRow } from "./plans";
-import { recheckPlans } from "./refresh";
 import { recordAfterExecuted } from "./record-after";
+import { revalidatePlans } from "./revalidate";
 import { beginRun, finishRun, type Caller } from "./runs";
 
 export { expireStalePlans } from "./expire";
@@ -554,7 +554,8 @@ async function prepare(brandId: string, planId: string, now: Date): Promise<{ pl
       return { plan, run: [], auth: null, result: plan.reviewClosesAt ? `Review still open until ${clockLabel(plan.reviewClosesAt)}` : "Review still open" };
     }
     if (plan.status !== "executing") {
-      await recheckPlans(tx, brandId, now); // objects that changed or vanished since the plan was made
+      // before the first dispatch: objects that changed or vanished, and actions today's evidence no longer supports (decision 7)
+      await revalidatePlans(tx, brandId, now);
       await tx`update daily_plans set status = 'review_closed' where id = ${plan.id}`;
       await tx`update daily_plans set status = 'executing' where id = ${plan.id}`;
       plan.status = "executing";

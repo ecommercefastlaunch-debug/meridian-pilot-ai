@@ -15,6 +15,7 @@ import { expireStalePlans } from "./expire";
 import { followUnknownLaunches, reconcileUnknownWrites } from "./unknown-writes";
 import { cycleLock } from "./invalidate";
 import { reviewIncreases } from "./increases";
+import { revalidatePlans } from "./revalidate";
 
 export type AccountStatus = "done" | "partial" | "deferred" | "failed";
 export interface RefreshReport {
@@ -33,7 +34,7 @@ const LEVEL_WORD: Record<string, string> = { campaign: "campaign", adset: "ad se
  * Read-only refresh that Duet calls four times a day. It reads back writes whose outcome was unknown (reconcileUnknownWrites),
  * syncs every granted ad account, runs the schedule monitor,
  * brings the tests up to date with what that verified (reconcileTests), runs the enqueue-only housekeeping, and at
- * 18:00 Manila re-checks today's plans. It never writes to Meta.
+ * 18:00 Manila revalidates today's plans (revalidate.ts). It never writes to Meta.
  * A cut-short run is stored as partial and the next call for the same slot resumes it.
  */
 export async function refreshData(brandId: string, now: Date, opts: { caller: Caller; budgetMs?: number; factory?: AdapterFactory }): Promise<RefreshReport> {
@@ -90,7 +91,8 @@ export async function refreshData(brandId: string, now: Date, opts: { caller: Ca
     if (accounts.some((a) => a.status === "done")) await withSystem((tx) => refreshCandidates(tx, brandId)).catch(() => undefined); // no Autopilot settings yet is fine
     await tick(now).catch(() => undefined);
   }
-  if (slotHm(s.slot) === "18") report.flagged = await withSystem((tx) => recheckPlans(tx, brandId, now));
+  // at 18:00 the stored plan is re-derived from this evidence: what stopped qualifying is removed (decision 7)
+  if (slotHm(s.slot) === "18") report.flagged = await withSystem((tx) => revalidatePlans(tx, brandId, now));
   if (!outOfTime()) await syncNotion(brandId).catch(() => undefined); // no-op without a token and link
 
   report.partial = !allDone;

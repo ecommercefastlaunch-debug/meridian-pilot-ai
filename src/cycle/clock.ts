@@ -74,3 +74,8 @@ export function reviewClose(publishedAt: Date, cycleDate: string): Date {
   const full = new Date(publishedAt.getTime() + 2 * 3_600_000);
   return full > floor ? full : floor;
 }
+
+/** When the next noon plan is made: "12:00 PM on <the next Manila date>". */
+export function nextPlanLabel(now: Date): string {
+  return `${label(WINDOWS.plan.start)} on ${addDaysLocal(manilaDate(now), 1)}`;
+}

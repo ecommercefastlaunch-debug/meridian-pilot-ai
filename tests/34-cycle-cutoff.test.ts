@@ -1066,7 +1066,8 @@ describe("account and scope (finish-core)", () => {
       await cutoff(TEN, c.factory);
       const rows = await actionsNow();
       expect(byMove(rows, moveOf("pause", LOSER)).execStatus).toBe("executed");
-      expect(byMove(rows, moveOf("budget_increase", READY)).skipReason).toMatch(/^Cash ceiling:/);
+      // revalidation before the first dispatch re-derives the plan: the ceiling no longer has room, so the increase is removed (decision 7)
+      expect(byMove(rows, moveOf("budget_increase", READY)).skipReason).toMatch(/^No longer qualifies: Cash ceiling:/);
       expect(c.writes).not.toContain(`setDailyBudget:${READY}`);
     } finally {
       await db()`update policy_versions set lifetime_envelope_minor = null where id = ${version}`;
@@ -1148,17 +1149,44 @@ describe("audit reproductions (finish-core step 1)", () => {
     });
   });
 
-  it.fails("an unchanged ad set with worse purchases since noon is not raised at 22:00", async () => {
+  it("an unchanged ad set with worse purchases since noon is not raised at 22:00", async () => {
     await published([moveOf("pause", LOSER), moveOf("budget_increase", READY)]);
-    // after the plan was published, the ad set's purchases fall to nothing; the ad set itself is unchanged on Meta
-    await db()`update insights_daily set actions = '{"purchase":0}' where object_meta_id = ${READY}`;
+    // after the plan was published, the ad set's purchases fall to nothing (read by the 21:30 sync); the ad set itself is unchanged on Meta
+    await db()`update insights_daily set actions = '{"purchase":0}', fetched_at = ${at(D, "21:30")} where object_meta_id = ${READY}`;
     try {
       const c = countingFactory();
       await cutoff(TEN, c.factory);
-      const inc = byMove(await actionsNow(), moveOf("budget_increase", READY));
-      expect({ execStatus: inc.execStatus, raised: c.writes.includes(`setDailyBudget:${READY}`) }).toEqual({ execStatus: expect.not.stringMatching(/^executed$/), raised: false }); // fails until Task 12 re-checks the profit maths at the cutoff
+      const rows = await actionsNow();
+      const inc = byMove(rows, moveOf("budget_increase", READY));
+      expect({ execStatus: inc.execStatus, raised: c.writes.includes(`setDailyBudget:${READY}`) }).toEqual({ execStatus: "skipped", raised: false });
+      expect(inc.skipReason).toMatch(/^No longer qualifies: .* The next plan is made at 12:00 PM on 2026-12-13\.$/);
+      expect(byMove(rows, moveOf("pause", LOSER)).execStatus).toBe("executed");
     } finally {
-      await db()`update insights_daily set actions = '{"purchase":2}' where object_meta_id = ${READY}`;
+      await db()`update insights_daily set actions = '{"purchase":2}', fetched_at = ${at(D, "11:30")} where object_meta_id = ${READY}`;
+    }
+  });
+
+  it("late review: a plan published at 9:10 PM is revalidated when the owner's run starts at 11:15 PM, not at 10 PM", async () => {
+    await published([moveOf("pause", LOSER), moveOf("budget_increase", READY)], at(D, "21:10"));
+    try {
+      // at 10:30 PM a sync reads the ad set's purchases falling to nothing; the ad set itself is unchanged on Meta
+      await setNow(at(D, "22:30"));
+      await db()`update insights_daily set actions = '{"purchase":0}', fetched_at = ${at(D, "22:30")} where object_meta_id = ${READY}`;
+      await stampSync(brand, acct, at(D, "22:30"));
+      const c = countingFactory();
+      const early = await cutoff(TEN, c.factory);
+      expect(early.plans[0].result).toBe("Review still open until 11:10 PM");
+      expect((await actionsNow()).map((a) => [a.reviewStatus, a.execStatus])).toEqual([["pending", "not_dispatched"], ["pending", "not_dispatched"]]);
+      await setNow(at(D, "23:15"));
+      await runApprovedNow(brand, owner, at(D, "23:15"), c.factory);
+      const rows = await actionsNow();
+      const inc = byMove(rows, moveOf("budget_increase", READY));
+      expect(inc.execStatus).toBe("skipped");
+      expect(inc.skipReason).toMatch(/^No longer qualifies: .* The next plan is made at 12:00 PM on 2026-12-13\.$/);
+      expect(byMove(rows, moveOf("pause", LOSER)).execStatus).toBe("executed");
+      expect(c.writes).toEqual([`setStatus:${LOSER}`]);
+    } finally {
+      await db()`update insights_daily set actions = '{"purchase":2}', fetched_at = ${at(D, "11:30")} where object_meta_id = ${READY}`;
     }
   });
 });
