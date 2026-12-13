@@ -457,6 +457,24 @@ export async function testCreative(tx: Db, brandId: string, req: {
   return { test: t, funded: fund, constraint, duplicate: false };
 }
 
+/** The one audience a cycle test uses today: the brand's broad targeting (one variable per test). */
+export const BROAD_AUDIENCE = { ref: "broad", name: "a broad audience" } as const;
+
+/** Hooks are untrusted text: shown as text only, with links, handles and addresses dropped and spacing collapsed. */
+const hookText = (t: string | null) => (t ?? "").replace(/\S*(https?:\/\/|www\.)\S*/gi, "").replace(/\S*@\S*/g, "").replace(/"/g, "'").replace(/\s+/g, " ").trim();
+
+/**
+ * What a test of this candidate would show, in two plain sentences, built only from the candidate's own fields: its source
+ * id, its hook (never the post's text beyond it, never a link), the offer and the audience. createTest stores it on the
+ * test; the noon plan shows it on the move.
+ */
+export function hypothesisFor(c: { source: Candidate["source"]; sourceRef: string; hook: string | null; offerName: string; audienceName: string }): string {
+  const hook = hookText(c.hook);
+  return c.source === "post"
+    ? `Existing post ${c.sourceRef} ("${hook || "(no text)"}") can sell ${c.offerName} at or below the cost per purchase limit when run on its own to ${c.audienceName}.`
+    : `Drive creative ${c.sourceRef} with the hook "${hook || "(no text)"}" can sell ${c.offerName} at or below the cost per purchase limit when run on its own to ${c.audienceName}.`;
+}
+
 interface LaunchOpts { startAt?: Date | null; standing?: StandingApproval; livePost?: PagePost | PostGone }
 
 async function createTest(tx: Db, s: AutopilotSettings, c: Candidate, o: { key: string; actor: string; launch: boolean; policyKey: string; now: Date; dailyMinor?: bigint } & LaunchOpts): Promise<TestRow> {
@@ -471,17 +489,14 @@ async function createTest(tx: Db, s: AutopilotSettings, c: Candidate, o: { key: 
   let pageId = offer.default_page_meta_id;
   let destination: string | null = offer.approved_urls[0] ?? null;
   let sourceRef = c.video_id ?? "";
-  let hypothesis = "";
   if (c.source === "post") {
     const src = c.asset_id && c.post_id ? await postSource(tx, s.brandId, c.asset_id, c.post_id) : null;
     if (!src) throw new DiscoveryError("The post behind this creative can no longer be found");
     pageId = src.pageId;
     destination = offer.approved_urls.find((u) => norm(u) === norm(src.ctaLink)) ?? null;
     sourceRef = src.postId;
-    hypothesis = `Existing post ${src.postId} ("${(src.message ?? "").replace(/\s+/g, " ").slice(0, 60)}") can sell ${offer.name} at or below the cost per purchase limit when run on its own to a broad audience.`;
-  } else {
-    hypothesis = `Drive creative ${c.video_id} with the hook "${c.hook ?? "(no text)"}" can sell ${offer.name} at or below the cost per purchase limit when run on its own to a broad audience.`;
   }
+  const hypothesis = hypothesisFor({ source: c.source, sourceRef: c.source === "post" ? sourceRef : c.video_id ?? c.asset_id ?? "", hook: c.hook, offerName: offer.name, audienceName: BROAD_AUDIENCE.name });
   if (!pageId) throw new DiscoveryError(`The offer "${offer.name}" has no default Facebook Page`);
   if (!destination) throw new DiscoveryError(`No approved landing page of "${offer.name}" matches this creative`);
   const markets = s.markets.length ? s.markets : offer.markets;

@@ -5,13 +5,13 @@ import { effectivePolicy } from "@/domain/policy";
 import { cashCeiling } from "@/domain/budget";
 import { addDaysLocal, localDate } from "@/domain/slots";
 import { adsetWindow, type Window } from "@/autopilot/loop";
-import { accountSlots, candidateVersion, judge, offeredCandidate, OPEN_STATES, rankedCandidates, testEvidence, type Candidate, type TestEvidence, type TestRow, type Verdict } from "@/autopilot/discovery";
+import { accountSlots, BROAD_AUDIENCE, candidateVersion, hypothesisFor, judge, offeredCandidate, OPEN_STATES, rankedCandidates, testEvidence, type Candidate, type TestEvidence, type TestRow, type Verdict } from "@/autopilot/discovery";
 import { CurrencyError, currentEconomics, thresholds, type Thresholds } from "@/autopilot/economics";
 import { recentDecisions } from "@/autopilot/decisions";
 import { getSettings, type AutopilotSettings } from "@/autopilot/settings";
 import { loadPromotedMediaBuyerSkill } from "@/audience/skill";
 import { activeAuthorization, type CycleAction, type CycleAuthorization } from "./authorization";
-import { allowedMoves, envelopes, type AllowedMove, type CandidateLine, type Hold, type MovesInput, type ScalingLine, type StopInput, type TestLine } from "./moves";
+import { allowedMoves, envelopes, type AllowedMove, type CandidateLine, type Hold, type MovesInput, type NextUp, type ScalingLine, type StopInput, type TestLine } from "./moves";
 import { manilaDate } from "./clock";
 import { EVENT_ACTION_TYPE } from "@/domain/measurement";
 import { baselineWindow, latestIncrease, readBudgetMinor } from "./increases";
@@ -94,6 +94,8 @@ export interface DecisionEvidence {
     spendMinor: string; spend: string; purchases: number; maxSpend: string; maxDays: number; hypothesis: string; verdict: Verdict | null }>;
   ledger: { allocationMinor: string; allocation: string; committedMinor: string; committed: string; testDailyMinor: string | null; openSlots: number; unassignedMinor: string; unassigned: string };
   candidates: Array<{ key: string; sourceType: "drive" | "post"; assetId: string | null; postId: string | null; name: string; rank: number; why: string }>;
+  /** Ranked candidates beyond today's open test slots (at most 5), for tomorrow's earliest slot. Information only: never a move. */
+  nextUp: NextUp[];
   priorLessons: Array<{ kind: string; when: string; outcome: string; lesson: string }>;
   skill: { version: string; guidance: string };
   allowedMoves: EvidenceMove[];
@@ -336,10 +338,14 @@ async function collect(tx: Db, brandId: string, adAccountId: string, now: Date) 
   }
   const assetNames = new Map((await tx<{ id: string; name: string }[]>`
     select id, name from library_assets where id = any(${ranked.map((c) => c.asset_id).filter((x): x is string => !!x)})`).map((r) => [r.id, r.name]));
+  const offerNames = new Map((await tx<{ id: string; name: string }[]>`
+    select id, name from offers where brand_id = ${brandId} and id = any(${[...new Set(ranked.map((c) => c.offer_id).filter((x): x is string => !!x))]})`).map((r) => [r.id, r.name]));
   const candidates: CandidateLine[] = ranked.map((c, k) => ({
     key: c.key, sourceType: c.source, sourceRef: c.ref, assetVersion: c.version, offerId: c.offer_id,
     assetId: c.source === "drive" ? c.asset_id : null, postId: c.source === "post" ? c.post_id : null,
     name: clip(clean((c.asset_id && assetNames.get(c.asset_id)) || c.hook || c.key), 120), rank: k + 1, why: clip(clean((c.reasons ?? []).join("; ")), LESSON_MAX),
+    // the server's own sentence from the candidate's fields (createTest stores the same on the test), never the model's
+    hypothesis: clip(clean(hypothesisFor({ source: c.source, sourceRef: c.ref, hook: c.hook, offerName: (c.offer_id && offerNames.get(c.offer_id)) || "the offer", audienceName: BROAD_AUDIENCE.name })), LESSON_MAX),
   }));
 
   // ---------------------------------------------------------------- authority
@@ -367,6 +373,8 @@ async function collect(tx: Db, brandId: string, adAccountId: string, now: Date) 
     // the brand's per-change limits, as the 10 PM run enforces them (budgetHeadroom): no step is offered above them
     maxIncreasePctBp: policy.brand?.max_increase_pct_bp ?? null, maxIncreaseMinor: big(policy.brand?.max_increase_minor),
     scaleCooldownHours: s.scaleCooldownHours, allowReverse: s.allowReverse, minPurchases: s.minPurchases, now, stop, cash, testMaxDays: s.testMaxDays,
+    // the brand's most per test, as createTest applies it: only when its settings are in this account's currency
+    conversionLagHours: s.conversionLagHours, testMaxSpendCapMinor: s.currency === currency ? s.testMaxSpendMinor : null,
     authorizationExpiresAt: auth?.expires_at ? new Date(auth.expires_at) : null,
   };
   return { acct: { id: adAccountId, name: acct.name, currency, timezone: tz }, s, auth, th, offerId, input, slots, holds, windows, shownTests, candidates, fmt };
@@ -486,6 +494,7 @@ export async function decisionEvidence(tx: Db, brandId: string, adAccountId: str
       testDailyMinor: testDaily?.toString() ?? null, openSlots: open, unassignedMinor: unassigned.toString(), unassigned: fmt(unassigned),
     },
     candidates: c.candidates.map((x) => ({ key: x.key, sourceType: x.sourceType, assetId: x.assetId, postId: x.postId, name: x.name, rank: x.rank, why: x.why })),
+    nextUp: r.nextUp,
     priorLessons,
     skill: { version: skill.version, guidance: clip(body, GUIDANCE_MAX) },
     allowedMoves: r.moves.map((m) => ({ ...m, spendImpactMinor: m.spendImpactMinor.toString(), spendImpact: fmt(m.spendImpactMinor) })),

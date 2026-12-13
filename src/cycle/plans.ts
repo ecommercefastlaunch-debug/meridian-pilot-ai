@@ -9,6 +9,8 @@ import { localTime } from "@/domain/slots";
 import { activeAuthorization } from "./authorization";
 import { MANILA, manilaAt, manilaDate, reviewClose, slotFor } from "./clock";
 import { decisionEvidence, type DecisionEvidence, type EvidenceMove } from "./evidence";
+import { calendarFrom, earliestStart, maxCommitment } from "./calendar";
+import { getSettings } from "@/autopilot/settings";
 import { expireStalePlans } from "./expire";
 import { cycleLock } from "./invalidate";
 import type { Caller } from "./runs";
@@ -81,6 +83,12 @@ export interface PlanActionRow {
   previous: Record<string, unknown> | null;
   proposed: Record<string, unknown> | null;
   startAt: Date | null;
+  /** A launch's calendar as the noon plan set it (and an owner edit re-dated it): its end, the most it can spend, when its first verdict can be made, its hypothesis and audience. Null on other kinds and on launches stored before 0015's calendar. */
+  endAt: Date | null;
+  maxCommitmentMinor: bigint | null;
+  nextCheckAt: Date | null;
+  hypothesis: string | null;
+  audienceRef: string | null;
   spendImpactMinor: bigint;
   fundedBy: string[];
   priority: number;
@@ -134,6 +142,8 @@ export function toAction(r: any): PlanActionRow {
     id: r.id, planId: r.plan_id, brandId: r.brand_id, adAccountMetaId: r.ad_account_meta_id, moveId: r.move_id, kind: r.kind, level: r.level, metaId: r.meta_id,
     campaignMetaId: r.campaign_meta_id, adsetMetaId: r.adset_meta_id, assetId: r.asset_id, postId: r.post_id,
     candidateKey: r.candidate_key ?? null, sourceType: r.source_type ?? null, sourceRef: r.source_ref ?? null, assetVersion: r.asset_version ?? null, previous: r.previous, proposed: r.proposed, startAt: r.start_at,
+    endAt: r.end_at ?? null, maxCommitmentMinor: r.max_commitment_minor == null ? null : BigInt(r.max_commitment_minor), nextCheckAt: r.next_check_at ?? null,
+    hypothesis: r.hypothesis ?? null, audienceRef: r.audience_ref ?? null,
     spendImpactMinor: BigInt(r.spend_impact_minor), fundedBy: [...(r.funded_by ?? [])], priority: r.priority, reason: r.reason, evidence: r.evidence, preconditions: r.preconditions,
     provenance: r.provenance, requestedAt: r.requested_at, expiresAt: r.expires_at, reviewStatus: r.review_status, invalidReason: r.invalid_reason, materialEdit: r.material_edit,
     carriedFrom: r.carried_from, execStatus: r.exec_status, skipReason: r.skip_reason, proposalId: r.proposal_id, idempotencyKey: r.idempotency_key, receipt: r.receipt, createdAt: r.created_at,
@@ -240,12 +250,15 @@ export async function submitPlan(tx: Db, brandId: string, input: PlanSubmission,
     const adset = level === "adset" ? move.metaId : level === "ad" ? o?.parent_meta_id ?? null : null;
     const src = move.kind === "launch_test" ? move.proposed : {};
     const text = (v: unknown) => (typeof v === "string" ? v : null);
+    const instant = (v: unknown) => (typeof v === "string" && !Number.isNaN(Date.parse(v)) ? new Date(v) : null);
+    // a launch's calendar is the recomputed move's (the server derived it; the submission carries only move ids)
     await tx`
       insert into plan_actions (id, plan_id, brand_id, ad_account_meta_id, move_id, kind, level, meta_id, campaign_meta_id, adset_meta_id, asset_id, post_id,
-        candidate_key, source_type, source_ref, asset_version, previous, proposed,
+        candidate_key, source_type, source_ref, asset_version, start_at, end_at, max_commitment_minor, next_check_at, hypothesis, audience_ref, previous, proposed,
         spend_impact_minor, funded_by, priority, reason, evidence, preconditions, provenance, requested_at, expires_at, idempotency_key)
       values (${id}, ${plan.id}, ${brandId}, ${acct}, ${move.moveId}, ${move.kind}, ${level}, ${move.metaId}, ${campaign}, ${adset}, ${move.assetId}, ${move.postId},
         ${move.candidateKey}, ${text(src.sourceType)}, ${text(src.sourceRef)}, ${text(src.assetVersion)},
+        ${instant(src.startAt)}, ${instant(src.endAt)}, ${minorOf(src.maxCommitmentMinor)}, ${instant(src.nextCheckAt)}, ${text(src.hypothesis)}, ${text(src.audienceRef)},
         ${tx.json(move.previous as never)}, ${tx.json(move.proposed as never)}, ${BigInt(move.spendImpactMinor)}, ${move.fundedBy.map((f) => ids.get(f)!)}, ${move.priority}, ${move.reason},
         ${tx.json(move.metrics as never)}, ${tx.json(preconditions as never)}, ${tx.json(provenance as never)}, ${times.requestedAt}, ${times.expiresAt}, ${`plan:${id}:v1`})`;
   }
@@ -427,16 +440,36 @@ export async function editAction(tx: Db, brandId: string, user: User, actionId: 
     proposed.dailyBudgetMinor = budget.toString();
     spendImpact = action.kind === "launch_test" ? budget : budget - (prev ?? 0n);
   }
+  // the launch's calendar: carried as stored, re-dated through the same rule the noon plan used when the start moves
+  let cal = { endAt: action.endAt, maxCommitmentMinor: action.maxCommitmentMinor, nextCheckAt: action.nextCheckAt };
+  const daily = minorOf(proposed.dailyBudgetMinor);
   if (change.startAt !== undefined) {
     if (action.kind !== "launch_test") throw new UserError("Only a new test can have a start time");
     if (change.startAt && change.startAt <= now) throw new UserError("Pick a start time in the future");
-    if (change.startAt) {
-      // a later start never stretches the owner's grant: the test must start while the authorization still lasts (M7)
-      const auth = await activeAuthorization(tx, brandId, plan.adAccountMetaId, now);
-      if (!auth) throw new UserError("This account has no standing authorization");
-      if (auth.expires_at && change.startAt > auth.expires_at) throw new UserError(`That start is after your standing authorization ends (${manilaDate(auth.expires_at)})`);
-    }
-    startAt = change.startAt;
+    const auth = await activeAuthorization(tx, brandId, plan.adAccountMetaId, now);
+    if (!auth) throw new UserError("This account has no standing authorization");
+    // a later start never stretches the owner's grant: the test must start while the authorization still lasts (M7)
+    if (change.startAt && auth.expires_at && change.startAt > auth.expires_at) throw new UserError(`That start is after your standing authorization ends (${manilaDate(auth.expires_at)})`);
+    // no start chosen: back to the earliest slot of the plan's day
+    const start = change.startAt ?? earliestStart(plan.cycleDate);
+    if (daily === null) throw new UserError("This test has no daily budget to schedule");
+    const s = await getSettings(tx, brandId);
+    const c = calendarFrom(start, {
+      dailyMinor: daily, testMaxDays: s.testMaxDays, maxSpendCapMinor: s.currency === plan.currency ? s.testMaxSpendMinor : null,
+      authorizationExpiresAt: auth.expires_at ? new Date(auth.expires_at) : null, conversionLagHours: s.conversionLagHours,
+    });
+    if ("blocked" in c) throw new UserError(c.blocked);
+    startAt = c.startAt;
+    cal = { endAt: c.endAt, maxCommitmentMinor: c.maxCommitmentMinor, nextCheckAt: c.nextCheckAt };
+  } else if (change.dailyBudgetMinor !== undefined && action.kind === "launch_test" && action.startAt && action.endAt && daily !== null) {
+    // a smaller daily amount over the same days: the most it can spend follows it, under the same per-test maximum
+    const s = await getSettings(tx, brandId);
+    const days = Math.ceil((action.endAt.getTime() - action.startAt.getTime()) / 86_400_000);
+    cal = { ...cal, maxCommitmentMinor: maxCommitment(daily, days, s.currency === plan.currency ? s.testMaxSpendMinor : null) };
+  }
+  if (action.kind === "launch_test" && cal.endAt) {
+    // the action's own copy of what it was offered stays in step with its columns
+    Object.assign(proposed, { startAt: startAt?.toISOString() ?? null, endAt: cal.endAt.toISOString(), nextCheckAt: cal.nextCheckAt?.toISOString() ?? null, maxCommitmentMinor: cal.maxCommitmentMinor?.toString() ?? null });
   }
 
   const version = plan.version + 1;
@@ -458,11 +491,12 @@ export async function editAction(tx: Db, brandId: string, user: User, actionId: 
     const edited = a.id === action.id;
     await tx`
       insert into plan_actions (id, plan_id, brand_id, ad_account_meta_id, move_id, kind, level, meta_id, campaign_meta_id, adset_meta_id, asset_id, post_id,
-        candidate_key, source_type, source_ref, asset_version, previous, proposed,
+        candidate_key, source_type, source_ref, asset_version, end_at, max_commitment_minor, next_check_at, hypothesis, audience_ref, previous, proposed,
         start_at, spend_impact_minor, funded_by, priority, reason, evidence, preconditions, provenance, requested_at, expires_at, review_status, invalid_reason, material_edit,
         carried_from, exec_status, skip_reason, idempotency_key)
       values (${id}, ${next.id}, ${brandId}, ${a.adAccountMetaId}, ${a.moveId}, ${a.kind}, ${a.level}, ${a.metaId}, ${a.campaignMetaId}, ${a.adsetMetaId}, ${a.assetId}, ${a.postId},
-        ${a.candidateKey}, ${a.sourceType}, ${a.sourceRef}, ${a.assetVersion}, ${jsonb(tx, a.previous)}, ${jsonb(tx, edited ? proposed : a.proposed)}, ${edited ? startAt : a.startAt}, ${edited ? spendImpact : a.spendImpactMinor},
+        ${a.candidateKey}, ${a.sourceType}, ${a.sourceRef}, ${a.assetVersion},
+        ${edited ? cal.endAt : a.endAt}, ${edited ? cal.maxCommitmentMinor : a.maxCommitmentMinor}, ${edited ? cal.nextCheckAt : a.nextCheckAt}, ${a.hypothesis}, ${a.audienceRef}, ${jsonb(tx, a.previous)}, ${jsonb(tx, edited ? proposed : a.proposed)}, ${edited ? startAt : a.startAt}, ${edited ? spendImpact : a.spendImpactMinor},
         ${a.fundedBy.map((f) => ids.get(f) ?? f)}, ${a.priority}, ${a.reason}, ${jsonb(tx, a.evidence)}, ${jsonb(tx, a.preconditions)}, ${jsonb(tx, a.provenance)},
         ${a.requestedAt}, ${a.expiresAt}, ${edited ? "pending" : a.reviewStatus}, ${a.invalidReason}, ${edited ? true : a.materialEdit},
         ${a.id}, ${a.execStatus}, ${a.skipReason}, ${`plan:${id}:v${version}`})`;

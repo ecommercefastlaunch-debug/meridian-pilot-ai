@@ -1,5 +1,5 @@
 import { formatMoney } from "@/lib/money";
-import { manilaAt, manilaDate, MANILA } from "@/cycle/clock";
+import { manilaAt, manilaDate, manilaStamp, MANILA } from "@/cycle/clock";
 import type { PlanActionRow, PlanRow } from "@/cycle/plans";
 import type { CutoffReport } from "@/cycle/cutoff";
 import { finishedOutcome, NOT_CONFIRMED, NOTHING_SENT } from "@/cycle/outcome";
@@ -71,6 +71,19 @@ export function endDateLine(previous: Record<string, unknown> | null, proposed: 
   const prev = previous?.endTime;
   const from = typeof prev === "string" && !Number.isNaN(Date.parse(prev)) ? shortDay(new Date(prev)) : "none";
   return `End date: ${from} → ${shortDay(new Date(next))}`;
+}
+
+/**
+ * A launch's calendar on its card: "Dec 12, 10:30 PM to Dec 17, 10:30 PM Manila time · PHP 300/day · at most PHP 1,200".
+ * Null for other kinds and for a launch stored before the plan set its calendar.
+ */
+export function calendarLine(a: Pick<PlanActionRow, "kind" | "startAt" | "endAt" | "proposed" | "maxCommitmentMinor">, currency: string | null): string | null {
+  if (a.kind !== "launch_test" || !a.startAt || !a.endAt) return null;
+  const daily = minor((a.proposed ?? {}).dailyBudgetMinor);
+  const parts = [`${manilaStamp(a.startAt)} to ${manilaStamp(a.endAt)} Manila time`];
+  if (daily !== null) parts.push(perDay(daily, currency));
+  if (a.maxCommitmentMinor !== null) parts.push(`at most ${amount(a.maxCommitmentMinor, currency)}`);
+  return parts.join(" · ");
 }
 
 /** True while RD can still approve, disapprove or edit this plan version. */

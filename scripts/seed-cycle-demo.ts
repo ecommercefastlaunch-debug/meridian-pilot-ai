@@ -15,15 +15,17 @@
 import { randomUUID } from "node:crypto";
 import { closeDb, sql, withSystem, type Tx } from "@/lib/db";
 import { env } from "@/lib/env";
+import { formatMoney } from "@/lib/money";
 import { DEMO_USERS } from "@/demo/seed";
 import { addDaysLocal } from "@/domain/slots";
 import { getSettings, saveSettings } from "@/autopilot/settings";
 import { currentEconomics, saveEconomics } from "@/autopilot/economics";
 import { activeAuthorization, enableCycle, saveCycleAuthorization } from "@/cycle/authorization";
-import { manilaAt, manilaDate } from "@/cycle/clock";
+import { manilaAt, manilaDate, manilaStamp } from "@/cycle/clock";
 import { publishMorningSummary } from "@/cycle/summary";
 import { promotedSkill, seedSkillFromRepo } from "@/skills/versions";
-import { candidateVersion, refreshCandidates, type Candidate } from "@/autopilot/discovery";
+import { BROAD_AUDIENCE, candidateVersion, hypothesisFor, refreshCandidates, type Candidate } from "@/autopilot/discovery";
+import { calendarFrom, earliestStart, START_REASON } from "@/cycle/calendar";
 import { launchMoveId } from "@/cycle/moves";
 
 const ACCOUNT = "act_demo_ph";
@@ -120,7 +122,7 @@ async function main() {
     await tx`insert into research_runs (brand_id, manila_date, mode, target) values (${B}, ${date}::date, 'daily', 10) on conflict do nothing`;
     await publishMorningSummary(tx, B, at("08:05"));
 
-    const planId = await seedPlan(tx, B, date, auth.id, auth.policy_version_id, users);
+    const planId = await seedPlan(tx, B, date, auth.id, auth.policy_version_id, auth.expires_at ? new Date(auth.expires_at) : null, users);
     return { planId };
   });
   console.log(JSON.stringify({ brandId: B, cycleDate: date, planId: out.planId, previousOffsetMs, now: now.toISOString() }));
@@ -128,7 +130,7 @@ async function main() {
 
 interface MetaRow { meta_id: string; state_hash: string | null; status: string | null; daily_budget_minor: bigint | null }
 
-async function seedPlan(tx: Tx, B: string, date: string, authId: string, policyVersionId: string | null, users: Record<string, string>): Promise<string> {
+async function seedPlan(tx: Tx, B: string, date: string, authId: string, policyVersionId: string | null, authExpiresAt: Date | null, users: Record<string, string>): Promise<string> {
   const at = (hhmm: string) => manilaAt(date, hhmm);
   const objects = new Map((await tx<MetaRow[]>`select meta_id, state_hash, status, daily_budget_minor from meta_objects where brand_id = ${B} and meta_id in ('lib_adset_main', 'demo_adset_legacy')`)
     .map((o) => [o.meta_id, o]));
@@ -148,6 +150,13 @@ async function seedPlan(tx: Tx, B: string, date: string, authId: string, policyV
   // with no usable Drive candidate in this demo database the action is stored as one made before candidate keys (launch_test:<asset>)
   const launchKey = cand ? { key: cand.c.key, sourceType: "drive", sourceRef: cand.c.video_id ?? cand.c.asset_id, version: cand.version, offerId: cand.c.offer_id } : null;
   const skill = await promotedSkill(tx);
+  // the launch's calendar, as the noon plan sets it: the earliest slot after tonight's run, to its last day, at most its cap
+  const st = await getSettings(tx, B);
+  const cal = calendarFrom(earliestStart(date), { dailyMinor: 30_000n, testMaxDays: st.testMaxDays, maxSpendCapMinor: st.currency === "PHP" ? st.testMaxSpendMinor : null, authorizationExpiresAt: authExpiresAt, conversionLagHours: st.conversionLagHours });
+  if ("blocked" in cal) throw new Error(cal.blocked);
+  const [offerRow] = await tx<{ name: string }[]>`select name from offers where id = ${cand?.c.offer_id ?? st.offerIds[0] ?? null}`;
+  const hypothesis = hypothesisFor({ source: "drive", sourceRef: cand?.c.video_id ?? asset?.id ?? "", hook: cand?.c.hook ?? null, offerName: offerRow?.name ?? "the offer", audienceName: BROAD_AUDIENCE.name });
+  const calendar = { startAt: cal.startAt.toISOString(), endAt: cal.endAt.toISOString(), nextCheckAt: cal.nextCheckAt.toISOString(), maxCommitmentMinor: cal.maxCommitmentMinor.toString(), hypothesis, audienceRef: BROAD_AUDIENCE.ref };
   const mainBudget = main.daily_budget_minor ?? 60_000n;
   const raised = (mainBudget * 120n) / 100n;
   const legacyBudget = legacy.daily_budget_minor ?? 50_000n;
@@ -175,9 +184,9 @@ async function seedPlan(tx: Tx, B: string, date: string, authId: string, policyV
       id: ids.test, kind: "launch_test", level: null, metaId: null, campaign: null, adset: null, assetId: asset?.id ?? null,
       previous: {}, impact: 30_000n, priority: 4,
       proposed: { dailyBudgetMinor: "30000", assetId: asset?.id ?? null, postId: null, name: asset?.name ?? "Testimonial-Ana.mp4",
-        ...(launchKey ? { candidateKey: launchKey.key, sourceType: launchKey.sourceType, sourceRef: launchKey.sourceRef, assetVersion: launchKey.version, offerId: launchKey.offerId } : {}) },
-      reason: `Test ${asset?.name ?? "Testimonial-Ana.mp4"} at PHP 300 a day: one PHP 300 slot is free in the PHP 1,000 testing budget.`,
-      evidence: { rule: "test_slots", rank: 1, allocationMinor: "100000", committedMinor: "60000" },
+        ...(launchKey ? { candidateKey: launchKey.key, sourceType: launchKey.sourceType, sourceRef: launchKey.sourceRef, assetVersion: launchKey.version, offerId: launchKey.offerId } : {}), ...calendar },
+      reason: `Test ${asset?.name ?? "Testimonial-Ana.mp4"} at PHP 300 a day: one PHP 300 slot is free in the PHP 1,000 testing budget. Starts ${manilaStamp(cal.startAt)}, ends ${manilaStamp(cal.endAt)} (Manila). At most ${formatMoney(cal.maxCommitmentMinor, "PHP")}.`,
+      evidence: { rule: "test_slots", rank: 1, allocationMinor: "100000", committedMinor: "60000", days: cal.days, startReason: START_REASON },
       preconditions: {},
     },
   ];
@@ -201,10 +210,12 @@ async function seedPlan(tx: Tx, B: string, date: string, authId: string, policyV
       ...(a.kind === "launch_test" ? { candidate: { key: key?.key ?? null, assetId: a.assetId, postId: null } } : {}) };
     await tx`
       insert into plan_actions (id, plan_id, brand_id, ad_account_meta_id, move_id, kind, level, meta_id, campaign_meta_id, adset_meta_id, asset_id,
-        candidate_key, source_type, source_ref, asset_version, previous, proposed,
+        candidate_key, source_type, source_ref, asset_version, start_at, end_at, max_commitment_minor, next_check_at, hypothesis, audience_ref, previous, proposed,
         spend_impact_minor, priority, reason, evidence, preconditions, provenance, requested_at, expires_at, review_status, exec_status, skip_reason, receipt, idempotency_key)
       values (${a.id}, ${plan.id}, ${B}, ${ACCOUNT}, ${provenance.moveId}, ${a.kind}, ${a.level}, ${a.metaId}, ${a.campaign}, ${a.adset}, ${a.assetId},
         ${key?.key ?? null}, ${key?.sourceType ?? null}, ${key?.sourceRef ?? null}, ${key?.version ?? null},
+        ${a.kind === "launch_test" ? cal.startAt : null}, ${a.kind === "launch_test" ? cal.endAt : null}, ${a.kind === "launch_test" ? cal.maxCommitmentMinor : null},
+        ${a.kind === "launch_test" ? cal.nextCheckAt : null}, ${a.kind === "launch_test" ? hypothesis : null}, ${a.kind === "launch_test" ? BROAD_AUDIENCE.ref : null},
         ${tx.json(a.previous as never)}, ${tx.json(a.proposed as never)}, ${a.impact}, ${a.priority}, ${a.reason}, ${tx.json(a.evidence as never)}, ${tx.json(a.preconditions as never)},
         ${tx.json(provenance as never)}, ${at("22:00")}, ${new Date(manilaAt(addDaysLocal(date, 1), "00:00").getTime() - 1000)},
         ${nothingSent ? "disapproved" : afterCutoff && a.kind === "budget_increase" ? "approved" : "pending"},

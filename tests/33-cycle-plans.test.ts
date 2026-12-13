@@ -313,9 +313,14 @@ describe("edits and cancel", () => {
     const after = new Date(auth.expires_at.getTime() + 60_000);
     await expect(sys((tx) => editAction(tx, brand, owner, B.id, { startAt: after }, at(D, "20:30")))).rejects.toThrow(/after your standing authorization ends/);
     expect((await db()<{ status: string }[]>`select status from daily_plans where id = ${p.id}`)[0].status).toBe("published");
-    // the last moment it covers is fine
-    const v2 = await sys((tx) => editAction(tx, brand, owner, B.id, { startAt: auth.expires_at }, at(D, "20:30")));
+    // too close to the last day to finish a test
+    await expect(sys((tx) => editAction(tx, brand, owner, B.id, { startAt: new Date(auth.expires_at.getTime() - 2 * 86_400_000) }, at(D, "20:30"))))
+      .rejects.toThrow("Too close to the last day of your authorization to finish a test");
+    // a start that leaves the test its full days is fine, and it ends on the authorization's last day
+    const v2 = await sys((tx) => editAction(tx, brand, owner, B.id, { startAt: new Date(auth.expires_at.getTime() - 5 * 86_400_000) }, at(D, "20:30")));
     expect(v2.version).toBe(2);
+    const [e] = await db()<{ end_at: Date }[]>`select end_at from plan_actions where plan_id = ${v2.id} and kind = 'launch_test'`;
+    expect(e.end_at).toEqual(auth.expires_at);
   });
 
   it("a material edit needs explicit approval and keeps other choices", async () => {

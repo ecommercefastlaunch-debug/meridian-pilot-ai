@@ -206,6 +206,9 @@ async function judge(tx: Db, brandId: string, plan: PlanRow, all: PlanActionRow[
       key: a.candidateKey, sourceType: a.sourceType === "post" ? "post" : "drive", sourceRef: a.sourceRef ?? (assetId ?? postId)!,
       assetVersion: a.assetVersion ?? "", offerId: ((a.proposed ?? {}).offerId as string | null | undefined) ?? null,
       assetId, postId: assetId ? null : postId, name: typeof shown === "string" ? shown : a.candidateKey, rank: candidates.length + 1, why: a.reason ?? "",
+      hypothesis: a.hypothesis ?? "",
+      // re-derived on its own reviewed start (the noon slot, or the one an owner chose), so its end is judged like with like
+      ...(a.startAt && a.endAt ? { startAt: a.startAt } : {}),
     });
   }
 
@@ -257,13 +260,20 @@ async function launchVerdict(tx: Db, brandId: string, a: PlanActionRow, c: Candi
   return sourceCheck(tx, brandId, c, a.assetVersion);
 }
 
-/** The action is still offered, at no more than its stored amount and with the same end date. */
+/**
+ * The action is still offered, at no more than its stored amount and with the same end date; a launch planned with a calendar
+ * also keeps its reviewed start and end (the re-derived move starts at the stored start, so a changed authorization's last
+ * day or test length shows as a different end). A launch stored before the calendar existed (no stored end) is judged as before.
+ */
 function fits(a: PlanActionRow, moves: AllowedMove[]): boolean {
   const m = moves.find((x) => x.moveId === a.moveId);
   if (!m) return false;
   const stored = minor((a.proposed ?? {}).dailyBudgetMinor);
   const now = minor(m.proposed.dailyBudgetMinor);
   if (stored !== null && (now === null || stored > now)) return false;
+  if (a.kind === "launch_test" && a.endAt) {
+    if (a.startAt?.toISOString() !== m.proposed.startAt || a.endAt.toISOString() !== m.proposed.endAt) return false;
+  }
   return ((a.proposed ?? {}).endTime ?? null) === (m.proposed.endTime ?? null);
 }
 

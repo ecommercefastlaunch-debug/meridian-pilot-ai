@@ -1,0 +1,53 @@
+import { manilaAt } from "./clock";
+
+/**
+ * A launch's calendar, set by the noon plan (decisions 10 and 11) and shown on the review card (decision 12). Pure: no
+ * database, no clock. Every amount here is derived from the account's authorization and the brand's settings; the planner
+ * only picks move ids and never sends a start, an end or an amount.
+ */
+
+/** A test starts this long after the 10:00 PM run of the plan's day. */
+export const START_AFTER_CUTOFF_MINUTES = 30;
+/** The least time between sending a test and its start (the 10 PM run's rule). */
+export const MIN_START_LEAD_MINUTES = 15;
+/** The fewest days a test must be able to run before the authorization's last day. */
+export const MIN_TEST_DAYS = 3;
+
+export const TOO_CLOSE = "Too close to the last day of your authorization to finish a test";
+export const NO_LAST_DAY = "A new test needs the last day of your authorization, so it ends on time. Set one in Setup";
+export const START_PASSED = "Its start time passed before it could be sent";
+export const START_REASON = "Earliest slot: 30 minutes after tonight's 10:00 PM run. Results are daily, so there is no timing evidence yet.";
+
+const HOUR = 3_600_000;
+const DAY = 24 * HOUR;
+
+/** The earliest start of a test planned on `cycleDate`: 30 minutes after that day's 10:00 PM run (Manila). */
+export function earliestStart(cycleDate: string): Date {
+  return new Date(manilaAt(cycleDate, "22:00").getTime() + START_AFTER_CUTOFF_MINUTES * 60_000);
+}
+
+export interface LaunchCalendar { startAt: Date; endAt: Date; days: number; maxCommitmentMinor: bigint; nextCheckAt: Date }
+
+/** The most a test can spend: its daily amount times its days, lowered to the brand's per-test maximum when that is smaller. */
+export function maxCommitment(dailyMinor: bigint, days: number, capMinor: bigint | null): bigint {
+  const all = dailyMinor * BigInt(days);
+  return capMinor !== null && capMinor < all ? capMinor : all;
+}
+
+/**
+ * The calendar of a test starting at `startAt`: it ends after the test's days, or on the authorization's last day when that
+ * comes first. An authorization with no last day cannot bound a test, and one that leaves fewer than MIN_TEST_DAYS cannot
+ * finish one: both are blocked with the reason. `maxSpendCapMinor` is the brand's per-test maximum, only when it is in the
+ * account's currency (null otherwise).
+ */
+export function calendarFrom(startAt: Date, i: { dailyMinor: bigint; testMaxDays: number; maxSpendCapMinor: bigint | null; authorizationExpiresAt: Date | null; conversionLagHours: number }): LaunchCalendar | { blocked: string } {
+  if (i.authorizationExpiresAt === null) return { blocked: NO_LAST_DAY };
+  const full = startAt.getTime() + i.testMaxDays * DAY;
+  const end = Math.min(full, i.authorizationExpiresAt.getTime());
+  if (end - startAt.getTime() < MIN_TEST_DAYS * DAY) return { blocked: TOO_CLOSE };
+  const days = Math.ceil((end - startAt.getTime()) / DAY);
+  return {
+    startAt, endAt: new Date(end), days, maxCommitmentMinor: maxCommitment(i.dailyMinor, days, i.maxSpendCapMinor),
+    nextCheckAt: new Date(startAt.getTime() + i.conversionLagHours * HOUR),
+  };
+}

@@ -20,3 +20,13 @@ alter table plan_actions add column if not exists candidate_key text;
 alter table plan_actions add column if not exists source_type text;
 alter table plan_actions add column if not exists source_ref text;
 alter table plan_actions add column if not exists asset_version text;
+
+-- The noon plan sets each launch's calendar (decisions 9 to 12): its end, the most it can spend (the daily amount times its
+-- days, lowered to the brand's per-test maximum), when its first verdict can be made, its hypothesis and its audience. The
+-- start goes in the existing start_at. Stored on the first submitted version and copied by every edit. Null on every action
+-- stored before this change: such an action keeps working as before (nothing is backfilled or assumed).
+alter table plan_actions add column if not exists end_at timestamptz;
+alter table plan_actions add column if not exists max_commitment_minor bigint;
+alter table plan_actions add column if not exists next_check_at timestamptz;
+alter table plan_actions add column if not exists hypothesis text;
+alter table plan_actions add column if not exists audience_ref text;

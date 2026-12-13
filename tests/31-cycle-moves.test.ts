@@ -4,10 +4,14 @@ import { allowedMoves, CONFIRM_RESERVE, NEEDS_BASELINE, type BaselineWindow, typ
 import type { IncreaseStatus } from "@/cycle/increases";
 import type { CycleAction } from "@/cycle/authorization";
 import { endDateLine } from "@/ui/cycle/labels";
+import { earliestStart } from "@/cycle/calendar";
+import { manilaDate } from "@/cycle/clock";
 
 /** Major units (PHP, USD) to minor units. */
 const m = (n: number) => BigInt(n) * 100n;
 const NOW = new Date("2026-12-12T04:00:00Z"); // noon Manila
+/** The earliest start of a test planned today: 30 minutes after tonight's 10 PM run. */
+const START = earliestStart(manilaDate(NOW));
 const daysAgo = (d: number) => new Date(NOW.getTime() - d * 24 * 3_600_000);
 const ALL: CycleAction[] = ["pause", "resume", "budget_decrease", "budget_increase", "launch_test", "schedule_test"];
 
@@ -78,13 +82,14 @@ function input(o: {
     maxIncreasePctBp: o.maxIncreasePctBp === undefined ? (o.step ?? 20) * 100 : o.maxIncreasePctBp, maxIncreaseMinor: o.maxIncreaseMinor ?? null,
     allowReverse: o.allowReverse ?? false, minPurchases: o.minPurchases ?? 3, now: NOW, cash: o.cash ?? null,
     authorizationExpiresAt: o.authorizationExpiresAt === undefined ? new Date("2027-01-12T15:59:59Z") : o.authorizationExpiresAt,
+    testMaxDays: 5, conversionLagHours: 72, testMaxSpendCapMinor: m(1200),
   };
 }
 
 /** The hold that explains scaling room left over (shown whenever some of the scaling budget is unused). */
 const UNUSED = expect.objectContaining({ subject: "Scaling budget", category: "capacity" });
 
-const cands = (n: number): CandidateLine[] => Array.from({ length: n }, (_, k) => ({ key: `k${k + 1}`, sourceType: "drive", sourceRef: `v${k + 1}`, assetVersion: "asset:1", offerId: null, assetId: `asset_${k + 1}`, postId: null, name: `Creative ${k + 1}`, rank: k + 1, why: "Approved Drive creative, not tested yet" }));
+const cands = (n: number): CandidateLine[] => Array.from({ length: n }, (_, k) => ({ key: `k${k + 1}`, sourceType: "drive", sourceRef: `v${k + 1}`, assetVersion: "asset:1", offerId: null, assetId: `asset_${k + 1}`, postId: null, name: `Creative ${k + 1}`, rank: k + 1, why: "Approved Drive creative, not tested yet", hypothesis: "h" }));
 
 function test(o: Partial<TestLine> = {}): TestLine {
   return {
@@ -134,6 +139,16 @@ describe("allowed moves and the profit rule", () => {
     expect(launches.every((x) => x.spendImpactMinor === m(300))).toBe(true);
     expect(BigInt(launches[0].metrics.unassignedMinor as string)).toBe(10000n);
     expect(BigInt(launches[0].metrics.allocationMinor as string)).toBe(m(1000));
+  });
+
+  it("a test ends on the authorization's last day; too close to it, or with no last day, none is offered", () => {
+    const ok = allowedMoves(input({ candidates: cands(1), authorizationExpiresAt: new Date(START.getTime() + 4 * 86_400_000) }));
+    expect(ok.moves[0].proposed).toMatchObject({ endAt: new Date(START.getTime() + 4 * 86_400_000).toISOString(), maxCommitmentMinor: "120000" });
+    const close = allowedMoves(input({ candidates: cands(1), authorizationExpiresAt: new Date(START.getTime() + 2 * 86_400_000) }));
+    expect(close.moves).toEqual([]);
+    expect(close.holds).toContainEqual({ subject: "Testing", category: "authority", reason: "Too close to the last day of your authorization to finish a test" });
+    const none = allowedMoves(input({ candidates: cands(1), authorizationExpiresAt: null }));
+    expect(none.holds).toContainEqual({ subject: "Testing", category: "authority", reason: "A new test needs the last day of your authorization, so it ends on time. Set one in Setup" });
   });
 
   it("wrong currency gives no tests", () => {

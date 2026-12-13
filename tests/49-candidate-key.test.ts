@@ -75,6 +75,8 @@ describe("the candidate key", () => {
     const down = (await readFile(path.join(MIGRATIONS, "rollback", "0015_down.sql"), "utf8")).replace(/^\s*(begin|commit);\s*$/gim, "");
     const KEY = "select count(*)::int n from information_schema.columns where table_name = 'plan_actions' and column_name in ('candidate_key', 'source_type', 'source_ref', 'asset_version')";
     const VARIANT = "select count(*)::int n from information_schema.columns where table_name = 'discovery_candidates' and column_name = 'variant_id'";
+    const END = "select count(*)::int n from information_schema.columns where table_name = 'plan_actions' and column_name = 'end_at'";
+    expect((await db().unsafe<{ n: number }[]>(END))[0].n).toBe(1);
     expect((await db().unsafe<{ n: number }[]>(KEY))[0].n).toBe(4);
     expect((await db().unsafe<{ n: number }[]>(VARIANT))[0].n).toBe(1);
     class Rollback extends Error {}
@@ -82,6 +84,7 @@ describe("the candidate key", () => {
       await tx.unsafe(down);
       expect((await tx.unsafe<{ n: number }[]>(KEY))[0].n).toBe(0);
       expect((await tx.unsafe<{ n: number }[]>(VARIANT))[0].n).toBe(0);
+      expect((await tx.unsafe<{ n: number }[]>(END))[0].n).toBe(0);
       throw new Rollback();
     })).rejects.toBeInstanceOf(Rollback);
     expect((await db().unsafe<{ n: number }[]>(KEY))[0].n).toBe(4);

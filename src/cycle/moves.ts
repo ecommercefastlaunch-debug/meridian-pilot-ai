@@ -4,8 +4,9 @@ import type { IncreaseStatus } from "./increases";
 import { formatMoney } from "@/lib/money";
 import { bpOf, cashCeilingReason, overdelivered, testWindowDays } from "@/domain/budget";
 import type { CycleAction } from "./authorization";
-import { manilaDate } from "./clock";
-import { localDate } from "@/domain/slots";
+import { manilaDate, manilaStamp } from "./clock";
+import { calendarFrom, earliestStart, START_REASON } from "./calendar";
+import { addDaysLocal, localDate } from "@/domain/slots";
 
 /**
  * What the noon plan may pick from. Pure and deterministic: the same evidence always gives the same
@@ -34,7 +35,9 @@ import { localDate } from "@/domain/slots";
  *   - promote a ready test into the scaling envelope under the same envelope rule, charged once; a
  *     winner that is already paused gets only a resume that night (carrying its end date, at its test budget), never
  *     a pause; its first increase comes later, as for any ad set never raised;
- *   - launch the top-ranked candidates into fully funded test slots only.
+ *   - launch the top-ranked candidates into fully funded test slots only, each with its calendar (calendar.ts): the earliest
+ *     slot after tonight's run, its end (capped at the authorization's last day), the most it can spend and its next check;
+ *     the ranked candidates beyond today's slots are listed as "next up" for tomorrow's slot, never as moves.
  *
  * Conventions: `previous`, `proposed` and `metrics` hold bigint amounts as decimal strings (minor units)
  * so they can be stored as jsonb and sent over MCP as-is; `spendImpactMinor` stays a bigint and is the
@@ -169,7 +172,19 @@ export interface CandidateLine {
   rank: number;
   /** Why it earned its place, in plain words. */
   why: string;
+  /** What the test would show, built by the server from the candidate's own fields (hypothesisFor); shown as text only. */
+  hypothesis: string;
+  /**
+   * Revalidation only: the start the stored action holds (an owner may have moved it), so the action is re-derived on its own
+   * calendar. Never set from evidence: a noon move always starts at the earliest slot.
+   */
+  startAt?: Date;
 }
+
+/** A ranked candidate beyond today's open test slots: information for the owner and the planner, never a move. */
+export interface NextUp { candidateKey: string; name: string; rank: number; earliestStartAt: string }
+/** How many "next up" candidates are listed. */
+export const NEXT_UP_MAX = 5;
 
 export interface MovesInput {
   currency: string;
@@ -216,8 +231,12 @@ export interface MovesInput {
    * to its last day; or why no new spend can be guaranteed. Null or absent: no total limit was authorized.
    */
   cash?: { roomMinor: bigint; daysToExpiry: number; ceilingMinor?: bigint } | { blocked: string } | null;
-  /** Days a new test runs (autopilot_settings.test_max_days); its window touches one more account day. Absent: charged to the authorization's last day. */
-  testMaxDays?: number;
+  /** Days a new test runs (autopilot_settings.test_max_days); its window touches one more account day. */
+  testMaxDays: number;
+  /** autopilot_settings.conversion_lag_hours: a test's first verdict can be made this long after its start. */
+  conversionLagHours: number;
+  /** The brand's most one test may spend (testMaxSpendMinor), only when its settings are in this account's currency; else null. */
+  testMaxSpendCapMinor: bigint | null;
   /** The standing authorization's last moment (expires_at). A promotion sets the ad set's end date to it; null: no promotion is offered. */
   authorizationExpiresAt: Date | null;
 }
@@ -303,11 +322,12 @@ export function envelopes(i: Pick<MovesInput, "dailyBudgetMinor" | "reserveMinor
   return { allocationMinor, scalingMinor: raw > 0n ? raw : 0n, scalingCommittedMinor: i.scaling.reduce((a, l) => a + l.dailyBudgetMinor, i.otherScalingCommittedMinor) };
 }
 
-export function allowedMoves(i: MovesInput): { moves: AllowedMove[]; holds: Hold[] } {
+export function allowedMoves(i: MovesInput): { moves: AllowedMove[]; holds: Hold[]; nextUp: NextUp[] } {
   const c = i.currency;
   const fmt = (v: bigint) => formatMoney(v, c);
   const moves: AllowedMove[] = [];
   const holds: Hold[] = [];
+  const nextUp: NextUp[] = [];
   const authorized = new Set<string>(i.authorized);
 
   /** Adds the move if its kind is authorized; otherwise records why it is held. */
@@ -340,7 +360,7 @@ export function allowedMoves(i: MovesInput): { moves: AllowedMove[]; holds: Hold
       if (!["scheduled", "testing", "ready_to_scale"].includes(t.state) || t.adsetStatus === "PAUSED" || !t.adsetMetaId) continue;
       pause(t.adsetMetaId, t.name, t.dailyBudgetMinor);
     }
-    return { moves, holds };
+    return { moves, holds, nextUp };
   }
 
   // ---------------------------------------------------------------- envelopes (copied from slotView / scalingEnvelope)
@@ -737,27 +757,46 @@ export function allowedMoves(i: MovesInput): { moves: AllowedMove[]; holds: Hold
     const picked = ranked.slice(0, Number(open));
     const ledger = { allocationMinor: allocation.toString(), committedMinor: i.committedTestMinor.toString(), testDailyMinor: testDaily.toString(), openSlots: Number(open), unassignedMinor: unassigned.toString() };
     // the days its schedule window touches, as the cutoff's reservation will charge them
-    const testDays = cash !== null && !("blocked" in cash) && i.testMaxDays !== undefined ? testWindowDays(i.testMaxDays, cash.daysToExpiry) : null;
+    const testDays = cash !== null && !("blocked" in cash) ? testWindowDays(i.testMaxDays, cash.daysToExpiry) : null;
+    // with no timing evidence (results are daily) every test starts at the earliest slot after tonight's run
+    const cycleDate = manilaDate(i.now);
+    const calendarHeld = new Set<string>();
     for (const cd of picked) {
+      // an input read from JSON without a last day (the skill's decision scenarios) has none: no launch, never an assumed one
+      const cal = calendarFrom(cd.startAt ?? earliestStart(cycleDate), {
+        dailyMinor: testDaily, testMaxDays: i.testMaxDays, maxSpendCapMinor: i.testMaxSpendCapMinor, authorizationExpiresAt: i.authorizationExpiresAt ?? null, conversionLagHours: i.conversionLagHours,
+      });
+      if ("blocked" in cal) {
+        // the authorization cannot bound or finish a test: no launch is offered (once per reason)
+        if (authorized.has("launch_test") && !calendarHeld.has(cal.blocked)) { calendarHeld.add(cal.blocked); hold("Testing", "authority", cal.blocked); }
+        continue;
+      }
       const overCash = authorized.has("launch_test") ? cashProblem(testDaily, testDays) : null;
       if (overCash) { hold(cd.name, cashCategory, `${overCash}. Test ${cd.name} at ${fmt(testDaily)} a day waits.`); continue; }
       const launched = offer({
         kind: "launch_test", level: null, metaId: null, assetId: cd.assetId, postId: cd.postId, candidateKey: cd.key,
         previous: {},
-        proposed: { dailyBudgetMinor: testDaily.toString(), assetId: cd.assetId, postId: cd.postId, name: cd.name, candidateKey: cd.key, sourceType: cd.sourceType, sourceRef: cd.sourceRef, assetVersion: cd.assetVersion, offerId: cd.offerId },
+        proposed: {
+          dailyBudgetMinor: testDaily.toString(), assetId: cd.assetId, postId: cd.postId, name: cd.name, candidateKey: cd.key, sourceType: cd.sourceType, sourceRef: cd.sourceRef, assetVersion: cd.assetVersion, offerId: cd.offerId,
+          startAt: cal.startAt.toISOString(), endAt: cal.endAt.toISOString(), nextCheckAt: cal.nextCheckAt.toISOString(), maxCommitmentMinor: cal.maxCommitmentMinor.toString(),
+          hypothesis: cd.hypothesis, audienceRef: "broad",
+        },
         spendImpactMinor: testDaily, fundedBy: [],
         priority: PRIORITY.launch_test + cd.rank,
-        reason: `Test ${cd.name} at ${fmt(testDaily)} a day (rank ${cd.rank}): ${cd.why}`,
-        metrics: { rule: "test_slots", rank: cd.rank, ...ledger },
+        reason: `Test ${cd.name} at ${fmt(testDaily)} a day (rank ${cd.rank}): ${cd.why}${/[.!?]$/.test(cd.why) ? "" : "."} Starts ${manilaStamp(cal.startAt)}, ends ${manilaStamp(cal.endAt)} (Manila). At most ${fmt(cal.maxCommitmentMinor)}.`,
+        metrics: { rule: "test_slots", rank: cd.rank, ...ledger, days: cal.days, startReason: START_REASON },
       }, cd.name);
       if (launched) chargeCash(testDaily, testDays);
     }
+    // the next ranked candidates, for tomorrow's earliest slot: listed only, no action and no reservation (decision 16)
+    const tomorrow = earliestStart(addDaysLocal(cycleDate, 1)).toISOString();
+    for (const cd of ranked.slice(picked.length, picked.length + NEXT_UP_MAX)) nextUp.push({ candidateKey: cd.key, name: cd.name, rank: cd.rank, earliestStartAt: tomorrow });
     if (ranked.length > picked.length) {
       hold("Testing", "capacity", `${ranked.length - picked.length} more candidate(s) wait for a funded test slot: ${fmt(i.committedTestMinor)} of the ${fmt(allocation)} testing budget is committed${picked.length ? ` and ${picked.length} new test(s) are offered` : ""}; ${fmt(unassigned)} is left, less than one ${fmt(testDaily)} test.`);
     }
   }
 
-  return { moves, holds };
+  return { moves, holds, nextUp };
 }
 
 function testPause(t: TestLine, atLimit: boolean, spent: bigint, hours: number, fmt: (v: bigint) => string): Omit<AllowedMove, "moveId" | "priority" | "candidateKey"> {
