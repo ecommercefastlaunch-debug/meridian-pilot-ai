@@ -4,6 +4,7 @@ import { withSystem } from "@/lib/db";
 import { appNow } from "@/lib/clock";
 import { env } from "@/lib/env";
 import { neutralAssetName, ownAssetName } from "@/library/names";
+import { untrustedText } from "@/lib/untrusted";
 import { UserError } from "@/lib/errors";
 import { log } from "@/lib/log";
 import { formatMoney, parseDecimalToMinor } from "@/lib/money";
@@ -1008,7 +1009,8 @@ async function buildCards(tx: Db, brandId: string, show: "candidates" | "activit
     // the asset's own name, else the hook, else a neutral name (as the noon evidence does): never the candidate key or a Meta id
     const cardName = (c: (typeof rows)[number]) => {
       const r = c.asset_id ? nm.get(c.asset_id) : undefined;
-      return ownAssetName(r?.name) || c.hook || neutralAssetName(r?.kind ?? (c.source === "drive" ? null : c.source), r?.at ?? null);
+      // cleaned first, then the fallback: a name or hook made only of a link or a handle never leaves the card unnamed
+      return untrustedText(ownAssetName(r?.name), 120) || untrustedText(c.hook, 120) || neutralAssetName(r?.kind ?? (c.source === "drive" ? null : c.source), r?.at ?? null);
     };
     return { kind: "candidates", items: rows.map((c) => ({ assetId: c.asset_id, name: cardName(c), source: c.source === "post" ? "Existing post" : c.source === "instagram" ? "Instagram post" : "From Drive", hook: c.hook, rank: Math.round(c.rank), evidence: c.reasons, href: c.asset_id ? `${base}/creatives?open=${c.asset_id}` : `${base}/creatives` })) };
   }

@@ -330,6 +330,31 @@ describe("more Instagram cases (J2 review)", () => {
     }
   });
 
+  it("C2: an Instagram post whose caption is only a link gets the neutral name on the card, in the reason and on the chat card", async () => {
+    const day = addDaysLocal(TODAY, 10);
+    await db()`update organic_posts set caption = 'https://shop.example.com/buy' where brand_id = ${brand} and source_id = 'demo_ig_rd_image_1'`;
+    await reset("demo_ig_rd_image_1");
+    try {
+      const p = await planned(key("demo_ig_rd_image_1"), day);
+      // the card's title reads the move's name (ui/autopilot-data.ts: an Instagram post has no library asset)
+      const name = (p.proposed as { name?: string }).name;
+      expect(name).toMatch(/^an Instagram post( from .+)?$/);
+      expect(p.reason?.startsWith(`Test ${name} at `)).toBe(true);
+      expect(p.reason).not.toContain("Test  at");
+      const before = process.env.CHAT_PROVIDER;
+      process.env.CHAT_PROVIDER = "api"; resetEnvCache();
+      const t = await ask(brand, owner, { threadId: null, clientId: "ig-card-link-0001-xxxx", text: "Which creatives should I test next?", context: { account: acct } })
+        .finally(() => { if (before === undefined) delete process.env.CHAT_PROVIDER; else process.env.CHAT_PROVIDER = before; resetEnvCache(); });
+      const items = t.cards?.kind === "candidates" ? t.cards.items : [];
+      const img = items.find((i) => i.source === "Instagram post" && i.hook === "https://shop.example.com/buy");
+      expect(img, JSON.stringify(items.map((i) => i.name))).toBeTruthy();
+      expect(img!.name).toMatch(/^an Instagram post( from .+)?$/);
+    } finally {
+      await db()`delete from daily_plans where brand_id = ${brand} and cycle_date = ${day}`;
+      await db()`update organic_posts set caption = 'Masterclass doors open soon.' where brand_id = ${brand} and source_id = 'demo_ig_rd_image_1'`;
+    }
+  });
+
   it("Meta refuses the 10 PM read (not a throttle): skipped with a fixed sentence, Meta's own text only in the receipt", async () => {
     await reset("demo_ig_rd_image_1");
     const p = await planned(key("demo_ig_rd_image_1"), NEXT7);

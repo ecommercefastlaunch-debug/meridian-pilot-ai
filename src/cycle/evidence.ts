@@ -420,12 +420,13 @@ async function collect(tx: Db, brandId: string, adAccountId: string, now: Date) 
   const candidates: CandidateLine[] = ranked.map((c, k) => ({
     key: c.key, sourceType: c.source, sourceRef: c.ref, assetVersion: c.version, offerId: c.offer_id,
     assetId: c.source === "drive" ? c.asset_id : null, postId: c.source !== "drive" ? c.post_id : null,
-    name: clip(clean((c.asset_id && assetNames.get(c.asset_id)) || c.hook || neutral(c)), 120), rank: k + 1, why: clip(clean((c.reasons ?? []).join("; ")), LESSON_MAX),
+    // cleaned first, then the fallback: a name made only of what the cleaner removes (a link, a handle) is never shown empty
+    name: clip(clean((c.asset_id && assetNames.get(c.asset_id)) || "") || clean(c.hook ?? "") || clean(neutral(c)), 120), rank: k + 1, why: clip(clean((c.reasons ?? []).join("; ")), LESSON_MAX),
     // the server's own sentence from the candidate's fields (createTest stores the same on the test), never the model's. It names
     // the creative as its card does (the asset's name, else its hook), never by an internal id; each untrusted part is cleaned
     // and bounded on its own, so the sanitizer never reads across the words the server writes around them
     hypothesis: clip(hypothesisFor({
-      source: c.source, name: part((c.asset_id && assetNames.get(c.asset_id)) || c.hook, 80), hook: part(c.hook, 120),
+      source: c.source, name: part(c.asset_id ? assetNames.get(c.asset_id) : null, 80) ?? part(c.hook, 80), hook: part(c.hook, 120),
       offerName: part(c.offer_id ? offerNames.get(c.offer_id) ?? null : null, 80) ?? "the offer", audienceName: part(c.audience.name, 80) ?? "a broad audience",
       landingHost: c.source === "instagram" && c.offer_id ? hosts.get(c.offer_id) ?? null : null,
     }), LESSON_MAX),
