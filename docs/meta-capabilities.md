@@ -50,6 +50,7 @@ The app starts with read access and asks for more only when an owner turns on a 
 | Comment summaries (off by default) | + `pages_read_user_content` | Aggregated into creative feedback; comments are treated as untrusted text |
 | Organic posting / moderation (off by default) | `pages_manage_posts`, `pages_manage_engagement` | Not implemented in this build; separately permissioned |
 | Instagram identity in ads | `instagram_basic` | Needed to list the IG account linked to a Page |
+| Organic numbers (reconnect on purpose) | + `read_insights`, `instagram_manage_insights` | Asked for only when the owner reconnects on purpose, never silently. Until granted, posts and Instagram media still sync without numbers. **UNVERIFIED:** that these are the permissions the insights edges need |
 
 Source: https://developers.facebook.com/docs/permissions. A permission unused for 90 days must be granted again.
 
@@ -128,6 +129,9 @@ Other limits, the same on both tiers:
 | Change budget | `POST {id}` with `daily_budget` in minor units | ads_management | 4 changes per hour per ad set. Daily budgets are averages. Ads Pilot assumes up to 175% of the daily budget on any one day (`OVERDELIVERY_BP` in `src/domain/budget.ts`), the stricter of the two figures Meta documents (75% in the v24 changelog, 25% on the budgets page). From documentation, not verified live. The authorization's total limit ("Most it may spend in total from today until the last day") counts from the day the authorization is saved, and saving again starts a new total. It counts only what Ads Pilot manages. Other campaigns in this account are outside it. | |
 | Native split test | `POST {business}/ad_studies` with `type=SPLIT_TEST` (or `SPLIT_TEST_V2` for creative tests) | ads_management, business_management | 2–7 cells for V2 (https://developers.facebook.com/docs/marketing-api/guides/split-testing) | Directional comparison, labelled with allocation bias |
 | Webhooks | Ad account fields `with_issues_ad_objects`, `in_process_ad_objects`; verified with `X-Hub-Signature-256` (HMAC-SHA256 of the raw body with the app secret) | **UNVERIFIED:** subscription permission | Retried for 36 h, up to 1,000 updates per delivery, duplicates expected | Scheduled structure reads every 15 min |
+| Published Page posts | `GET {page}/published_posts` with the Page's own token, explicit `fields=` (`PUBLISHED_POST_FIELDS` in `src/meta/graph-adapter.ts`), `limit=50`, `after` cursor | pages_read_engagement; a role on the Page | Published posts only (dark posts made inside ads are not listed). Docs: up to 100 a page. **UNVERIFIED:** the exact field set this edge accepts | The permission error is kept as the source's state with the permission's name, never read as an empty library |
+| Instagram media | `GET {ig-user}/media` and `GET {ig-media}` with the Page's token, `fields=` `IG_MEDIA_FIELDS` (images, videos/reels, carousels with `children{id,media_type}`, `boost_eligibility_info`), `limit=50`, `after` cursor | instagram_basic; the account linked to a Page the user has a role on | **UNVERIFIED:** the shape of `boost_eligibility_info` (assumed `{eligible_to_boost, boost_ineligible_reason}`) | As above; a deleted media is reported gone |
+| Organic numbers | `GET {post or ig-media}/insights?metric=…` (`FB_POST_METRICS`, `IG_MEDIA_METRICS`); views asked for videos only | read_insights (Page posts), instagram_manage_insights (Instagram) | Reach is the denominator. A figure Meta leaves out is null and named as unavailable, never zero. **UNVERIFIED:** the metric names | A missing permission is an error stored with its name; posts still sync without numbers |
 | Batch reads | `POST /` with `batch=[…]`, max 50 | | Each item counts against limits; failed items return `null` | Sequential reads |
 
 ### Currency
@@ -189,6 +193,10 @@ The internal checklist (`src/domain/compliance.ts`) links each check to the rele
 - Whether the `ads_api_access_tier` header values changed after the May 2026 rename.
 - The definition of `video_thruplay_watched_actions`.
 - The Meta Postman collection, which did not render during verification.
+- Organic inventory (not verified against v27.0, not verified live; checked only against Meta's SDK field lists on 2026-12-13 and exercised only against the simulated adapter):
+  - The fields and permissions of `GET {page}/published_posts` (the `attachments{media_type,target{id}}` expansion is not in the SDK's PagePost field list; the app already uses it on `promotable_posts`).
+  - The shape of `boost_eligibility_info` on Instagram media (assumed `{eligible_to_boost, boost_ineligible_reason}`).
+  - The insights metric names: Page posts `post_impressions_unique`, `post_video_views`, `post_reactions_by_type_total`, `post_clicks`; Instagram media `reach`, `views`, `total_interactions`, `saved`, `shares`. Also that they need `read_insights` and `instagram_manage_insights`.
 
 
 ## Scheduling

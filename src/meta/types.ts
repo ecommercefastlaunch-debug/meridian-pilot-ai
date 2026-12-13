@@ -315,6 +315,49 @@ export interface HistoryPage<T> extends Page<T> {
   parents?: MetaObjectSnapshot[];
 }
 
+// ------------------------------------------------------------------------------- organic inventory (read only)
+
+export type OrganicPlatform = "facebook" | "instagram";
+export type OrganicFormat = "image" | "video" | "carousel" | "other";
+
+/** A published Page post or an Instagram media of the linked professional account. Captions are untrusted text. */
+export interface OrganicPost {
+  platform: OrganicPlatform;
+  /** The Page post id or the Instagram media id, exactly as Meta gave it (immutable). */
+  sourceId: string;
+  /** The Page id or the Instagram account id. */
+  ownerId: string;
+  ownerName: string | null;
+  format: OrganicFormat;
+  /** Instagram's FEED, REELS or STORY; null for Facebook posts. */
+  productType: string | null;
+  caption: string | null;
+  permalink: string | null;
+  thumbnailUrl: string | null;
+  /** The video or image the story shows, when Meta names it (two stories may show the same one). */
+  mediaRef: string | null;
+  children: Array<{ id: string; format: "image" | "video" }>;
+  publishedAt: Date | null;
+  updatedAt: Date | null;
+  isPublished: boolean | null;
+  ctaType: string | null;
+  ctaLink: string | null;
+  eligibleForPromotion: boolean | null;
+  ineligibleReason: string | null;
+}
+
+/** Organic numbers of one post. `reach` is the denominator. null means Meta gave none (never zero); its name is in `unavailable`. */
+export interface OrganicNumbers {
+  sourceId: string;
+  reach: bigint | null;
+  views: bigint | null;
+  engagements: bigint | null;
+  saves: bigint | null;
+  shares: bigint | null;
+  clicks: bigint | null;
+  unavailable: string[];
+}
+
 export interface MetaAdapter {
   readonly kind: "demo" | "graph";
   debugToken(): Promise<TokenInfo>;
@@ -372,6 +415,15 @@ export interface MetaAdapter {
   deliveryEstimate(adAccountId: string, targeting: Record<string, unknown>, optimizationGoal: string, promotedObject: Record<string, string> | null): Promise<DeliveryEstimate | null>;
   /** Where to download a media file now, or null when Meta no longer serves it. */
   mediaSource(adAccountId: string, kind: "video" | "image", key: string): Promise<MediaSource | null>;
+
+  /** A Page's published posts (never dark or deleted ones), read with the Page's own token. Needs pages_read_engagement. */
+  listPublishedPosts(pageId: string, cursor: string | null): Promise<HistoryPage<OrganicPost>>;
+  /** The media of the Instagram professional account linked to the Page. Needs instagram_basic. */
+  listInstagramMedia(igUserId: string, pageId: string, cursor: string | null): Promise<HistoryPage<OrganicPost>>;
+  /** One Instagram media, or why it can no longer be used. */
+  getInstagramMedia(igUserId: string, pageId: string, mediaId: string): Promise<OrganicPost | PostGone>;
+  /** A post's organic numbers. A missing permission throws (never zeros). */
+  getOrganicNumbers(platform: OrganicPlatform, ownerId: string, pageId: string, sourceId: string, format: OrganicFormat): Promise<OrganicNumbers>;
 }
 
 export function adsManagerUrl(adAccountId: string, level: ObjectLevel | "account", metaId?: string): string {

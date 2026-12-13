@@ -26,6 +26,7 @@ import type {
   VideoUploadInput,
   WindowReach,
   CustomAudienceInfo, DeliveryEstimate, InterestResult, LookalikeSpec, PostGone, WebsiteAudienceSpec,
+  OrganicFormat, OrganicNumbers, OrganicPlatform, OrganicPost,
 } from "./types";
 
 /**
@@ -65,7 +66,14 @@ export type DemoFault =
   | { type: "review_reject"; reason: string }
   | { type: "pause_fail"; metaId: string }
   /** Meta refuses a write as invalid (e.g. a policy or spec error), for partial-failure tests. */
-  | { type: "write_invalid"; op: string; times: number; message: string };
+  | { type: "write_invalid"; op: string; times: number; message: string }
+  /** Sticky until clearFaults: every read that needs this permission fails with Meta's (#200) permission error. */
+  | { type: "permission_missing"; permission: string }
+  /**
+   * Meta pages a list oddly. overlap: a page after the first starts again with the previous page's last item.
+   * same_cursor: a page asked for with a cursor hands back that same cursor as its next one.
+   */
+  | { type: "duplicate_page"; edge: "published_posts" | "ig_media"; mode: "overlap" | "same_cursor"; times: number };
 
 export interface AdProfile {
   cpmMinor: number; // cost per 1000 impressions in minor units
@@ -77,7 +85,7 @@ export interface AdProfile {
   hookRateBp: number; // 3-second plays per impression
 }
 
-type Obj = Record<string, unknown> & { id: string; account: string; level: ObjectLevel | "video" | "image" | "post" | "audience" };
+type Obj = Record<string, unknown> & { id: string; account: string; level: ObjectLevel | "video" | "image" | "post" | "ig_media" | "audience" };
 
 function h(s: string): number {
   return parseInt(createHash("sha256").update(s).digest("hex").slice(0, 8), 16);
@@ -100,6 +108,41 @@ function demoPost(p: Record<string, unknown> & { id: string }, pageId: string): 
     pictureUrl: `fixture://thumb/${p.id}`, mediaType: (p.media_type as "video" | "image" | "other") ?? "image", videoId: (p.video_id as string) ?? null, permalink: p.is_published === false ? null : `https://facebook.example/${p.id}`,
     isPublished: (p.is_published as boolean | undefined) ?? true, isHidden: (p.is_hidden as boolean | undefined) ?? false, eligibleForPromotion: (p.eligible as boolean | undefined) ?? true,
     promotableId: p.id, ctaType: (p.cta_type as string) ?? null, ctaLink: (p.cta_link as string) ?? null,
+  };
+}
+
+const ORGANIC_FIGURES = ["reach", "views", "engagements", "saves", "shares", "clicks"] as const;
+
+function demoFormat(t: unknown): OrganicFormat {
+  const v = String(t ?? "").toUpperCase();
+  return v === "VIDEO" ? "video" : v === "IMAGE" ? "image" : v === "CAROUSEL" || v === "CAROUSEL_ALBUM" || v === "ALBUM" ? "carousel" : "other";
+}
+
+function demoChildren(p: Record<string, unknown>): OrganicPost["children"] {
+  return ((p.children as Array<{ id: string; media_type?: string }> | undefined) ?? []).map((c) => ({ id: c.id, format: String(c.media_type).toUpperCase() === "VIDEO" ? "video" : "image" }));
+}
+
+/** A simulated Page post as published_posts returns it. */
+function demoPagePost(p: Record<string, unknown> & { id: string }, pageId: string): OrganicPost {
+  return {
+    platform: "facebook", sourceId: p.id, ownerId: pageId, ownerName: DEMO_WORLD.pages.find((x) => x.id === pageId)?.name ?? null,
+    format: demoFormat(p.media_type), productType: null, caption: (p.message as string) ?? null,
+    permalink: p.is_published === false ? null : `https://facebook.example/${p.id}`, thumbnailUrl: `fixture://thumb/${p.id}`,
+    mediaRef: ((p.video_id ?? p.image_hash) as string | undefined) ?? null, children: demoChildren(p),
+    publishedAt: p.created_time ? new Date(String(p.created_time)) : null, updatedAt: p.updated_time ? new Date(String(p.updated_time)) : null,
+    isPublished: (p.is_published as boolean | undefined) ?? true, ctaType: (p.cta_type as string) ?? null, ctaLink: (p.cta_link as string) ?? null,
+    eligibleForPromotion: (p.eligible as boolean | undefined) ?? true, ineligibleReason: (p.ineligible_reason as string) ?? null,
+  };
+}
+
+/** A simulated Instagram media as {ig-user}/media returns it. */
+function demoIgMedia(m: Record<string, unknown> & { id: string; account: string }): OrganicPost {
+  return {
+    platform: "instagram", sourceId: m.id, ownerId: m.account, ownerName: DEMO_WORLD.igAccounts.find((x) => x.id === m.account)?.name ?? null,
+    format: demoFormat(m.media_type), productType: (m.media_product_type as string) ?? null, caption: (m.caption as string) ?? null,
+    permalink: `https://instagram.example/p/${m.id}`, thumbnailUrl: `fixture://thumb/${m.id}`, mediaRef: null, children: demoChildren(m),
+    publishedAt: m.timestamp ? new Date(String(m.timestamp)) : null, updatedAt: null, isPublished: true, ctaType: null, ctaLink: null,
+    eligibleForPromotion: (m.eligible as boolean | undefined) ?? null, ineligibleReason: (m.ineligible_reason as string) ?? null,
   };
 }
 
@@ -620,6 +663,65 @@ export class DemoAdapter implements MetaAdapter {
     return demoPost(p, String(p.account ?? pageId));
   }
 
+  // ------------------------------------------------------------------ organic inventory (read only)
+  /** Meta's (#200) error when the connection lacks a permission the read needs (sticky permission_missing fault). */
+  private async needPermission(permission: string) {
+    if (await this.takeFault("permission_missing", (f) => f.permission === permission)) {
+      throw new MetaApiError("permission", `(#200) Requires ${permission} permission (DEMO)`, { code: 200 });
+    }
+  }
+
+  /** pageOf, with the duplicate_page fault applied to pages asked for with a cursor. */
+  private async organicPage<T>(edge: "published_posts" | "ig_media", items: T[], cursor: string | null): Promise<HistoryPage<T>> {
+    const page = this.pageOf(items, cursor);
+    const start = cursor ? Number(cursor) : 0;
+    if (cursor === null || start <= 0) return page;
+    const dup = await this.takeFault("duplicate_page", (f) => f.edge === edge);
+    if (dup?.mode === "overlap") return { ...page, items: [items[start - 1], ...page.items], read: page.items.length + 1 };
+    if (dup?.mode === "same_cursor") return { ...page, nextCursor: cursor };
+    return page;
+  }
+
+  async listPublishedPosts(pageId: string, cursor: string | null): Promise<HistoryPage<OrganicPost>> {
+    await this.gate("GET", `${pageId}/published_posts`);
+    await this.needPermission("pages_read_engagement");
+    const posts = (await this.all(pageId, "post")).filter((p) => p.is_published !== false && !p.unavailable);
+    const page = await this.organicPage("published_posts", posts, cursor);
+    return { ...page, items: page.items.map((p) => demoPagePost(p, pageId)) };
+  }
+
+  async listInstagramMedia(igUserId: string, _pageId: string, cursor: string | null): Promise<HistoryPage<OrganicPost>> {
+    await this.gate("GET", `${igUserId}/media`);
+    await this.needPermission("instagram_basic");
+    const media = (await this.all(igUserId, "ig_media")).filter((m) => !m.unavailable);
+    const page = await this.organicPage("ig_media", media, cursor);
+    return { ...page, items: page.items.map(demoIgMedia) };
+  }
+
+  async getInstagramMedia(igUserId: string, _pageId: string, mediaId: string): Promise<OrganicPost | PostGone> {
+    await this.gate("GET", mediaId);
+    await this.needPermission("instagram_basic");
+    const m = await this.byId(mediaId);
+    if (!m || m.level !== "ig_media" || m.unavailable) return { missing: "deleted", detail: "Meta no longer returns this media (deleted, or removed by Meta) (DEMO)" };
+    if (m.inaccessible || m.account !== igUserId) return { missing: "inaccessible", detail: "This media does not belong to the connected Instagram account (DEMO)" };
+    return demoIgMedia(m);
+  }
+
+  async getOrganicNumbers(platform: OrganicPlatform, _ownerId: string, _pageId: string, sourceId: string, _format: OrganicFormat): Promise<OrganicNumbers> {
+    await this.gate("GET", `${sourceId}/insights`);
+    await this.needPermission(platform === "facebook" ? "read_insights" : "instagram_manage_insights");
+    const o = await this.byId(sourceId);
+    if (!o || o.level !== (platform === "facebook" ? "post" : "ig_media") || o.unavailable) throw new MetaApiError("not_found", `Object ${sourceId} does not exist (DEMO)`, { code: 100 });
+    const stored = (o.organic as Record<string, number | undefined> | undefined) ?? {};
+    const out: OrganicNumbers = { sourceId, reach: null, views: null, engagements: null, saves: null, shares: null, clicks: null, unavailable: [] };
+    for (const k of ORGANIC_FIGURES) {
+      const v = stored[k];
+      if (v === undefined || v === null) out.unavailable.push(k);
+      else out[k] = BigInt(v);
+    }
+    return out;
+  }
+
   private async audienceInfo(o: Obj): Promise<CustomAudienceInfo> {
     const now = await this.now();
     const populating = o.ready_at && new Date(String(o.ready_at)) > now;
@@ -742,6 +844,37 @@ export class DemoAdapter implements MetaAdapter {
     await put({ id: `${pageId}_hidden_1`, account: pageId, level: "post", name: "Hidden post", message: "Old promo (hidden from the Page).", media_type: "image", created_time: iso, is_hidden: true, cta_type: "SIGN_UP", cta_link: "https://rdmorales.example/masterclass" });
     await put({ id: `${pageId}_ineligible_1`, account: pageId, level: "post", name: "Shared link post", message: "Shared someone else's article.", media_type: "other", created_time: iso, eligible: false });
     await put({ id: `${pageId}_deleted_1`, account: pageId, level: "post", name: "Deleted post", message: "This was deleted.", media_type: "image", created_time: iso, unavailable: true });
+  }
+
+  /**
+   * Demo only: the organic inventory. Published posts on the masterclass Page (one video also posted by the shop Page)
+   * and the linked Instagram account's reel, image and a carousel Meta will not promote, with their organic numbers.
+   * Running it twice changes nothing.
+   */
+  static async seedOrganicFixture(db: Db) {
+    const ago = (days: number) => new Date(Date.now() - days * 86_400_000).toISOString();
+    const link = "https://rdmorales.example/masterclass";
+    const ig = { account: "demo_ig_rd", level: "ig_media", page: "demo_page_rd" } as const;
+    const objs: Obj[] = [
+      { id: "demo_page_rd_pub_1", account: "demo_page_rd", level: "post", name: "Published video", message: "Tatlong tanong bago ka bumili ng unang property mo.", media_type: "video", video_id: "org_vid_shared", created_time: ago(12),
+        cta_type: "LEARN_MORE", cta_link: link, organic: { reach: 4200, views: 6100, engagements: 310, saves: 40, shares: 22, clicks: 131 } },
+      { id: "demo_page_rd_pub_2", account: "demo_page_rd", level: "post", name: "Published image", message: "Ang checklist ko bago mag-invest.", media_type: "image", created_time: ago(8),
+        organic: { reach: 900, engagements: 30 } },
+      { id: "demo_page_rd_pub_3", account: "demo_page_rd", level: "post", name: "Published video (new)", message: "Live Q&A replay: real estate para sa first-timers.", media_type: "video", video_id: "org_vid_qa", created_time: ago(1),
+        cta_type: "LEARN_MORE", cta_link: link },
+      { id: "demo_page_shop_pub_1", account: "demo_page_shop", level: "post", name: "Shop video", message: "The same story, on the shop's Page.", media_type: "video", video_id: "org_vid_shared", created_time: ago(10) },
+      { id: "demo_ig_rd_reel_1", ...ig, media_type: "VIDEO", media_product_type: "REELS", caption: "60 seconds: how I check a deal.", timestamp: ago(6), eligible: true,
+        organic: { reach: 8000, views: 15000, engagements: 640, saves: 210, shares: 95 } },
+      { id: "demo_ig_rd_image_1", ...ig, media_type: "IMAGE", media_product_type: "FEED", caption: "Masterclass doors open soon.", timestamp: ago(9), eligible: true,
+        organic: { reach: 1200, engagements: 60, saves: 9, shares: 2 } },
+      { id: "demo_ig_rd_carousel_1", ...ig, media_type: "CAROUSEL_ALBUM", media_product_type: "FEED", caption: "Three mistakes first-time buyers make.", timestamp: ago(15), eligible: false,
+        ineligible_reason: "This carousel has a product tag that can't be used in an ad (DEMO)",
+        children: [{ id: "demo_ig_rd_carousel_1_c1", media_type: "IMAGE" }, { id: "demo_ig_rd_carousel_1_c2", media_type: "VIDEO" }, { id: "demo_ig_rd_carousel_1_c3", media_type: "IMAGE" }] },
+    ];
+    for (const o of objs) {
+      await db`insert into demo_meta_state (account_meta_id, kind, meta_id, data) values (${o.account}, ${o.level}, ${o.id}, ${db.json(o as never)})
+        on conflict (account_meta_id, kind, meta_id) do nothing`;
+    }
   }
 
 
