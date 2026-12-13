@@ -31,14 +31,17 @@ const TLD = "com|net|org|ph|co|io|me|ly|app|shop|store|site|online|info|biz|xyz|
 const BARE_DOMAIN = new RegExp(
   `\\S*[a-z0-9-]\\.(?:(?:${TLD})(?:\\.[a-z]{2})?(?![a-z0-9-])|(?!(?:${MEDIA})(?![a-z0-9-]))[a-z]{2,}(?=/))\\S*`, "gi");
 /**
- * A bare word the BARE_DOMAIN pattern matched is a link when it has a path after the domain, or when it is written in one
- * case (all lowercase or all uppercase, as a typed address is): a mixed-case word ("now.Shop", "Dr.Me", "Mr.Co") is two
- * words glued by a dot or a name, and is kept.
+ * A bare word the BARE_DOMAIN pattern matched is a link when it has a path after the domain, or when its dotted host part
+ * (the letters and digits joined by dots, as "evah.ph" in "Order:evah.ph", "Visit-evah.ph" or "(example.com)") is written in
+ * one case, all lowercase or all uppercase, as a typed address is. Only the host is judged, so a word glued in front of it
+ * does not save it. A mixed-case host ("now.Shop" in "Buy now.Shop today", "Dr.Me", "Mr.Co") is two words glued by a dot or
+ * a name, and is kept; so is a Title-case address ("Example.com"), which reads as a name.
  */
+const HOST = /[\p{L}\p{N}]+(?:\.[\p{L}\p{N}]+)+/u;
 function bareLink(token: string): boolean {
   if (token.includes("/")) return true;
-  const word = token.replace(/[^\p{L}\p{N}.-]+$/u, "");
-  return word === word.toLowerCase() || word === word.toUpperCase();
+  const host = token.match(HOST)?.[0] ?? token;
+  return host === host.toLowerCase() || host === host.toUpperCase();
 }
 /** Seven or more digits, with an optional + and spaces, dots, dashes or brackets between groups (never an amount like 1,500.00). */
 const PHONE = /(?<![\w,.])(?!\d{4}-\d{2}-\d{2})\+?\(?\d{1,4}\)?(?:[\s.-]\(?\d{2,4}\)?){2,3}(?![\w,])|(?<![\w,.])\+?\d{7,15}(?![\w,.])/g;

@@ -17,7 +17,9 @@ import { putObject } from "@/media/storage";
 import { syncInsights, syncStructure } from "@/domain/sync";
 import type { AdapterFactory } from "@/domain/executor";
 import { adapterForConnection } from "@/meta";
-import { followUnknownLaunches } from "@/cycle/unknown-writes";
+import { CHECK_AND_REFRESH, followUnknownLaunches, READ_BACK_LIVE } from "@/cycle/unknown-writes";
+import { requestRefresh } from "@/domain/refresh";
+import { MetaApiError } from "@/meta/errors";
 import { MONEY_STAYS } from "@/launch/publish";
 import type { MetaAdapter } from "@/meta/types";
 
@@ -55,6 +57,26 @@ const readBack = async () => {
   await syncStructure(ids.brands.masterclass, "act_demo_ph");
   await followUnknownLaunches(ids.brands.masterclass, new Date());
 };
+/** The batch's open launch_failed alert, if any. */
+const openLaunchAlert = async (batchId: string) => (await db()<{ body: string; severity: string }[]>`select body, severity from alerts where kind = 'launch_failed'
+  and dedupe_key like ${`launch_failed:${batchId}:%`} and status <> 'resolved' order by created_at desc limit 1`)[0];
+/** A folder launch whose first switch-on (its ad) reached Meta and whose answer was lost: failed, its money held (X1). */
+async function lostSwitchOn(): Promise<string> {
+  const batchId = await newBatch(["https://drive.google.com/drive/folders/fld_launch"]);
+  await sys(async (tx) => saveFolderSettings(tx, ids.brands.masterclass, batchId, await settings(), operatorId));
+  const b = await batch(batchId);
+  await sys((tx) => approveFolderBatch(tx, ids.brands.masterclass, batchId, b.version, owner));
+  await DemoAdapter.injectFault(db(), "lost_switch_on", { type: "write_timeout_after_apply", op: "setStatus:ACTIVE", times: 1 });
+  await drain(undefined, 10, ["launch_batch_execute"]);
+  await db()`delete from demo_meta_state where kind = 'fault' and meta_id = 'lost_switch_on'`;
+  expect(await reservationOf(batchId)).toEqual(["held"]);
+  return batchId;
+}
+/** The launch's created objects by step (the ad's step is "ad:<id>"). */
+const launchSteps = (batchId: string) => db()<{ step_key: string; meta_id: string | null; client_ref: string | null; launch_id: string }[]>`
+  select s.step_key, s.meta_id, s.client_ref, s.launch_id from launch_steps s join schedule_batches b on b.launch_id = s.launch_id where b.id = ${batchId}
+    and (s.step_key in ('campaign', 'adset') or s.step_key like 'adset:%' or s.step_key like 'ad:%') order by s.step_key`;
+
 /** Status and budget writes the simulated Meta has seen (its objects' updated times). */
 const metaWrites = async () => (await db()<{ n: string }[]>`select md5(string_agg(meta_id || coalesce(data->>'status', '') || coalesce(data->>'updated_time', ''), ',' order by meta_id)) as n from demo_meta_state where kind in ('campaign', 'adset', 'ad')`)[0].n;
 const demoObjs = (level: string) => db()<{ meta_id: string; data: Record<string, unknown> }[]>`select meta_id, data from demo_meta_state where kind = ${level} order by meta_id`;
@@ -286,6 +308,8 @@ describe("recovery", () => {
     // only the ad was switched on before the answer was lost: its ad set and campaign read back PAUSED, so nothing can spend
     await readBack();
     expect(await reservationOf(batchId)).toEqual(["released"]);
+    // A1 review 1: the alert no longer says the money stays counted; it is resolved
+    expect(await openLaunchAlert(batchId)).toBeUndefined();
   });
 
   it("X1: a manual launch whose last switch-on answer was lost and that reads back ACTIVE is settled as live", async () => {
@@ -318,6 +342,9 @@ describe("recovery", () => {
     await readBack();
     expect(await reservationOf(batchId)).toEqual(["committed"]);
     expect(await metaWrites()).toBe(writes); // the follow-up never writes to Meta
+    // A1 review 1: read back live, the alert says it now counts as a running ad
+    const alert = await openLaunchAlert(batchId);
+    expect(alert!.body).toBe(`Meta did not confirm the switch-on. It may be live: check it in Ads Manager. ${READ_BACK_LIVE}`);
   });
 
   it("X1: a manual pause-back that fails keeps the money counted, and a read-back that finds the launch paused releases it", async () => {
@@ -417,6 +444,116 @@ describe("recovery", () => {
     // once reconnected, the next read-back finds the ad and ad set on but the campaign never switched on: nothing can spend
     await readBack();
     expect(await reservationOf(batchId)).toEqual(["released"]);
+  });
+
+  it("A1 review: 'Refresh now' (the sync_structure job) settles a held manual launch, from the one place every complete sync goes through", async () => {
+    const batchId = await lostSwitchOn();
+    // the ad reads back ACTIVE, and so do its ad set and campaign (a person switched them on in Ads Manager)
+    for (const s of await launchSteps(batchId)) if (s.meta_id) await DemoAdapter.humanEdit(db(), s.meta_id, { status: "ACTIVE" });
+    await db()`delete from jobs where idempotency_key like 'refresh:%'`;
+    const r = await sys((tx) => requestRefresh(tx, ids.brands.masterclass, ["act_demo_ph"], ids.users.owner));
+    expect(r.started).toEqual(["act_demo_ph"]);
+    await drain(undefined, 10, ["verify_grant", "sync_structure"]);
+    expect(await reservationOf(batchId)).toEqual(["committed"]);
+    expect((await openLaunchAlert(batchId))!.body.endsWith(READ_BACK_LIVE)).toBe(true);
+  });
+
+  it("A1 review 7: a structure sync that fails or stops part-way settles nothing; the next complete one does", async () => {
+    const batchId = await lostSwitchOn();
+    // the ad level cannot be listed: the sync stops after campaigns and ad sets, incomplete
+    const broken: AdapterFactory = async (connectionId, priority) => {
+      const inner = await adapterForConnection(connectionId, priority);
+      return new Proxy(inner, {
+        get(target, prop, receiver) {
+          const v = Reflect.get(target, prop, receiver);
+          if (prop !== "listObjects" || typeof v !== "function") return v;
+          return async (...args: unknown[]) => {
+            if (args[1] === "ad") throw new MetaApiError("invalid", "Listing ads failed");
+            return v.apply(target, args);
+          };
+        },
+      }) as MetaAdapter;
+    };
+    await expect(syncStructure(ids.brands.masterclass, "act_demo_ph", broken)).rejects.toThrow("Listing ads failed");
+    const [ss] = await db()<{ ok: boolean }[]>`select last_success_at >= last_attempt_at as ok from sync_state where ad_account_meta_id = 'act_demo_ph' and kind = 'structure'`;
+    expect(ss.ok).toBe(false);
+    await followUnknownLaunches(ids.brands.masterclass, new Date());
+    expect(await reservationOf(batchId)).toEqual(["held"]);
+    expect((await openLaunchAlert(batchId))!.body.endsWith(MONEY_STAYS)).toBe(true);
+    await readBack();
+    expect(await reservationOf(batchId)).toEqual(["released"]);
+  });
+
+  it("A1 review 2: a settlement that errors rolls back only itself; the sync and the cycle's follow-ups go on, and the next sync settles it", async () => {
+    const batchId = await lostSwitchOn();
+    const [res] = await db()<{ proposal_id: string }[]>`select proposal_id from schedule_batches where id = ${batchId}`;
+    await db()`create or replace function fail_settlement() returns trigger language plpgsql as $$ begin
+      if new.proposal_id = ${db().unsafe(`'${res.proposal_id}'`)}::uuid and new.status <> 'held' then raise exception 'settlement down'; end if; return new; end $$`;
+    await db()`create trigger fail_settlement before update on budget_reservations for each row execute function fail_settlement()`;
+    try {
+      await syncStructure(ids.brands.masterclass, "act_demo_ph");
+      const [ss] = await db()<{ ok: boolean }[]>`select last_success_at >= last_attempt_at as ok from sync_state where ad_account_meta_id = 'act_demo_ph' and kind = 'structure'`;
+      expect(ss.ok).toBe(true);
+      await expect(followUnknownLaunches(ids.brands.masterclass, new Date())).resolves.toBeDefined();
+      expect(await reservationOf(batchId)).toEqual(["held"]);
+      // nothing of the failed settlement stayed: the alert still says the money stays counted
+      expect((await openLaunchAlert(batchId))!.body.endsWith(MONEY_STAYS)).toBe(true);
+    } finally {
+      await db()`drop trigger if exists fail_settlement on budget_reservations`;
+    }
+    await readBack();
+    expect(await reservationOf(batchId)).toEqual(["released"]);
+  });
+
+  it("A1 review 3: a held launch with a step whose answer was lost is released only when nothing of it is ACTIVE", async () => {
+    // the ad was switched on and its answer lost; its step is then treated as unknown (no stored id), found by its client reference
+    const held = await lostSwitchOn();
+    const steps = await launchSteps(held);
+    const on = new Set((await db()<{ meta_id: string }[]>`select meta_id from demo_meta_state where kind = 'ad' and data->>'status' = 'ACTIVE'`).map((r) => r.meta_id));
+    const ad = steps.find((s) => s.step_key.startsWith("ad:") && on.has(s.meta_id!))!;
+    expect(ad, "the ad switched on before the answer was lost").toBeTruthy();
+    await db()`update launch_steps set meta_id = null, status = 'ambiguous' where launch_id = ${ad.launch_id} and step_key = ${ad.step_key}`;
+    await readBack();
+    // the ad is ACTIVE on Meta (its name carries the client reference): the money stays counted and the owner is asked to check it
+    expect(await reservationOf(held)).toEqual(["held"]);
+    const alert = (await openLaunchAlert(held))!;
+    expect(alert.body.endsWith(CHECK_AND_REFRESH)).toBe(true);
+    await readBack();
+    expect((await openLaunchAlert(held))!.body.split(CHECK_AND_REFRESH)).toHaveLength(2); // said once
+    // paused in Ads Manager, as the alert asks: the next complete sync releases it and resolves the alert
+    for (const s of steps) if (s.step_key.startsWith("ad:")) await DemoAdapter.humanEdit(db(), s.meta_id!, { status: "PAUSED" });
+    await readBack();
+    expect(await reservationOf(held)).toEqual(["released"]);
+    expect(await openLaunchAlert(held)).toBeUndefined();
+  });
+
+  it("A1 review 7: a manual launch whose answer is lost while creating (before any switch-on) releases its money at once", async () => {
+    const batchId = await newBatch(["https://drive.google.com/drive/folders/fld_launch"]);
+    await sys(async (tx) => saveFolderSettings(tx, ids.brands.masterclass, batchId, await settings(), operatorId));
+    const b = await batch(batchId);
+    await sys((tx) => approveFolderBatch(tx, ids.brands.masterclass, batchId, b.version, owner));
+    // the ad set's create reaches Meta (paused), then its answer is lost; nothing is ever switched on
+    const lost: AdapterFactory = async (connectionId, priority) => {
+      const inner = await adapterForConnection(connectionId, priority);
+      let done = false;
+      return new Proxy(inner, {
+        get(target, prop, receiver) {
+          const v = Reflect.get(target, prop, receiver);
+          if (typeof prop !== "string" || typeof v !== "function") return v;
+          return async (...args: unknown[]) => {
+            if (prop === "findByClientRef") return null; // the retry search does not find it either
+            const out = await v.apply(target, args);
+            if (prop === "createAdSet" && !done) { done = true; throw new MetaApiError("ambiguous", "Network failure or timeout on createAdSet: AbortError"); }
+            return out;
+          };
+        },
+      }) as MetaAdapter;
+    };
+    await drain(lost, 10, ["launch_batch_execute"]);
+    expect((await batch(batchId)).status).toBe("failed");
+    expect(await reservationOf(batchId)).toEqual(["released"]);
+    const [p] = await db()<{ held: boolean }[]>`select result ? 'may_be_live' as held from proposals where id = (select proposal_id from schedule_batches where id = ${batchId})`;
+    expect(p.held ?? false).toBe(false);
   });
 
   it("expired Meta sign-in: nothing is created, the batch fails with a reason and keeps its drafts", async () => {

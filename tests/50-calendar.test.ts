@@ -617,6 +617,13 @@ describe("the reviewed card states one calendar", () => {
     expect(untrustedText("Shop now (example.com)", 200)).toBe("Shop now");
   });
 
+  it("A1 review 6: the one-case test reads the dotted host part, so a word glued in front of an address does not save it", () => {
+    for (const glued of ["Order:evah.ph", "Visit-evah.ph", "(example.com)", "Buy:EVAH.PH"]) expect(untrustedText(`Go ${glued} now`, 200)).toBe("Go now");
+    for (const kept of ["Buy now.Shop today", "Dr.Me", "Mr.Co", "Dr.Wells Liver Cleanse", "St.Louis"]) expect(untrustedText(kept, 200)).toBe(kept);
+    // a Title-case address reads as a name and may stay
+    expect(untrustedText("Example.com", 200)).toBe("Example.com");
+  });
+
   it("the hypothesis names the creative by its name, never by an internal id; a name is untrusted text", () => {
     const drive = hypothesisFor({ source: "drive", name: null, hook: "Hook", offerName: "Offer", audienceName: "a broad audience" });
     expect(drive).toBe(`A Drive creative with the hook "Hook" can sell Offer at or below the cost per purchase limit when run on its own to a broad audience.`);

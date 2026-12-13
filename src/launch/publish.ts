@@ -416,7 +416,7 @@ async function failBatch(batch: BatchCtx["batch"], p: ProposalRow, items: BatchC
     const mayBeLive = !!live && (await launchFootprint(tx, live.launchId)).ids.length > 0;
     if (!mayBeLive) await settleReservation(tx, p.id, pausedBack ? "released" : "committed");
     const held = mayBeLive && !live.followed;
-    const since = held ? { may_be_live: { since: (await appNow(tx)).toISOString(), launch_id: live.launchId, batch_id: batch.id } } : {};
+    const since = held ? { may_be_live: { since: (await appNow(tx)).toISOString(), launch_id: live.launchId, batch_id: batch.id, alert: `launch_failed:${batch.id}:${batch.version}` } } : {};
     await tx`update proposals set status = 'failed', status_reason = ${message.slice(0, 500)}, result = coalesce(result, '{}'::jsonb) || ${tx.json(since as never)} where id = ${p.id}`;
     for (const it of items) await itemTo(tx, it.id, batch.brand_id, "failed", `${message} The draft is kept; correct it and approve again.`);
     await tx`update schedule_batches set status = 'failed', updated_at = now() where id = ${batch.id}`;

@@ -14,6 +14,7 @@ import { audit, raiseAlert, resolveAlert } from "./audit";
 import { reserveBudget, settleReservation } from "./budget";
 import { accountContext, preflight } from "./guards";
 import { createPausedLaunch, prepareLaunch, type LaunchPlan } from "./launch";
+import { launchFootprint, MONEY_STAYS } from "@/launch/publish";
 import { presetDef, type Preset } from "./measurement";
 import { applySnapshot } from "./objects";
 import { authorize, effectivePolicy, type Actor } from "./policy";
@@ -697,10 +698,15 @@ export async function executeItem(itemId: string, version: number, factory: Adap
       }
     }
     await withSystem(async (tx) => {
-      await settleReservation(tx, p.id, pausedBack ? "released" : "committed");
-      await tx`update proposals set status = 'failed', status_reason = ${message.slice(0, 500)} where id = ${p.id}`;
+      // a pause-back that failed may have left it live: the money stays held (counted by every limit) and is settled by the
+      // read-back after the next complete structure sync (settleHeldLaunches), as for a folder launch (X1)
+      const alertKey = `schedule_failed:${it.id}:${it.version}`;
+      const mayBeLive = !pausedBack && !!cur.launch_id && (await launchFootprint(tx, cur.launch_id)).ids.length > 0;
+      if (!mayBeLive) await settleReservation(tx, p.id, pausedBack ? "released" : "committed");
+      const since = mayBeLive ? { may_be_live: { since: (await appNow(tx)).toISOString(), launch_id: cur.launch_id, batch_id: null, alert: alertKey } } : {};
+      await tx`update proposals set status = 'failed', status_reason = ${message.slice(0, 500)}, result = coalesce(result, '{}'::jsonb) || ${tx.json(since as never)} where id = ${p.id}`;
       await transition(tx, cur, "failed", `Meta did not accept the schedule: ${message}. The draft is kept; correct it and approve again.${pausedBack ? "" : " Some objects could not be paused back: check Ads Manager."}`, "system:scheduler");
-      await raiseAlert(tx, { brandId: it.brand_id, severity: pausedBack ? "warning" : "critical", kind: "schedule_failed", title: "Meta did not accept a scheduled test", body: message, dedupeKey: `schedule_failed:${it.id}:${it.version}`, link: metaLink(t.ad_account_meta_id, cur.campaign_meta_id) });
+      await raiseAlert(tx, { brandId: it.brand_id, severity: pausedBack ? "warning" : "critical", kind: "schedule_failed", title: "Meta did not accept a scheduled test", body: mayBeLive ? `${message} ${MONEY_STAYS}` : message, dedupeKey: alertKey, link: metaLink(t.ad_account_meta_id, cur.campaign_meta_id) });
     });
     return { status: "failed", detail: message };
   }

@@ -605,6 +605,29 @@ describe("the increase record (task 10)", () => {
   });
 });
 
+describe("a promotion inside the executor's cooldown (A1 review 8)", () => {
+  const ready = { state: "ready_to_scale", verdict: { state: "ready_to_scale", reason: "Ready to scale.", pause: false } } as const;
+  const hoursAgo = (h: number) => new Date(NOW.getTime() - h * 3_600_000);
+
+  it("is held at noon with the two-settings cooldown sentence, so 10 PM never refuses it for cooldown", () => {
+    // its ad set's budget was changed (or it was resumed) 10 h ago: the executor's guard refuses a raise or resume for 48 h
+    const r = allowedMoves(input({ step: 50, tests: [test({ ...ready, lastSpendChangeAt: hoursAgo(10) })] }));
+    expect(r.moves.filter((x) => x.kind === "budget_increase" || x.kind === "resume")).toEqual([]);
+    expect(r.holds.find((h) => h.subject === "Test 1")).toMatchObject({ category: "capacity",
+      reason: "Its budget changed 10 h ago; the next change waits for the 48-hour cooldown (Between increases: 48 h; Cooldown between changes: 24 h). It keeps running at PHP 300.00 as a test." });
+    // a paused winner resumed by a person 5 h ago is not resumed again tonight either
+    const p = allowedMoves(input({ step: 50, tests: [test({ ...ready, adsetStatus: "PAUSED", lastSpendChangeAt: hoursAgo(5) })] }));
+    expect(p.moves.filter((x) => x.kind === "resume" || x.kind === "budget_increase")).toEqual([]);
+  });
+
+  it("is offered once the cooldown has passed, and a launch (no budget change) starts no cooldown", () => {
+    const after = allowedMoves(input({ step: 50, tests: [test({ ...ready, lastSpendChangeAt: hoursAgo(49) })] }));
+    expect(after.moves.some((x) => x.kind === "budget_increase")).toBe(true);
+    const none = allowedMoves(input({ step: 50, tests: [test({ ...ready, lastSpendChangeAt: null })] }));
+    expect(none.moves.some((x) => x.kind === "budget_increase")).toBe(true);
+  });
+});
+
 describe("a step too small to be measured (final wave I2)", () => {
   const ready = { state: "ready_to_scale", verdict: { state: "ready_to_scale", reason: "Ready to scale.", pause: false } } as const;
 

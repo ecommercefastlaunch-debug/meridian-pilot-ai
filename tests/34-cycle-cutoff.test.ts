@@ -2355,7 +2355,7 @@ describe("test lifecycle (finish-core)", () => {
         select kind, title, body, dedupe_key from alerts where brand_id = ${brand} and kind = 'launch_partly_on' and resolved_at is null`;
       expect(alerts).toEqual([{
         kind: "launch_partly_on", dedupe_key: `launch_partly:${a.id}`, title: "A test launch is only partly on Meta",
-        body: "Meta has the campaign and ad set of tonight's test but not all of it. Ads Pilot will not send it again or remove it. Check it in Ads Manager and pause it there if you do not want it.",
+        body: "Meta has the campaign and ad set of tonight's test but not all of it. Nothing of it can spend: it was left paused. Ads Pilot will not send it again or remove it. Remove it in Ads Manager if you do not want it.",
       }]);
       const body = alerts[0].body;
       // no id of anything on the simulated Meta, and not the name of what this launch created

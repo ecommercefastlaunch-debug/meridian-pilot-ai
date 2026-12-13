@@ -151,6 +151,12 @@ export interface TestLine {
   thresholds: Thresholds;
   /** The last 3 full matured, covered days since its start (or last change): a promotion's frozen baseline. Null: not yet. */
   baseline: BaselineWindow | null;
+  /**
+   * When its ad set last had an executed budget change, activation or resume: the changes the executor's cooldown guard counts
+   * (domain/guards.ts). A promotion inside the cooldown is held at noon, so the plan never offers one the 10 PM run refuses.
+   * Absent or null: none.
+   */
+  lastSpendChangeAt?: Date | null;
 }
 
 /** The most characters a move id may have (the plan submission's limit): a longer one is held, never truncated. */
@@ -771,6 +777,14 @@ export function allowedMoves(i: MovesInput): { moves: AllowedMove[]; holds: Hold
     if (expires === null) { ph("authority", NO_END_DATE); pauseInstead(); continue; }
     if (i.scalingExposureUnknown) { ph("evidence", `${EXPOSURE_UNKNOWN} ${t.name} is ready to scale. ${waiting}`); pauseInstead(); continue; }
     if (noIncreaseLimit) { ph("authority", NO_INCREASE_LIMIT); pauseInstead(); continue; }
+    // the executor refuses a raise or resume inside the cooldown of the ad set's last budget change, activation or resume
+    // (guards.ts); held here with the same sentence a scaling line gets, so the plan never offers one the 10 PM run refuses
+    if (t.lastSpendChangeAt && hoursBetween(t.lastSpendChangeAt, i.now) < cooldown) {
+      deferredForCapacity++;
+      ph("capacity", `${cooldownHold(i, Math.floor(hoursBetween(t.lastSpendChangeAt, i.now)))} ${waiting}`);
+      pauseInstead();
+      continue;
+    }
     const st = step(t.dailyBudgetMinor);
     const inc = st.inc;
     // a paused winner is only resumed tonight (with its end date, at its test budget): an increase on the same ad set the

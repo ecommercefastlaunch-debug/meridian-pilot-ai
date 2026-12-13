@@ -222,6 +222,12 @@ async function collect(tx: Db, brandId: string, adAccountId: string, now: Date) 
     select distinct on (target_meta_id) id, target_meta_id, action, executed_at from proposals
     where brand_id = ${brandId} and target_meta_id = any(${adsetIds}) and status = 'executed' and executed_at is not null and executed_at <= ${now}
     order by target_meta_id, executed_at desc, id desc`).map((r) => [r.target_meta_id, r]));
+  // the last executed budget change, activation or resume on each ad set: what the executor's cooldown guard counts
+  const spendChanges = new Map((await tx<{ target_meta_id: string; executed_at: Date }[]>`
+    select distinct on (target_meta_id) target_meta_id, executed_at from proposals
+    where brand_id = ${brandId} and target_meta_id = any(${adsetIds}) and status = 'executed' and action in ('change_budget', 'activate', 'resume')
+      and executed_at is not null and executed_at <= ${now}
+    order by target_meta_id, executed_at desc, id desc`).map((r) => [r.target_meta_id, new Date(r.executed_at)]));
   // the last executed raise on each ad set: a change_budget above the budget the executor saw before it (one that cannot be
   // told apart from a raise counts as one). It must have a record, or the planner holds the ad set (decision 5).
   const raises = new Map<string, { id: string; executedAt: Date }>();
@@ -363,6 +369,7 @@ async function collect(tx: Db, brandId: string, adAccountId: string, now: Date) 
       pausedAt: t.paused_at ? new Date(t.paused_at) : null, spendMinor: BigInt(t.spend_minor), dailyBudgetMinor: BigInt(t.daily_budget_minor), maxSpendMinor: BigInt(t.max_spend_minor),
       maxDays: t.max_days, evidence: ev, verdict, thresholds: await thFor(t.offer_id ?? null),
       adsetStatus: mirror?.status ?? null, endTime: mirror?.end_time ? new Date(mirror.end_time) : null, baseline,
+      lastSpendChangeAt: t.adset_meta_id ? spendChanges.get(t.adset_meta_id) ?? null : null,
     });
     if (t.adset_meta_id && !windows.some((w) => w.metaId === t.adset_meta_id)) {
       const change = changes.get(t.adset_meta_id);
