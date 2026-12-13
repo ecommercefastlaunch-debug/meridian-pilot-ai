@@ -36,8 +36,8 @@ export async function withdrawAction(tx: Db, a: ActionRef, reason: string): Prom
   const why = reason.slice(0, 500);
   if (a.kind === "launch_test") {
     if (!a.idempotency_key) return;
-    const [t] = await tx<{ id: string; batch_id: string | null; candidate_id: string | null; batch_status: string | null; batch_proposal: string | null }[]>`
-      select t.id, t.batch_id, t.candidate_id, b.status as batch_status, b.proposal_id as batch_proposal
+    const [t] = await tx<{ id: string; batch_id: string | null; candidate_id: string | null; audience_ref: string; batch_status: string | null; batch_proposal: string | null }[]>`
+      select t.id, t.batch_id, t.candidate_id, t.audience_ref, b.status as batch_status, b.proposal_id as batch_proposal
       from discovery_tests t left join schedule_batches b on b.id = t.batch_id
       where t.brand_id = ${a.brand_id} and t.idempotency_key = ${a.idempotency_key} and t.created_by = 'agent:cycle' and t.state in ('launching', 'unknown')
       for update of t`;
@@ -59,8 +59,9 @@ export async function withdrawAction(tx: Db, a: ActionRef, reason: string): Prom
       await tx`update schedule_items set status = 'cancelled', status_reason = ${why}, updated_at = now() where batch_id = ${t.batch_id} and status in ('draft', 'review_pending', 'queued')`;
       if (t.batch_proposal) await tx`update proposals set status = 'cancelled', status_reason = ${why} where id = ${t.batch_proposal} and status in ('pending', 'approved')`;
     }
-    // the creative is free to test again, unless another test of it still runs (its broad test, beside a second audience's)
-    if (t.candidate_id) await tx`update discovery_candidates set status = 'eligible' where id = ${t.candidate_id} and status = 'testing'
+    // the creative is free to test again, unless another test of it still runs (its broad test, beside a second audience's);
+    // a second audience's test never changes the creative's status, which follows its broad test only
+    if (t.candidate_id && t.audience_ref === "broad") await tx`update discovery_candidates set status = 'eligible' where id = ${t.candidate_id} and status = 'testing'
       and not exists (select 1 from discovery_tests x where x.candidate_id = ${t.candidate_id} and x.id <> ${t.id} and x.state = any(${[...OPEN_STATES]}))`;
     return;
   }

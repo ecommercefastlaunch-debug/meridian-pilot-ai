@@ -89,7 +89,7 @@ export async function measurableStep(brand: string, owner: { id: string }, pct =
 /** The standing authorization cycleBrand() saves: every action, PHP 5,000 a day, PHP 300 per test, PHP 100 kept unassigned, 30 days. */
 export function baseAuthorization(acct: string): CycleAuthorizationInput {
   return {
-    adAccountId: acct, actions: [...CYCLE_ACTIONS], campaignIds: null, dailyBudgetMinor: PHP(5000), currency: "PHP", testDailyMinor: PHP(300), reserveMinor: PHP(100),
+    adAccountId: acct, actions: CYCLE_ACTIONS.filter((a) => a !== "test_audience"), campaignIds: null, dailyBudgetMinor: PHP(5000), currency: "PHP", testDailyMinor: PHP(300), reserveMinor: PHP(100),
     stopCppMinor: null, stopCppDays: null, stopRoasBp: null, lifetimeEnvelopeMinor: null, expiresAt: new Date(Date.now() + 30 * 86_400_000),
   };
 }

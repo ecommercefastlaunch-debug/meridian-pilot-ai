@@ -13,8 +13,10 @@ import { dayLabel, perDay } from "./labels";
 
 const ACTION_LABEL: Record<string, string> = {
   pause: "Pause ad sets that lose money", resume: "Resume paused winners", budget_decrease: "Lower budgets", budget_increase: "Raise budgets of winners",
-  launch_test: "Launch new tests", schedule_test: "Schedule tests for a later start",
+  launch_test: "Launch new tests", schedule_test: "Schedule tests for a later start", test_audience: "Test a second audience you already approved",
 };
+/** A helper line under an action's tick box. */
+const ACTION_HINT: Record<string, string> = { test_audience: "Off: tests use a broad audience only." };
 
 /** A saved minor amount as the owner typed it ("5000", "5000.5"); empty when nothing is saved. Never a suggested value. */
 function typed(v: bigint | null | undefined, currency: string | null): string {
@@ -71,9 +73,12 @@ function Authorization({ c, a, isOwner, hidden }: { c: CycleView; a: CycleView["
               <fieldset>
                 <legend className="text-sm font-medium">What the 10 PM run may do</legend>
                 {Object.entries(ACTION_LABEL).map(([k, label]) => (
-                  <label key={k} className="mt-1 flex min-h-11 items-center gap-2 text-[14px]">
-                    <input type="checkbox" name="actions" value={k} /> {label}
-                  </label>
+                  <div key={k}>
+                    <label className="mt-1 flex min-h-11 items-center gap-2 text-[14px]">
+                      <input type="checkbox" name="actions" value={k} /> {label}
+                    </label>
+                    {ACTION_HINT[k] ? <p className="-mt-2 pl-6 text-xs text-ink-soft">{ACTION_HINT[k]}</p> : null}
+                  </div>
                 ))}
               </fieldset>
               {campaigns.length ? (

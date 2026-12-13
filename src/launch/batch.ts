@@ -597,7 +597,7 @@ async function approveFolderBatchAs(tx: Db, brandId: string, batchId: string, se
     select * from launch_templates where id = ${locked.template_id}`;
   const audSets = sum.audiences.filter((a) => sum.ready.some((r) => r.audience_row_id === a.id));
   const budgetText = audSets.length
-    ? `${audSets.length} new ad sets, one per audience: ${audSets.map((a) => `${a.name} ${formatMoney(a.budget_minor ?? t.test_daily_budget_minor, t.currency)}/day`).join("; ")}. Each ad set owns its own budget.`
+    ? `${audSets.length === 1 ? "1 new ad set, for one audience" : `${audSets.length} new ad sets, one per audience`}: ${audSets.map((a) => `${a.name} ${formatMoney(a.budget_minor ?? t.test_daily_budget_minor, t.currency)}/day`).join("; ")}. ${audSets.length === 1 ? "The ad set owns" : "Each ad set owns"} its own budget.`
     : t.existing_adset_meta_id
     ? `No new budget: the ads join existing ad set ${t.existing_adset_meta_id} and share its budget, which is not changed.`
     : t.budget_basis === "lifetime"

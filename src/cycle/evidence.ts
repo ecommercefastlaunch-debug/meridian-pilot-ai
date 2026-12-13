@@ -13,7 +13,7 @@ import { loadPromotedMediaBuyerSkill } from "@/audience/skill";
 import { activeAuthorization, type CycleAction, type CycleAuthorization } from "./authorization";
 import { allowedMoves, envelopes, type AllowedMove, type CandidateLine, type Hold, type MovesInput, type NextUp, type ScalingLine, type StopInput, type TestLine } from "./moves";
 import { manilaDate } from "./clock";
-import { BROAD, nextAudience, taken, type AudienceOption } from "./audiences";
+import { BROAD, nextAudience, secondAudienceAllowed, taken, type AudienceOption } from "./audiences";
 import { EVENT_ACTION_TYPE } from "@/domain/measurement";
 import { baselineWindow, latestIncrease, readBudgetMinor } from "./increases";
 
@@ -119,6 +119,8 @@ const iso = (d: Date | null | undefined) => (d ? new Date(d).toISOString() : nul
 const big = (v: bigint | string | number | null | undefined) => (v === null || v === undefined ? null : BigInt(v));
 const clip = (t: string, n: number) => (t.length <= n ? t : `${t.slice(0, n - 1)}…`);
 /** Free text (names, hooks, lessons) is copy, not customer data; still, drop anything shaped like a handle, address or phone number. */
+/** One untrusted part of a server sentence, cleaned and bounded on its own; null when nothing is left. */
+const part = (t: string | null | undefined, max: number): string | null => (t ? clip(clean(t), max) || null : null);
 const clean = (t: string) => t.replace(/\S*@\S*/g, "[removed]").replace(/\+?\d{2,4}[\s-]\d{3,4}[\s-]\d{3,4}/g, "[removed]").replace(/\s+/g, " ").trim();
 
 interface AdsetRow { meta_id: string; campaign_meta_id: string | null; name: string; status: string | null; daily_budget_minor: bigint | null; management: string; end_time: Date | null }
@@ -339,11 +341,12 @@ async function collect(tx: Db, brandId: string, adAccountId: string, now: Date) 
   // ---------------------------------------------------------------- candidates (best first; ties broken by key so the order never depends on the database)
   // only a candidate whose source is usable now has a version, and only such a candidate is offered (decision 2). Each line is one
   // (candidate, audience) pair (decisions 13 and 14): an eligible candidate with the broad audience unless that pair is already
-  // tested or planned; a candidate testing to the broad audience in this account, with its one extra approved audience not taken
+  // tested or planned; a candidate testing to the broad audience in this account, with its one extra approved audience not taken,
+  // only when the account's authorization includes "test_audience" (the owner's opt-in; off by default: broad only, as before)
   type Ranked = Candidate & { version: string; ref: string; audience: AudienceOption };
   const ranked: Ranked[] = [];
   const offeredNow = (await rankedCandidates(tx, brandId, 200)).filter(offeredCandidate);
-  const testingNow = await tx<Candidate[]>`select id, key, source, asset_id, video_id, variant_id, post_id, offer_id, hook, rank::float as rank, reasons, status, blocked_reason
+  const testingNow = !secondAudienceAllowed(auth) ? [] : await tx<Candidate[]>`select id, key, source, asset_id, video_id, variant_id, post_id, offer_id, hook, rank::float as rank, reasons, status, blocked_reason
     from discovery_candidates c where brand_id = ${brandId} and status = 'testing'
       and exists (select 1 from discovery_tests t where t.candidate_id = c.id and t.ad_account_meta_id = ${adAccountId} and t.audience_ref = 'broad' and t.state = any(${[...OPEN_STATES]}))`;
   for (const c of [...offeredNow, ...testingNow].sort((a, b) => b.rank - a.rank || a.key.localeCompare(b.key))) {
@@ -362,8 +365,13 @@ async function collect(tx: Db, brandId: string, adAccountId: string, now: Date) 
     key: c.key, sourceType: c.source, sourceRef: c.ref, assetVersion: c.version, offerId: c.offer_id,
     assetId: c.source === "drive" ? c.asset_id : null, postId: c.source === "post" ? c.post_id : null,
     name: clip(clean((c.asset_id && assetNames.get(c.asset_id)) || c.hook || c.key), 120), rank: k + 1, why: clip(clean((c.reasons ?? []).join("; ")), LESSON_MAX),
-    // the server's own sentence from the candidate's fields (createTest stores the same on the test), never the model's
-    hypothesis: clip(clean(hypothesisFor({ source: c.source, sourceRef: c.ref, hook: c.hook, offerName: (c.offer_id && offerNames.get(c.offer_id)) || "the offer", audienceName: c.audience.name })), LESSON_MAX),
+    // the server's own sentence from the candidate's fields (createTest stores the same on the test), never the model's. It names
+    // the creative as its card does (the asset's name, else its hook), never by an internal id; each untrusted part is cleaned
+    // and bounded on its own, so the sanitizer never reads across the words the server writes around them
+    hypothesis: clip(hypothesisFor({
+      source: c.source, name: part((c.asset_id && assetNames.get(c.asset_id)) || c.hook, 80), hook: part(c.hook, 120),
+      offerName: part(c.offer_id ? offerNames.get(c.offer_id) ?? null : null, 80) ?? "the offer", audienceName: part(c.audience.name, 80) ?? "a broad audience",
+    }), LESSON_MAX),
     audienceRef: c.audience.ref, audienceName: c.audience.name, funnel: c.audience.funnel,
   }));
 

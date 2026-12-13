@@ -155,7 +155,7 @@ async function seedPlan(tx: Tx, B: string, date: string, authId: string, policyV
   const cal = calendarFrom(earliestStart(date), { dailyMinor: 30_000n, testMaxDays: st.testMaxDays, maxSpendCapMinor: st.currency === "PHP" ? st.testMaxSpendMinor : null, authorizationExpiresAt: authExpiresAt, conversionLagHours: st.conversionLagHours });
   if ("blocked" in cal) throw new Error(cal.blocked);
   const [offerRow] = await tx<{ name: string }[]>`select name from offers where id = ${cand?.c.offer_id ?? st.offerIds[0] ?? null}`;
-  const hypothesis = hypothesisFor({ source: "drive", sourceRef: cand?.c.video_id ?? asset?.id ?? "", hook: cand?.c.hook ?? null, offerName: offerRow?.name ?? "the offer", audienceName: BROAD_AUDIENCE.name });
+  const hypothesis = hypothesisFor({ source: "drive", name: asset?.name ?? null, hook: cand?.c.hook ?? null, offerName: offerRow?.name ?? "the offer", audienceName: BROAD_AUDIENCE.name });
   const calendar = { startAt: cal.startAt.toISOString(), endAt: cal.endAt.toISOString(), nextCheckAt: cal.nextCheckAt.toISOString(), maxCommitmentMinor: cal.maxCommitmentMinor.toString(), hypothesis, audienceRef: BROAD_AUDIENCE.ref };
   const mainBudget = main.daily_budget_minor ?? 60_000n;
   const raised = (mainBudget * 120n) / 100n;

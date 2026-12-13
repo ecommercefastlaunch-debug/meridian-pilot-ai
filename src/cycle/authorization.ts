@@ -10,7 +10,7 @@ import { loadPolicyVersion, savePolicyVersion, type PolicyInput } from "@/domain
  * (effectivePolicy takes the stricter of the two), so nothing here reopens brand-wide Autopilot. The per-test amount and
  * the reserve belong to the account's authorization; the brand's autopilot_settings are neither read for them nor written.
  */
-export const CYCLE_ACTIONS = ["pause", "resume", "budget_decrease", "budget_increase", "launch_test", "schedule_test"] as const;
+export const CYCLE_ACTIONS = ["pause", "resume", "budget_decrease", "budget_increase", "launch_test", "schedule_test", "test_audience"] as const;
 export type CycleAction = (typeof CYCLE_ACTIONS)[number];
 
 export interface CycleAuthorizationInput {
@@ -65,6 +65,9 @@ const POLICY_KINDS: Record<CycleAction, string[]> = {
   budget_increase: ["change_budget"],
   launch_test: ["launch_test", "schedule_delivery"],
   schedule_test: ["launch_test", "schedule_delivery"],
+  // a switch on the launches above (a creative already testing to the broad audience may also run to one audience a person
+  // approved and Meta created): no policy kind of its own, and off unless the owner ticks it when saving the authorization
+  test_audience: [],
 };
 
 function requireOwner(user: User, what: string) {

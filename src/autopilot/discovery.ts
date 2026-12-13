@@ -21,7 +21,7 @@ import { recordDecision } from "./decisions";
 import { batchFootprint } from "@/cycle/expire";
 import { MIN_START_LEAD_MINUTES, START_PASSED } from "@/cycle/calendar";
 import { manilaDate } from "@/cycle/clock";
-import { approvedAudiences, AUDIENCE_GONE, BROAD, broadTestOpen, otherAudienceUsed, taken, validRef, type AudienceOption } from "@/cycle/audiences";
+import { approvedAudiences, AUDIENCE_GONE, BROAD, broadTestOpen, otherAudienceUsed, secondAudienceAllowed, SECOND_AUDIENCE_OFF, taken, validRef, type AudienceOption } from "@/cycle/audiences";
 
 /**
  * Discovery tests: always looking for the next ad worth scaling.
@@ -484,6 +484,8 @@ export async function testCreative(tx: Db, brandId: string, req: {
   if (c.status === "blocked") throw new DiscoveryError(c.blocked_reason ?? "This creative is blocked from testing");
   if (c.status === "excluded") throw new DiscoveryError("You excluded this creative from testing");
   if (ref !== "broad") {
+    // the owner's opt-in on this account's authorization (off by default); without a standing authorization, never
+    if (!req.standing || !secondAudienceAllowed(auth)) throw new DiscoveryError(SECOND_AUDIENCE_OFF);
     const opt = (await approvedAudiences(tx, brandId, account, c.offer_id)).find((o) => o.ref === ref);
     if (!opt) throw new DiscoveryError(AUDIENCE_GONE);
     if (await otherAudienceUsed(tx, brandId, c, { exceptKey: req.key, today: manilaDate(now) })) throw new DiscoveryError(ALREADY_WITH_AUDIENCE);
@@ -511,15 +513,25 @@ const hookText = (t: string | null) => (t ?? "").replace(/\S*(https?:\/\/|www\.)
   .replace(/"/g, "'").replace(/\s+/g, " ").trim();
 
 /**
- * What a test of this candidate would show, in two plain sentences, built only from the candidate's own fields: its source
- * id, its hook (never the post's text beyond it, never a link), the offer and the audience. createTest stores it on the
- * test; the noon plan shows it on the move.
+ * A creative's name (a library asset's name: often the uploaded file's name) as untrusted text: control characters,
+ * links with a scheme or "www." and handles dropped, quotes made single, spacing collapsed, at most 80 characters.
+ * File names are kept (a bare-domain rule would drop "hook-v1.mp4").
  */
-export function hypothesisFor(c: { source: Candidate["source"]; sourceRef: string; hook: string | null; offerName: string; audienceName: string }): string {
+const nameText = (t: string | null) => (t ?? "").replace(/[\u0000-\u001f\u007f]/g, " ").replace(/\S*(https?:\/\/|www\.)\S*/gi, "").replace(/\S*@\S*/g, "")
+  .replace(/"/g, "'").replace(/\s+/g, " ").trim().slice(0, 80).trim();
+
+/**
+ * What a test of this candidate would show, in two plain sentences, built only from the candidate's own fields: the
+ * creative's name, its hook (never the post's text beyond it, never a link), the offer and the audience. Never an internal
+ * id (asset, video or post id): the owner and the planner read it. createTest stores it on the test; the noon plan shows
+ * it on the move.
+ */
+export function hypothesisFor(c: { source: Candidate["source"]; name: string | null; hook: string | null; offerName: string; audienceName: string }): string {
   const hook = hookText(c.hook);
+  const name = nameText(c.name);
   return c.source === "post"
-    ? `Existing post ${c.sourceRef} ("${hook || "(no text)"}") can sell ${c.offerName} at or below the cost per purchase limit when run on its own to ${c.audienceName}.`
-    : `Drive creative ${c.sourceRef} with the hook "${hook || "(no text)"}" can sell ${c.offerName} at or below the cost per purchase limit when run on its own to ${c.audienceName}.`;
+    ? `${name ? `Existing post "${name}"` : "An existing post"} ("${hook || "(no text)"}") can sell ${c.offerName} at or below the cost per purchase limit when run on its own to ${c.audienceName}.`
+    : `${name ? `Drive creative "${name}"` : "A Drive creative"} with the hook "${hook || "(no text)"}" can sell ${c.offerName} at or below the cost per purchase limit when run on its own to ${c.audienceName}.`;
 }
 
 interface LaunchOpts { startAt?: Date | null; endAt?: Date | null; standing?: StandingApproval; livePost?: PagePost | PostGone; audience?: AudienceOption }
@@ -547,7 +559,8 @@ async function createTest(tx: Db, s: AutopilotSettings, c: Candidate, o: { key: 
     destination = offer.approved_urls.find((u) => norm(u) === norm(src.ctaLink)) ?? null;
     sourceRef = src.postId;
   }
-  const hypothesis = (o.standing ? o.hypothesis : undefined) ?? hypothesisFor({ source: c.source, sourceRef: c.source === "post" ? sourceRef : c.video_id ?? c.asset_id ?? "", hook: c.hook, offerName: offer.name, audienceName: (o.audience ?? BROAD).name });
+  const assetName = c.asset_id ? (await tx<{ name: string }[]>`select name from library_assets where id = ${c.asset_id} and brand_id = ${s.brandId}`)[0]?.name ?? null : null;
+  const hypothesis = (o.standing ? o.hypothesis : undefined) ?? hypothesisFor({ source: c.source, name: assetName, hook: c.hook, offerName: offer.name, audienceName: (o.audience ?? BROAD).name });
   if (!pageId) throw new DiscoveryError(`The offer "${offer.name}" has no default Facebook Page`);
   if (!destination) throw new DiscoveryError(`No approved landing page of "${offer.name}" matches this creative`);
   const markets = s.markets.length ? s.markets : offer.markets;
@@ -646,7 +659,7 @@ async function audienceRowFor(tx: Db, brandId: string, batchId: string, t: TestR
   const [row] = await tx<{ id: string }[]>`
     insert into launch_audiences (brand_id, batch_id, key, strategy, funnel, included, name, targeting, targeting_before, resolved, unresolved, requires, reasoning, expansion, controls,
       budget_minor, status, created_by)
-    select a.brand_id, ${batchId}, a.key, a.strategy, a.funnel, true, a.name, a.targeting, a.targeting_before, a.resolved, '[]'::jsonb, '[]'::jsonb, a.reasoning, a.expansion, a.controls,
+    select a.brand_id, ${batchId}, a.key, a.strategy, a.funnel, true, ${still.name}, a.targeting, a.targeting_before, a.resolved, '[]'::jsonb, '[]'::jsonb, a.reasoning, a.expansion, a.controls,
       ${t.daily_budget_minor}, 'proposed', 'agent:cycle'
     from launch_audiences a where a.id = ${still.sourceRowId} and a.brand_id = ${brandId}
     returning id`;
@@ -714,7 +727,8 @@ export async function tryApprove(tx: Db, s: AutopilotSettings, testId: string, p
     const hard = items.find((i) => i.status === "draft" && /can't be used|failed the claims|not eligible|no longer/i.test(i.status_reason ?? ""));
     if (hard) {
       await tx`update discovery_tests set state = 'failed', state_reason = ${hard.status_reason}, updated_at = now() where id = ${t.id}`;
-      await tx`update discovery_candidates set status = 'blocked', blocked_reason = ${hard.status_reason} where id = ${t.candidate_id}`;
+      // a second audience's failure is its own: the creative's status follows its broad test only
+      if (t.audience_ref === "broad") await tx`update discovery_candidates set status = 'blocked', blocked_reason = ${hard.status_reason} where id = ${t.candidate_id}`;
       return "failed";
     }
     await tx`update discovery_tests set state_reason = ${`Waiting: ${sum.blockers[0]}`}, updated_at = now() where id = ${t.id}`;
@@ -1046,6 +1060,8 @@ async function followTest(tx: Db, first: FollowedTest, now: Date, ctx: () => Pro
     // clock, which the cutoff read at its claim before any launch write: rule 10 then counts only a structure sync that
     // started after the last launch write ended, so a sync that listed the objects before their switch-on is no proof
     const stamp = c.to === "unknown" ? await appNow(tx) : now;
+    // a second audience's test that closes says so, naming its audience (its copied row's cleaned name), not the creative
+    if (c.candidate && t.audience_ref !== "broad") c = { ...c, reason: `The test to ${await testAudienceName(tx, t)}: ${c.reason}` };
     const [row] = await tx<FollowedTest[]>`
       update discovery_tests set state = ${c.to}, state_reason = ${c.reason.slice(0, 500)},
         campaign_meta_id = coalesce(${c.ids?.campaign ?? null}, campaign_meta_id), adset_meta_id = coalesce(${c.ids?.adset ?? null}, adset_meta_id),
@@ -1055,7 +1071,9 @@ async function followTest(tx: Db, first: FollowedTest, now: Date, ctx: () => Pro
       where id = ${t.id} and state = ${t.state}
       returning *`;
     if (!row) break; // another call moved it first
-    if (c.candidate && t.candidate_id) {
+    // the creative's status follows its broad test only: a second audience's test that fails, stops or is judged changes its
+    // own row (its reason names the audience), never the creative, whose broad test may still be running
+    if (c.candidate && t.candidate_id && t.audience_ref === "broad") {
       await tx`update discovery_candidates set status = ${c.candidate.status}, blocked_reason = case when ${c.candidate.status} = 'blocked' then ${c.candidate.reason} else blocked_reason end
         where id = ${t.candidate_id}`;
     }
@@ -1064,6 +1082,13 @@ async function followTest(tx: Db, first: FollowedTest, now: Date, ctx: () => Pro
     t = row;
   }
   return changed;
+}
+
+/** The audience of a second-audience test, as its batch's copied row names it (cleaned and bounded when copied). */
+async function testAudienceName(tx: Db, t: FollowedTest): Promise<string> {
+  const [r] = t.batch_id ? await tx<{ name: string }[]>`select a.name from schedule_items i join launch_audiences a on a.id = i.audience_row_id
+    where i.batch_id = ${t.batch_id} and a.brand_id = ${t.brand_id} order by i.created_at, i.id limit 1` : [];
+  return r?.name ?? "its second audience";
 }
 
 /**
@@ -1108,7 +1133,9 @@ export async function advanceTests(tx: Db, brandId: string): Promise<{ approved:
       if (t.state === "launching") {
         await tx`update discovery_tests set state = 'cancelled', state_reason = ${why}, updated_at = now() where id = ${t.id}`;
         if (t.batch_id) await tx`update schedule_batches set status = 'cancelled', updated_at = now() where id = ${t.batch_id} and status = 'awaiting_approval'`;
-        await tx`update discovery_candidates set status = 'eligible' where id = ${t.candidate_id} and status = 'testing'`;
+        // the creative is free to test again only when this was its broad test and no other test of it still runs
+        if (t.audience_ref === "broad") await tx`update discovery_candidates set status = 'eligible' where id = ${t.candidate_id} and status = 'testing'
+          and not exists (select 1 from discovery_tests x where x.candidate_id = ${t.candidate_id} and x.id <> ${t.id} and x.state = any(${[...OPEN_STATES]}))`;
       } else if (t.adset_meta_id) {
         await proposeChange(tx, { brandId, action: "pause", level: "adset", metaId: t.adset_meta_id, adAccountId: t.ad_account_meta_id, params: { test_id: t.id }, rationale: why, evidence: { test: t.id }, spendAtRiskMinor: 0n, currency: t.currency, ruleRef: "autopilot.tests_suppressed" });
         await tx`update discovery_tests set state = 'awaiting_attribution', state_reason = ${why}, paused_at = now(), next_review_at = ${new Date(now.getTime() + s.conversionLagHours * 3_600_000)}, updated_at = now() where id = ${t.id}`;
@@ -1147,7 +1174,7 @@ export async function advanceTests(tx: Db, brandId: string): Promise<{ approved:
     await tx`update discovery_tests set state = ${v.state}, state_reason = ${v.reason}, paused_at = case when ${v.pause} then now() else paused_at end,
       decided_at = case when ${["ready_to_scale", "inconclusive", "stopped"].includes(v.state)} then now() else decided_at end,
       next_review_at = ${new Date(now.getTime() + (v.state === "awaiting_attribution" ? s.conversionLagHours : 6) * 3_600_000)}, updated_at = now() where id = ${t.id}`;
-    if (["inconclusive", "stopped"].includes(v.state)) await tx`update discovery_candidates set status = 'tested' where id = ${t.candidate_id}`;
+    if (["inconclusive", "stopped"].includes(v.state) && t.audience_ref === "broad") await tx`update discovery_candidates set status = 'tested' where id = ${t.candidate_id}`;
     await recordDecision(tx, {
       brandId, key: `test:${t.id}:${v.state}`, kind: v.state === "stopped" ? "stop_test" : v.state === "ready_to_scale" ? "promote" : v.pause ? "pause" : "continue",
       adAccountId: t.ad_account_meta_id, campaignMetaId: t.campaign_meta_id, adsetMetaId: t.adset_meta_id, adMetaId: t.ad_meta_id, postId: t.source === "post" ? t.source_ref : null, testId: t.id,

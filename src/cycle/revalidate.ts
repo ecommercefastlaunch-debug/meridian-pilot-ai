@@ -3,7 +3,7 @@ import { UserError } from "@/lib/errors";
 import { overdelivered } from "@/domain/budget";
 import { effectivePolicy } from "@/domain/policy";
 import { ALREADY_WITH_AUDIENCE, BROAD_NOT_RUNNING, candidateByKey, candidateVersion, FUNDED_STATES, offeredCandidate, OPEN_STATES, reconcileTests, versionComparable, type Candidate } from "@/autopilot/discovery";
-import { approvedAudiences, AUDIENCE_GONE, BROAD, broadTestOpen, otherAudienceUsed, taken, type AudienceOption } from "./audiences";
+import { approvedAudiences, AUDIENCE_GONE, BROAD, broadTestOpen, otherAudienceUsed, secondAudienceAllowed, SECOND_AUDIENCE_OFF, taken, type AudienceOption } from "./audiences";
 import { CLAIMS_REVIEW_CYCLE } from "@/launch/batch";
 import { getSettings } from "@/autopilot/settings";
 import { activeAuthorization } from "./authorization";
@@ -25,7 +25,8 @@ import { toAction, toPlan, type PlanActionRow, type PlanRow } from "./plans";
  * with that pause assumed, as at noon. Moves the plan did not pick are left out, so a move that only became available since
  * noon (a cooldown ended, a new candidate) never takes room from one that was picked. A launch is judged on its own
  * candidate, not on its place in the ranking. Authority (a changed or missing authorization, a stop, stopped tests) is not
- * judged here: the cutoff's own checks skip those with their own reasons.
+ * judged here: the cutoff's own checks skip those with their own reasons. One exception: a launch to a second audience is
+ * removed when the account's authorization no longer includes "test_audience" (the owner's opt-in), whatever else changed.
  *
  * The judging runs in a savepoint: if it fails, nothing is removed for it, the hash/existence recheck still stands, and the
  * caller is told why (the refresh notes it; the cutoff sends no spend-adding action until a later call revalidates).
@@ -147,14 +148,20 @@ export async function recheckPlans(tx: Db, brandId: string, now: Date): Promise<
 }
 
 /** The judged actions of one plan that no longer qualify, each with why. */
-async function judge(tx: Db, brandId: string, plan: PlanRow, all: PlanActionRow[], judged: PlanActionRow[], now: Date): Promise<Array<[PlanActionRow, string]>> {
+async function judge(tx: Db, brandId: string, plan: PlanRow, all: PlanActionRow[], judgedIn: PlanActionRow[], now: Date): Promise<Array<[PlanActionRow, string]>> {
   const account = plan.adAccountMetaId;
-  // authority is the cutoff's to judge, with its own reasons: re-deriving under other limits would not compare like with like
   const auth = await activeAuthorization(tx, brandId, account, now);
+  // a launch to a second audience needs the owner's opt-in on the account's authorization now ("test_audience", off by
+  // default): without it the launch is removed, whatever else changed
+  const audienceOff = secondAudienceAllowed(auth) ? [] : judgedIn.filter((a) => a.kind === "launch_test" && (a.audienceRef ?? "broad") !== "broad");
+  const off: Array<[PlanActionRow, string]> = audienceOff.map((a) => [a, SECOND_AUDIENCE_OFF]);
+  const judged = judgedIn.filter((a) => !audienceOff.includes(a));
+  if (judged.length === 0) return off;
+  // other authority is the cutoff's to judge, with its own reasons: re-deriving under other limits would not compare like with like
   const policy = await effectivePolicy(tx, brandId, account);
   const [ctl] = await tx<{ stopped: boolean }[]>`select automation_stopped as stopped from automation_controls where brand_id = ${brandId}`;
   const s = await getSettings(tx, brandId);
-  if (!auth || auth.id !== plan.authorizationId || (policy.account?.id ?? "none") !== (plan.policyVersionId ?? "missing") || ctl?.stopped || s.status === "stopped") return [];
+  if (!auth || auth.id !== plan.authorizationId || (policy.account?.id ?? "none") !== (plan.policyVersionId ?? "missing") || ctl?.stopped || s.status === "stopped") return off;
   const testsStopped = s.discoveryStopped || (s.suppressTestsUntil !== null && s.suppressTestsUntil > now);
   // an ad set left out of management, or outside the authorized campaigns, is the cutoff's to skip (its management and scope checks)
   const outOfScope = new Set((await tx<{ meta_id: string }[]>`
@@ -163,13 +170,13 @@ async function judge(tx: Db, brandId: string, plan: PlanRow, all: PlanActionRow[
       and (o.management <> 'managed' or coalesce(c.management, 'managed') <> 'managed'
         or (${auth.campaign_ids ?? null}::text[] is not null and not (coalesce(o.campaign_meta_id, '') = any(${auth.campaign_ids ?? []}::text[]))))`).map((r) => r.meta_id));
   const mine = judged.filter((a) => (a.kind === "launch_test" ? !testsStopped : !outOfScope.has(a.metaId ?? "")));
-  if (mine.length === 0) return [];
+  if (mine.length === 0) return off;
 
   let input: MovesInput;
   try {
     input = await movesInputFor(tx, brandId, account, now);
   } catch (e) {
-    if (e instanceof UserError) return mine.map((a) => [a, e.message]);
+    if (e instanceof UserError) return [...off, ...mine.map((a): [PlanActionRow, string] => [a, e.message])];
     throw e;
   }
   const names = new Map<string, string>([...input.scaling.map((l) => [l.adsetMetaId, l.name] as const), ...input.tests.filter((t) => t.adsetMetaId).map((t) => [t.adsetMetaId!, t.name] as const)]);
@@ -225,7 +232,7 @@ async function judge(tx: Db, brandId: string, plan: PlanRow, all: PlanActionRow[
   const cash = input.cash && "roomMinor" in input.cash && BigInt(held) > 0n ? { ...input.cash, roomMinor: input.cash.roomMinor + overdelivered(BigInt(held), input.cash.daysToExpiry) } : input.cash;
 
   const r = allowedMoves({ ...input, scaling, tests, candidates, otherScalingCommittedMinor: other, committedTestMinor: input.committedTestMinor - BigInt(deferred), cash });
-  const out: Array<[PlanActionRow, string]> = [];
+  const out: Array<[PlanActionRow, string]> = [...off];
   for (const a of mine) {
     if (legacy.has(a.id)) continue; // the cutoff's to resolve
     const why = gone.get(a.id);

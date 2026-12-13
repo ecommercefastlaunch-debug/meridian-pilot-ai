@@ -21,6 +21,11 @@ export interface AudienceOption { ref: string; strategy: AudienceStrategy; funne
 export const BROAD: AudienceOption = { ref: "broad", strategy: "broad", funnel: "prospecting", name: "a broad audience", sourceRowId: null };
 
 export const AUDIENCE_GONE = "That audience is no longer approved for this account";
+/** The account's authorization does not include "test_audience" (off unless the owner ticked it): tests use the broad audience only. */
+export const SECOND_AUDIENCE_OFF = "Testing a second audience is not allowed for this account";
+
+/** Whether this account's authorization lets a creative also be tested to an approved audience (the owner's opt-in; off by default). */
+export const secondAudienceAllowed = (auth: { actions: string[] } | null | undefined): boolean => !!auth?.actions.includes("test_audience");
 
 const KEY_RE = /^[A-Za-z0-9_-]{1,64}$/;
 const ORDER: Record<string, number> = { interest: 0, lookalike: 1, retargeting: 2 };
@@ -44,19 +49,23 @@ export function validRef(ref: string): boolean {
 /**
  * BROAD first, then the brand's audiences a person approved and Meta created in this account: a row of an audience test batch
  * a person requested, created (its ad set exists in this account's mirror), included, with nothing unresolved and nothing left
- * to create. The newest row per ref; ordered interest, lookalike, retargeting, then key. No lookalike when the offer has a
+ * to create, its mirrored ad set not deleted or archived. The newest row per ref decides (a newer row not created hides an
+ * older created one); ordered interest, lookalike, retargeting, then key. No lookalike when the offer has a
  * special ad category (or no offer is known).
  */
 export async function approvedAudiences(tx: Db, brandId: string, adAccountId: string, offerId: string | null): Promise<AudienceOption[]> {
   const [offer] = offerId ? await tx<{ special_ad_category: string }[]>`select special_ad_category from offers where id = ${offerId} and brand_id = ${brandId}` : [];
   const lookalikeOk = offer?.special_ad_category === "NONE";
+  // the newest row per ref decides: a newer row that is not created (removed, excluded, failed) hides an older created one
   const rows = await tx<{ id: string; key: string; strategy: string; funnel: Funnel; name: string }[]>`
-    select distinct on (a.strategy, a.key) a.id, a.key, a.strategy, a.funnel, a.name
-    from launch_audiences a join schedule_batches b on b.id = a.batch_id and b.brand_id = a.brand_id
-    where a.brand_id = ${brandId} and a.status = 'created' and a.included and a.unresolved = '[]'::jsonb and a.requires = '[]'::jsonb
-      and a.strategy <> 'broad' and b.purpose = 'audience_test' and b.requested_by like 'user:%'
-      and exists (select 1 from meta_objects o where o.brand_id = ${brandId} and o.ad_account_meta_id = ${adAccountId} and o.level = 'adset' and o.meta_id = a.adset_meta_id)
-    order by a.strategy, a.key, a.created_at desc, a.id`;
+    select n.id, n.key, n.strategy, n.funnel, n.name from (
+      select distinct on (a.strategy, a.key) a.id, a.key, a.strategy, a.funnel, a.name, a.status, a.included, a.unresolved, a.requires, a.adset_meta_id
+      from launch_audiences a join schedule_batches b on b.id = a.batch_id and b.brand_id = a.brand_id
+      where a.brand_id = ${brandId} and a.strategy <> 'broad' and b.purpose = 'audience_test' and b.requested_by like 'user:%'
+      order by a.strategy, a.key, a.created_at desc, a.id desc) n
+    where n.status = 'created' and n.included and n.unresolved = '[]'::jsonb and n.requires = '[]'::jsonb
+      and exists (select 1 from meta_objects o where o.brand_id = ${brandId} and o.ad_account_meta_id = ${adAccountId} and o.level = 'adset' and o.meta_id = n.adset_meta_id
+        and coalesce(o.status, '') not in ('DELETED', 'ARCHIVED'))`;
   const out: AudienceOption[] = [];
   for (const r of rows) {
     if (!(r.strategy in ORDER) || !KEY_RE.test(r.key)) continue; // a key that cannot be a plain ref is never offered
