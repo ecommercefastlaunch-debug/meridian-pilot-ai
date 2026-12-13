@@ -63,6 +63,7 @@ const KIND_LABEL: Record<string, string> = { video: "Video", image: "Image", gro
 const SOURCE_LABEL: Record<string, string> = { meta: "Meta", page_post: "Page post", drive: "Drive", upload: "Upload" };
 const SOURCE_KIND_LABEL: Record<string, string> = {
   library_creatives: "Creatives", library_ads: "Ads (every status)", library_images: "Images", library_videos: "Videos", library_posts: "Page posts", library_history: "Older results",
+  organic_facebook: "Published Page posts", organic_instagram: "Instagram posts",
 };
 
 const dash = <span className="text-ink-soft">—</span>;

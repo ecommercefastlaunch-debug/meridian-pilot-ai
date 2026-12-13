@@ -555,10 +555,20 @@ export class GraphAdapter implements MetaAdapter {
   // ----------------------------------------------------------------------------- organic inventory (read only)
 
   /** A client holding the Page's own token, fetched here and kept in memory for this call only. */
-  private async pageClient(pageId: string): Promise<GraphClient> {
-    const tok = await this.client.get<{ access_token?: string }>(pageId, { fields: "access_token" });
-    if (!tok.access_token) throw new MetaApiError("permission", "No Page access: the connected Meta user needs a role on this Page with pages_read_engagement");
-    return new GraphClient({ accessToken: tok.access_token, appSecret: env().META_APP_SECRET, hooks: this.hooks, fetchImpl: this.fetchImpl });
+  /** Page clients of this adapter: one adapter serves one job, so a Page's token is asked for once per job, held in memory only. */
+  private pageClients = new Map<string, Promise<GraphClient>>();
+  private pageClient(pageId: string): Promise<GraphClient> {
+    let pc = this.pageClients.get(pageId);
+    if (!pc) {
+      pc = (async () => {
+        const tok = await this.client.get<{ access_token?: string }>(pageId, { fields: "access_token" });
+        if (!tok.access_token) throw new MetaApiError("permission", "No Page access: the connected Meta user needs a role on this Page with pages_read_engagement");
+        return new GraphClient({ accessToken: tok.access_token, appSecret: env().META_APP_SECRET, hooks: this.hooks, fetchImpl: this.fetchImpl });
+      })();
+      this.pageClients.set(pageId, pc);
+      pc.catch(() => this.pageClients.delete(pageId)); // a failed token read is never kept
+    }
+    return pc;
   }
 
   async listPublishedPosts(pageId: string, cursor: string | null): Promise<HistoryPage<OrganicPost>> {

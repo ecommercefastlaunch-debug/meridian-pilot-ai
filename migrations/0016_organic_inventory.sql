@@ -12,7 +12,8 @@ create table if not exists organic_sources (
   -- the Page whose token reads the source; null for an Instagram account no Page is linked to (access 'not_linked')
   page_meta_id text,
   connection_id uuid references meta_connections(id) on delete set null,
-  access text not null default 'ok' check (access in ('ok', 'missing_permission', 'revoked', 'not_linked')),
+  -- 'unavailable': Meta no longer returns the Page or account; 'refused': Meta refused the read on policy grounds
+  access text not null default 'ok' check (access in ('ok', 'missing_permission', 'revoked', 'not_linked', 'unavailable', 'refused')),
   missing_permission text,
   numbers_access text not null default 'unknown' check (numbers_access in ('unknown', 'ok', 'missing_permission')),
   numbers_missing_permission text,
@@ -20,7 +21,11 @@ create table if not exists organic_sources (
   cursor text,
   checkpoint jsonb not null default '{}',
   last_attempt_at timestamptz,
+  -- the end of the last successful pass of either kind, and of each kind: a COMPLETE pass reads every page and sweeps
+  -- deletions (at most weekly); an INCREMENTAL pass reads the newest pages back to 90 days and never sweeps
   last_success_at timestamptz,
+  last_complete_at timestamptz,
+  last_incremental_at timestamptz,
   last_error text,
   retry_count int not null default 0,
   next_retry_at timestamptz,

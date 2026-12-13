@@ -196,6 +196,23 @@ describe("organic reads (live adapter, injected fetch)", () => {
     expect(fb.engagements).toBe(4n); // the reactions breakdown summed
   });
 
+  it("one adapter (one job) asks for a Page's token once, however many posts it reads numbers for", async () => {
+    const seen: URL[] = [];
+    const g = answeringAdapter(seen);
+    for (const id of ["1000_1", "1000_2", "1000_3"]) await g.getOrganicNumbers("facebook", "1000", "1000", id, "image");
+    expect(seen.filter((u) => u.pathname === "/v27.0/1000")).toHaveLength(1);
+    expect(seen).toHaveLength(4);
+    // a failed token read is not kept: the next call asks again
+    let fail = true;
+    const f = new GraphAdapter("TOKEN", undefined, async (u) => { const url = new URL(String(u));
+      if (url.pathname === "/v27.0/1000" && fail) { fail = false; return new Response(JSON.stringify({ error: { message: "Temporary", code: 2 } }), { status: 500 }); }
+      if (url.pathname.endsWith("/insights")) return new Response(JSON.stringify({ data: [] }));
+      return new Response(JSON.stringify({ access_token: "PAGE" }));
+    });
+    await expect(f.getOrganicNumbers("facebook", "1000", "1000", "1000_1", "image")).rejects.toBeTruthy();
+    await expect(f.getOrganicNumbers("facebook", "1000", "1000", "1000_1", "image")).resolves.toMatchObject({ reach: null });
+  });
+
   it("an empty breakdown is a real zero", () => {
     expect(metricValue({})).toBe(0n);
     expect(metricValue({ like: 2, wow: "3" })).toBe(5n);

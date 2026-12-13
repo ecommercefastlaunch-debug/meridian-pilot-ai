@@ -2,12 +2,18 @@ import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { db, DemoAdapter, drain, sys } from "./helpers";
-import { organicBrand, ORGANIC_KINDS } from "./organic-helpers";
+import { grantScopes, organicBrand, ORGANIC_KINDS } from "./organic-helpers";
 import { countingFactory } from "./cycle-helpers";
 import { withBrandScope } from "@/lib/db";
 import { startLibrarySync, storePosts } from "@/library/sync";
-import { ensureOrganicSource, markOrganicDeleted, organicFingerprint, storeOrganicNumbers, storeOrganicPosts } from "@/library/organic";
-import type { OrganicPlatform, OrganicPost } from "@/meta/types";
+import { ensureOrganicSource, markOrganicDeleted, NUMBERS_PERMISSION, organicFingerprint, organicSourceStates, organicSyncPage, storeOrganicNumbers, storeOrganicPosts, type OrganicPayload } from "@/library/organic";
+import { libraryCoverage } from "@/library/query";
+import { advanceSimClock } from "@/lib/clock";
+import { MetaApiError } from "@/meta/errors";
+import { requestedFeatures, scopesFor } from "@/server/meta-oauth";
+import type { HistoryPage, OrganicPlatform, OrganicPost } from "@/meta/types";
+import { adapterForConnection } from "@/meta";
+import type { AdapterFactory } from "@/domain/executor";
 import type { DemoIds } from "@/demo/seed";
 
 /** The organic inventory (brief step 7, decision 4): each post is stored once per platform, owner and source id. */
@@ -161,6 +167,8 @@ describe("the organic sync inside the library refresh", () => {
     await sys((tx) => startLibrarySync(tx, brand, { reason: "manual" }));
     return drain(factory, 200, ORGANIC_KINDS);
   };
+  /** A regular refresh within 7 days of a complete pass is incremental (no sweep); a week later the next one is complete. */
+  const weekLater = () => advanceSimClock(db(), 7 * 86_400_000 + 60_000);
   beforeEach(async () => {
     // only the organic fixture's three published posts on the Page: the audience fixture's hidden and shared-link
     // posts (also published) would add a page to every count below
@@ -185,6 +193,7 @@ describe("the organic sync inside the library refresh", () => {
     await sync();
     expect((await db()`select count(*)::int as n, count(distinct source_id)::int as d from organic_posts where platform = 'facebook'`)[0]).toEqual({ n: 3, d: 3 });
     await DemoAdapter.injectFault(db(), "loop", { type: "duplicate_page", edge: "ig_media", mode: "same_cursor", times: 1 });
+    await weekLater();
     await sync();
     const [ig] = await db()`select completeness, last_error from organic_sources where platform = 'instagram'`;
     expect(ig).toEqual({ completeness: "partial", last_error: "Meta returned the same page twice; it continues at the next refresh" });
@@ -197,6 +206,7 @@ describe("the organic sync inside the library refresh", () => {
     await sync();
     await DemoAdapter.humanEdit(db(), "demo_page_rd_pub_2", { unavailable: true });
     await DemoAdapter.injectFault(db(), "t", { type: "throttle", times: 50, regainSeconds: 1 });
+    await weekLater();
     await sync().catch(() => undefined);
     expect((await db()`select deleted_at from organic_posts where source_id = 'demo_page_rd_pub_2'`)[0].deleted_at).toBeNull();
     const [fb] = await db()`select retry_count, next_retry_at is not null as waits from organic_sources where platform = 'facebook'`;
@@ -221,6 +231,7 @@ describe("the organic sync inside the library refresh", () => {
     await sync();
     const [p] = await db()<{ asset_id: string }[]>`select asset_id from organic_posts where source_id = 'demo_page_rd_pub_2'`;
     await DemoAdapter.humanEdit(db(), "demo_page_rd_pub_2", { unavailable: true });
+    await weekLater();
     await sync();
     const gone = await db()`select availability, availability_detail from library_assets where id = ${p.asset_id}`;
     expect(gone).toEqual([{ availability: "unavailable", availability_detail: "Meta no longer lists this post on the Page; its preview and details are kept" }]);
@@ -295,5 +306,243 @@ describe("the organic sync inside the library refresh", () => {
       }
       expect(seen).toEqual(Array(3).fill({ name: "Promotable text", link: null, message: "Promotable text" }));
     }
+  });
+});
+
+describe("organic numbers, permissions and source states", () => {
+  const sync = async (factory?: Parameters<typeof drain>[0]) => {
+    await sys((tx) => startLibrarySync(tx, brand, { reason: "manual" }));
+    return drain(factory, 200, ORGANIC_KINDS);
+  };
+  const DAY = 86_400_000;
+  beforeEach(async () => {
+    // only the organic fixture's three published posts on the Page (as in the describe above)
+    await db()`delete from demo_meta_state where kind = 'post' and meta_id in ('demo_page_rd_hidden_1', 'demo_page_rd_ineligible_1')`;
+  });
+  afterEach(() => {
+    DemoAdapter.historyPageSize = 50;
+  });
+  /** Old published posts on the simulated Page, listed after the fixture's (the simulator lists in id order). */
+  const oldPosts = async (n: number, days = 120) => {
+    for (let i = 1; i <= n; i++) {
+      const o = { id: `demo_page_rd_zold_${i}`, account: "demo_page_rd", level: "post", name: `Old post ${i}`, message: `Old post ${i}`, media_type: "image", created_time: new Date(Date.now() - days * DAY).toISOString(), organic: { reach: 100 } };
+      await db()`insert into demo_meta_state (account_meta_id, kind, meta_id, data) values ('demo_page_rd', 'post', ${o.id}, ${db().json(o as never)})`;
+    }
+  };
+  type Listing = (pageId: string, cursor: string | null) => Promise<HistoryPage<OrganicPost>>;
+  /** The simulated adapter with its published-posts listing replaced. */
+  const listing = (fn: (real: Listing, pageId: string, cursor: string | null) => Promise<HistoryPage<OrganicPost>>): AdapterFactory => async (id, pr) => {
+    const a = await adapterForConnection(id, pr);
+    return new Proxy(a, { get(t, prop, r) {
+      const v = Reflect.get(t, prop, r);
+      if (prop === "listPublishedPosts") return (pageId: string, cursor: string | null) => fn((pg, cu) => a.listPublishedPosts(pg, cu), pageId, cursor);
+      return typeof v === "function" ? v.bind(t) : v;
+    } });
+  };
+  const sourceRow = (platform: OrganicPlatform) => db()`select * from organic_sources where brand_id = ${brand} and platform = ${platform}`.then((r) => r[0]);
+
+  it("without the insights permissions, posts are imported and the source says which permission is missing", async () => {
+    await sync(); // the demo connection has no read_insights or instagram_manage_insights
+    const states = await sys((tx) => organicSourceStates(tx, brand));
+    expect(states.map((s) => [s.platform, s.posts, s.withNumbers, s.note])).toEqual([
+      ["facebook", 3, 0, "Organic numbers need the read_insights permission"], ["instagram", 3, 0, "Organic numbers need the instagram_manage_insights permission"]]);
+    expect(await db()`select numbers_access, numbers_missing_permission from organic_sources order by platform`).toEqual([
+      { numbers_access: "missing_permission", numbers_missing_permission: "read_insights" }, { numbers_access: "missing_permission", numbers_missing_permission: "instagram_manage_insights" }]);
+    // granting them later just works: the next refresh tries again
+    await grantScopes("read_insights", "instagram_manage_insights");
+    await sync();
+    expect((await sys((tx) => organicSourceStates(tx, brand))).map((s) => [s.platform, s.withNumbers, s.note])).toEqual([["facebook", 3, null], ["instagram", 3, null]]);
+  });
+
+  it("with them, numbers are stored with their denominators, and a missing figure stays null", async () => {
+    await grantScopes("read_insights", "instagram_manage_insights"); await sync();
+    const [reel] = await db()`select n.reach, n.saves, n.clicks, n.unavailable from organic_numbers n join organic_posts p on p.id = n.post_id where p.source_id = 'demo_ig_rd_reel_1'`;
+    expect(reel).toEqual({ reach: 8000n, saves: 210n, clicks: null, unavailable: ["clicks"] });
+    expect((await db()`select count(*)::int as n from organic_numbers n join organic_posts p on p.id = n.post_id where p.source_id = 'demo_page_rd_pub_3'`)[0].n).toBe(1); // stored, every figure null
+    const [pub3] = await db()`select n.reach, n.views, n.engagements, n.saves, n.shares, n.clicks from organic_numbers n join organic_posts p on p.id = n.post_id where p.source_id = 'demo_page_rd_pub_3'`;
+    expect(Object.values(pub3).every((v) => v === null)).toBe(true);
+    expect(await db()`select numbers_access from organic_sources order by platform`).toEqual([{ numbers_access: "ok" }, { numbers_access: "ok" }]);
+  });
+
+  it("a permission refused late keeps what was imported and never reads as an empty library", async () => {
+    await grantScopes("read_insights", "instagram_manage_insights"); await sync();
+    await DemoAdapter.injectFault(db(), "p", { type: "permission_missing", permission: "instagram_basic" });
+    await sync();
+    const [ig] = (await sys((tx) => organicSourceStates(tx, brand))).filter((s) => s.platform === "instagram");
+    expect(ig).toMatchObject({ access: "missing_permission", posts: 3, withNumbers: 3, note: "Posts need the instagram_basic permission. Reconnect Meta and allow it." });
+    expect((await db()`select count(*)::int as n from organic_posts where platform = 'instagram' and deleted_at is not null`)[0].n).toBe(0);
+  });
+
+  it("an insights permission refused by Meta keeps the numbers already stored", async () => {
+    await grantScopes("read_insights", "instagram_manage_insights"); await sync();
+    await DemoAdapter.injectFault(db(), "p", { type: "permission_missing", permission: "instagram_manage_insights" });
+    await sync();
+    const [ig] = (await sys((tx) => organicSourceStates(tx, brand))).filter((s) => s.platform === "instagram");
+    expect(ig).toMatchObject({ access: "ok", posts: 3, withNumbers: 3, note: "Organic numbers need the instagram_manage_insights permission" });
+    expect((await db()`select reach from organic_numbers n join organic_posts p on p.id = n.post_id where p.source_id = 'demo_ig_rd_reel_1'`)[0].reach).toBe(8000n);
+  });
+
+  it("revoked access: the sources say so, the last success stays, and nothing is deleted", async () => {
+    await sync(); const before = await db()`select last_success_at from organic_sources order by platform`;
+    await DemoAdapter.injectFault(db(), "token_revoked", { type: "token_revoked" }); await sync();
+    expect((await sys((tx) => organicSourceStates(tx, brand))).map((s) => [s.access, s.posts, s.note])).toEqual([
+      ["revoked", 3, "Access was lost; reconnect Meta. What was imported is kept."], ["revoked", 3, "Access was lost; reconnect Meta. What was imported is kept."]]);
+    expect(await db()`select last_success_at from organic_sources order by platform`).toEqual(before);
+  });
+
+  it("a connection that is no longer active marks its sources revoked, keeping what was imported", async () => {
+    await sync();
+    await db()`update meta_connections set status = 'revoked'`;
+    await sync();
+    expect(await db()`select access, completeness, last_error from organic_sources order by platform`).toEqual([
+      { access: "revoked", completeness: "complete", last_error: "The Meta connection for this source is not active; reconnect Meta" },
+      { access: "revoked", completeness: "complete", last_error: "The Meta connection for this source is not active; reconnect Meta" }]);
+    expect(await db()`select count(*)::int as n, count(deleted_at)::int as gone from organic_posts where brand_id = ${brand}`).toEqual([{ n: 6, gone: 0 }]);
+  });
+
+  it("a Page Meta no longer returns is unavailable, not ok, and keeps its posts", async () => {
+    await sync();
+    const c = countingFactory({ fail: { demo_page_rd: () => new MetaApiError("not_found", "Object demo_page_rd does not exist (DEMO)", { code: 100 }) } });
+    await sync(c.factory);
+    const [fb] = (await sys((tx) => organicSourceStates(tx, brand))).filter((s) => s.platform === "facebook");
+    expect(fb).toMatchObject({ access: "unavailable", posts: 3, note: "Meta no longer returns this Page or account. What was imported is kept." });
+  });
+
+  it("a stale job of an older refresh changes nothing on the source when it is refused or throttled", async () => {
+    await sync();
+    const [fb] = await db()<{ id: string; checkpoint: { run: string; startedAt: string } }[]>`select id, checkpoint from organic_sources where platform = 'facebook'`;
+    const state = async () => (await db()`select access, missing_permission, last_error, retry_count, next_retry_at, completeness, cursor from organic_sources where id = ${fb.id}`)[0];
+    const before = await state();
+    for (const err of [new MetaApiError("auth", "revoked (DEMO)"), new MetaApiError("permission", "(#200) Requires pages_read_engagement permission (DEMO)"),
+      new MetaApiError("not_found", "gone (DEMO)"), new MetaApiError("throttled", "limit (DEMO)"), new MetaApiError("invalid", "bad (DEMO)")]) {
+      await db()`update organic_sources set checkpoint = ${db().json(fb.checkpoint as never)} where id = ${fb.id}`;
+      const job: OrganicPayload = { brandId: brand, sourceRowId: fb.id, step: "posts", cursor: null, run: fb.checkpoint.run, startedAt: fb.checkpoint.startedAt, mode: "incremental" };
+      // a newer refresh takes the source over while this job's call is with Meta
+      const f = listing(async () => {
+        await db()`update organic_sources set checkpoint = checkpoint || '{"run": "a-newer-run"}'::jsonb where id = ${fb.id}`;
+        throw err;
+      });
+      await organicSyncPage(job, f).catch(() => undefined);
+      expect(await state()).toEqual(before);
+    }
+  });
+
+  it("after a complete pass a regular refresh reads only the newest pages, sweeps nothing, and the weekly complete pass sweeps", async () => {
+    DemoAdapter.historyPageSize = 2;
+    await oldPosts(4); // 7 posts on the Page: 4 pages of 2
+    const first = countingFactory();
+    await sync(first.factory);
+    expect(first.reads.filter((r) => r === "listPublishedPosts:demo_page_rd")).toHaveLength(4);
+    const complete = await sourceRow("facebook");
+    expect(complete).toMatchObject({ completeness: "complete", last_incremental_at: null });
+    expect(complete.last_complete_at).not.toBeNull();
+
+    await DemoAdapter.humanEdit(db(), "demo_page_rd_zold_4", { unavailable: true });
+    await DemoAdapter.humanEdit(db(), "demo_page_rd_pub_1", { unavailable: true });
+    const o = { id: "demo_page_rd_new_1", account: "demo_page_rd", level: "post", name: "New", message: "Brand new post", media_type: "image", created_time: new Date().toISOString() };
+    await db()`insert into demo_meta_state (account_meta_id, kind, meta_id, data) values ('demo_page_rd', 'post', ${o.id}, ${db().json(o as never)})`;
+    const second = countingFactory();
+    await sync(second.factory);
+    // page 1: new_1, pub_2; page 2: pub_3, zold_1 (older than 90 days): stop there
+    expect(second.reads.filter((r) => r === "listPublishedPosts:demo_page_rd")).toHaveLength(2);
+    const inc = await sourceRow("facebook");
+    expect(inc).toMatchObject({ completeness: "complete", cursor: null, last_complete_at: complete.last_complete_at });
+    expect(inc.last_incremental_at).not.toBeNull();
+    expect((await db()`select count(*)::int as n from organic_posts where brand_id = ${brand} and deleted_at is not null`)[0].n).toBe(0);
+    expect((await db()`select count(*)::int as n from organic_posts where source_id = 'demo_page_rd_new_1'`)[0].n).toBe(1);
+    const [st] = (await sys((tx) => organicSourceStates(tx, brand))).filter((s) => s.platform === "facebook");
+    expect(st).toMatchObject({ completeness: "complete", lastCompleteAt: complete.last_complete_at, lastIncrementalAt: inc.last_incremental_at });
+
+    // still within 7 days: incremental again
+    await advanceSimClock(db(), 6 * DAY);
+    const third = countingFactory();
+    await sync(third.factory);
+    expect(third.reads.filter((r) => r === "listPublishedPosts:demo_page_rd")).toHaveLength(2);
+    expect((await db()`select count(*)::int as n from organic_posts where brand_id = ${brand} and deleted_at is not null`)[0].n).toBe(0);
+
+    await advanceSimClock(db(), 1 * DAY + 60_000);
+    const fourth = countingFactory();
+    await sync(fourth.factory);
+    expect(fourth.reads.filter((r) => r === "listPublishedPosts:demo_page_rd")).toHaveLength(3); // the 6 still listed: a complete pass from page 1
+    expect((await db()`select source_id from organic_posts where brand_id = ${brand} and deleted_at is not null order by source_id`).map((r) => r.source_id)).toEqual(["demo_page_rd_pub_1", "demo_page_rd_zold_4"]);
+    expect((await sourceRow("facebook")).last_complete_at.getTime()).toBeGreaterThan(complete.last_complete_at.getTime());
+  });
+
+  it("a complete pass interrupted part-way resumes from its cursor and sweeps only once it has truly finished", async () => {
+    DemoAdapter.historyPageSize = 2;
+    await oldPosts(4);
+    await sync();
+    await DemoAdapter.humanEdit(db(), "demo_page_rd_zold_4", { unavailable: true });
+    await advanceSimClock(db(), 8 * DAY);
+    // page 2 of the weekly complete pass is throttled this refresh
+    const throttling = countingFactory({ inner: listing(async (real, pageId, cursor) => {
+      if (cursor) throw new MetaApiError("throttled", "limit (DEMO)");
+      return real(pageId, cursor);
+    }) });
+    await sync(throttling.factory).catch(() => undefined);
+    const mid = await sourceRow("facebook");
+    expect(mid.completeness).toBe("partial");
+    expect(mid.cursor).toBe("2");
+    expect((await db()`select count(*)::int as n from organic_posts where deleted_at is not null`)[0].n).toBe(0);
+    // the throttled job is abandoned (a crash); the library's own jobs that waited in the lane finish first
+    await db()`update jobs set status = 'failed' where kind = 'organic_sync' and status in ('queued', 'running')`;
+    await db()`update jobs set run_after = now() where status = 'queued'`;
+    await db()`delete from lane_state`;
+    await drain(undefined, 200, ORGANIC_KINDS);
+    // the next refresh resumes the complete pass where it stopped
+    const next = countingFactory();
+    await sync(next.factory);
+    expect(next.reads.filter((r) => r === "listPublishedPosts:demo_page_rd")).toHaveLength(2); // pages 2 and 3 of 6 posts
+    expect((await db()`select source_id from organic_posts where deleted_at is not null`).map((r) => r.source_id)).toEqual(["demo_page_rd_zold_4"]);
+    expect(await sourceRow("facebook")).toMatchObject({ completeness: "complete", cursor: null });
+  });
+
+  it("numbers are read only for posts that can matter, once per refresh, and a throttle stops them cleanly without zeros", async () => {
+    await grantScopes("read_insights", "instagram_manage_insights");
+    await oldPosts(2);
+    const c = countingFactory();
+    await sync(c.factory);
+    // 3 recent Page posts and 3 recent Instagram media; never the posts older than 90 days
+    expect(c.reads.filter((r) => r.startsWith("getOrganicNumbers:"))).toHaveLength(6);
+    expect((await db()`select count(*)::int as n from organic_numbers n join organic_posts p on p.id = n.post_id where p.source_id like 'demo_page_rd_zold_%'`)[0].n).toBe(0);
+    // a deleted post is not read either (gone from Meta and marked deleted)
+    await DemoAdapter.humanEdit(db(), "demo_page_rd_pub_2", { unavailable: true });
+    await db()`update organic_posts set deleted_at = now() where source_id = 'demo_page_rd_pub_2'`;
+    await db()`delete from organic_numbers`;
+    const t = countingFactory({ fail: { instagram: () => new MetaApiError("throttled", "User request limit reached (DEMO)") } });
+    const results = await sync(t.factory);
+    expect(t.reads.filter((r) => r.startsWith("getOrganicNumbers:facebook"))).toHaveLength(2);
+    expect(t.reads.filter((r) => r.startsWith("getOrganicNumbers:instagram"))).toHaveLength(1); // stopped at the first throttle
+    expect(results.filter((r) => r.kind === "organic_sync" && r.outcome !== "succeeded")).toEqual([]);
+    expect((await db()`select count(*)::int as n from organic_numbers where brand_id = ${brand}`)[0].n).toBe(2); // never a 0 for a figure not fetched
+    const ig = await sourceRow("instagram");
+    expect(ig.retry_count).toBe(1);
+    expect(ig.next_retry_at).not.toBeNull();
+    await sync();
+    expect((await db()`select count(*)::int as n from organic_numbers n join organic_posts p on p.id = n.post_id where p.platform = 'instagram'`)[0].n).toBe(3);
+  });
+
+  it("the organic sync queues the preview cache for the library rows it touched", async () => {
+    await sync();
+    const jobs = await db()`select idempotency_key from jobs where kind = 'library_thumbs' and idempotency_key like ${`libthumbs:${brand}:%:organic:%`}`;
+    expect(jobs).toHaveLength(1); // the Facebook source; Instagram media have no library row
+  });
+
+  it("the library's coverage lists each organic source with its posts and its note", async () => {
+    await sync();
+    const cov = await sys((tx) => libraryCoverage(tx, brand));
+    expect(cov.rows.filter((r) => r.kind.startsWith("organic_")).map((r) => [r.kind, r.key, r.items, r.note])).toEqual([
+      ["organic_facebook", "demo_page_rd", 3, "Organic numbers need the read_insights permission"],
+      ["organic_instagram", "demo_ig_rd", 3, "Organic numbers need the instagram_manage_insights permission"]]);
+  });
+
+  it("the extra permissions are asked for only on purpose", () => {
+    expect(scopesFor([])).not.toContain("read_insights");
+    expect(scopesFor(["manage"])).not.toContain("instagram_manage_insights");
+    expect(scopesFor(["organic"])).toEqual(expect.arrayContaining(["read_insights", "instagram_manage_insights"]));
+    expect(requestedFeatures("organic")).toEqual(["organic"]);
+    expect(requestedFeatures("organic,bogus,manage")).toEqual(["organic", "manage"]);
+    expect(requestedFeatures(null)).toEqual([]);
+    expect(Object.values(NUMBERS_PERMISSION).sort()).toEqual(["instagram_manage_insights", "read_insights"]);
   });
 });

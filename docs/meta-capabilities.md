@@ -50,7 +50,7 @@ The app starts with read access and asks for more only when an owner turns on a 
 | Comment summaries (off by default) | + `pages_read_user_content` | Aggregated into creative feedback; comments are treated as untrusted text |
 | Organic posting / moderation (off by default) | `pages_manage_posts`, `pages_manage_engagement` | Not implemented in this build; separately permissioned |
 | Instagram identity in ads | `instagram_basic` | Needed to list the IG account linked to a Page |
-| Organic numbers (reconnect on purpose) | + `read_insights`, `instagram_manage_insights` | Asked for only when the owner reconnects on purpose, never silently. Until granted, posts and Instagram media still sync without numbers. **UNVERIFIED:** that these are the permissions the insights edges need |
+| Organic numbers (reconnect on purpose) | + `read_insights`, `instagram_manage_insights` | Asked for only when an owner reconnects on purpose ("Allow organic numbers" on Connections, `features=organic`), never on a normal sign-in. Until granted, posts and Instagram media still sync without numbers and the source says which permission is missing. **UNVERIFIED:** that these are the permissions the insights edges need |
 
 Source: https://developers.facebook.com/docs/permissions. A permission unused for 90 days must be granted again.
 
@@ -197,7 +197,8 @@ The internal checklist (`src/domain/compliance.ts`) links each check to the rele
 - Organic inventory (not verified against v27.0, not verified live; checked only against Meta's SDK field lists on 2026-12-13 and exercised only against the simulated adapter):
   - The fields and permissions of `GET {page}/published_posts` (the `attachments{media_type,target{id}}` expansion is not in the SDK's PagePost field list; the app already uses it on `promotable_posts`).
   - The shape of `boost_eligibility_info` on Instagram media (assumed `{eligible_to_boost, boost_ineligible_reason}`).
-  - The insights metric names: Page posts `post_impressions_unique`, `post_video_views`, `post_reactions_by_type_total`, `post_clicks`; Instagram media `reach`, `views`, `total_interactions`, `saved`, `shares`. Also that they need `read_insights` and `instagram_manage_insights`.
+  - The insights metric names: Page posts `post_impressions_unique`, `post_video_views`, `post_reactions_by_type_total`, `post_clicks`; Instagram media `reach`, `views`, `total_interactions`, `saved`, `shares`. Also that they need `read_insights` and `instagram_manage_insights`: both names are kept in one place, `NUMBERS_PERMISSION` in `src/library/organic.ts`, and asked for by the OAuth scope set `organic` (`SCOPE_SETS.organic` in `src/server/meta-oauth.ts`).
+  - That `published_posts` and `{ig-user}/media` list newest first. A regular refresh within 7 days of a complete pass reads only until a page reaches posts older than 90 days, so it relies on that order; the weekly complete pass reads every page whatever the order.
 
 
 ## Scheduling
