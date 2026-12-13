@@ -19,6 +19,7 @@ import { publishMorningSummary } from "@/cycle/summary";
 import { runDailyLearning } from "@/cycle/learning";
 import { adoptLegacyIncreases } from "@/cycle/increases";
 import { untrustedText } from "@/lib/untrusted";
+import { NO_LAST_DAY } from "@/cycle/calendar";
 import { keys, LATER_VERSION, NO_PLAN, readDaySheet, recordNoon, safely, SWITCHED_ON_LATE, writeDaySheet } from "@/cycle/records";
 
 /**
@@ -235,6 +236,38 @@ describe("records at noon", () => {
     expect(after[0].n).toBe(before[0].n);
     await db()`delete from discovery_candidates where brand_id = ${brand} and hook like 'Records candidate %'`;
     await db()`update autopilot_settings set creative_sources = ${sources.creative_sources} where brand_id = ${brand}`;
+  });
+});
+
+describe("what the noon plan would launch", () => {
+  it("launchKeys are exactly the plan's launch moves, and a blocked calendar names its reason", async () => {
+    const seed = cycleSeed(brand, acct, ids, at(D, "11:30"));
+    for (let i = 0; i < 3; i++) await seed.candidate(`Launch keys candidate ${i}`, 10 + i);
+    try {
+      const o = await sys((tx) => offeredCandidates(tx, brand, acct, NOON));
+      const ev = await sys((tx) => decisionEvidence(tx, brand, acct, NOON));
+      const launches = ev.allowedMoves.filter((m) => m.kind === "launch_test");
+      expect(o.openSlots).toBeGreaterThan(0);
+      expect(launches.length).toBeGreaterThan(0);
+      expect(o.launchKeys).toEqual(launches.map((m) => ({ candidateKey: m.candidateKey, audienceRef: m.proposed.audienceRef ?? "broad" })));
+      expect(o.launchHold).toBeNull();
+
+      // the authorization has no last day: no test can be bounded, so none is offered, and the hold says why
+      const [auth] = await db()<{ id: string; expires_at: Date | null }[]>`select id, expires_at from cycle_authorizations where brand_id = ${brand} and ad_account_meta_id = ${acct} and revoked_at is null`;
+      await db()`update cycle_authorizations set expires_at = null where id = ${auth.id}`;
+      try {
+        const blocked = await sys((tx) => offeredCandidates(tx, brand, acct, NOON));
+        expect(blocked.openSlots).toBeGreaterThan(0);
+        expect(blocked.launchKeys).toEqual([]);
+        expect(blocked.launchHold).toBe(NO_LAST_DAY);
+        const evBlocked = await sys((tx) => decisionEvidence(tx, brand, acct, NOON));
+        expect(evBlocked.allowedMoves.filter((m) => m.kind === "launch_test")).toEqual([]);
+      } finally {
+        await db()`update cycle_authorizations set expires_at = ${auth.expires_at} where id = ${auth.id}`;
+      }
+    } finally {
+      await db()`delete from discovery_candidates where brand_id = ${brand} and hook like 'Launch keys candidate %'`;
+    }
   });
 });
 
