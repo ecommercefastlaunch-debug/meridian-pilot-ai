@@ -763,8 +763,10 @@ describe("new tests at the cutoff", () => {
       const c = countingFactory();
       await cutoff(TEN, c.factory);
       const a = byMove(await actionsNow(), launch);
+      // the planned copy changed state after noon: the re-check before the first dispatch removes the launch, with why
       expect(a.execStatus).toBe("skipped");
-      expect(a.skipReason).toBe("The claims check asked a person to read this copy; the daily cycle does not approve it");
+      expect(a.reviewStatus).toBe("invalidated");
+      expect(a.skipReason).toBe("No longer qualifies: The claims check asked a person to read this copy; the daily cycle does not approve it. The next plan is made at 12:00 PM on 2026-12-13.");
       // only the pause reached Meta
       expect(c.writes).toEqual([`setStatus:${TEST}`]);
       const [n] = await db()<{ tests: number; approved: number }[]>`
@@ -1201,7 +1203,7 @@ describe("audit reproductions (finish-core step 1)", () => {
         await cutoff(TEN, c.factory);
         const a = byMove(await actionsNow(), LAUNCH_POST);
         expect(a.execStatus).toBe("skipped");
-        expect(a.skipReason).toContain("Meta no longer returns this post");
+        expect(a.skipReason).toBe("The post is no longer available");
         expect(c.writes).toEqual([]);
       } finally { await dropPost(); }
     });

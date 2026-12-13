@@ -1035,8 +1035,9 @@ export async function advanceTests(tx: Db, brandId: string): Promise<{ approved:
         if (q.source === "post") {
           const [cand] = await tx<Candidate[]>`select * from discovery_candidates where id = ${q.candidate_id}`;
           const src = await postSource(tx, brandId, cand.asset_id!, cand.post_id);
-          pageId = src!.pageId;
-          dest = offer.approved_urls.find((u) => norm(u) === norm(src!.ctaLink)) ?? dest;
+          if (!src) throw new DiscoveryError("The post behind this creative can no longer be found");
+          pageId = src.pageId;
+          dest = offer.approved_urls.find((u) => norm(u) === norm(src.ctaLink)) ?? dest;
         }
         await launchTest(tx, s, { ...q, state: "launching" }, { pageId, igId: offer.default_ig_meta_id, destination: dest, markets: s.markets.length ? s.markets : offer.markets, policyKey: policy.versionKey, now });
         filled++;

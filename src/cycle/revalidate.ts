@@ -2,7 +2,7 @@ import type { Db } from "@/lib/db";
 import { UserError } from "@/lib/errors";
 import { overdelivered } from "@/domain/budget";
 import { effectivePolicy } from "@/domain/policy";
-import { FUNDED_STATES, offeredCandidate, reconcileTests, type Candidate } from "@/autopilot/discovery";
+import { candidateByKey, candidateVersion, FUNDED_STATES, offeredCandidate, reconcileTests, type Candidate } from "@/autopilot/discovery";
 import { getSettings } from "@/autopilot/settings";
 import { activeAuthorization } from "./authorization";
 import { manilaDate, nextPlanLabel } from "./clock";
@@ -34,6 +34,29 @@ const JUDGED_KINDS = ["budget_increase", "resume", "launch_test"];
 const OPEN_REVIEW = ["pending", "approved"];
 const UNDISPATCHED = ["not_dispatched", "deferred"];
 const DEFAULT_REASON = "today's rules no longer offer it";
+
+/** The creative a launch was planned on is not the one there now (its version differs from the stored one). */
+export const SOURCE_CHANGED = "The creative changed after the plan";
+/** The post a launch was planned on can no longer be used (gone from the library, unavailable, or gone on Meta). */
+export const POST_GONE = "The post is no longer available";
+/** The Drive creative a launch was planned on can no longer be used (its file, video or copy variant is gone or replaced). */
+export const CREATIVE_GONE = "The creative is no longer available";
+/** The planned copy variant now waits for a person's claims review (the standing approval's own words, src/launch/batch.ts). */
+const CLAIMS_REVIEW = "The claims check asked a person to read this copy; the daily cycle does not approve it";
+
+/**
+ * Whether a candidate is still the creative an action was planned on, from our own tables: null when it is, else why not.
+ * The version is re-derived (candidateVersion): none means the source is not usable now. A stored version is compared
+ * only when it can show a change: an empty one (an action stored before versions existed) never matches "any version"
+ * and never removes by itself, and a Drive file without a video or a content hash is versioned by its row id, which
+ * never changes, so for it only "gone" can be told, not "changed".
+ */
+export async function sourceCheck(tx: Db, brandId: string, c: Pick<Candidate, "source" | "asset_id" | "video_id" | "variant_id" | "post_id">, stored: string | null): Promise<string | null> {
+  const version = await candidateVersion(tx, brandId, c);
+  if (version === null) return c.source === "post" ? POST_GONE : await driveGone(tx, c);
+  const unversioned = !stored || (c.source === "drive" && !c.video_id && stored === `asset:${c.asset_id}`);
+  return unversioned || version === stored ? null : SOURCE_CHANGED;
+}
 
 const minor = (v: unknown): bigint | null => (typeof v === "string" && /^-?\d+$/.test(v)) || (typeof v === "number" && Number.isInteger(v)) ? BigInt(v) : null;
 const removal = (why: string, now: Date) => `No longer qualifies: ${why.trim().replace(/\.+$/, "")}. The next plan is made at ${nextPlanLabel(now)}.`;
@@ -161,37 +184,31 @@ async function judge(tx: Db, brandId: string, plan: PlanRow, all: PlanActionRow[
   }
   const tests = input.tests.filter((t) => t.adsetMetaId && picked.has(t.adsetMetaId));
 
-  // the plan's own launches, on their own candidates, in the plan's order
+  // the plan's own launches, each judged on its own candidate (by its key, never a sibling row of the same creative) and on
+  // the version it was planned on, in the plan's order. An action stored before keys existed (no candidate key) is not
+  // judged here and takes no room: the cutoff resolves it by the unique verified match or skips it (LEGACY_ACTION).
   const launches = mine.filter((a) => a.kind === "launch_test");
   const candidates: CandidateLine[] = [];
-  const ineligible = new Set<string>();
+  const gone = new Map<string, string>(); // action id -> why its own candidate no longer qualifies
+  const legacy = new Set<string>();
   for (const a of launches) {
+    if (!a.candidateKey) { legacy.add(a.id); continue; }
+    const c = await candidateByKey(tx, brandId, a.candidateKey);
+    const why = await launchVerdict(tx, brandId, a, c);
+    if (why) { gone.set(a.id, why); continue; }
     const assetId = a.assetId ?? ((a.proposed ?? {}).assetId as string | null | undefined) ?? null;
     const postId = a.postId ?? ((a.proposed ?? {}).postId as string | null | undefined) ?? null;
-    // noon's rule for offering a candidate, decided over every candidate row of this asset or post (one per copy variant or
-    // offer): any offered row keeps it, and so does one testing through this very action's own test (deferred mid-dispatch)
-    const rows = await tx<Array<Pick<Candidate, "key" | "status"> & { own: boolean }>>`
-      select c.key, c.status, exists (select 1 from discovery_tests t where t.brand_id = c.brand_id and t.idempotency_key = ${a.idempotencyKey ?? ""}
-        and t.candidate_id = c.id) as own
-      from discovery_candidates c where c.brand_id = ${brandId}
-        and ((c.source = 'drive' and c.asset_id = ${assetId}) or (c.source = 'post' and c.post_id = ${postId}))
-      order by c.key`;
-    const c = rows.find((r) => offeredCandidate(r) || (r.status === "testing" && r.own));
-    if (!c) { ineligible.add(a.id); continue; }
     const shown = (a.proposed ?? {}).name;
-    const name = typeof shown === "string" ? shown : c.key;
-    // the action's own candidate key, source and version, so the re-derived move id is the stored one. An action stored
-    // before 0015 has none: its old id (launch_test:<asset or post>) is re-derived from the asset or post, as before.
-    const legacyRef = (assetId ?? postId)!;
+    // the action's own key, source and version, so the re-derived move id is the stored one
     candidates.push({
-      key: a.candidateKey ?? legacyRef, sourceType: a.sourceType === "post" || (!a.sourceType && !assetId) ? "post" : "drive", sourceRef: a.sourceRef ?? legacyRef,
+      key: a.candidateKey, sourceType: a.sourceType === "post" ? "post" : "drive", sourceRef: a.sourceRef ?? (assetId ?? postId)!,
       assetVersion: a.assetVersion ?? "", offerId: ((a.proposed ?? {}).offerId as string | null | undefined) ?? null,
-      assetId, postId: assetId ? null : postId, name, rank: candidates.length + 1, why: a.reason ?? "",
+      assetId, postId: assetId ? null : postId, name: typeof shown === "string" ? shown : a.candidateKey, rank: candidates.length + 1, why: a.reason ?? "",
     });
   }
 
   // what the plan itself holds is not committed yet: its deferred tests and its held reservations are given back
-  const keys = launches.map((a) => a.idempotencyKey).filter((k): k is string => !!k);
+  const keys = launches.filter((a) => !legacy.has(a.id)).map((a) => a.idempotencyKey).filter((k): k is string => !!k);
   const [{ deferred }] = await tx<{ deferred: bigint }[]>`select coalesce(sum(daily_budget_minor), 0)::bigint as deferred from discovery_tests
     where brand_id = ${brandId} and ad_account_meta_id = ${account} and idempotency_key = any(${keys}) and state = any(${FUNDED_STATES})`;
   const proposals = all.filter((a) => UNDISPATCHED.includes(a.execStatus) && a.proposalId).map((a) => a.proposalId!);
@@ -202,12 +219,39 @@ async function judge(tx: Db, brandId: string, plan: PlanRow, all: PlanActionRow[
   const r = allowedMoves({ ...input, scaling, tests, candidates, otherScalingCommittedMinor: other, committedTestMinor: input.committedTestMinor - BigInt(deferred), cash });
   const out: Array<[PlanActionRow, string]> = [];
   for (const a of mine) {
-    if (ineligible.has(a.id)) { out.push([a, DEFAULT_REASON]); continue; } // its candidate is no longer eligible here
+    if (legacy.has(a.id)) continue; // the cutoff's to resolve
+    const why = gone.get(a.id);
+    if (why) { out.push([a, why]); continue; } // its own candidate no longer qualifies
     if (fits(a, r.moves)) continue;
     const name = a.kind === "launch_test" ? ((a.proposed ?? {}).name as string | undefined) ?? null : names.get(a.metaId ?? "") ?? null;
     out.push([a, holdFor(r.holds, name, a.kind === "launch_test")?.reason ?? DEFAULT_REASON]);
   }
   return out;
+}
+
+/** Why a Drive candidate has no version now: its copy variant was replaced, or waits for a person, or the creative is gone. */
+async function driveGone(tx: Db, c: Pick<Candidate, "video_id" | "variant_id">): Promise<string> {
+  if (!c.video_id || !c.variant_id) return CREATIVE_GONE;
+  const [v] = await tx<{ superseded: boolean; screening: string }[]>`select superseded_by is not null as superseded, internal_screening as screening from variants where id = ${c.variant_id}`;
+  if (v?.superseded) return SOURCE_CHANGED;
+  if (v?.screening === "needs_review") return CLAIMS_REVIEW;
+  return CREATIVE_GONE;
+}
+
+/**
+ * Why a launch's own candidate no longer qualifies, or null. It qualifies when noon's rule still offers it, or when it is
+ * testing through this action's own test (a launch already attempted and deferred: never removed, and not re-versioned,
+ * since its test was made on the creative as it was then). An offered candidate must still be the version planned.
+ */
+async function launchVerdict(tx: Db, brandId: string, a: PlanActionRow, c: Candidate | null): Promise<string | null> {
+  const goneReason = a.sourceType === "post" ? POST_GONE : CREATIVE_GONE;
+  if (!c) return goneReason;
+  if (c.status === "testing") {
+    const [own] = await tx`select 1 from discovery_tests where brand_id = ${brandId} and idempotency_key = ${a.idempotencyKey ?? ""} and candidate_id = ${c.id}`;
+    return own ? null : DEFAULT_REASON;
+  }
+  if (!offeredCandidate(c)) return c.status === "blocked" && c.blocked_reason ? c.blocked_reason : DEFAULT_REASON;
+  return sourceCheck(tx, brandId, c, a.assetVersion);
 }
 
 /** The action is still offered, at no more than its stored amount and with the same end date. */

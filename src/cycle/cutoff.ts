@@ -11,7 +11,7 @@ import { applySnapshot, getStoredObject, stateHash } from "@/domain/objects";
 import { effectivePolicy, type Action } from "@/domain/policy";
 import { ApprovalError, createProposal, decideProposal, getProposal, type ProposalRow } from "@/domain/proposals";
 import { localTime } from "@/domain/slots";
-import { candidateByKey, DiscoveryError, offeredCandidate, reconcileTests, testCreative } from "@/autopilot/discovery";
+import { candidateByKey, DiscoveryError, offeredCandidate, postFingerprint, reconcileTests, testCreative } from "@/autopilot/discovery";
 import { recordDecision, type DecisionInput } from "@/autopilot/decisions";
 import { getSettings } from "@/autopilot/settings";
 import { LaunchError, requireStandingOwner, type StandingApproval } from "@/launch/batch";
@@ -29,7 +29,7 @@ import { cycleLock } from "./invalidate";
 import { currentPlans, toAction, toPlan, type PlanActionRow, type PlanRow } from "./plans";
 import { CUTOFF_SYNC_BUDGET_MS, ensureFresh, type Freshness } from "./freshness";
 import { recordAfterExecuted } from "./record-after";
-import { recheckPlans, revalidatePlans } from "./revalidate";
+import { POST_GONE, recheckPlans, revalidatePlans, SOURCE_CHANGED, sourceCheck } from "./revalidate";
 import { beginRun, finishRun, type Caller } from "./runs";
 
 export { expireStalePlans } from "./expire";
@@ -443,7 +443,7 @@ function receiptOf(c: RunCtx, a: PlanActionRow, p: ProposalRow, outcome: string,
 /**
  * The candidate a launch action runs: its stored key, or for an action stored before keys existed, the key of the only
  * candidate row of its post (a post) or asset (a Drive creative), when that row is offered. Anything else is null: an
- * ambiguous action never picks "a candidate of that asset".
+ * ambiguous action never picks "a candidate of that asset". Legacy rows carry no offer, so uniqueness is by asset or post alone.
  */
 export async function resolveCandidateKey(tx: Db, a: Pick<PlanActionRow, "brandId" | "candidateKey" | "assetId" | "postId" | "proposed">): Promise<string | null> {
   if (a.candidateKey) return a.candidateKey;
@@ -462,10 +462,27 @@ async function runLaunch(c: RunCtx, a: PlanActionRow, markSent: () => void): Pro
   const daily = minor((a.proposed ?? {}).dailyBudgetMinor) ?? a.spendImpactMinor;
   const key = await withSystem((tx) => resolveCandidateKey(tx, a));
   if (!key) return settle(a, { status: "skipped", reason: LEGACY_ACTION });
+  const testKey = a.idempotencyKey ?? `plan:${a.id}:v${c.plan.version}`;
+  // before anything reaches Meta, the candidate must still be the creative planned (our own tables): a source gone or
+  // changed since noon skips the launch (its prepared test, if an earlier attempt was deferred, is withdrawn) and nothing
+  // takes its place. Once any part of the test may be on Meta, it is not judged again here.
+  const pre = await withSystem(async (tx) => {
+    const cand = await candidateByKey(tx, c.brandId, key);
+    const [made] = await tx<{ batch_id: string | null; status: string | null }[]>`select t.batch_id, b.status from discovery_tests t left join schedule_batches b on b.id = t.batch_id
+      where t.brand_id = ${c.brandId} and t.idempotency_key = ${testKey}`;
+    let sent = false;
+    if (made) {
+      const f = made.batch_id && ["awaiting_approval", "approved"].includes(made.status ?? "") ? await batchFootprint(tx, made.batch_id) : null;
+      sent = !f || f.ids.length > 0 || f.unsure.length > 0;
+    }
+    const why = cand && !sent ? await sourceCheck(tx, c.brandId, cand, a.assetVersion) : null;
+    return { cand, sent, why };
+  });
+  if (pre.why) return settle(a, { status: "skipped", reason: pre.why });
   // a post is read once with Meta before anything is made (a read, never a write), and the test is judged on that answer
   let livePost: PagePost | PostGone | undefined;
   const src = await withSystem(async (tx) => {
-    const cand = await candidateByKey(tx, c.brandId, key);
+    const cand = pre.cand;
     if (cand?.source !== "post" || !cand.asset_id || !cand.post_id) return null;
     const post = await postSource(tx, c.brandId, cand.asset_id, cand.post_id);
     const ctx = await accountContext(tx, c.brandId, c.plan.adAccountMetaId);
@@ -477,13 +494,20 @@ async function runLaunch(c: RunCtx, a: PlanActionRow, markSent: () => void): Pro
       livePost = await adapter.getPost(src.pageId, src.postId);
     } catch (e) {
       if (e instanceof LaneDeferred || (e instanceof MetaApiError && (e.errorClass === "throttled" || e.errorClass === "transient"))) return settle(a, { status: "deferred", reason: (e as Error).message });
-      return settle(a, { status: "skipped", reason: `The post could not be checked with Meta: ${(e as Error).message}` });
+      if (e instanceof MetaApiError) return settle(a, { status: "skipped", reason: `The post could not be checked with Meta: ${e.message}` });
+      throw e; // not Meta's answer: a fault of ours, surfaced as one
+    }
+    if (!pre.sent) {
+      if ("missing" in livePost) return settle(a, { status: "skipped", reason: POST_GONE });
+      // the post as Meta shows it now must be the post planned (an action stored before versions existed has none to compare)
+      const now = `post:${postFingerprint({ ctaType: livePost.ctaType ?? null, ctaLink: livePost.ctaLink ?? null, mediaType: livePost.mediaType, videoId: livePost.videoId, message: livePost.message })}`;
+      if (a.assetVersion && now !== a.assetVersion) return settle(a, { status: "skipped", reason: SOURCE_CHANGED });
     }
   }
   const standing: StandingApproval = { authorizationId: c.auth.id, adAccountId: c.plan.adAccountMetaId, approvedBy: c.auth.approved_by!, note: c.note, ruleRef: `cycle:${a.id}` };
   let made;
   try {
-    made = await withSystem((tx) => testCreative(tx, c.brandId, { candidateKey: key, dailyMinor: daily, key: a.idempotencyKey ?? `plan:${a.id}:v${c.plan.version}`, actor: "agent:cycle", startAt: a.startAt, standing, livePost }));
+    made = await withSystem((tx) => testCreative(tx, c.brandId, { candidateKey: key, dailyMinor: daily, key: testKey, actor: "agent:cycle", startAt: a.startAt, standing, livePost }));
   } catch (e) {
     if (e instanceof DiscoveryError || e instanceof UserError) return settle(a, { status: "skipped", reason: e.message });
     throw e;

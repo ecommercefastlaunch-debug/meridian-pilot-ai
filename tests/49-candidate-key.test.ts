@@ -1,13 +1,17 @@
 import { readFile } from "node:fs/promises";
 import path from "node:path";
-import { beforeAll, describe, expect, it } from "vitest";
+import { beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { db, sys } from "./helpers";
 import { at, countingFactory, cycleBrand, cycleSeed, launchMoveId, setNow, stampSync } from "./cycle-helpers";
 import type { DemoIds } from "@/demo/seed";
 import { decisionEvidence } from "@/cycle/evidence";
 import { currentPlans, editAction, moveDisapprovedToday, publishPlans, reviewAction, submitPlan, toAction, PlanSubmission, type PlanActionRow } from "@/cycle/plans";
 import { runCutoff } from "@/cycle/cutoff";
+import { revalidatePlans } from "@/cycle/revalidate";
+import { DemoAdapter } from "@/meta/demo-adapter";
 import type { AdapterFactory } from "@/domain/executor";
+import { LaneDeferred } from "@/meta/lanes";
+import { advanceTests } from "@/autopilot/discovery";
 
 /**
  * One immutable candidate key (brief step 7; decisions 1 and 2): a launch move and its stored plan action carry the
@@ -125,6 +129,8 @@ describe("the launch uses the planned candidate", () => {
   it("two posts on one library row: the planned post is the ad, never its sibling", async () => {
     // the row holding demo_page_rd_901 and _902 was marked unavailable above; it is listed again
     await db()`update library_assets set availability = 'available' where id = (select asset_id from library_asset_keys where meta_key = 'demo_page_rd_902')`;
+    // the shared library row holds one set of details (Post one's); the post on Meta shows the same, so it is unchanged since noon
+    await DemoAdapter.humanEdit(db(), "demo_page_rd_902", { message: "Post one" });
     await plan([launchMoveId(`post:demo_page_rd_902:${ids.offers.masterclass}`)], NEXT);
     await cutoff(at(NEXT, "22:00"));
     const [t] = await db()`select t.source_ref, i.ad_meta_id from discovery_tests t join schedule_items i on i.batch_id = t.batch_id where t.brand_id = ${brand} and t.created_by = 'agent:cycle'`;
@@ -170,8 +176,98 @@ describe("the launch uses the planned candidate", () => {
     await db()`update plan_actions set candidate_key = null, source_type = null, source_ref = null, asset_version = null, move_id = 'launch_test:' || coalesce(asset_id::text, post_id) where id = ${a.id}`;
     await sys((tx) => reviewAction(tx, brand, owner, a.id, "disapprove", "app", at(DAY, "21:00")));
     const [{ asset_id: assetId }] = await db()<{ asset_id: string }[]>`select asset_id from library_asset_keys where brand_id = ${brand} and meta_key = 'demo_page_rd_905'`;
-    const move = { kind: "launch_test" as const, metaId: null, candidateKey: `post:demo_page_rd_905:${ids.offers.masterclass}`, assetId, postId: "demo_page_rd_905" };
+    // a post move carries no asset id (evidence builds it from the post alone)
+    const move = { kind: "launch_test" as const, metaId: null, candidateKey: `post:demo_page_rd_905:${ids.offers.masterclass}`, assetId: null, postId: "demo_page_rd_905" };
     expect(await sys((tx) => moveDisapprovedToday(tx, brand, acct, move, DAY))).toBe(true);
-    expect(await sys((tx) => moveDisapprovedToday(tx, brand, acct, { ...move, candidateKey: "post:demo_page_rd_906:x", assetId: null, postId: "demo_page_rd_906" }, DAY))).toBe(false);
+    expect(await sys((tx) => moveDisapprovedToday(tx, brand, acct, { ...move, candidateKey: "post:demo_page_rd_906:x", postId: "demo_page_rd_906" }, DAY))).toBe(false);
+    // another post on the same library row is a different creative: the match is by post id, not by the shared row
+    await seed.postCandidate("Post on the same row", 10, "demo_page_rd_912", { assetId });
+    expect(await sys((tx) => moveDisapprovedToday(tx, brand, acct, { ...move, candidateKey: `post:demo_page_rd_912:${ids.offers.masterclass}`, postId: "demo_page_rd_912" }, DAY))).toBe(false);
+  });
+});
+
+// ------------------------------------------------------------------ a changed or missing source removes the launch (A3)
+
+describe("a changed or missing source removes the launch", () => {
+  // one plan per account and Manila day, and each post id seeds one candidate: days and posts the cases above did not use
+  const DAY6 = "2026-12-18";
+  const DAY7 = "2026-12-19";
+  const DAY8 = "2026-12-20";
+  // the candidates the cases above left eligible outrank a new one for the testing room: they were tested
+  beforeEach(async () => {
+    await db()`update discovery_candidates set status = 'tested' where brand_id = ${brand} and status = 'eligible'`;
+  });
+
+  it("a changed call to action removes the launch at 6 PM", async () => {
+    const a = await planned("demo_page_rd_908", DAY6);
+    // a post action stores no asset id: the library row is found by the post's story key
+    await db()`update library_assets set details = details || '{"cta_link":"https://elsewhere.example/x"}'::jsonb
+      where id = (select asset_id from library_asset_keys where brand_id = ${brand} and key_kind = 'story' and meta_key = 'demo_page_rd_908')`;
+    const r = await sys((tx) => revalidatePlans(tx, brand, at(DAY6, "18:00")));
+    expect(r.removed).toEqual([{ actionId: a.id, reason: expect.stringContaining("The creative changed after the plan") }]);
+  });
+
+  it("a call to action changed on Meta after 6 PM is caught at 10 PM: nothing is created", async () => {
+    const a = await planned("demo_page_rd_906", DAY7);
+    await DemoAdapter.humanEdit(db(), "demo_page_rd_906", { cta_type: "SHOP_NOW" });
+    const c = countingFactory(); await cutoff(at(DAY7, "22:00"), c.factory);
+    expect(await actionOf(a.id)).toMatchObject({ execStatus: "skipped", skipReason: "The creative changed after the plan" });
+    expect(c.writes).toEqual([]);
+  });
+
+  it("a post deleted after the plan is not sent and nothing replaces it", async () => {
+    const a = await planned("demo_page_rd_907", DAY8);
+    await DemoAdapter.humanEdit(db(), "demo_page_rd_907", { unavailable: true });
+    const c = countingFactory(); await cutoff(at(DAY8, "22:00"), c.factory);
+    expect(await actionOf(a.id)).toMatchObject({ execStatus: "skipped", skipReason: "The post is no longer available" });
+    expect(c.writes).toEqual([]);
+  });
+
+  it("a post whose text changed after the plan is removed before 10 PM and nothing is sent", async () => {
+    const DAY = "2026-12-21";
+    const a = await planned("demo_page_rd_909", DAY);
+    // the post's text was edited after noon, and the library's sync picked it up
+    await DemoAdapter.humanEdit(db(), "demo_page_rd_909", { message: "A different text" });
+    await db()`update library_assets set details = details || '{"message":"A different text"}'::jsonb
+      where id = (select asset_id from library_asset_keys where brand_id = ${brand} and key_kind = 'story' and meta_key = 'demo_page_rd_909')`;
+    const c = countingFactory(); await cutoff(at(DAY, "22:00"), c.factory);
+    const row = await actionOf(a.id);
+    expect({ review: row.reviewStatus, exec: row.execStatus }).toEqual({ review: "invalidated", exec: "skipped" });
+    expect(row.skipReason).toContain("The creative changed after the plan");
+    expect(c.writes).toEqual([]);
+  });
+
+  it("a post launch deferred after its test was made, whose post is then deleted, is skipped and its test withdrawn", async () => {
+    const DAY = "2026-12-22";
+    const a = await planned("demo_page_rd_910", DAY);
+    // Meta's lane is busy when the test is about to be created: the test and its batch exist, nothing reached Meta
+    const lane = countingFactory({ fail: { [acct]: () => new LaneDeferred(`meta:${acct}`, Date.now() + 60_000, "Meta asked us to wait") } });
+    await cutoff(at(DAY, "22:00"), lane.factory);
+    expect((await actionOf(a.id)).execStatus).toBe("deferred");
+    const [t] = await db()<{ id: string; batch_id: string; state: string }[]>`select id, batch_id, state from discovery_tests where brand_id = ${brand} and idempotency_key = ${a.idempotencyKey}`;
+    expect(t.batch_id).toBeTruthy();
+    // the post is deleted before the next call
+    await DemoAdapter.humanEdit(db(), "demo_page_rd_910", { unavailable: true });
+    const c = countingFactory(); await cutoff(at(DAY, "22:10"), c.factory);
+    expect(await actionOf(a.id)).toMatchObject({ execStatus: "skipped", skipReason: "The post is no longer available" });
+    const [after] = await db()<{ state: string; batch: string; proposal: string; committed: boolean }[]>`
+      select t.state, b.status as batch, p.status as proposal, t.state = any(${["launching", "testing", "unknown", "queued"]}) as committed
+      from discovery_tests t join schedule_batches b on b.id = t.batch_id join proposals p on p.id = b.proposal_id where t.id = ${t.id}`;
+    expect(after).toEqual({ state: "cancelled", batch: "cancelled", proposal: "cancelled", committed: false }); // its money is no longer held
+    expect(c.writes).toEqual([]);
+  });
+
+  it("a queued post test whose post left its library row fails with the reason, not a crash", async () => {
+    const assetId = await seed.postCandidate("Queued post", 5, "demo_page_rd_911");
+    const [cand] = await db()<{ id: string }[]>`select id from discovery_candidates where brand_id = ${brand} and key = ${`post:demo_page_rd_911:${ids.offers.masterclass}`}`;
+    await db()`delete from library_asset_keys where brand_id = ${brand} and asset_id = ${assetId} and meta_key = 'demo_page_rd_911'`;
+    await db()`update discovery_tests set state = 'cancelled' where brand_id = ${brand} and state <> 'cancelled'`;
+    const [q] = await db()<{ id: string }[]>`
+      insert into discovery_tests (brand_id, offer_id, ad_account_meta_id, currency, source, source_ref, candidate_id, hypothesis, slot_reason, daily_budget_minor, max_spend_minor, max_days, state, idempotency_key, created_by)
+      values (${brand}, ${ids.offers.masterclass}, ${acct}, 'PHP', 'post', 'demo_page_rd_911', ${cand.id}, 'A post can sell', 'test', ${PHP(300)}, ${PHP(1200)}, 5, 'queued', 'a3:queued-post', 'test')
+      returning id`;
+    await sys((tx) => advanceTests(tx, brand));
+    const [row] = await db()<{ state: string; state_reason: string }[]>`select state, state_reason from discovery_tests where id = ${q.id}`;
+    expect(row).toEqual({ state: "failed", state_reason: "The post behind this creative can no longer be found" });
   });
 });
