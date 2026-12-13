@@ -211,7 +211,7 @@ describe("daily learning", () => {
     expect(again).toEqual(r);
   });
 
-  it("a revisit still inside the conversion lag is queued again for 24 hours and gets no label", async () => {
+  it("a revisit still inside the conversion lag is queued again for the next night and gets no label", async () => {
     // changed Dec 11; by Dec 12 23:00 only matured through Dec 9, so there is no after window yet
     const d = await increase("cycle:early", at("2026-12-11", "10:00"), at(D, "10:00"));
     const now = at(D, "23:00");
@@ -223,6 +223,23 @@ describe("daily learning", () => {
     expect(row.next_evaluation_at!.getTime()).toBe(now.getTime() + 24 * 3_600_000);
     expect(row.outcome).toMatchObject({ kind: "observational" });
     expect((await outboxFor(`decision:${d.id}`))[0].payload.outcome_label).toBe("pending");
+  });
+
+  it("a revisit queued again is due at the next night's 11 PM slot, however late in the minute either call lands", async () => {
+    // Duet's 11 PM call lands a few seconds after the minute; the next night's call may land a little earlier in it
+    const d = await increase("cycle:jitter", at("2026-12-11", "10:00"), at(D, "10:00"));
+    const late = new Date(at(D, "23:00").getTime() + 5_000);
+    await setNow(late);
+    await runDailyLearning(brand, late, { caller: "test" });
+    expect((await decisionRow(d.id)).next_evaluation_at).toEqual(at("2026-12-13", "23:00"));
+    await db()`delete from cycle_runs where brand_id = ${brand}`;
+    const early = new Date(at("2026-12-13", "23:00").getTime() + 1_000);
+    await setNow(early);
+    await runDailyLearning(brand, early, { caller: "test" });
+    // looked at again that night (still inside the lag: evaluated, and queued for the night after)
+    const row = await decisionRow(d.id);
+    expect(row.outcome).toMatchObject({ evaluated_for: early.toISOString() });
+    expect(row.next_evaluation_at).toEqual(at("2026-12-14", "23:00"));
   });
 
   it("a decision not yet due is left alone, and the run is stored as the learning routine", async () => {

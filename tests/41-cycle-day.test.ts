@@ -1,7 +1,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { db, drain, DemoAdapter, sys } from "./helpers";
-import { at, countingFactory, cycleBrand, cycleSeed, demoAdset, setNow } from "./cycle-helpers";
+import { at, baseAuthorization, countingFactory, cycleBrand, cycleSeed, demoAdset, setNow } from "./cycle-helpers";
 import type { AdapterFactory } from "@/domain/executor";
 import type { MetaAdapter } from "@/meta/types";
 import { makeDemoVideo, type DemoIds } from "@/demo/seed";
@@ -16,7 +16,9 @@ import { currentPlans, reviewAction, type PlanActionRow } from "@/cycle/plans";
 import { ask, confirmAction } from "@/autopilot/chat";
 import { setClaudeCliExec } from "@/agents/runtime/claude-cli";
 import { resetEnvCache } from "@/lib/env";
-import { addDaysLocal } from "@/domain/slots";
+import { addDaysLocal, localDate } from "@/domain/slots";
+import { loadPolicyVersion, savePolicyVersion } from "@/domain/policy";
+import { saveCycleAuthorization } from "@/cycle/authorization";
 
 /**
  * A whole Manila day of the daily cycle, driven the way Duet drives it: one MCP tools/call per routine slot through
@@ -72,8 +74,13 @@ let rdReadOnly: McpPrincipal; // RD looking at cycle_status from another connect
 
 type CallResult = { result?: { isError?: boolean; structuredContent?: Record<string, unknown>; content: Array<{ text: string }> }; error?: { message: string } };
 let rpcId = 0;
-const rpc = async (p: McpPrincipal, name: string, args: Record<string, unknown> = {}) =>
-  (await handleRpc({ jsonrpc: "2.0", id: ++rpcId, method: "tools/call", params: { name, arguments: args } }, p)) as CallResult;
+/** Every connector response, as Duet would receive it (scanned for secrets by the multi-day case). */
+const responses: string[] = [];
+const rpc = async (p: McpPrincipal, name: string, args: Record<string, unknown> = {}) => {
+  const r = (await handleRpc({ jsonrpc: "2.0", id: ++rpcId, method: "tools/call", params: { name, arguments: args } }, p)) as CallResult;
+  responses.push(JSON.stringify(r, (_k, v) => (typeof v === "bigint" ? v.toString() : v)));
+  return r;
+};
 const text = (r: CallResult) => r.result?.content[0]?.text ?? r.error?.message ?? "";
 
 /** One Duet routine call at a Manila time. Fails the test on an error unless `refused` is expected. */
@@ -90,12 +97,15 @@ async function refused(hhmm: string, name: string, args: Record<string, unknown>
   return text(r);
 }
 
+/** The bearer tokens issued to the connectors (they must never come back in a response). */
+const bearers: string[] = [];
 /** A real token through the OAuth path, so roles are the user's live memberships on the consented brands. */
 async function connect(userId: string, scopes: Scope[]): Promise<McpPrincipal> {
   const c = await registerClient({ client_name: "Duet", redirect_uris: [REDIRECT] });
   const verifier = randomBytes(32).toString("base64url");
   const code = await sys((tx) => issueCode(tx, { clientId: c.client_id, userId, tenantId: ids.tenantId, brandIds: [brand], scopes, codeChallenge: createHash("sha256").update(verifier).digest("base64url"), redirectUri: REDIRECT, resource: null }));
   const t = await exchange(new URLSearchParams({ grant_type: "authorization_code", code, code_verifier: verifier, client_id: c.client_id, redirect_uri: REDIRECT }));
+  bearers.push(t.access_token, t.refresh_token);
   return (await principalFor(`Bearer ${t.access_token}`))!;
 }
 
@@ -679,6 +689,242 @@ describe("several Manila days", () => {
     const [t] = await db()<{ state: string; adset_meta_id: string | null; started_at: Date | null }[]>`
       select state, adset_meta_id, started_at from discovery_tests where created_by = 'agent:cycle' and id = ${receipt.test_id}`;
     expect({ state: t.state, linked: t.adset_meta_id !== null, started: t.started_at !== null }).toEqual({ state: "testing", linked: true, started: true });
+  });
+
+  // Many simulated days, every routine of every day called twice through the connector, nobody reviewing. Never seeds a
+  // discovery test, a test state or an increase record: everything below exists because Duet's routines made it. It changes
+  // the owner's limits (step, lag, per-change cap) and keeps them, so it stays the file's last case. The reversal branch is
+  // not driven here: tests/47 "a reversal that runs restores the last verified amount…" pins it.
+  it("a creative goes from launch to delivery, judgment, promotion, a measured hold and a final stop, with no seeded row and no operator input", async () => {
+    const m = countMeta();
+    responses.length = 0;
+    const before = new Set((await db()<{ id: string }[]>`select id from discovery_tests where brand_id = ${brand}`).map((r) => r.id));
+
+    // the owner's limits for this run: a 100% step, the brand's per-change cap to match, a 72-hour lag, 3 purchases, no reverse
+    await setNow(at(PREV, "23:40"));
+    await db()`update autopilot_settings set scale_step_pct = 100, conversion_lag_hours = 72, min_purchases = 3, allow_reverse = false where brand_id = ${brand}`;
+    await sys(async (tx) => {
+      const cur = (await loadPolicyVersion(tx, brand, "brand"))!;
+      await savePolicyVersion(tx, brand, "brand", null, {
+        mode: "approval", autopilotActions: [], currency: cur.currency, dailyEnvelopeMinor: cur.daily_envelope_minor, reserveMinor: cur.reserve_minor,
+        experimentAllocationMinor: cur.experiment_allocation_minor, outcomeMetric: cur.outcome_metric, targetCostMinor: cur.target_cost_minor, targetRoasBp: cur.target_roas_bp,
+        lifetimeEnvelopeMinor: cur.lifetime_envelope_minor, maxIncreaseMinor: cur.max_increase_minor, maxIncreasePctBp: 10_000, cooldownHours: cur.cooldown_hours,
+        minSpendMinor: cur.min_spend_minor, minConversions: cur.min_conversions, attributionMaturityHours: cur.attribution_maturity_hours, maxDataAgeMinutes: cur.max_data_age_minutes,
+        allowedOfferIds: cur.allowed_offer_ids, allowedPageIds: cur.allowed_page_ids, allowedIgIds: cur.allowed_ig_ids, allowedDestinations: cur.allowed_destinations, expiresAt: cur.expires_at,
+      }, owner.id);
+      await saveCycleAuthorization(tx, brand, baseAuthorization(acct), owner);
+    });
+    const [auth] = await db()<{ expires_at: Date }[]>`select expires_at from cycle_authorizations where brand_id = ${brand} and ad_account_meta_id = ${acct} and revoked_at is null`;
+    // the file's seeded ad sets were switched off in Ads Manager: this run neither uses nor needs them
+    for (const id of [TEST, LOSER, READY]) await DemoAdapter.humanEdit(db(), id, { status: "PAUSED" });
+
+    const ran: PlanActionRow[] = [];
+    /** The writes each night's cutoff made (each night checked against that night's executed actions). */
+    const cutoffWrites: string[] = [];
+    const offeredIncreases: Array<{ date: string; moveId: string }> = [];
+    const plannedIncreases: Array<{ date: string; moveId: string }> = [];
+    let adset = "";
+    let ad = "";
+    let testId = "";
+    const ours = <M extends { kind: string; metaId?: string | null }>(moves: M[], kind: string) => moves.filter((x) => x.kind === kind && x.metaId === adset);
+
+    /** One Duet call and its duplicate; only the 10 PM cutoff may write to Meta. */
+    async function twice(date: string, hhmm: string, name: string, args: Record<string, unknown> = {}) {
+      // Meta's hourly call budget (src/meta/guard.ts) counts calls on the wall clock, which barely moves here: each slot on the
+      // hour comes at least an hour after the last one's calls, so it starts with the budget unused, as it would in Manila
+      if (hhmm.endsWith(":00")) await db()`delete from meta_calls`;
+      const w = m.writes.length;
+      const first = await routine(hhmm, name, args, date);
+      const again = await rpc(duet, name, args);
+      if (name === "submit_plan") expect(text(again)).toMatch(/already/i);
+      else expect(again.result?.isError, `${name} again at ${date} ${hhmm}: ${text(again)}`).toBeFalsy();
+      if (name !== "run_cutoff") expect(m.writes.length, `${name} at ${date} ${hhmm} wrote to Meta`).toBe(w);
+      return first;
+    }
+    const test = async () => (await db()<{ state: string; adset_meta_id: string | null; ad_meta_id: string | null; started_at: Date | null; created_by: string }[]>`
+      select state, adset_meta_id, ad_meta_id, started_at, created_by from discovery_tests where id = ${testId}`)[0];
+    const records = () => db()<{ id: string; kind: string; status: string; previous_budget_minor: bigint; new_budget_minor: bigint; baseline_purchases: number; review_due_at: Date; assessment: Record<string, unknown> | null }[]>`
+      select id, kind, status, previous_budget_minor, new_budget_minor, baseline_purchases, review_due_at, assessment from increase_records where brand_id = ${brand} and budget_owner_meta_id = ${adset}`;
+
+    /**
+     * One Manila day: every routine at its slot, twice. `pick` chooses Duet's moves from the noon evidence; `afterMidnight` runs
+     * right after the 00:00 refresh (the moment a stage is checked). Returns the evidence, the summary and the day's executed actions.
+     */
+    async function runDay(date: string, pick: (ev: Record<string, unknown>) => string[], afterMidnight?: (date: string) => Promise<void>) {
+      await twice(date, "00:00", "refresh_data");
+      await afterMidnight?.(date);
+      await twice(date, "06:00", "refresh_data");
+      const summary = await twice(date, "08:00", "publish_morning_summary");
+      await twice(date, "12:00", "refresh_data");
+      await twice(date, "12:01", "cycle_status");
+      const ev = await twice(date, "12:05", "get_decision_evidence", { account: acct });
+      const moves = ev.allowedMoves as Array<{ moveId: string; kind: string; metaId: string | null; metrics: Record<string, unknown>; proposed: Record<string, unknown> }>;
+      for (const x of ours(moves, "budget_increase")) offeredIncreases.push({ date, moveId: x.moveId });
+      const chosen = pick(ev);
+      await twice(date, "12:10", "submit_plan", { account: acct, summary: "Follow the test.", actions: chosen.map((x) => ({ move_id: x })) });
+      await twice(date, "18:00", "refresh_data");
+      await twice(date, "20:00", "publish_evening_review");
+      const w = m.writes.length;
+      await twice(date, "22:00", "run_cutoff");
+      const [plan] = await plans(date);
+      const done = plan ? plan.actions.filter((a) => a.execStatus === "executed") : [];
+      for (const a of plan?.actions ?? []) if (a.kind === "budget_increase") plannedIncreases.push({ date, moveId: a.moveId! });
+      // the day's writes are exactly the executed actions' writes
+      expectOneWriteEach(m.writes.slice(w), done);
+      cutoffWrites.push(...m.writes.slice(w));
+      ran.push(...done);
+      await twice(date, "23:00", "run_daily_learning");
+      return { ev, moves, summary, done };
+    }
+
+    // ---------------------------------------------------------------- day 1: the launch
+    let n = 0;
+    const d1 = await runDay(day(n), (ev) => [launchMoveOf(ev)]);
+    expect(d1.done.map((a) => a.kind)).toEqual(["launch_test"]);
+    const receipt = d1.done[0].receipt as { test_id: string; campaign: string; adset: string; ad: string };
+    testId = receipt.test_id;
+    adset = receipt.adset;
+    ad = receipt.ad;
+    let t = await test();
+    expect(t).toMatchObject({ state: "scheduled", adset_meta_id: adset, ad_meta_id: ad, created_by: "agent:cycle" });
+    // the creative sells: 3 purchases a day at PHP 300
+    await DemoAdapter.setAdProfile(db(), ad, { cpmMinor: 10_000, ctrBp: 200, lpvRateBp: 10_000, purchaseRateBp: 650, purchaseValueMinor: 60_000 });
+
+    // ---------------------------------------------------------------- day 2: delivery
+    n++;
+    await runDay(day(n), () => []);
+    t = await test();
+    const [o] = await db()<{ start_time: Date }[]>`select start_time from meta_objects where meta_id = ${adset}`;
+    expect(t.state).toBe("testing");
+    expect(t.started_at).toEqual(o.start_time);
+
+    // ---------------------------------------------------------------- day 3 on: judged, then promoted
+    let promoted: PlanActionRow | null = null;
+    let readyOn = "";
+    let offered: { moveId: string; metrics: Record<string, unknown>; proposed: Record<string, unknown> } | undefined;
+    while (!promoted) {
+      n++;
+      expect(n, "the promotion is offered within two weeks").toBeLessThan(14);
+      const r = await runDay(day(n), (ev) => {
+        offered = ours(ev.allowedMoves as Array<{ moveId: string; kind: string; metaId: string | null; metrics: Record<string, unknown>; proposed: Record<string, unknown> }>, "budget_increase")[0];
+        return offered ? [offered.moveId] : [];
+      }, async (date) => {
+        const tt = await test();
+        const hours = (at(date, "00:00").getTime() - tt.started_at!.getTime()) / 3_600_000;
+        // judged ready only once the 72-hour lag has passed since delivery started; testing until then
+        if (!readyOn && tt.state === "ready_to_scale") readyOn = date;
+        expect(tt.state, `${date}, ${hours} h after the start`).toBe(readyOn ? "ready_to_scale" : "testing");
+        if (readyOn === date) expect(hours).toBeGreaterThanOrEqual(72);
+        else if (!readyOn) expect(hours).toBeLessThan(72);
+      });
+      promoted = r.done.find((a) => a.kind === "budget_increase") ?? null;
+      // the first noon with three full matured days offers it; it runs that night
+      expect(!!offered, `${day(n)}: an increase is offered exactly when it runs`).toBe(!!promoted);
+    }
+    expect(readyOn).toBeTruthy();
+    expect(offered!.metrics).toMatchObject({ rule: "promote", baseline: { days: 3, purchases: 9 } });
+    expect(offered!.proposed).toMatchObject({ endTime: auth.expires_at.toISOString() });
+    // the baseline is the three days after the start day, and the promotion comes at the first noon after they matured (72 h)
+    const startDay = localDate("Asia/Manila", t.started_at!);
+    expect(offered!.metrics.baseline).toMatchObject({ from: addDaysLocal(startDay, 1), to: addDaysLocal(startDay, 3) });
+    const promoDay = day(n);
+    expect(promoDay).toBe(addDaysLocal(startDay, 6));
+    t = await test();
+    expect(t.state).toBe("scaling");
+    expect(promoted.evidence).toMatchObject({ rule: "promote", baseline: { days: 3 } });
+    expect(promoted.proposed).toMatchObject({ endTime: auth.expires_at.toISOString() });
+    const [after] = await db()<{ end_time: Date; daily_budget_minor: bigint }[]>`select end_time, daily_budget_minor from meta_objects where meta_id = ${adset}`;
+    expect(after.end_time).toEqual(auth.expires_at);
+    let [rec] = await records();
+    expect(rec).toMatchObject({ kind: "promotion", previous_budget_minor: PHP(300), new_budget_minor: PHP(600), status: "unresolved", baseline_purchases: 9 });
+    expect(await records()).toHaveLength(1);
+
+    // ---------------------------------------------------------------- the day after: the raise does not pay
+    // 2 purchases a day at PHP 600
+    await DemoAdapter.setAdProfile(db(), ad, { purchaseRateBp: 200 });
+    const dueAt = rec.review_due_at;
+    let heldOn = "";
+    while (!heldOn) {
+      n++;
+      expect(n, "the review is due within a week of the promotion").toBeLessThan(30);
+      await runDay(day(n), () => [], async (date) => {
+        [rec] = await records();
+        if (at(date, "00:00") < dueAt) { expect(rec.status, `${date}: still measured`).toBe("unresolved"); return; }
+        // the first refresh past the due time reviews it
+        expect(rec.status).toBe("held");
+        expect(rec.assessment).toMatchObject({ verdict: "no_further_increase", marginalCpp: null });
+        heldOn = date;
+      });
+    }
+    // no increase between the promotion and the review: neither offered nor planned
+    expect(offeredIncreases.filter((x) => x.date > promoDay)).toEqual([]);
+    expect(plannedIncreases.filter((x) => x.date > promoDay)).toEqual([]);
+    // that night's learning labelled the promotion's decision by its record
+    const [dec] = await db()<{ outcome_label: string | null }[]>`select outcome_label from autopilot_decisions where brand_id = ${brand} and key = ${`cycle:${promoted.id}`}`;
+    expect(dec.outcome_label).toBe("contradicted");
+
+    // ---------------------------------------------------------------- then: it stops selling, and is paused
+    await DemoAdapter.setAdProfile(db(), ad, { purchaseRateBp: 0 });
+    let paused: PlanActionRow | null = null;
+    let first = true;
+    while (!paused) {
+      n++;
+      expect(n, "the loss pause is offered within a week").toBeLessThan(40);
+      const r = await runDay(day(n), (ev) => ours(ev.allowedMoves as Array<{ moveId: string; kind: string; metaId: string | null }>, "pause").map((x) => x.moveId));
+      if (first) {
+        // the morning after the review: the summary shows the one stored verdict
+        const inc = (r.summary.increases as Array<{ adsetMetaId: string; verdict: string | null; marginalCpp: string | null }>);
+        expect(inc[0]).toMatchObject({ adsetMetaId: adset, verdict: "no_further_increase", marginalCpp: null });
+        first = false;
+      }
+      paused = r.done.find((a) => a.kind === "pause" && a.metaId === adset) ?? null;
+    }
+    expect(paused.evidence).toMatchObject({ rule: "scaling_loss" });
+    n++;
+    await twice(day(n), "00:00", "refresh_data");
+    expect((await test()).state).toBe("stopped");
+
+    // ---------------------------------------------------------------- over the whole run
+    // no increase on this ad set was offered or planned after the promotion
+    expect(offeredIncreases.filter((x) => x.date > promoDay)).toEqual([]);
+    expect(plannedIncreases.filter((x) => x.date > promoDay)).toEqual([]);
+    // one test, created by the cycle; no other test was created by anyone
+    const made = (await db()<{ id: string; created_by: string }[]>`select id, created_by from discovery_tests where brand_id = ${brand}`).filter((x) => !before.has(x.id));
+    expect(made).toEqual([{ id: testId, created_by: "agent:cycle" }]);
+    // every Meta write of the run belongs to one executed action of a cycle plan, each sent once: the launch, the promotion, the pause
+    expect(ran.map((a) => a.kind)).toEqual(["launch_test", "budget_increase", "pause"]);
+    expect(m.writes).toEqual(cutoffWrites);
+    expect(m.writes.slice(-3)).toEqual([`setDailyBudget:${adset}`, `setAdSetSchedule:${adset}`, `setStatus:${adset}`]);
+    for (const a of ran) {
+      const [p] = await db()<{ proposed_by: string; status: string }[]>`select proposed_by, status from proposals where id = ${a.proposalId}`;
+      expect(p, `${a.kind}: an executed cycle proposal`).toEqual({ proposed_by: "agent:cycle", status: "executed" });
+    }
+    // no write touched an object outside what the brand manages: every changed object's campaign is managed
+    for (const w of m.writes.filter((x) => x.startsWith("set"))) {
+      const id = w.slice(w.indexOf(":") + 1);
+      const [o] = await db()<{ management: string }[]>`select c.management from meta_objects o join meta_objects c on c.meta_id = o.campaign_meta_id and c.level = 'campaign'
+        where o.brand_id = ${brand} and o.meta_id = ${id}`;
+      expect(o?.management, `${w}: managed`).toBe("managed");
+    }
+    // the one increase ran inside the standing authorization, at most the 100% step, with no record before it (nothing failed
+    // or unmeasured yet); after its review held it, nothing raised this ad set again
+    const [grant] = await db()<{ actions: string[]; created_at: Date; expires_at: Date }[]>`select actions, created_at, expires_at from cycle_authorizations
+      where brand_id = ${brand} and ad_account_meta_id = ${acct} and revoked_at is null`;
+    const [ex] = await db()<{ executed_at: Date }[]>`select executed_at from proposals where id = ${promoted.proposalId}`;
+    expect(grant.actions).toContain("budget_increase");
+    expect(ex.executed_at > grant.created_at && ex.executed_at < grant.expires_at).toBe(true);
+    const step = BigInt(String(promoted.proposed!.dailyBudgetMinor)) - BigInt(String(promoted.previous!.dailyBudgetMinor));
+    expect(step).toBe(PHP(300));
+    const recs = await records();
+    expect(recs.map((x) => [x.status, x.new_budget_minor])).toEqual([["held", PHP(600)]]);
+    const [raises] = await db()<{ n: number }[]>`select count(*)::int as n from proposals where brand_id = ${brand} and target_meta_id = ${adset} and action = 'change_budget' and status = 'executed'`;
+    expect(raises.n).toBe(1);
+    // nothing Duet received carried a token or secret: not its own bearer tokens, not a Meta token, not an app secret
+    const secrets = [...bearers, ...Object.entries(process.env).filter(([k, v]) => /SECRET|TOKEN|KEY|PASSWORD/i.test(k) && v && v.length >= 8).map(([, v]) => v!)];
+    const all = responses.join("\n");
+    expect(responses.length).toBeGreaterThan(n * 20);
+    for (const word of ["access_token", "refresh_token", "token_ciphertext", "Bearer "]) expect(all.includes(word), word).toBe(false);
+    for (const secret of secrets) expect(all.includes(secret), "a secret value in a response").toBe(false);
   });
 });
 

@@ -28,7 +28,7 @@ import { accountFacts, windowFigures, CONTRIBUTION_NOTE, offerThresholds, type A
  *
  * Every comparison is observational: one change, no control group. It says so in an uncertainty note and never
  * calls contribution profit. A revisit whose window is still inside the lag is not labelled; it is queued again
- * for 24 hours, until the review horizon, when it is closed as inconclusive.
+ * for the next night's 11 PM learning slot, until the review horizon, when it is closed as inconclusive.
  */
 
 export interface LearningResult { revisited: number; summary: string; researchQueued: number }
@@ -108,7 +108,9 @@ async function learn(tx: Db, brandId: string, cycleDate: string, now: Date): Pro
       const r = await revisit(tx, d, settings, accounts, now, skillVersion);
       if (r.label === "pending") {
         waiting++;
-        await recordOutcome(tx, brandId, d.id, r.outcome, "pending", new Date(now.getTime() + DAY_MS));
+        // looked at again at the next night's 11 PM slot, not 24 hours after this call: a call that lands a little earlier
+        // in the minute tomorrow must still find it due
+        await recordOutcome(tx, brandId, d.id, r.outcome, "pending", manilaAt(addDaysLocal(cycleDate, 1), "23:00"));
       } else {
         await recordOutcome(tx, brandId, d.id, r.outcome, r.label, null);
         labelled.push({ d, r });
@@ -163,7 +165,7 @@ async function revisit(tx: Db, d: DecisionRow, s: AutopilotSettings, accounts: M
     if (pastHorizon) {
       return { label: "observational", after: null, outcome: { ...base, ...windows, explanation: "No matured days after the change were reported by the review horizon, so there is nothing to compare." } };
     }
-    return { label: "pending", after: null, outcome: { ...base, ...windows, explanation: "Still inside the conversion lag: late purchases can still arrive. Looking again in 24 hours." } };
+    return { label: "pending", after: null, outcome: { ...base, ...windows, explanation: "Still inside the conversion lag: late purchases can still arrive. Looking again at tomorrow's 11 PM learning." } };
   }
 
   if (!scaling) {
@@ -198,7 +200,7 @@ async function fromRecord(tx: Db, r: IncreaseRecord, s: AutopilotSettings, base:
   }
   const stored = { increase_record_id: r.id, increase_status: r.status, verdict: null as string | null, assessment_version: null as number | null, failed: [] as string[] };
   if (r.status === "unresolved") {
-    return { label, after: null, outcome: { ...base, ...windows, ...stored, explanation: `The increase is still being measured; its review is due ${localDate(r.accountTimezone, r.reviewDueAt)}. Looking again in 24 hours.` } };
+    return { label, after: null, outcome: { ...base, ...windows, ...stored, explanation: `The increase is still being measured; its review is due ${localDate(r.accountTimezone, r.reviewDueAt)}. Looking again at tomorrow's 11 PM learning.` } };
   }
   const a = MEASURED.includes(r.status) ? r.assessment : null;
   if (!a) {
