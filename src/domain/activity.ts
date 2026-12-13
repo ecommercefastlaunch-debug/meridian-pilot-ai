@@ -4,6 +4,7 @@ import { env } from "@/lib/env";
 import { log } from "@/lib/log";
 import { adapterForConnection } from "@/meta";
 import { MetaApiError, PagingFault } from "@/meta/errors";
+import { normalisedValue as normaliseJournalValue } from "@/meta/journal";
 import type { AccountActivity } from "@/meta/types";
 import { manilaDate } from "@/cycle/clock";
 import { accountContext } from "./guards";
@@ -11,8 +12,8 @@ import type { AdapterFactory } from "./executor";
 
 /**
  * Meta's account activity log (Part 3, D9 to D12), read only. Each entry is stored once per brand and account, and matched
- * (or not) to one of Ads Pilot's own writes, rebuilt from the records its write paths already leave: whose change it was is
- * decided by such a record, never by Meta's application id alone. Entries on campaigns Ads Pilot does not manage are counted
+ * (or not) to one row of the journal of Ads Pilot's own writes (src/meta/journal.ts: every write call any adapter makes is
+ * recorded just before it is sent): whose change it was is decided by that journal, never by Meta's application id alone. Entries on campaigns Ads Pilot does not manage are counted
  * and ignored. Who made an edit is never read or stored, and neither is any name or free text from `extra_data`.
  * Nothing here writes to Meta, and nothing in the daily cycle acts on it yet: this is a library.
  */
@@ -88,16 +89,15 @@ export function entryKey(e: AccountActivity): string {
 }
 
 /**
- * ours: one of the app's own writes explains it. unmatched: none does (a person or another tool). unknown_object: the mirror
- * does not know the object yet; stored without values and looked at again on the next read. ("unmanaged" is never stored.)
+ * ours: a journaled write of the app explains it. unmatched: none does (a person or another tool). unknown_object: the mirror
+ * does not know the object yet; stored without values and looked at again on the next read. before_journal: older than the
+ * journal's start for the account, so whose change it was cannot be told. ("unmanaged" is never stored.)
  */
-export type MatchState = "ours" | "unmatched" | "unknown_object";
+export type MatchState = "ours" | "unmatched" | "unknown_object" | "before_journal";
 /** An own write matches an entry Meta logged up to 10 minutes after we sent the write... */
 export const RECEIPT_WINDOW_MS = 10 * 60_000;
 /** ...or up to 2 minutes before it (clock drift). */
 export const RECEIPT_SKEW_MS = 2 * 60_000;
-/** The one time-only fallback: a status change on an object our own launch created (launch_steps, done) within 30 minutes of Meta's created time. */
-export const CREATED_GRACE_MS = 30 * 60_000;
 
 export const ACTIVITY_CHECKED = "Edits checked by the activity log";
 export const SNAPSHOTS_ONLY = "Edits checked by snapshots only";
@@ -113,6 +113,8 @@ export const LOG_NOT_READ = "Activity log: not read yet";
 export const REASON_NOT_READ = "Ads Pilot has not read it for this account yet.";
 /** Coverage only (never stored): the period starts before the first read could reach. */
 export const REASON_BEFORE_FIRST_READ = "Ads Pilot started reading it after this period began.";
+/** Coverage only: the period starts before Ads Pilot recorded its own changes for the account. */
+export const reasonBeforeJournal = (start: Date) => `Ads Pilot started recording its own changes on ${manilaDate(start)}; edits before that cannot be told apart.`;
 
 export type Coverage =
   | { state: "complete" }
@@ -200,224 +202,132 @@ function levelFromEventType(t: string): "campaign" | "adset" | "ad" | "other" {
 type ChangeKind = "budget" | "status" | "schedule";
 const isChange = (k: ActivityKind): k is ChangeKind => k === "budget" || k === "status" || k === "schedule";
 
-const STATUS_WORDS = new Set(["ACTIVE", "PAUSED", "INACTIVE", "DELETED", "ARCHIVED"]);
 /** What a status word means for matching: Meta's INACTIVE is a pause. */
 const STATUS_MEANS: Record<string, string> = { INACTIVE: "PAUSED" };
 
 /**
  * The only form in which an entry's old or new value is stored or compared: a budget in minor units as digits, a status word
  * from the known set, a schedule as an ISO time. Anything else (and every other kind, such as a rename) is null: names and
- * free text Meta puts in `extra_data` are never stored.
+ * free text Meta puts in `extra_data` are never stored. The journal of our own writes uses the same form.
  */
 export function normalisedValue(kind: ActivityKind, raw: string | null): string | null {
-  if (raw === null) return null;
-  const s = raw.trim();
-  if (kind === "budget") return /^\d{1,18}$/.test(s) ? s.replace(/^0+(?=\d)/, "") : null;
-  if (kind === "status") {
-    const u = s.toUpperCase();
-    return STATUS_WORDS.has(u) ? u : null;
-  }
-  if (kind === "schedule") {
-    if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/.test(s)) return null;
-    const t = Date.parse(s);
-    return Number.isNaN(t) ? null : new Date(t).toISOString();
-  }
-  return null;
+  return normaliseJournalValue(kind, raw);
 }
 
-/**
- * One write Ads Pilot itself sent to Meta, rebuilt from the records the write paths already leave: the object, the kind
- * of change, the value it set when known, and when it was sent (a span for an emergency run). `key` names it for good, so
- * a write matches one entry at most, across reads.
- */
-interface OwnWrite { key: string; objectId: string; kind: ChangeKind; value: string | null; from: Date; to: Date; proposalId: string | null }
+/** One row of the journal of Ads Pilot's own writes (src/meta/journal.ts) that can explain an entry. */
+interface JournalRow { id: string; object_meta_id: string | null; object_level: string; parent_meta_id: string | null; kind: ActivityKind; new_value: string | null; sent_at: Date }
 
-/** How an entry's reported value stands against an own write's value. */
+/** How an entry's reported value stands against a journal row's value. */
 type Agreement = "free" | "agree" | "disagree" | "incomparable";
-function agreement(kind: ChangeKind, reported: string | null, written: string | null): Agreement {
-  if (reported === null) return "free"; // Meta reported no value: only the time and the kind decide
-  const r = normalisedValue(kind, reported);
-  if (r === null || written === null) return "incomparable";
+function agreement(kind: ActivityKind, reported: Reported, written: string | null): Agreement {
+  if (!isChange(kind) || reported.state === "none") return "free"; // only the time, the object and the kind decide
+  if (reported.state === "uncomparable" || written === null) return "incomparable";
+  const r = reported.value;
   if (kind === "budget") return r === written ? "agree" : "disagree";
   if (kind === "status") return (STATUS_MEANS[r] ?? r) === (STATUS_MEANS[written] ?? written) ? "agree" : "disagree";
   return Math.floor(Date.parse(r) / 1000) === Math.floor(Date.parse(written) / 1000) ? "agree" : "disagree";
 }
 
-/** How far an entry lies from an own write; null when outside its window (2 minutes before it to 10 minutes after). */
-function distance(at: Date, w: OwnWrite): number | null {
-  const t = at.getTime();
-  if (t < w.from.getTime() - RECEIPT_SKEW_MS || t > w.to.getTime() + RECEIPT_WINDOW_MS) return null;
-  return t < w.from.getTime() ? w.from.getTime() - t : t > w.to.getTime() ? t - w.to.getTime() : 0;
+/** How far an entry lies from a journal row's send time; null when outside the window (2 minutes before it to 10 after). */
+function distance(at: Date, sent: Date): number | null {
+  const d = at.getTime() - sent.getTime();
+  return d < -RECEIPT_SKEW_MS || d > RECEIPT_WINDOW_MS ? null : Math.abs(d);
 }
 
-const digits = (v: unknown): string | null => (v === undefined || v === null ? null : normalisedValue("budget", String(v)));
-const isoTime = (v: unknown): string | null => (typeof v === "string" ? normalisedValue("schedule", v) : null);
-
-/**
- * Every own write that may explain an entry on `objectIds` between `lo` and `hi` (send times). Read only; the sources are:
- * proposals that were sent (executed or ambiguous, at `coalesce(dispatched_at, executed_at)`), the daily cycle's plan actions
- * (at their dispatch, unless failed or skipped), a reschedule of an existing test ad set (`schedule_delivery`), a legacy
- * launch's activation (its proposal and its done steps), emergency runs (their span and what each requested), and the
- * scheduler's and batch publisher's switch-on, pause-back and cancel (`schedule_events` on the item's objects).
- */
-async function ownWrites(tx: Db, brandId: string, objectIds: string[], created: Set<string>, lo: Date, hi: Date): Promise<OwnWrite[]> {
-  const out = new Map<string, OwnWrite>();
-  const want = new Set(objectIds);
-  const add = (w: OwnWrite) => {
-    if (want.has(w.objectId) && !out.has(w.key)) out.set(w.key, w);
-  };
-  const at1 = (key: string, objectId: string, kind: ChangeKind, value: string | null, sent: Date, proposalId: string | null) =>
-    add({ key: `${key}:${objectId}:${kind}`, objectId, kind, value, from: sent, to: sent, proposalId });
-
-  // proposals that were sent, at their send time (the plan action's dispatch when the cycle sent it)
-  const proposals = await tx<{ id: string; action: string; params: Record<string, unknown>; target_meta_id: string | null; launch_id: string | null; schedule_item_id: string | null; sent: Date }[]>`
-    select p.id, p.action, p.params, p.target_meta_id, p.launch_id, p.schedule_item_id, coalesce(p.dispatched_at, pa.dispatched_at, p.executed_at) as sent
-    from proposals p
-    left join lateral (select min(dispatched_at) as dispatched_at from plan_actions
-      where proposal_id = p.id and dispatched_at is not null and exec_status not in ('failed', 'skipped')) pa on true
-    where p.brand_id = ${brandId} and p.status in ('executed', 'ambiguous')
-      and coalesce(p.dispatched_at, pa.dispatched_at, p.executed_at) between ${lo} and ${hi}`;
-  const launchIds = proposals.filter((p) => p.action === "launch_test" && p.launch_id).map((p) => p.launch_id!);
-  const steps = launchIds.length ? await tx<{ launch_id: string; meta_id: string }[]>`
-    select launch_id, meta_id from launch_steps where brand_id = ${brandId} and launch_id = any(${launchIds}) and status = 'done' and meta_id is not null
-      and (step_key = 'campaign' or step_key = 'adset' or step_key like 'adset:%' or step_key like 'ad:%')` : [];
-  const itemIds = proposals.filter((p) => p.action === "schedule_delivery").map((p) => p.id);
-  const items = itemIds.length ? await tx<{ proposal_id: string | null; id: string; adset_meta_id: string | null }[]>`
-    select i.proposal_id, i.id, i.adset_meta_id from schedule_items i
-    where i.brand_id = ${brandId} and (i.proposal_id = any(${itemIds}) or i.id in (select schedule_item_id from proposals where id = any(${itemIds})))` : [];
-  for (const p of proposals) {
-    const k = `p:${p.id}`;
-    const target = p.target_meta_id;
-    const end = isoTime(p.params?.new_end_time);
-    switch (p.action) {
-      case "change_budget":
-        if (target) at1(k, target, "budget", digits(p.params?.new_daily_budget_minor), p.sent, p.id);
-        if (target && end) at1(k, target, "schedule", end, p.sent, p.id);
-        break;
-      case "pause":
-      case "emergency_pause":
-        if (target) at1(k, target, "status", "PAUSED", p.sent, p.id);
-        break;
-      case "resume":
-      case "activate":
-        if (target) at1(k, target, "status", "ACTIVE", p.sent, p.id);
-        if (target && end) at1(k, target, "schedule", end, p.sent, p.id);
-        break;
-      case "launch_test": // the legacy launcher switches on the objects its launch created
-        for (const s of steps.filter((x) => x.launch_id === p.launch_id)) at1(k, s.meta_id, "status", "ACTIVE", p.sent, p.id);
-        break;
-      case "schedule_delivery": // a reschedule moves the test ad set's start and end (its switch-on is a schedule event)
-        for (const it of items.filter((x) => x.proposal_id === p.id || x.id === p.schedule_item_id)) {
-          if (it.adset_meta_id) at1(k, it.adset_meta_id, "schedule", null, p.sent, p.id);
-        }
-        break;
-    }
-  }
-
-  // the daily cycle's own record of what it sent (the same write as its proposal, when it has one)
-  const actions = await tx<{ id: string; kind: string; meta_id: string | null; proposed: Record<string, unknown> | null; proposal_id: string | null; dispatched_at: Date }[]>`
-    select id, kind, meta_id, proposed, proposal_id, dispatched_at from plan_actions
-    where brand_id = ${brandId} and dispatched_at between ${lo} and ${hi} and exec_status not in ('failed', 'skipped')
-      and kind in ('pause', 'resume', 'budget_increase', 'budget_decrease') and meta_id = any(${objectIds})`;
-  for (const a of actions) {
-    const k = a.proposal_id ? `p:${a.proposal_id}` : `pa:${a.id}`;
-    const end = isoTime(a.proposed?.endTime);
-    if (a.kind === "pause") at1(k, a.meta_id!, "status", "PAUSED", a.dispatched_at, a.proposal_id);
-    else if (a.kind === "resume") at1(k, a.meta_id!, "status", "ACTIVE", a.dispatched_at, a.proposal_id);
-    else at1(k, a.meta_id!, "budget", digits(a.proposed?.dailyBudgetMinor), a.dispatched_at, a.proposal_id);
-    if (end && a.kind !== "pause") at1(k, a.meta_id!, "schedule", end, a.dispatched_at, a.proposal_id);
-  }
-
-  // emergency pauses: each campaign the run asked Meta to pause, over the run's span
-  const runs = await tx<{ id: string; created_at: Date; finished_at: Date; results: unknown }[]>`
-    select id, created_at, finished_at, results from emergency_runs
-    where brand_id = ${brandId} and finished_at is not null and created_at <= ${hi} and finished_at >= ${lo}`;
-  for (const r of runs) {
-    for (const x of Array.isArray(r.results) ? r.results : []) {
-      const o = (x ?? {}) as Record<string, unknown>;
-      const id = typeof o.metaId === "string" ? o.metaId : typeof o.meta_id === "string" ? o.meta_id : null;
-      if (id && o.requested === true) add({ key: `e:${r.id}:${id}:status`, objectId: id, kind: "status", value: "PAUSED", from: r.created_at, to: r.finished_at, proposalId: null });
-    }
-  }
-
-  // the scheduler's and the batch publisher's switch-on (meta_scheduled), pause-back (failed) and cancel (cancelled). Only
-  // the objects those paths change: the ad; the ad set when our launch created it (a cancel pauses it either way); the
-  // campaign when our launch created it (never a parent campaign)
-  const events = await tx<{ id: string; to_status: string; created_at: Date; ad_meta_id: string | null; adset_meta_id: string | null; campaign_meta_id: string | null }[]>`
-    select e.id::text as id, e.to_status, e.created_at, i.ad_meta_id, i.adset_meta_id, i.campaign_meta_id
-    from schedule_events e join schedule_items i on i.id = e.item_id
-    where e.brand_id = ${brandId} and e.to_status in ('meta_scheduled', 'failed', 'cancelled') and e.created_at between ${lo} and ${hi}`;
-  for (const e of events) {
-    const value = e.to_status === "meta_scheduled" ? "ACTIVE" : "PAUSED";
-    const ids = [e.ad_meta_id, e.adset_meta_id && (created.has(e.adset_meta_id) || e.to_status === "cancelled") ? e.adset_meta_id : null,
-      e.campaign_meta_id && created.has(e.campaign_meta_id) ? e.campaign_meta_id : null];
-    for (const id of ids) if (id) at1(`s:${e.id}`, id, "status", value, e.created_at, null);
-  }
-  return [...out.values()].sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
+/** Meta's reported new value: none, a normalised value, or one that could not be normalised (never stored as text). */
+type Reported = { state: "none" } | { state: "value"; value: string } | { state: "uncomparable" };
+function reportedOf(kind: ActivityKind, raw: string | null): Reported {
+  if (!isChange(kind) || raw === null) return { state: "none" };
+  const v = normalisedValue(kind, raw);
+  return v === null ? { state: "uncomparable" } : { state: "value", value: v };
 }
 
 interface Candidate {
   key: string;
-  rowId: string | null; // set when re-evaluating an entry stored earlier on an unknown object
-  e: { eventType: string; applicationId: string | null };
+  rowId: string | null; // set for an entry stored earlier (re-matched, or an unknown object now known)
+  eventType: string;
+  applicationId: string | null;
   at: Date;
   kind: ActivityKind;
   objectId: string;
   level: "campaign" | "adset" | "ad" | "other";
-  rawNew: string | null;
+  parent: string | null;
+  reported: Reported;
   oldValue: string | null;
   newValue: string | null;
   state: MatchState;
-  proposal: string | null;
-  write: string | null;
+  journal: string | null;
+  before: { state: string; journal: string | null } | null; // what an entry stored earlier said
 }
 
 /**
- * Pairs entries with own writes one to one, nearest first (ties by entry time, entry key, write key). A pair needs the
- * same object and kind, the entry inside the write's window and values that agree when both are comparable. A reported
- * value that cannot be compared pairs only when it is the write's single candidate in its window.
+ * Pairs entries with journal rows one to one, nearest first (ties by entry time, entry key, row id). A pair needs the same
+ * kind and object; a change entry lies in the row's window and its value agrees when both are comparable (a reported value
+ * that cannot be compared pairs only when it is the row's single candidate). A "created" entry pairs with the created row
+ * that returned its id; a created row whose answer was lost (no id) pairs with a created entry of the same level and parent
+ * in its window.
  */
-function assign(cands: Candidate[], writes: OwnWrite[], used: Set<string>): void {
-  const pairs: Array<{ c: Candidate; w: OwnWrite; d: number }> = [];
-  for (const w of writes) {
-    if (used.has(w.key)) continue;
-    const inWindow = cands.filter((c) => c.kind === w.kind && c.objectId === w.objectId && distance(c.at, w) !== null && agreement(w.kind, c.rawNew, w.value) !== "disagree");
-    for (const c of inWindow) {
-      if (agreement(w.kind, c.rawNew, w.value) === "incomparable" && inWindow.length !== 1) continue;
-      pairs.push({ c, w, d: distance(c.at, w)! });
+function assign(cands: Candidate[], rows: JournalRow[]): void {
+  const pairs: Array<{ c: Candidate; r: JournalRow; d: number }> = [];
+  for (const r of rows) {
+    const fits = cands.filter((c) => {
+      if (c.kind !== r.kind) return false;
+      if (c.kind === "created") {
+        if (r.object_meta_id !== null) return r.object_meta_id === c.objectId;
+        return r.object_level === c.level && r.parent_meta_id !== null && r.parent_meta_id === c.parent && distance(c.at, r.sent_at) !== null;
+      }
+      return r.object_meta_id === c.objectId && distance(c.at, r.sent_at) !== null && agreement(c.kind, c.reported, r.new_value) !== "disagree";
+    });
+    for (const c of fits) {
+      if (agreement(c.kind, c.reported, r.new_value) === "incomparable" && fits.length !== 1) continue;
+      pairs.push({ c, r, d: Math.abs(c.at.getTime() - r.sent_at.getTime()) });
     }
   }
-  pairs.sort((a, b) => a.d - b.d || a.c.at.getTime() - b.c.at.getTime() || (a.c.key < b.c.key ? -1 : a.c.key > b.c.key ? 1 : 0) || (a.w.key < b.w.key ? -1 : 1));
-  for (const { c, w } of pairs) {
-    if (c.write !== null || used.has(w.key)) continue;
+  pairs.sort((a, b) => a.d - b.d || a.c.at.getTime() - b.c.at.getTime() || (a.c.key < b.c.key ? -1 : a.c.key > b.c.key ? 1 : 0) || (a.r.id < b.r.id ? -1 : a.r.id > b.r.id ? 1 : 0));
+  const used = new Set<string>();
+  for (const { c, r } of pairs) {
+    if (c.journal !== null || used.has(r.id)) continue;
     c.state = "ours";
-    c.proposal = w.proposalId;
-    c.write = w.key;
-    used.add(w.key);
+    c.journal = r.id;
+    used.add(r.id);
   }
 }
 
 const LEVELS = new Set(["campaign", "adset", "ad"]);
+/** Entries this recent are matched again, as one set, on every read; older ones keep their stored result. */
+export const REMATCH_MS = 24 * 3_600_000;
+/** An entry whose object the mirror still does not know after this long is deleted. */
+export const UNKNOWN_KEEP_MS = 30 * 86_400_000;
 
 /**
- * Stores the entries read, each in one of four states: ours or unmatched (a managed object), unknown_object (an object the
- * mirror does not know yet: stored without values and looked at again on the next read), or not at all (an unmanaged
- * object: counted only). Entries stored earlier on an unknown object are re-evaluated first: once the mirror knows the
- * object, a managed one is matched as usual and an unmanaged one is deleted.
+ * Stores the entries read and matches them against the journal of Ads Pilot's own writes. States: ours or unmatched (a
+ * managed object), before_journal (older than the journal's start for the account: whose change it was cannot be told),
+ * unknown_object (the mirror does not know the object yet: stored without values, looked at again on each read, deleted
+ * after 30 days), or not stored at all (an unmanaged object: counted only). Entries of the last 24 hours are matched again
+ * on every read, so a match made before a sibling entry or a journal outcome arrived is corrected.
  */
 async function storeEntries(tx: Db, brandId: string, adAccountId: string, entries: AccountActivity[], now: Date): Promise<{ stored: number; unmanaged: number; unknown: number }> {
   let unmanaged = 0;
   let unknown = 0;
+  // the journal is active for this account from now at the latest (its first journaled write may be earlier)
+  await tx`insert into meta_journal_start (brand_id, ad_account_meta_id, started_at) values (${brandId}, ${adAccountId}, ${now}) on conflict (brand_id, ad_account_meta_id) do nothing`;
+  const [{ started_at: start }] = await tx<{ started_at: Date }[]>`select started_at from meta_journal_start where brand_id = ${brandId} and ad_account_meta_id = ${adAccountId}`;
+  await tx`delete from meta_activity where brand_id = ${brandId} and ad_account_meta_id = ${adAccountId} and match_state = 'unknown_object' and first_seen_at < ${new Date(now.getTime() - UNKNOWN_KEEP_MS)}`;
+
   const pending = await tx<{ id: string; entry_key: string; event_at: Date; event_type: string; kind: ActivityKind; object_meta_id: string }[]>`
     select id, entry_key, event_at, event_type, kind, object_meta_id from meta_activity
     where brand_id = ${brandId} and ad_account_meta_id = ${adAccountId} and match_state = 'unknown_object' and object_meta_id is not null`;
-  if (!entries.length && !pending.length) return { stored: 0, unmanaged, unknown };
-  const ids = [...new Set([...entries.map((e) => e.objectId), ...pending.map((p) => p.object_meta_id)].filter((x): x is string => !!x))];
-  const mirror = new Map((await tx<{ meta_id: string; level: string; management: string | null }[]>`
-    select o.meta_id, o.level, c.management
+  const recent = await tx<{ id: string; entry_key: string; event_at: Date; event_type: string; kind: ActivityKind; object_meta_id: string; object_level: Candidate["level"];
+    new_value: string | null; reported_uncomparable: boolean; match_state: string; matched_journal_id: string | null; application_match: boolean | null }[]>`
+    select id, entry_key, event_at, event_type, kind, object_meta_id, object_level, new_value, reported_uncomparable, match_state, matched_journal_id, application_match from meta_activity
+    where brand_id = ${brandId} and ad_account_meta_id = ${adAccountId} and match_state in ('ours', 'unmatched') and object_meta_id is not null
+      and event_at >= ${new Date(now.getTime() - REMATCH_MS)}`;
+  const keys = entries.map(entryKey);
+  const ids = [...new Set([...entries.map((e) => e.objectId), ...pending.map((p) => p.object_meta_id), ...recent.map((r) => r.object_meta_id)].filter((x): x is string => !!x))];
+  const mirror = new Map((await tx<{ meta_id: string; level: string; parent_meta_id: string | null; management: string | null }[]>`
+    select o.meta_id, o.level, o.parent_meta_id, c.management
     from meta_objects o left join meta_objects c on c.brand_id = o.brand_id and c.ad_account_meta_id = o.ad_account_meta_id and c.level = 'campaign' and c.meta_id = o.campaign_meta_id
     where o.brand_id = ${brandId} and o.ad_account_meta_id = ${adAccountId} and o.meta_id = any(${ids})`).map((r) => [r.meta_id, r]));
-  const keys = entries.map(entryKey);
   const known = new Set((await tx<{ entry_key: string }[]>`
     select entry_key from meta_activity where brand_id = ${brandId} and ad_account_meta_id = ${adAccountId} and entry_key = any(${keys})`).map((r) => r.entry_key));
   const levelOf = (metaId: string, eventType: string) => {
@@ -428,6 +338,15 @@ async function storeEntries(tx: Db, brandId: string, adAccountId: string, entrie
   const appMatch = (a: string | null) => (a === null || appId === null ? null : a === appId);
   const readNow = new Map<string, AccountActivity>();
   entries.forEach((e, i) => readNow.set(keys[i], e));
+  const make = (key: string, rowId: string | null, eventType: string, applicationId: string | null, at: Date, objectId: string, extraData: string | null, before: Candidate["before"]): Candidate => {
+    const kind = kindOf(eventType);
+    const { oldValue, newValue } = parseExtra(extraData);
+    return {
+      key, rowId, eventType, applicationId, at, kind, objectId, level: levelOf(objectId, eventType), parent: mirror.get(objectId)?.parent_meta_id ?? null,
+      reported: reportedOf(kind, newValue), oldValue: normalisedValue(kind, oldValue), newValue: normalisedValue(kind, newValue),
+      state: at < start ? "before_journal" : "unmatched", journal: null, before,
+    };
+  };
 
   const cands: Candidate[] = [];
   const newUnknown: Array<{ key: string; e: AccountActivity; at: Date }> = [];
@@ -438,11 +357,11 @@ async function storeEntries(tx: Db, brandId: string, adAccountId: string, entrie
     seen.add(key);
     const t = Date.parse(e.eventTime);
     const at = Number.isNaN(t) ? now : new Date(t);
-    const obj = e.objectId ? mirror.get(e.objectId) : undefined;
     if (!e.objectId) { unmanaged += 1; continue; } // on no object: counted, never stored
+    const obj = mirror.get(e.objectId);
     if (!obj) { newUnknown.push({ key, e, at }); continue; }
     if (obj.management !== "managed") { unmanaged += 1; continue; } // counted and ignored: never stored, never acted on
-    cands.push(candidate(key, null, e.eventType, e.applicationId, at, e.objectId, levelOf(e.objectId, e.eventType), e.extraData));
+    cands.push(make(key, null, e.eventType, e.applicationId, at, e.objectId, e.extraData, null));
   }
   // entries stored earlier on objects the mirror did not know: deleted once unmanaged, matched once managed, kept otherwise
   const gone: string[] = [];
@@ -451,66 +370,55 @@ async function storeEntries(tx: Db, brandId: string, adAccountId: string, entrie
     if (!obj) continue;
     if (obj.management !== "managed") { gone.push(p.id); continue; }
     const e = readNow.get(p.entry_key);
-    cands.push(candidate(p.entry_key, p.id, p.event_type, e?.applicationId ?? null, p.event_at, p.object_meta_id, levelOf(p.object_meta_id, p.event_type), e?.extraData ?? null));
+    cands.push(make(p.entry_key, p.id, p.event_type, e?.applicationId ?? null, p.event_at, p.object_meta_id, e?.extraData ?? null, { state: "unknown_object", journal: null }));
   }
   if (gone.length) await tx`delete from meta_activity where id = any(${gone})`;
-
-  // objects our own launches created: launch_steps that are done, nothing else (a parent campaign or a joined ad set is not ours)
-  const candIds = [...new Set(cands.map((c) => c.objectId))];
-  const created = new Set(candIds.length ? (await tx<{ meta_id: string }[]>`
-    select distinct meta_id from launch_steps where brand_id = ${brandId} and status = 'done' and meta_id = any(${candIds})`).map((r) => r.meta_id) : []);
-
-  // creations: each object our launch created matches its one "created" entry
-  const usedRows = await tx<{ matched_write: string }[]>`
-    select matched_write from meta_activity where brand_id = ${brandId} and ad_account_meta_id = ${adAccountId} and matched_write is not null
-      and (object_meta_id = any(${candIds}))`;
-  const used = new Set(usedRows.map((r) => r.matched_write));
-  for (const c of [...cands].sort((a, b) => a.at.getTime() - b.at.getTime() || (a.key < b.key ? -1 : 1))) {
-    if (c.kind !== "created" || !created.has(c.objectId) || used.has(`c:${c.objectId}`)) continue;
-    c.state = "ours";
-    c.write = `c:${c.objectId}`;
-    used.add(c.write);
+  // the last 24 hours, matched again as one set with what was just read
+  for (const r of recent) {
+    if (r.event_at < start) continue;
+    const c = make(r.entry_key, r.id, r.event_type, null, r.event_at, r.object_meta_id, null, { state: r.match_state, journal: r.matched_journal_id });
+    c.reported = r.new_value !== null ? reportedOf(r.kind, r.new_value) : r.reported_uncomparable ? { state: "uncomparable" } : { state: "none" };
+    c.newValue = r.new_value;
+    cands.push(c);
   }
 
-  // changes: matched to the app's own writes, nearest first
-  const changes = cands.filter((c) => isChange(c.kind));
-  if (changes.length) {
-    const times = changes.map((c) => c.at.getTime());
+  const matchable = cands.filter((c) => c.state === "unmatched" && (isChange(c.kind) || c.kind === "created"));
+  if (matchable.length) {
+    const times = matchable.map((c) => c.at.getTime());
     const lo = new Date(Math.min(...times) - RECEIPT_WINDOW_MS);
     const hi = new Date(Math.max(...times) + RECEIPT_SKEW_MS);
-    const writes = await ownWrites(tx, brandId, [...new Set(changes.map((c) => c.objectId))], created, lo, hi);
-    assign(changes, writes, used);
-  }
-
-  // the one fallback: a switch-on (status) within 30 minutes of Meta's created time of an object our launch created
-  const createdAt = new Map<string, Date>();
-  const launched = [...created];
-  if (launched.length) {
-    for (const r of await tx<{ object_meta_id: string; at: Date }[]>`
-      select object_meta_id, min(event_at) as at from meta_activity where brand_id = ${brandId} and ad_account_meta_id = ${adAccountId} and kind = 'created' and object_meta_id = any(${launched})
-      group by object_meta_id`) createdAt.set(r.object_meta_id, r.at);
-  }
-  for (const c of cands) {
-    if (c.kind === "created" && created.has(c.objectId) && (!createdAt.has(c.objectId) || c.at < createdAt.get(c.objectId)!)) createdAt.set(c.objectId, c.at);
-  }
-  for (const c of cands) {
-    const born = createdAt.get(c.objectId);
-    if (c.kind === "status" && c.state === "unmatched" && created.has(c.objectId) && born && c.at.getTime() >= born.getTime() && c.at.getTime() <= born.getTime() + CREATED_GRACE_MS) c.state = "ours";
+    const objs = [...new Set(matchable.map((c) => c.objectId))];
+    const parents = [...new Set(matchable.map((c) => c.parent).filter((x): x is string => !!x))];
+    const rematched = cands.filter((c) => c.rowId).map((c) => c.rowId!);
+    // journal rows Meta may have applied; a row already matched by an entry outside this set stays with it
+    const rows = await tx<JournalRow[]>`
+      select j.id, j.object_meta_id, j.object_level, j.parent_meta_id, j.kind, j.new_value, j.sent_at from meta_write_journal j
+      where j.brand_id = ${brandId} and j.ad_account_meta_id = ${adAccountId} and j.outcome in ('accepted', 'unknown')
+        and (
+          (j.kind = 'created' and j.object_meta_id = any(${objs}))
+          or (j.kind = 'created' and j.object_meta_id is null and j.parent_meta_id = any(${parents}) and j.sent_at between ${lo} and ${hi})
+          or (j.kind in ('budget', 'status', 'schedule') and j.object_meta_id = any(${objs}) and j.sent_at between ${lo} and ${hi})
+        )
+        and not exists (select 1 from meta_activity a where a.matched_journal_id = j.id and not (a.id = any(${rematched})))
+      order by j.id`;
+    assign(matchable, rows);
   }
 
   let stored = 0;
   for (const c of cands) {
     if (c.rowId) {
-      await tx`update meta_activity set match_state = ${c.state}, matched_proposal_id = ${c.proposal}, matched_write = ${c.write}, object_level = ${c.level},
-          old_value = ${c.oldValue}, new_value = ${c.newValue}, application_match = coalesce(application_match, ${appMatch(c.e.applicationId)})
+      if (c.before && c.before.state === c.state && c.before.journal === c.journal) continue; // unchanged: idempotent
+      await tx`update meta_activity set match_state = ${c.state}, matched_journal_id = ${c.journal}, object_level = ${c.level}, old_value = coalesce(old_value, ${c.oldValue}),
+          new_value = coalesce(new_value, ${c.newValue}), reported_uncomparable = (reported_uncomparable or ${c.reported.state === "uncomparable"}),
+          application_match = coalesce(application_match, ${appMatch(c.applicationId)})
         where id = ${c.rowId}`;
       continue;
     }
     const inserted = await tx`
       insert into meta_activity (brand_id, ad_account_meta_id, entry_key, event_at, event_type, kind, object_meta_id, object_level, application_match, old_value, new_value,
-        match_state, matched_proposal_id, matched_write, first_seen_at)
-      values (${brandId}, ${adAccountId}, ${c.key}, ${c.at}, ${c.e.eventType.slice(0, 80)}, ${c.kind}, ${c.objectId}, ${c.level}, ${appMatch(c.e.applicationId)}, ${c.oldValue}, ${c.newValue},
-        ${c.state}, ${c.proposal}, ${c.write}, ${now})
+        reported_uncomparable, match_state, matched_journal_id, first_seen_at)
+      values (${brandId}, ${adAccountId}, ${c.key}, ${c.at}, ${c.eventType.slice(0, 80)}, ${c.kind}, ${c.objectId}, ${c.level}, ${appMatch(c.applicationId)}, ${c.oldValue}, ${c.newValue},
+        ${c.reported.state === "uncomparable"}, ${c.state}, ${c.journal}, ${now})
       on conflict (brand_id, ad_account_meta_id, entry_key) do nothing returning id`;
     stored += inserted.length;
   }
@@ -525,15 +433,6 @@ async function storeEntries(tx: Db, brandId: string, adAccountId: string, entrie
     unknown += inserted.length;
   }
   return { stored, unmanaged, unknown };
-}
-
-function candidate(key: string, rowId: string | null, eventType: string, applicationId: string | null, at: Date, objectId: string, level: Candidate["level"], extraData: string | null): Candidate {
-  const kind = kindOf(eventType);
-  const { oldValue, newValue } = parseExtra(extraData);
-  return {
-    key, rowId, e: { eventType, applicationId }, at, kind, objectId, level, rawNew: isChange(kind) ? newValue : null,
-    oldValue: normalisedValue(kind, oldValue), newValue: normalisedValue(kind, newValue), state: "unmatched", proposal: null, write: null,
-  };
 }
 
 /** Moves the account's coverage after a read: forward to `now` on a good read; a gap (and maybe "not available") otherwise. */
@@ -657,6 +556,9 @@ export async function coverage(tx: Db, brandId: string, adAccountId: string, fro
     where brand_id = ${brandId} and ad_account_meta_id = ${adAccountId}`;
   if (!s) return { state: "not_available", reason: REASON_NOT_READ };
   if (s.capability === "not_available") return { state: "not_available", reason: s.reason ?? REASON_UNSUPPORTED };
+  const [j] = await tx<{ started_at: Date }[]>`select started_at from meta_journal_start where brand_id = ${brandId} and ad_account_meta_id = ${adAccountId}`;
+  if (!j) return { state: "not_available", reason: REASON_NOT_READ };
+  if (j.started_at.getTime() > from.getTime()) return { state: "not_available", reason: reasonBeforeJournal(j.started_at) };
   if (!s.covered_from || s.covered_from.getTime() > from.getTime()) return { state: "not_available", reason: REASON_BEFORE_FIRST_READ };
   const dates = new Set<string>();
   for (const g of s.gaps ?? []) {

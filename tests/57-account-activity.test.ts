@@ -1,9 +1,16 @@
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { db, DemoAdapter, sys } from "./helpers";
+import { db, DemoAdapter, drain, sys } from "./helpers";
 import { at, countingFactory, cycleBrand, demoAdset, setNow, stampSync } from "./cycle-helpers";
-import { journal, launchSteps, logEntry, scheduleEvent, scheduleItem } from "./activity-helpers";
+import { journal, journalRow, journalStart, logEntry } from "./activity-helpers";
+import { makePausedLaunch } from "./flows";
+import { enqueue } from "@/jobs/queue";
+import { makeDemoVideo, uploadDemoVideo } from "@/demo/seed";
+import { approveBatch, createBatch, executeItem, getItems, saveTemplate } from "@/domain/schedule";
+import { decideAndQueue, optInManagement, requestLaunchActivation } from "@/domain/workflow";
+import { journalSeam, JournalUnavailable, WRITE_JOURNAL } from "@/meta/journal";
+import { WRITE_METHODS } from "@/meta/methods";
 import { withBrandScope } from "@/lib/db";
 import { createProposal } from "@/domain/proposals";
 import { executeProposal } from "@/domain/executor";
@@ -16,7 +23,7 @@ import { adapterForConnection } from "@/meta";
 import type { AdapterFactory } from "@/domain/executor";
 import type { AccountActivity, MetaAdapter, Page } from "@/meta/types";
 import {
-  activityLine, activityState, coverage, entryKey, EVENT_KINDS, kindOf, LOG_NOT_READ, LOG_ON, logOff, normalisedValue, parseExtra, REASON_PAGING, REASON_PERMISSION,
+  activityLine, activityState, coverage, reasonBeforeJournal, entryKey, EVENT_KINDS, kindOf, LOG_NOT_READ, LOG_ON, logOff, normalisedValue, parseExtra, REASON_PAGING, REASON_PERMISSION,
   REASON_UNSUPPORTED, syncActivity, unmatchedChanges,
 } from "@/domain/activity";
 
@@ -29,30 +36,22 @@ const MIGRATIONS = path.join(process.cwd(), "migrations");
 let brand: string;
 let acct: string;
 let owner: { id: string; role: "owner" };
+let ids: Awaited<ReturnType<typeof cycleBrand>>["ids"];
 
-const rows = (objectId: string) => db()<{ kind: string; match_state: string; matched_proposal_id: string | null; old_value: string | null; new_value: string | null; application_match: boolean | null; object_level: string | null }[]>`
-  select kind, match_state, matched_proposal_id, old_value, new_value, application_match, object_level from meta_activity where object_meta_id = ${objectId} order by event_at`;
-/** [kind, match state, what it matched: p (a proposal), e (an emergency run), s (a schedule event), c (a creation), or null] */
-const matches = async (objectId: string) => (await db()<{ kind: string; match_state: string; matched_write: string | null }[]>`
-  select kind, match_state, matched_write from meta_activity where object_meta_id = ${objectId} order by event_at, kind`).map((r) => [r.kind, r.match_state, r.matched_write?.split(":")[0] ?? null]);
+const rows = (objectId: string) => db()<{ kind: string; match_state: string; method: string | null; old_value: string | null; new_value: string | null; application_match: boolean | null; object_level: string | null }[]>`
+  select a.kind, a.match_state, j.method, a.old_value, a.new_value, a.application_match, a.object_level
+  from meta_activity a left join meta_write_journal j on j.id = a.matched_journal_id where a.object_meta_id = ${objectId} order by a.event_at, a.kind`;
+/** [kind, match state, the journaled method it matched (or null)] */
+const matches = async (objectId: string) => (await rows(objectId)).map((r) => [r.kind, r.match_state, r.method]);
+/** The journal of our own writes for an object: [method, kind, value, outcome], in send order. */
+const journaled = async (objectId: string) => (await db()<{ method: string; kind: string; new_value: string | null; outcome: string }[]>`
+  select method, kind, new_value, outcome from meta_write_journal where object_meta_id = ${objectId} order by sent_at, id`).map((r) => [r.method, r.kind, r.new_value, r.outcome]);
+/** The demo connection's adapter as every write path gets it (journaled). */
+const writer = async () => {
+  const [c] = await db()<{ connection_id: string }[]>`select connection_id from meta_assets where kind = 'ad_account' and meta_id = ${acct}`;
+  return adapterForConnection(c.connection_id, "write");
+};
 const count = async () => (await db()<{ n: number }[]>`select count(*)::int as n from meta_activity`)[0].n;
-
-async function executedProposal(o: { target: string; newBudget: string; executedAt: Date }): Promise<string> {
-  const [p] = await db()<{ id: string }[]>`
-    insert into proposals (brand_id, action, target_level, target_meta_id, params, rationale, rule_ref, proposed_by, input_hash, idempotency_key, status, executed_at)
-    values (${brand}, 'change_budget', 'adset', ${o.target}, ${db().json({ new_daily_budget_minor: o.newBudget })}, 'Raise the winner', 'test', 'test', 'h', ${`t57:${o.target}:${o.executedAt.toISOString()}`}, 'executed', ${o.executedAt})
-    returning id`;
-  return p.id;
-}
-
-/** One ad in the managed scale ad set, on the twin and in the mirror. */
-async function addAd(id: string, o: { adset?: string; campaign?: string } = {}): Promise<void> {
-  const row = { id, account: acct, level: "ad", name: "T57 ad", campaign_id: o.campaign ?? SCALE_C, adset_id: o.adset ?? SCALE, status: "ACTIVE", review: "APPROVED", updated_time: new Date().toISOString() };
-  await db()`insert into demo_meta_state (account_meta_id, kind, meta_id, data) values (${acct}, 'ad', ${id}, ${db().json(row as never)})
-    on conflict (account_meta_id, kind, meta_id) do update set data = excluded.data`;
-  await syncStructure(brand, acct);
-  await db()`update meta_objects set manual_override_until = null where brand_id = ${brand}`;
-}
 
 async function proposalRow(o: { action: string; target?: string | null; params?: Record<string, unknown>; status?: string; executedAt?: Date | null; launchId?: string }): Promise<string> {
   const [p] = await db()<{ id: string }[]>`
@@ -71,11 +70,13 @@ const failing: AdapterFactory = async (id, p) => new Proxy(await adapterForConne
 }) as MetaAdapter;
 
 beforeEach(async () => {
-  ({ brand, acct, owner } = await cycleBrand());
+  ({ brand, acct, owner, ids } = await cycleBrand());
   await setNow(at(D, "09:00"));
   await demoAdset(brand, acct, owner, { adset: SCALE, campaign: SCALE_C, name: "Scale (DEMO)", budget: 100_000n });
+  await journalStart(brand, acct, at("2026-11-01", "00:00")); // the journal has been recording well before these cases
 });
 afterEach(async () => {
+  journalSeam.beforeInsert = null;
   await DemoAdapter.clearFaults(db());
 });
 
@@ -162,72 +163,51 @@ describe("the read and what it asks for", () => {
   });
 });
 
-describe("matching entries to receipts", () => {
+describe("matching entries to the journal of our own writes", () => {
   it("our own budget write is stored as ours; a change by someone else is unmatched", async () => {
     await setNow(at(D, "22:00"));
-    const proposal = await executedProposal({ target: SCALE, newBudget: "120000", executedAt: at(D, "22:00") });
-    await new DemoAdapter().setDailyBudget("adset", SCALE, 120_000n);
+    await (await writer()).setDailyBudget("adset", SCALE, 120_000n);
     await setNow(at(D, "23:30"));
     await DemoAdapter.humanEdit(db(), SCALE, { daily_budget: "150000" });
     await setNow(at(D2, "00:00"));
     const r = await syncActivity(brand, acct, at(D2, "00:00"));
     expect(r).toMatchObject({ state: "on", complete: true, stored: 2 });
     expect(await rows(SCALE)).toEqual([
-      { kind: "budget", match_state: "ours", matched_proposal_id: proposal, old_value: "100000", new_value: "120000", application_match: true, object_level: "adset" },
-      { kind: "budget", match_state: "unmatched", matched_proposal_id: null, old_value: "120000", new_value: "150000", application_match: false, object_level: "adset" },
+      { kind: "budget", match_state: "ours", method: "setDailyBudget", old_value: "100000", new_value: "120000", application_match: true, object_level: "adset" },
+      { kind: "budget", match_state: "unmatched", method: null, old_value: "120000", new_value: "150000", application_match: false, object_level: "adset" },
     ]);
+    expect(await journaled(SCALE)).toEqual([["setDailyBudget", "budget", "120000", "accepted"]]);
   });
 
-  it("a receipt matches only within its window, with the same kind and the same new value", async () => {
-    const proposal = await executedProposal({ target: SCALE, newBudget: "120000", executedAt: at(D, "10:00") });
+  it("a journal row matches only within its window, with the same kind and the same new value; a refused row never matches", async () => {
+    await journalRow(brand, acct, { objectId: SCALE, kind: "budget", value: "120000", sentAt: at(D, "10:00") });
+    await journalRow(brand, acct, { objectId: SCALE, kind: "status", value: "PAUSED", sentAt: at(D, "10:30"), outcome: "refused" });
     await logEntry(acct, { eventType: "update_ad_set_budget", objectId: SCALE, at: at(D, "09:59"), extra: { old_value: "100000", new_value: "120000" } }); // 1 minute early: drift allowed
     await logEntry(acct, { eventType: "update_ad_set_budget", objectId: SCALE, at: at(D, "10:05"), extra: { old_value: "120000", new_value: "130000" } }); // a different value
     await logEntry(acct, { eventType: "update_ad_set_run_status", objectId: SCALE, at: at(D, "10:06") }); // another kind
     await logEntry(acct, { eventType: "update_ad_set_budget", objectId: SCALE, at: at(D, "10:11"), extra: { old_value: "130000", new_value: "120000" } }); // 11 minutes after
+    await logEntry(acct, { eventType: "update_ad_set_run_status", objectId: SCALE, at: at(D, "10:31"), extra: { new_value: "PAUSED" } }); // a refused write's twin
     await setNow(at(D, "12:00"));
     await syncActivity(brand, acct, at(D, "12:00"));
-    expect((await rows(SCALE)).map((r) => [r.kind, r.match_state, r.matched_proposal_id])).toEqual([
-      ["budget", "ours", proposal], ["budget", "unmatched", null], ["status", "unmatched", null], ["budget", "unmatched", null],
+    expect((await matches(SCALE)).map(([k, st, m]) => [k, st, m === null ? null : "j"])).toEqual([
+      ["budget", "ours", "j"], ["budget", "unmatched", null], ["status", "unmatched", null], ["budget", "unmatched", null], ["status", "unmatched", null],
     ]);
   });
 
-  it("the plan action's dispatch time is the time we sent it, not the late settlement", async () => {
-    const proposal = await executedProposal({ target: SCALE, newBudget: "120000", executedAt: at(D, "23:50") });
-    const [plan] = await db()<{ id: string }[]>`insert into daily_plans (brand_id, ad_account_meta_id, cycle_date, version, status) values (${brand}, ${acct}, ${D}, 1, 'published') returning id`;
-    await db()`insert into plan_actions (plan_id, brand_id, ad_account_meta_id, kind, meta_id, proposal_id, dispatched_at, exec_status) values (${plan.id}, ${brand}, ${acct}, 'increase_budget', ${SCALE}, ${proposal}, ${at(D, "22:01")}, 'executed')`;
-    await logEntry(acct, { eventType: "update_ad_set_budget", objectId: SCALE, at: at(D, "22:02"), extra: { new_value: "120000" } });
-    await setNow(at(D2, "00:00"));
-    await syncActivity(brand, acct, at(D2, "00:00"));
-    expect((await rows(SCALE)).map((r) => [r.match_state, r.matched_proposal_id])).toEqual([["ours", proposal]]);
-  });
-
-  it("only a status change within 30 minutes of a creation by our own launch falls back on time; a person's budget edit 5 minutes after it is not ours", async () => {
-    await launchSteps(brand, [["campaign", SCALE_C], ["adset:a", SCALE]]);
-    await logEntry(acct, { eventType: "create_ad_set", objectId: SCALE, at: at(D, "10:00"), appId: "demo_app" });
-    await logEntry(acct, { eventType: "update_ad_set_budget", objectId: SCALE, at: at(D, "10:05"), extra: { old_value: "30000", new_value: "45000" } });
-    await logEntry(acct, { eventType: "update_ad_set_run_status", objectId: SCALE, at: at(D, "10:20") });
-    await logEntry(acct, { eventType: "update_ad_set_run_status", objectId: SCALE, at: at(D, "10:45") });
+  it("our own creations are ours; a person's budget edit 5 minutes after a launch is not", async () => {
+    const w = await writer();
+    await setNow(at(D, "10:00"));
+    const c = await w.createCampaign(acct, { name: "T57 launch", objective: "OUTCOME_SALES", specialAdCategories: [], dailyBudgetMinor: null, clientRef: "t57-c" });
+    const s2 = await w.createAdSet(acct, { name: "T57 launch", campaignId: c.id, dailyBudgetMinor: 30_000n, optimizationGoal: "OFFSITE_CONVERSIONS", billingEvent: "IMPRESSIONS", promotedObject: {}, targeting: {}, clientRef: "t57-s" });
+    await syncStructure(brand, acct);
+    await sys((tx) => optInManagement(tx, brand, c.id, owner));
+    await setNow(at(D, "10:05"));
+    await DemoAdapter.humanEdit(db(), s2.id, { daily_budget: "45000" });
     await setNow(at(D, "12:00"));
     await syncActivity(brand, acct, at(D, "12:00"));
-    expect(await matches(SCALE)).toEqual([["created", "ours", "c"], ["budget", "unmatched", null], ["status", "ours", null], ["status", "unmatched", null]]);
-  });
-
-  it("a parent campaign or a joined existing ad set is not created by us, whatever the launch records say", async () => {
-    const AD = "act57_new_ad";
-    await addAd(AD);
-    const launchId = await launchSteps(brand, [["ad:a", AD]]);
-    await scheduleItem(brand, { campaign: SCALE_C, adset: SCALE, ad: AD, launchId });
-    await db()`insert into discovery_tests (brand_id, offer_id, ad_account_meta_id, currency, source, source_ref, hypothesis, slot_reason, daily_budget_minor, max_spend_minor, max_days, campaign_meta_id, adset_meta_id, state, idempotency_key, created_by)
-      select ${brand}, id, ${acct}, 'PHP', 'drive', 'v', 'h', 'test', 30000, 120000, 5, ${SCALE_C}, ${SCALE}, 'testing', 't57-launch', 'test' from offers where brand_id = ${brand} limit 1`;
-    await logEntry(acct, { eventType: "create_ad", objectId: AD, at: at(D, "10:00"), appId: "demo_app" });
-    await logEntry(acct, { eventType: "update_campaign_run_status", objectId: SCALE_C, at: at(D, "10:05"), extra: { new_value: "PAUSED" } });
-    await logEntry(acct, { eventType: "update_ad_set_run_status", objectId: SCALE, at: at(D, "10:06"), extra: { new_value: "PAUSED" } });
-    await logEntry(acct, { eventType: "update_ad_set_budget", objectId: SCALE, at: at(D, "10:07"), extra: { new_value: "50000" } });
-    await setNow(at(D, "12:00"));
-    await syncActivity(brand, acct, at(D, "12:00"));
-    expect(await matches(AD)).toEqual([["created", "ours", "c"]]);
-    expect(await matches(SCALE_C)).toEqual([["status", "unmatched", null]]);
-    expect(await matches(SCALE)).toEqual([["status", "unmatched", null], ["budget", "unmatched", null]]);
+    expect(await matches(c.id)).toEqual([["created", "ours", "createCampaign"]]);
+    expect(await matches(s2.id)).toEqual([["created", "ours", "createAdSet"], ["budget", "unmatched", null]]);
+    expect(await journaled(s2.id)).toEqual([["createAdSet", "created", null, "accepted"]]);
   });
 
   it("a budget raised and set back between two reads leaves two unmatched entries", async () => {
@@ -478,160 +458,266 @@ describe("what is stored of an entry's values", () => {
   });
 });
 
-describe("the app's own writes", () => {
-  it("the executor's pause, resume, budget and end time are ours, each matched to its proposal", async () => {
-    const owner2 = { kind: "user" as const, id: owner.id, role: owner.role };
+describe("the app's own writes, through the real write paths", () => {
+  const ownerActor = () => ({ kind: "user" as const, id: owner.id, role: owner.role });
+  const propose = async (action: "pause" | "resume" | "change_budget", params: Record<string, unknown>) => (await sys((tx) => createProposal(tx, {
+    brandId: brand, action, targetMetaId: SCALE, adAccountId: acct, params, rationale: "t", evidence: {}, dataWindow: {}, spendAtRiskMinor: 0n, currency: "PHP", ruleRef: "t", proposedBy: "user:test" }))).proposal.id;
+
+  it("the executor's pause, resume, budget change and end-time change are ours", async () => {
     await stampSync(brand, acct, at(D, "09:00"));
-    const run = async (action: "pause" | "resume" | "change_budget", params: Record<string, unknown>) => {
-      const { proposal } = await sys((tx) => createProposal(tx, { brandId: brand, action, targetMetaId: SCALE, adAccountId: acct, params, rationale: "t", evidence: {}, dataWindow: {},
-        spendAtRiskMinor: 0n, currency: "PHP", ruleRef: "t", proposedBy: "user:test" }));
-      const r = await executeProposal(proposal.id, owner2);
-      expect(r).toMatchObject({ status: "executed" });
-      return proposal.id;
-    };
     await setNow(at(D, "10:00"));
-    const pause = await run("pause", {});
+    expect(await executeProposal(await propose("pause", {}), ownerActor())).toMatchObject({ status: "executed" });
     await setNow(at(D, "10:20"));
-    const resume = await run("resume", { new_end_time: "2026-12-20T15:59:59.000Z" });
+    expect(await executeProposal(await propose("resume", {}), ownerActor())).toMatchObject({ status: "executed" });
     await setNow(at(D, "10:40"));
-    const budget = await run("change_budget", { new_daily_budget_minor: "90000" });
+    expect(await executeProposal(await propose("change_budget", { new_daily_budget_minor: "90000", new_end_time: "2026-12-20T15:59:59.000Z" }), ownerActor())).toMatchObject({ status: "executed" });
     await setNow(at(D, "12:00"));
     await syncActivity(brand, acct, at(D, "12:00"));
-    const got = await db()<{ kind: string; match_state: string; matched_proposal_id: string | null }[]>`
-      select kind, match_state, matched_proposal_id from meta_activity where object_meta_id = ${SCALE} order by event_at, kind`;
-    expect(got.map((r) => [r.kind, r.match_state, r.matched_proposal_id])).toEqual([
-      ["status", "ours", pause], ["schedule", "ours", resume], ["status", "ours", resume], ["budget", "ours", budget],
+    expect(await matches(SCALE)).toEqual([
+      ["status", "ours", "setStatus"], ["status", "ours", "setStatus"], ["budget", "ours", "setDailyBudget"], ["schedule", "ours", "setAdSetSchedule"],
+    ]);
+    expect(await journaled(SCALE)).toEqual([
+      ["setStatus", "status", "PAUSED", "accepted"], ["setStatus", "status", "ACTIVE", "accepted"],
+      ["setDailyBudget", "budget", "90000", "accepted"], ["setAdSetSchedule", "schedule", "2026-12-20T15:59:59.000Z", "accepted"],
     ]);
   });
 
-  it("an emergency pause is ours, matched to its run", async () => {
-    await setNow(new Date()); // the run stamps its own rows with the database clock
+  it("an emergency pause of two campaigns is ours", async () => {
+    const OTHER_C = "act57_other_campaign";
+    await demoAdset(brand, acct, owner, { adset: "act57_other_adset", campaign: OTHER_C, name: "Other (DEMO)", budget: 50_000n });
+    await setNow(at(D, "15:00"));
     const run = await sys((tx) => startEmergencyPause(tx, brand, owner.id));
     await runEmergencyPause(run);
-    await syncActivity(brand, acct, new Date(Date.now() + 60_000));
-    expect(await matches(SCALE_C)).toEqual([["status", "ours", "e"]]);
+    await setNow(at(D, "16:00"));
+    await syncActivity(brand, acct, at(D, "16:00"));
+    expect(await matches(SCALE_C)).toEqual([["status", "ours", "setStatus"]]);
+    expect(await matches(OTHER_C)).toEqual([["status", "ours", "setStatus"]]);
   });
 
-  it("a scheduled test switched on in the same run is ours; a person's pause just before it is not", async () => {
-    const AD = "act57_sched_ad";
-    await addAd(AD);
-    const launchId = await launchSteps(brand, [["campaign", SCALE_C], ["adset:a", SCALE], ["ad:a", AD]]);
-    const item = await scheduleItem(brand, { campaign: SCALE_C, adset: SCALE, ad: AD, launchId });
-    await setNow(at(D, "10:00"));
-    await DemoAdapter.humanEdit(db(), AD, { status: "PAUSED" });
+  it("a launch created and switched on is ours", async () => {
+    const launch = await makePausedLaunch(ids);
+    const [camp] = await db()<{ meta_id: string }[]>`select meta_id from launch_steps where launch_id = ${launch.launchId} and step_key = 'campaign'`;
+    await syncStructure(brand, acct);
+    await sys((tx) => optInManagement(tx, brand, camp.meta_id, owner));
+    const ads = (await db()<{ meta_id: string }[]>`select meta_id from launch_steps where launch_id = ${launch.launchId} and step_key like 'ad:%' order by step_key`).map((r) => r.meta_id);
+    const fresh = await sys((tx) => requestLaunchActivation(tx, launch.launchId));
+    await sys((tx) => decideAndQueue(tx, fresh.id, { id: ids.users.approver, role: "approver" }, "approve", fresh.input_hash));
+    await drain(undefined, 10, ["activate_launch"]);
+    expect((await db()<{ status: string }[]>`select status from proposals where id = ${fresh.id}`)[0].status).toBe("executed");
+    await setNow(at(D, "12:00"));
+    await syncActivity(brand, acct, at(D, "12:00"));
+    expect(await matches(camp.meta_id)).toEqual([["created", "ours", "createCampaign"], ["status", "ours", "setStatus"]]);
+    expect(ads.length).toBeGreaterThan(0);
+    for (const ad of ads) expect(await matches(ad)).toEqual([["created", "ours", "createAd"], ["status", "ours", "setStatus"]]);
+  });
+
+  it("a scheduled test created and switched on by the scheduler is ours", async () => {
+    const SH = ids.brands.sidehustle;
+    const ASH = "act_demo_ash";
+    const t = await sys((tx) => saveTemplate(tx, SH, {
+      offerId: ids.offers.sidehustle, name: "T57 scheduled", adAccountId: ASH, pageId: "demo_page_ash", destinationUrl: "https://rdmorales.example/ai-side-hustle",
+      countries: ["PH"], testDailyBudgetMinor: 40_000n, slotRules: [0, 1, 2, 3, 4, 5, 6].map((weekday) => ({ weekday, time: "20:00" })), durationHours: 24, reviewLeadHours: 2, maxSimultaneousTests: 1,
+    }, ids.users.owner));
+    const bytes = await makeDemoVideo(6, "A", 720, 1280);
+    const v = await sys(async (tx) => {
+      const id = await uploadDemoVideo(tx, SH, ids.offers.sidehustle, "t57.mp4", Buffer.concat([bytes, Buffer.from("t57")]), [{ start_ms: 0, end_ms: 6000, text: "Join the live workshop." }], ids.users.owner);
+      await enqueue(tx, { kind: "process_video", lane: "media", brandId: SH, payload: { videoId: id, offerId: ids.offers.sidehustle, variantCount: 1 }, idempotencyKey: `process:${id}` });
+      return id;
+    });
+    await drain(undefined, 10, ["process_video"]);
+    const b = await sys((tx) => createBatch(tx, { brandId: SH, templateId: t.id, videoIds: [v], source: "dashboard", requestedBy: `user:${ids.users.owner}` }));
+    await drain(undefined, 10, ["schedule_prepare"]);
+    const [bv] = await db()<{ version: number }[]>`select version from schedule_batches where id = ${b.batchId}`;
+    await sys((tx) => approveBatch(tx, b.batchId, bv.version, { id: ids.users.approver, role: "approver" }));
+    const [it1] = await sys((tx) => getItems(tx, b.batchId));
+    expect(await executeItem(it1.id, it1.version)).toMatchObject({ status: "meta_scheduled" });
+    const [done] = await db()<{ campaign_meta_id: string; adset_meta_id: string; ad_meta_id: string }[]>`select campaign_meta_id, adset_meta_id, ad_meta_id from schedule_items where id = ${it1.id}`;
+    await syncStructure(SH, ASH);
+    await sys((tx) => optInManagement(tx, SH, done.campaign_meta_id, { id: ids.users.owner, role: "owner" }));
+    await journalStart(SH, ASH, at("2026-11-01", "00:00"));
+    await setNow(at(D, "12:00"));
+    await syncActivity(SH, ASH, at(D, "12:00"));
+    expect(await matches(done.campaign_meta_id)).toEqual([["created", "ours", "createCampaign"], ["status", "ours", "setStatus"]]);
+    expect(await matches(done.adset_meta_id)).toEqual([["created", "ours", "createAdSet"], ["status", "ours", "setStatus"]]);
+    expect(await matches(done.ad_meta_id)).toEqual([["created", "ours", "createAd"], ["status", "ours", "setStatus"]]);
+  });
+
+  it("a switch-on whose answer was lost is ours", async () => {
+    await stampSync(brand, acct, at(D, "09:00"));
     await DemoAdapter.humanEdit(db(), SCALE, { status: "PAUSED" });
-    await setNow(at(D, "10:01"));
-    const a = new DemoAdapter();
-    await a.setStatus("ad", AD, "ACTIVE");
-    await a.setStatus("adset", SCALE, "ACTIVE");
-    await scheduleEvent(brand, item, "meta_scheduled", at(D, "10:01"));
-    await setNow(at(D, "12:00"));
-    await syncActivity(brand, acct, at(D, "12:00"));
-    expect(await matches(AD)).toEqual([["status", "unmatched", null], ["status", "ours", "s"]]);
-    expect(await matches(SCALE)).toEqual([["status", "unmatched", null], ["status", "ours", "s"]]);
-  });
-
-  it("a scheduled test switched on on a retry, long after its creation, is ours", async () => {
-    const AD = "act57_retry_ad";
-    await addAd(AD);
-    const launchId = await launchSteps(brand, [["ad:a", AD]]);
-    const item = await scheduleItem(brand, { campaign: SCALE_C, adset: SCALE, ad: AD, launchId });
-    await logEntry(acct, { eventType: "create_ad", objectId: AD, at: at(D, "10:00"), appId: "demo_app" });
-    await DemoAdapter.humanEdit(db(), AD, { status: "PAUSED" }); // a paused draft
-    await db()`delete from demo_meta_state where kind = 'activity' and data->>'object_id' = ${AD} and data->>'event_type' <> 'create_ad'`;
-    await setNow(at(D, "11:30")); // Meta asked the first attempt to wait; the retry switches it on
-    await new DemoAdapter().setStatus("ad", AD, "ACTIVE");
-    await scheduleEvent(brand, item, "meta_scheduled", at(D, "11:30"));
-    await setNow(at(D, "12:00"));
-    await syncActivity(brand, acct, at(D, "12:00"));
-    expect(await matches(AD)).toEqual([["created", "ours", "c"], ["status", "ours", "s"]]);
-  });
-
-  it("a reschedule of an existing test ad set is ours, matched to its proposal", async () => {
-    const p = await proposalRow({ action: "schedule_delivery", executedAt: at(D, "10:00") });
-    await scheduleItem(brand, { campaign: SCALE_C, adset: SCALE, proposalId: p });
+    await syncStructure(brand, acct);
+    await db()`update meta_objects set manual_override_until = null, pause_reason = null where brand_id = ${brand}`;
+    await stampSync(brand, acct, at(D, "09:30"));
     await setNow(at(D, "10:00"));
-    await new DemoAdapter().setAdSetSchedule(SCALE, "2026-12-14T02:00:00.000Z", "2026-12-17T02:00:00.000Z");
+    await DemoAdapter.injectFault(db(), "lost", { type: "write_timeout_after_apply", op: "setStatus:ACTIVE", times: 1 });
+    const r = await executeProposal(await propose("resume", {}), ownerActor());
+    expect(["executed", "ambiguous"]).toContain(r.status); // the executor's read-back may settle it; the answer itself was lost
+    expect(await journaled(SCALE)).toEqual([["setStatus", "status", "ACTIVE", "unknown"]]);
     await setNow(at(D, "12:00"));
     await syncActivity(brand, acct, at(D, "12:00"));
-    expect(await matches(SCALE)).toEqual([["schedule", "ours", "p"]]);
+    expect(await matches(SCALE)).toEqual([["status", "unmatched", null], ["status", "ours", "setStatus"]]);
   });
 
-  it("a cancel pauses the test's ad and ad set as ours; a person's pause of the parent campaign stays theirs", async () => {
-    const AD = "act57_cancel_ad";
-    await addAd(AD);
-    const launchId = await launchSteps(brand, [["ad:a", AD]]);
-    const item = await scheduleItem(brand, { campaign: SCALE_C, adset: SCALE, ad: AD, launchId });
-    await setNow(at(D, "15:00"));
-    const a = new DemoAdapter();
-    await a.setStatus("ad", AD, "PAUSED");
-    await a.setStatus("adset", SCALE, "PAUSED");
-    await DemoAdapter.humanEdit(db(), SCALE_C, { status: "PAUSED" });
-    await scheduleEvent(brand, item, "cancelled", at(D, "15:00"));
-    await setNow(at(D, "18:00"));
-    await syncActivity(brand, acct, at(D, "18:00"));
-    expect(await matches(AD)).toEqual([["status", "ours", "s"]]);
-    expect(await matches(SCALE)).toEqual([["status", "ours", "s"]]);
-    expect(await matches(SCALE_C)).toEqual([["status", "unmatched", null]]);
+  it("a budget raised whose end-date write then fails: the raise is ours", async () => {
+    await stampSync(brand, acct, at(D, "09:00"));
+    await DemoAdapter.injectFault(db(), "end", { type: "write_invalid", op: "setAdSetSchedule", times: 1, message: "Invalid end time" });
+    await setNow(at(D, "11:00"));
+    const r = await executeProposal(await propose("change_budget", { new_daily_budget_minor: "90000", new_end_time: "2026-12-20T15:59:59.000Z" }), ownerActor());
+    expect(r.status).not.toBe("executed");
+    expect(await journaled(SCALE)).toEqual([["setDailyBudget", "budget", "90000", "accepted"], ["setAdSetSchedule", "schedule", "2026-12-20T15:59:59.000Z", "refused"]]);
+    await setNow(at(D, "12:00"));
+    await syncActivity(brand, acct, at(D, "12:00"));
+    expect(await matches(SCALE)).toEqual([["budget", "ours", "setDailyBudget"]]);
   });
 
-  it("a pause-back after a failed switch-on is ours", async () => {
-    const AD = "act57_back_ad";
-    await addAd(AD);
-    const launchId = await launchSteps(brand, [["ad:a", AD]]);
-    const item = await scheduleItem(brand, { campaign: SCALE_C, adset: SCALE, ad: AD, launchId });
-    await logEntry(acct, { eventType: "create_ad", objectId: AD, at: at(D, "13:59"), appId: "demo_app" });
-    await setNow(at(D, "14:00"));
-    const a = new DemoAdapter();
-    await a.setStatus("ad", AD, "PAUSED");
-    await setNow(at(D, "14:01"));
-    await a.setStatus("ad", AD, "ACTIVE");
-    await setNow(at(D, "14:02"));
-    await a.setStatus("ad", AD, "PAUSED");
-    await scheduleEvent(brand, item, "failed", at(D, "14:02"));
-    await setNow(at(D, "18:00"));
-    await syncActivity(brand, acct, at(D, "18:00"));
-    // the paused draft and the switch-on fall back on the creation; the pause-back is the failed event
-    expect(await matches(AD)).toEqual([["created", "ours", "c"], ["status", "ours", null], ["status", "ours", null], ["status", "ours", "s"]]);
-  });
-
-  it("a refused proposal never absorbs a person's edit", async () => {
-    for (const status of ["failed", "blocked", "rejected"]) await proposalRow({ action: "change_budget", target: SCALE, params: { new_daily_budget_minor: "150000" }, status, executedAt: at(D, "13:00") });
-    await setNow(at(D, "13:01"));
-    await DemoAdapter.humanEdit(db(), SCALE, { daily_budget: "150000" });
-    await setNow(at(D, "18:00"));
-    await syncActivity(brand, acct, at(D, "18:00"));
+  it("a write Meta refuses is not ours: a person's identical edit within the window is unmatched", async () => {
+    await stampSync(brand, acct, at(D, "09:00"));
+    await DemoAdapter.injectFault(db(), "no", { type: "write_invalid", op: "setDailyBudget", times: 1, message: "Budget too low" });
+    await setNow(at(D, "11:00"));
+    const r = await executeProposal(await propose("change_budget", { new_daily_budget_minor: "90000" }), ownerActor());
+    expect(r.status).not.toBe("executed");
+    expect(await journaled(SCALE)).toEqual([["setDailyBudget", "budget", "90000", "refused"]]);
+    await setNow(at(D, "11:02"));
+    await DemoAdapter.humanEdit(db(), SCALE, { daily_budget: "90000" });
+    await setNow(at(D, "12:00"));
+    await syncActivity(brand, acct, at(D, "12:00"));
     expect(await matches(SCALE)).toEqual([["budget", "unmatched", null]]);
   });
 
-  it("one receipt matches the nearest of two candidate entries; a value that cannot be compared needs a single candidate", async () => {
-    const p = await executedProposal({ target: SCALE, newBudget: "120000", executedAt: at(D, "10:00") });
+  it("a cycle action claimed and then cancelled before any write leaves no journal row: a person's edit is unmatched", async () => {
+    // the cutoff's claim and its cancel touch only our own tables (no adapter call): nothing is journaled
+    const [plan] = await db()<{ id: string }[]>`insert into daily_plans (brand_id, ad_account_meta_id, cycle_date, version, status) values (${brand}, ${acct}, ${D}, 1, 'published') returning id`;
+    await db()`insert into plan_actions (plan_id, brand_id, ad_account_meta_id, kind, meta_id, proposed, dispatched_at, exec_status, skip_reason)
+      values (${plan.id}, ${brand}, ${acct}, 'budget_increase', ${SCALE}, ${db().json({ dailyBudgetMinor: "120000" })}, ${at(D, "22:00")}, 'cancelled', 'Automation is stopped')`;
+    await setNow(at(D, "22:01"));
+    await DemoAdapter.humanEdit(db(), SCALE, { daily_budget: "120000" });
+    await setNow(at(D, "23:00"));
+    await syncActivity(brand, acct, at(D, "23:00"));
+    expect(await journaled(SCALE)).toEqual([]);
+    expect(await matches(SCALE)).toEqual([["budget", "unmatched", null]]);
+  });
+
+  it("a person's identical edit 1 minute before ours, read before our entry arrived, ends unmatched and ours ends ours (matched again)", async () => {
+    await setNow(at(D, "13:59"));
+    await DemoAdapter.humanEdit(db(), SCALE, { daily_budget: "120000" });
+    await DemoAdapter.humanEdit(db(), SCALE, { daily_budget: "100000" }); // set back, so our write changes it again
+    await setNow(at(D, "14:00"));
+    await (await writer()).setDailyBudget("adset", SCALE, 120_000n);
+    // Meta has not logged our own entry yet when the first read happens
+    const ours = (await journal(acct)).filter((j) => j.application_id === "demo_app" && j.object_id === SCALE);
+    await db()`delete from demo_meta_state where kind = 'activity' and data->>'application_id' = 'demo_app' and data->>'object_id' = ${SCALE}`;
+    await setNow(at(D, "14:01"));
+    await syncActivity(brand, acct, at(D, "14:01"));
+    const first = await db()<{ match_state: string }[]>`select match_state from meta_activity where object_meta_id = ${SCALE} and kind = 'budget' and application_match = false order by event_at limit 1`;
+    expect(first[0].match_state).toBe("ours"); // the only candidate so far
+    await logEntry(acct, { eventType: ours[0].event_type, objectId: SCALE, at: new Date(ours[0].event_time), extra: JSON.parse(ours[0].extra_data!), appId: "demo_app" });
+    await setNow(at(D, "14:30"));
+    await syncActivity(brand, acct, at(D, "14:30"));
+    const all = await db()<{ application_match: boolean; match_state: string; new_value: string }[]>`
+      select application_match, match_state, new_value from meta_activity where object_meta_id = ${SCALE} and kind = 'budget' and new_value = '120000' order by event_at`;
+    expect(all).toEqual([{ application_match: false, match_state: "unmatched", new_value: "120000" }, { application_match: true, match_state: "ours", new_value: "120000" }]);
+  });
+
+  it("one journal row matches the nearest of two candidate entries; a value that cannot be compared needs a single candidate", async () => {
+    await journalRow(brand, acct, { objectId: SCALE, kind: "budget", value: "120000", sentAt: at(D, "10:00") });
     await logEntry(acct, { eventType: "update_ad_set_budget", objectId: SCALE, at: at(D, "10:04"), extra: { new_value: "120000" } });
     await logEntry(acct, { eventType: "update_ad_set_budget", objectId: SCALE, at: at(D, "10:01"), extra: { new_value: "120000" } });
-    const q = await executedProposal({ target: SCALE, newBudget: "130000", executedAt: at(D, "11:00") });
+    await journalRow(brand, acct, { objectId: SCALE, kind: "budget", value: "130000", sentAt: at(D, "11:00") });
     await logEntry(acct, { eventType: "update_ad_set_budget", objectId: SCALE, at: at(D, "11:01"), extra: { new_value: "PHP 1,300" } });
     await logEntry(acct, { eventType: "update_ad_set_budget", objectId: SCALE, at: at(D, "11:02"), extra: { new_value: "PHP 1,300" } });
-    const r = await executedProposal({ target: SCALE, newBudget: "140000", executedAt: at(D, "12:00") });
+    await journalRow(brand, acct, { objectId: SCALE, kind: "budget", value: "140000", sentAt: at(D, "12:00") });
     await logEntry(acct, { eventType: "update_ad_set_budget", objectId: SCALE, at: at(D, "12:01"), extra: { new_value: "PHP 1,400" } });
     await setNow(at(D, "13:00"));
     await syncActivity(brand, acct, at(D, "13:00"));
-    const got = await db()<{ match_state: string; matched_proposal_id: string | null }[]>`select match_state, matched_proposal_id from meta_activity where object_meta_id = ${SCALE} order by event_at`;
-    expect(got.map((g) => [g.match_state, g.matched_proposal_id])).toEqual([
-      ["ours", p], ["unmatched", null], ["unmatched", null], ["unmatched", null], ["ours", r],
-    ]);
-    expect(q).toBeTruthy();
+    expect((await matches(SCALE)).map(([, st]) => st)).toEqual(["ours", "unmatched", "unmatched", "unmatched", "ours"]);
   });
 
-  it("a receipt already used in an earlier read is not used again", async () => {
-    const p = await executedProposal({ target: SCALE, newBudget: "120000", executedAt: at(D, "10:00") });
+  it("a journal row already used by an older entry is not used again", async () => {
+    await journalRow(brand, acct, { objectId: SCALE, kind: "budget", value: "120000", sentAt: at(D, "10:00") });
     await logEntry(acct, { eventType: "update_ad_set_budget", objectId: SCALE, at: at(D, "10:01"), extra: { new_value: "120000" } });
     await setNow(at(D, "10:02"));
     await syncActivity(brand, acct, at(D, "10:02"));
     await logEntry(acct, { eventType: "update_ad_set_budget", objectId: SCALE, at: at(D, "10:05"), extra: { new_value: "120000" } });
-    await setNow(at(D, "12:00"));
-    await syncActivity(brand, acct, at(D, "12:00"));
-    const got = await db()<{ match_state: string; matched_proposal_id: string | null }[]>`select match_state, matched_proposal_id from meta_activity where object_meta_id = ${SCALE} order by event_at`;
-    expect(got.map((g) => [g.match_state, g.matched_proposal_id])).toEqual([["ours", p], ["unmatched", null]]);
+    await setNow(at(D2, "12:00")); // the first entry is now older than the 24 hours matched again
+    await syncActivity(brand, acct, at(D2, "12:00"));
+    expect((await matches(SCALE)).map(([, st]) => st)).toEqual(["ours", "unmatched"]);
+  });
+});
+
+describe("the journal itself", () => {
+  it("every method classified as a write has a journal kind, and nothing else does", () => {
+    expect([...WRITE_METHODS].sort()).toEqual(Object.keys(WRITE_JOURNAL).sort());
+    expect(WRITE_METHODS.length).toBe(11);
+  });
+
+  it("a write method with no journal kind is refused before it is sent", async () => {
+    const w = await writer();
+    const saved = WRITE_JOURNAL.setDailyBudget;
+    delete WRITE_JOURNAL.setDailyBudget;
+    try {
+      await expect(w.setDailyBudget("adset", SCALE, 1n)).rejects.toBeInstanceOf(JournalUnavailable);
+    } finally {
+      WRITE_JOURNAL.setDailyBudget = saved;
+    }
+    expect((await db()<{ data: { daily_budget: string } }[]>`select data from demo_meta_state where meta_id = ${SCALE}`)[0].data.daily_budget).toBe("100000");
+  });
+
+  it("a journal row survives a rolled-back caller transaction", async () => {
+    await setNow(at(D, "10:00"));
+    await expect(sys(async (tx) => {
+      await tx`update meta_objects set name = 'rolled back' where meta_id = ${SCALE}`;
+      await (await writer()).setStatus("adset", SCALE, "PAUSED");
+      throw new Error("the caller fails after the write");
+    })).rejects.toThrow("the caller fails");
+    expect(await journaled(SCALE)).toEqual([["setStatus", "status", "PAUSED", "accepted"]]);
+    const [j] = await db()<{ sent_at: Date }[]>`select sent_at from meta_write_journal where object_meta_id = ${SCALE}`;
+    expect(Math.abs(j.sent_at.getTime() - at(D, "10:00").getTime())).toBeLessThan(60_000); // the application clock
+  });
+
+  it("a write whose journal row cannot be written is not sent", async () => {
+    journalSeam.beforeInsert = async () => { throw new Error("database unavailable"); };
+    await expect((await writer()).setDailyBudget("adset", SCALE, 150_000n)).rejects.toThrow(/Not sent to Meta/);
+    journalSeam.beforeInsert = null;
+    expect((await db()<{ data: { daily_budget: string } }[]>`select data from demo_meta_state where meta_id = ${SCALE}`)[0].data.daily_budget).toBe("100000");
+    expect((await journal(acct)).filter((j) => j.object_id === SCALE)).toEqual([]);
+  });
+
+  it("reads are never journaled, and the journal holds no names, bodies or error text", async () => {
+    const w = await writer();
+    await w.getObject("adset", SCALE);
+    await w.listObjects(acct, "adset", null);
+    expect(await db()`select 1 from meta_write_journal`).toEqual([]);
+    await DemoAdapter.injectFault(db(), "no", { type: "write_invalid", op: "createCampaign", times: 1, message: "Secret reason" });
+    await expect(w.createCampaign(acct, { name: "Ana's campaign", objective: "OUTCOME_SALES", specialAdCategories: [], dailyBudgetMinor: null, clientRef: "t57-x" })).rejects.toThrow();
+    const all = JSON.stringify(await db()`select * from meta_write_journal`);
+    expect(all).toContain("refused");
+    expect(all).not.toMatch(/Ana|Secret|t57-x|OUTCOME_SALES/);
+  });
+
+  it("entries older than the journal's start are before_journal, and coverage says so", async () => {
+    await journalStart(brand, acct, at(D, "12:00"));
+    await setNow(at(D, "11:00"));
+    await DemoAdapter.humanEdit(db(), SCALE, { daily_budget: "150000" });
+    await setNow(at(D, "13:00"));
+    await DemoAdapter.humanEdit(db(), SCALE, { daily_budget: "160000" });
+    await setNow(at(D, "18:00"));
+    await syncActivity(brand, acct, at(D, "18:00"));
+    expect(await matches(SCALE)).toEqual([["budget", "before_journal", null], ["budget", "unmatched", null]]);
+    expect((await sys((tx) => unmatchedChanges(tx, brand, acct, at(D, "00:00")))).length).toBe(1);
+    const reason = reasonBeforeJournal(at(D, "12:00"));
+    expect(reason).toBe("Ads Pilot started recording its own changes on 2026-12-12; edits before that cannot be told apart.");
+    expect(await sys((tx) => coverage(tx, brand, acct, at(D, "10:00"), at(D, "18:00")))).toEqual({ state: "not_available", reason });
+    expect(await sys((tx) => coverage(tx, brand, acct, at(D, "12:00"), at(D, "18:00")))).toEqual({ state: "complete" });
+  });
+
+  it("an account's journal starts at its first journaled write or its first read, whichever is first", async () => {
+    await db()`delete from meta_journal_start`;
+    await setNow(at(D, "10:00"));
+    await (await writer()).setStatus("adset", SCALE, "PAUSED");
+    await setNow(at(D, "18:00"));
+    await syncActivity(brand, acct, at(D, "18:00"));
+    const [s1] = await db()<{ started_at: Date }[]>`select started_at from meta_journal_start where brand_id = ${brand} and ad_account_meta_id = ${acct}`;
+    expect(Math.abs(s1.started_at.getTime() - at(D, "10:00").getTime())).toBeLessThan(60_000);
   });
 });
 
@@ -666,30 +752,46 @@ describe("objects the mirror does not know yet", () => {
   });
 });
 
+describe("unknown objects that stay unknown", () => {
+  it("are deleted after 30 days", async () => {
+    await logEntry(acct, { eventType: "update_ad_set_budget", objectId: "act57_never_known", at: at(D, "13:00") });
+    await setNow(at(D, "13:30"));
+    expect(await syncActivity(brand, acct, at(D, "13:30"))).toMatchObject({ unknown: 1 });
+    await setNow(at("2027-01-10", "13:00"));
+    await syncActivity(brand, acct, at("2027-01-10", "13:00"));
+    expect(await count()).toBe(1);
+    await setNow(at("2027-01-12", "13:00"));
+    await syncActivity(brand, acct, at("2027-01-12", "13:00"));
+    expect(await count()).toBe(0);
+  });
+});
+
 describe("brand isolation", () => {
   it("another brand under the app role cannot read or change the rows", async () => {
     await setNow(at(D, "13:00"));
     await DemoAdapter.humanEdit(db(), SCALE, { daily_budget: "150000" });
+    await (await writer()).setStatus("adset", SCALE, "PAUSED");
     await setNow(at(D, "18:00"));
     await syncActivity(brand, acct, at(D, "18:00"));
-    expect(await count()).toBe(1);
+    expect(await count()).toBe(2);
     const [other] = await db()<{ id: string }[]>`select id from brands where id <> ${brand} limit 1`;
     const seen = await withBrandScope([other.id], async (tx) => ({
       entries: (await tx`select id from meta_activity`).length,
-      state: (await tx`select 1 from meta_activity_state`).length,
+      state: (await tx`select 1 from meta_activity_state`).length + (await tx`select 1 from meta_write_journal`).length + (await tx`select 1 from meta_journal_start`).length,
       changed: (await tx`update meta_activity set match_state = 'ours' returning id`).length,
       state2: await activityState(tx, brand, acct),
       unmatched: await unmatchedChanges(tx, brand, acct, at(D, "00:00")),
     }));
     expect(seen).toEqual({ entries: 0, state: 0, changed: 0, state2: { capability: "on", reason: null, coveredUntil: null }, unmatched: [] });
-    const mine = await withBrandScope([brand], async (tx) => (await tx`select id from meta_activity`).length);
-    expect(mine).toBe(1);
+    const mine = await withBrandScope([brand], async (tx) => (await tx`select id from meta_activity`).length + (await tx`select id from meta_write_journal`).length);
+    expect(mine).toBe(3);
   });
 });
 
 describe("migration 0017", () => {
-  it("the two tables are isolated by brand", async () => {
-    const tables = ["meta_activity", "meta_activity_state"];
+  it("the four tables are isolated by brand, and proposals gain no column", async () => {
+    const tables = ["meta_activity", "meta_activity_state", "meta_journal_start", "meta_write_journal"];
+    expect(await db()`select 1 from information_schema.columns where table_name = 'proposals' and column_name = 'dispatched_at'`).toEqual([]);
     const pol = await db()`select tablename from pg_policies where policyname = 'brand_isolation' and tablename = any(${tables}) order by tablename`;
     expect(pol.map((p) => p.tablename)).toEqual(tables);
     const rls = await db()`select relname, relrowsecurity, relforcerowsecurity from pg_class where relname = any(${tables}) order by relname`;
@@ -704,7 +806,7 @@ describe("migration 0017", () => {
     expect(await count()).toBe(1);
   });
 
-  it("0017 refuses to roll back over increase records that say how their edits were checked, or proposals with a send time", async () => {
+  it("0017 refuses to roll back over increase records that say how their edits were checked", async () => {
     const down = (await readFile(path.join(MIGRATIONS, "rollback", "0017_down.sql"), "utf8")).replace(/^\s*(begin|commit);\s*$/gim, "");
     const inc = await proposalRow({ action: "change_budget", target: SCALE, params: { new_daily_budget_minor: "120000" }, executedAt: at(D, "10:00") });
     await db()`insert into increase_records (brand_id, ad_account_meta_id, budget_owner_meta_id, proposal_id, kind, previous_budget_minor, new_budget_minor, currency, effective_at,
@@ -713,20 +815,15 @@ describe("migration 0017", () => {
     await expect(db().begin((tx) => tx.unsafe(down))).rejects.toThrow("Increase records say how their edits were checked; this rollback would lose that history. Keep migration 0017.");
     expect((await db()<{ n: number }[]>`select count(*)::int as n from increase_records where edits_checked = 'activity'`)[0].n).toBe(1);
     await db()`update increase_records set edits_checked = null where proposal_id = ${inc}`;
-    const p = await proposalRow({ action: "pause", target: SCALE });
-    await db()`update proposals set dispatched_at = ${at(D, "10:00")} where id = ${p}`;
-    await expect(db().begin((tx) => tx.unsafe(down))).rejects.toThrow("Proposals record when they were sent to Meta; this rollback would lose that history. Keep migration 0017.");
-    expect((await db()<{ n: number }[]>`select count(*)::int as n from information_schema.columns where table_name = 'proposals' and column_name = 'dispatched_at'`)[0].n).toBe(1);
   });
 
   it("0017 rolls back cleanly and can be applied again", async () => {
     const down = (await readFile(path.join(MIGRATIONS, "rollback", "0017_down.sql"), "utf8")).replace(/^\s*(begin|commit);\s*$/gim, "");
     const up = await readFile(path.join(MIGRATIONS, "0017_account_activity.sql"), "utf8");
     const present = async () => (await db()<{ n: number }[]>`
-      select ((select count(*) from pg_class where relname in ('meta_activity', 'meta_activity_state') and relkind = 'r')
-        + (select count(*) from information_schema.columns where table_name = 'increase_records' and column_name = 'edits_checked')
-        + (select count(*) from information_schema.columns where table_name = 'proposals' and column_name = 'dispatched_at'))::int as n`)[0].n;
-    expect(await present()).toBe(4);
+      select ((select count(*) from pg_class where relname in ('meta_activity', 'meta_activity_state', 'meta_write_journal', 'meta_journal_start') and relkind = 'r')
+        + (select count(*) from information_schema.columns where table_name = 'increase_records' and column_name = 'edits_checked'))::int as n`)[0].n;
+    expect(await present()).toBe(5);
     await db().begin((tx) => tx.unsafe(down));
     expect(await present()).toBe(0);
     expect((await db()<{ n: number }[]>`select count(*)::int as n from schema_migrations where name = '0017_account_activity.sql'`)[0].n).toBe(0);
@@ -734,8 +831,8 @@ describe("migration 0017", () => {
       await tx.unsafe(up);
       await tx`insert into schema_migrations (name) values ('0017_account_activity.sql')`;
     });
-    expect(await present()).toBe(4);
+    expect(await present()).toBe(5);
     await db().unsafe(up); // idempotent
-    expect(await present()).toBe(4);
+    expect(await present()).toBe(5);
   });
 });

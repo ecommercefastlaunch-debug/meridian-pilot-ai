@@ -3,6 +3,7 @@ import { effectivePolicy } from "@/domain/policy";
 import { syncInsights, syncStructure } from "@/domain/sync";
 import type { AdapterFactory } from "@/domain/executor";
 import type { MetaAdapter } from "@/meta/types";
+import { ADAPTER_METHODS } from "@/meta/methods";
 
 /**
  * The cutoff's own refresh (brief step 6, finding B). The last regular refresh is at 18:00, so at 10 PM its data is past
@@ -65,21 +66,6 @@ export class SyncWriteRefused extends Error {
   constructor(method: string) { super(`The cutoff's refresh only reads Meta; ${method} was refused`); }
 }
 
-/**
- * Every adapter method, read or write. The record is keyed by the adapter interface, so a method added to MetaAdapter must
- * be classified here before this compiles; anything not listed as a read is refused.
- */
-const ADAPTER_METHODS: Record<Exclude<keyof MetaAdapter, "kind">, "read" | "write"> = {
-  debugToken: "read", discoverAssets: "read", getAccount: "read", verifyIdentity: "read", verifyDataset: "read",
-  listObjects: "read", getObject: "read", findByClientRef: "read", getInsightsDaily: "read", getWindowReach: "read",
-  uploadVideo: "write", getVideoStatus: "read", createCampaign: "write", createAdSet: "write", createCreative: "write", uploadImage: "write",
-  getCreative: "read", createAd: "write", setStatus: "write", setDailyBudget: "write", setAdSetSchedule: "write", getPreview: "read",
-  listAdsHistory: "read", listCreatives: "read", listAdImages: "read", listAdVideos: "read", listPagePosts: "read", getPost: "read",
-  listCustomAudiences: "read", getCustomAudience: "read", searchInterests: "read", validateInterests: "read", createLookalike: "write",
-  createWebsiteAudience: "write", findAudienceByClientRef: "read", getTargetingSentence: "read", deliveryEstimate: "read", mediaSource: "read",
-  listPublishedPosts: "read", listInstagramMedia: "read", getInstagramMedia: "read", getOrganicNumbers: "read",
-  listAccountActivity: "read",
-};
 const isRead = (prop: string) => (ADAPTER_METHODS as Record<string, string>)[prop] === "read";
 
 /**

@@ -18,29 +18,17 @@ export async function logEntry(acct: string, e: { eventType: string; objectId: s
   await db()`insert into demo_meta_state (account_meta_id, kind, meta_id, data) values (${acct}, 'activity', ${`${data.event_time}|test|${String(seq).padStart(6, "0")}`}, ${db().json(data as never)})`;
 }
 
-let n = 0;
-/** A launch whose steps created these objects on Meta (launch_steps, done): `steps` is [step_key, meta_id]. */
-export async function launchSteps(brand: string, steps: Array<[string, string]>): Promise<string> {
-  n += 1;
-  const [l] = await db()<{ id: string }[]>`
-    insert into launches (brand_id, offer_id, idempotency_key, created_by) select ${brand}, id, ${`t57-launch-${n}`}, 'test' from offers where brand_id = ${brand} limit 1 returning id`;
-  for (const [key, id] of steps) await db()`insert into launch_steps (launch_id, brand_id, step_key, status, meta_id, client_ref) values (${l.id}, ${brand}, ${key}, 'done', ${id}, ${`t57-${n}-${key}`})`;
-  return l.id;
+/** When the journal of our own writes began for the account (entries older than this are before_journal). */
+export async function journalStart(brand: string, acct: string, at: Date): Promise<void> {
+  await db()`insert into meta_journal_start (brand_id, ad_account_meta_id, started_at) values (${brand}, ${acct}, ${at})
+    on conflict (brand_id, ad_account_meta_id) do update set started_at = excluded.started_at`;
 }
 
-/** A scheduled test item on these Meta objects, as the scheduler and the batch publisher store it. */
-export async function scheduleItem(brand: string, o: { campaign?: string; adset?: string; ad?: string; launchId?: string; proposalId?: string }): Promise<string> {
-  n += 1;
-  const [b] = await db()<{ id: string }[]>`insert into schedule_batches (brand_id, source, requested_by, idempotency_key, kind) values (${brand}, 'dashboard', 'test', ${`t57-batch-${n}`}, 'folder') returning id`;
-  const [i] = await db()<{ id: string }[]>`
-    insert into schedule_items (batch_id, brand_id, source_post_id, timezone, daily_budget_minor, currency, max_commitment_minor, campaign_meta_id, adset_meta_id, ad_meta_id, launch_id, proposal_id, status)
-    values (${b.id}, ${brand}, ${`t57-post-${n}`}, 'Asia/Manila', 30000, 'PHP', 90000, ${o.campaign ?? null}, ${o.adset ?? null}, ${o.ad ?? null}, ${o.launchId ?? null}, ${o.proposalId ?? null}, 'paused_draft_verified')
-    returning id`;
-  return i.id;
-}
-
-/** The schedule event a write path records after its Meta writes (`at` stands for the row's own time). */
-export async function scheduleEvent(brand: string, itemId: string, to: "meta_scheduled" | "failed" | "cancelled", at: Date): Promise<void> {
-  await db()`insert into schedule_events (item_id, brand_id, from_status, to_status, version, reason, actor, created_at)
-    values (${itemId}, ${brand}, 'paused_draft_verified', ${to}, 1, 'test', 'system:launch', ${at})`;
+/** A journal row as the adapter boundary writes it, for the matching rules alone (the real paths are tested end to end). */
+export async function journalRow(brand: string, acct: string, o: { objectId: string; kind: "budget" | "status" | "schedule"; value: string | null; sentAt: Date; outcome?: "accepted" | "refused" | "unknown" }): Promise<string> {
+  const method = o.kind === "budget" ? "setDailyBudget" : o.kind === "status" ? "setStatus" : "setAdSetSchedule";
+  const [r] = await db()<{ id: string }[]>`
+    insert into meta_write_journal (brand_id, ad_account_meta_id, method, object_meta_id, object_level, kind, new_value, sent_at, outcome)
+    values (${brand}, ${acct}, ${method}, ${o.objectId}, 'adset', ${o.kind}, ${o.value}, ${o.sentAt}, ${o.outcome ?? "accepted"}) returning id`;
+  return r.id;
 }

@@ -657,6 +657,8 @@ export class DemoAdapter implements MetaAdapter {
     await this.gate("POST", metaId, o?.account);
     if (!o) throw new MetaApiError("not_found", `Object ${metaId} does not exist`, { code: 100 });
     if (!o.daily_budget) throw new MetaApiError("invalid", "This object does not own a daily budget", { code: 100 });
+    const refused = await this.takeFault("write_invalid", (f) => f.op === "setDailyBudget");
+    if (refused) throw new MetaApiError("invalid", `${(refused as { message?: string }).message ?? "Invalid parameter"} (DEMO)`, { code: 100 });
     if (await this.takeFault("write_timeout_after_apply", (f) => f.op === "setDailyBudget")) {
       await this.put({ ...o, daily_budget: dailyBudgetMinor.toString(), updated_time: new Date().toISOString() });
       await this.journalOwn(o, { daily_budget: dailyBudgetMinor.toString() });
@@ -670,6 +672,8 @@ export class DemoAdapter implements MetaAdapter {
     const o = await this.byId(adsetId);
     await this.gate("POST", adsetId, o?.account);
     if (!o || o.level !== "adset") throw new MetaApiError("not_found", `Object ${adsetId} does not exist`, { code: 100 });
+    const refused = await this.takeFault("write_invalid", (f) => f.op === "setAdSetSchedule");
+    if (refused) throw new MetaApiError("invalid", `${(refused as { message?: string }).message ?? "Invalid parameter"} (DEMO)`, { code: 100 });
     const now = await this.now();
     if (startTime && o.start_time && new Date(String(o.start_time)) <= now && startTime !== o.start_time) throw new MetaApiError("invalid", "The start time cannot be changed after the ad set has started", { code: 100, subcode: 1487007 });
     const start = startTime ?? (o.start_time as string | null);

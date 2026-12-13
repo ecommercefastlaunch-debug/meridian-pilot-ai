@@ -1,5 +1,5 @@
 -- Meta's account activity log (Part 3, decisions D9 to D12): read only, stored per brand and ad account, each entry
--- matched (or not) to one of Ads Pilot's own receipts. Additive and safe to run again. Installing this reads nothing from
+-- matched (or not) to one row of the journal of Ads Pilot's own writes (also created here). Additive and safe to run again. Installing this reads nothing from
 -- Meta. Who made an edit is never stored: no actor id, actor name, object name or application name column exists.
 
 -- One row per log entry. Meta gives no entry id: `entry_key` is a hash of the fields that define an entry, so reading the
@@ -7,7 +7,9 @@
 -- only for budget, status and schedule entries, normalised (minor units as digits, a status word, an ISO time); never a name.
 -- Entries on campaigns Ads Pilot does not manage are counted by the read and never stored here. An entry on an object the
 -- mirror does not know yet is stored as `unknown_object`, without values, and looked at again on the next read.
--- `matched_write` names the own write an entry was matched to (each matches one entry at most, across reads).
+-- `matched_journal_id` names the journal row (one of Ads Pilot's own writes) an entry was matched to; each row matches one
+-- entry at most. `reported_uncomparable`: Meta reported a value that could not be normalised (kept for re-matching).
+-- `before_journal`: older than the start of the journal for the account, so whose change it was cannot be told.
 create table if not exists meta_activity (
   id uuid primary key default gen_random_uuid(),
   brand_id uuid not null references brands(id) on delete cascade,
@@ -22,9 +24,9 @@ create table if not exists meta_activity (
   application_match boolean,
   old_value text check (length(old_value) <= 200),
   new_value text check (length(new_value) <= 200),
-  match_state text not null check (match_state in ('ours', 'unmatched', 'unknown_object')),
-  matched_proposal_id uuid references proposals(id) on delete set null,
-  matched_write text check (length(matched_write) <= 200),
+  match_state text not null check (match_state in ('ours', 'unmatched', 'unknown_object', 'before_journal')),
+  matched_journal_id uuid,
+  reported_uncomparable boolean not null default false,
   -- set by the daily cycle when the entry has held something
   applied_at timestamptz,
   first_seen_at timestamptz not null,
@@ -47,9 +49,39 @@ create table if not exists meta_activity_state (
   primary key (brand_id, ad_account_meta_id)
 );
 
--- When a proposal was sent to Meta (app clock). Set at write time by the write paths in a later change; until then it is
--- null and the activity log uses `executed_at`.
-alter table proposals add column if not exists dispatched_at timestamptz;
+-- The journal of Ads Pilot's own writes: one row per write call any adapter is asked to make (src/meta/journal.ts), stamped
+-- on the application clock just before the call, its outcome set after. Written on its own transaction, so a caller's
+-- rollback never removes one. No token, request body, name, caption, error text or person is stored.
+create table if not exists meta_write_journal (
+  id uuid primary key default gen_random_uuid(),
+  brand_id uuid not null references brands(id) on delete cascade,
+  ad_account_meta_id text not null,
+  method text not null check (length(method) <= 40),
+  object_meta_id text check (length(object_meta_id) <= 100),
+  object_level text not null check (object_level in ('campaign', 'adset', 'ad', 'creative', 'image', 'video', 'audience', 'other')),
+  parent_meta_id text check (length(parent_meta_id) <= 100),
+  kind text not null check (kind in ('created', 'budget', 'status', 'schedule', 'other')),
+  new_value text check (length(new_value) <= 40),
+  sent_at timestamptz not null,
+  outcome text not null check (outcome in ('accepted', 'refused', 'unknown')),
+  settled_at timestamptz
+);
+create index if not exists meta_write_journal_object on meta_write_journal (brand_id, ad_account_meta_id, object_meta_id, sent_at);
+-- the activity entry's match points at a journal row; created after the journal (re-runs keep the existing constraint)
+do $$ begin
+  if not exists (select 1 from pg_constraint where conname = 'meta_activity_matched_journal_fk') then
+    alter table meta_activity add constraint meta_activity_matched_journal_fk foreign key (matched_journal_id) references meta_write_journal(id) on delete set null;
+  end if;
+end $$;
+
+-- When journaling began for each account: the first journaled write or the first read of the log, whichever came first.
+-- Activity entries older than this are `before_journal`.
+create table if not exists meta_journal_start (
+  brand_id uuid not null references brands(id) on delete cascade,
+  ad_account_meta_id text not null,
+  started_at timestamptz not null,
+  primary key (brand_id, ad_account_meta_id)
+);
 
 -- How an increase's review checked for edits made outside Ads Pilot (written by the daily cycle).
 alter table increase_records add column if not exists edits_checked text check (edits_checked in ('activity', 'snapshots'));
@@ -57,7 +89,7 @@ alter table increase_records add column if not exists edits_checked text check (
 do $$
 declare t text;
 begin
-  foreach t in array array['meta_activity', 'meta_activity_state']
+  foreach t in array array['meta_activity', 'meta_activity_state', 'meta_write_journal', 'meta_journal_start']
   loop
     execute format('alter table %I enable row level security', t);
     execute format('alter table %I force row level security', t);
