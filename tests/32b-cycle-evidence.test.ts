@@ -228,10 +228,12 @@ describe("evidence", () => {
 
   it("without an authorization the bundle still returns, with holds only", async () => {
     await db()`update cycle_authorizations set revoked_at = now() where brand_id = ${brand} and revoked_at is null`;
+    await seed.candidate("Untested hook", 5); // a candidate waits, yet the missing authorization is the only reason nothing runs
     const e = await sys((tx) => decisionEvidence(tx, brand, acct, NOW));
     expect(e.authorization).toBeNull();
     expect(e.allowedMoves).toEqual([]);
     expect(e.holds.length).toBeGreaterThan(0);
     expect(e.holds[0].reason).toMatch(/no standing authorization/i);
+    expect(e.holds.map((h) => h.reason)).not.toContain("Confirm the test amount for this account");
   });
 });

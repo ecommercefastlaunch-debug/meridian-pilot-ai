@@ -54,7 +54,9 @@ function Authorization({ c, a, isOwner, hidden }: { c: CycleView; a: CycleView["
       </p>
       {au ? (
         <p className="mt-1 text-[13px] text-ink-soft">
-          Saved: up to {au.daily_budget_minor !== null ? perDay(au.daily_budget_minor, au.currency) : "no amount"}; {au.actions.map((x) => ACTION_LABEL[x]?.toLowerCase() ?? x).join(", ")};
+          Saved: up to {au.daily_budget_minor !== null ? perDay(au.daily_budget_minor, au.currency) : "no amount"};
+          {" "}each test {au.test_daily_minor !== null ? perDay(au.test_daily_minor, au.currency) : "not set"}; keep unassigned {au.reserve_minor !== null ? perDay(au.reserve_minor, au.currency) : "not set"};
+          {" "}{au.actions.map((x) => ACTION_LABEL[x]?.toLowerCase() ?? x).join(", ")};
           {au.campaign_ids ? ` ${au.campaign_ids.length} chosen campaign(s)` : " only campaigns Autopilot manages"}{au.expires_at ? `; until ${dayLabel(manilaDate(au.expires_at))}` : ""}.
         </p>
       ) : null}

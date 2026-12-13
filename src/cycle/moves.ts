@@ -482,7 +482,8 @@ export function allowedMoves(i: MovesInput): { moves: AllowedMove[]; holds: Hold
   // ---------------------------------------------------------------- 5. launch tests into fully funded slots (slotView)
   const testDaily = i.testDailyMinor;
   if (testDaily === null || testDaily <= 0n) {
-    if (i.candidates.length) holds.push({ subject: "Testing", reason: CONFIRM_TEST_AMOUNT });
+    // only when launching is authorized: without authority (none, a currency mismatch, automation stopped) that hold already says why
+    if (i.candidates.length && authorized.has("launch_test")) holds.push({ subject: "Testing", reason: CONFIRM_TEST_AMOUNT });
   } else {
     const free = allocation - i.committedTestMinor;
     const open = free > 0n ? free / testDaily : 0n;
