@@ -14,9 +14,10 @@ import { addDaysLocal } from "@/domain/slots";
 import { cashCeiling } from "@/domain/budget";
 import { untrustedText } from "@/lib/untrusted";
 import type { HoldCategory } from "@/cycle/moves";
-import { readDaySheet } from "@/cycle/records";
+import { heldTarget, savepoint, tonight as tonightOf } from "@/cycle/records";
+import { log } from "@/lib/log";
 import { sourceLine } from "@/cycle/numbers";
-import { afterRunStrip, NO_PLAN_YET, ranNotice, tonightStrip } from "@/ui/cycle/labels";
+import { afterRunStrip, NO_PLAN_YET, planState, ranNotice, stripForState } from "@/ui/cycle/labels";
 
 export interface AutopilotTest {
   id: string;
@@ -339,72 +340,95 @@ async function withDetails(tx: Db, brandId: string, plans: Array<PlanRow & { act
 
 // ------------------------------------------------------------------------------------------ the strip and "Held today" (D21)
 
-export interface HeldItem { category: HoldCategory; subject: string; reason: string; amountMinor: bigint | null }
+export interface HeldItem { category: HoldCategory | "other"; subject: string; reason: string; amountMinor: bigint | null }
 
 const HOLD_CATEGORIES: HoldCategory[] = ["economics", "evidence", "capacity", "authority"];
 
 /**
- * The stored hold records of one account's plan day (`cycle-hold:<account>:<date>:…`), oldest first: their group, subject and
- * reason as they were cleaned when stored (bounded again here) and the daily amount each holds back. Information only: a hold is
- * never an action. Brand-scoped; runs in the pages' role.
+ * The stored hold records of one account's plan day (`cycle-hold:<account>:<date>:…`), one item per target, oldest first: its
+ * group (an unknown one is "other"), subject and the stored reasons as they were cleaned when stored (bounded again here; two
+ * holds on one target show both reasons), and the daily amount it holds back counted once (the largest, as the strip's held
+ * total counts it). Information only: a hold is never an action. Brand-scoped; runs in the pages' role.
  */
 export async function heldToday(tx: Db, brandId: string, accountId: string, date: string): Promise<HeldItem[]> {
-  const rows = await tx<{ status_reason: string | null; rationale: string; budget_change_minor: bigint | null; evidence: Record<string, unknown> | null }[]>`
-    select status_reason, rationale, budget_change_minor, evidence from autopilot_decisions
+  const rows = await tx<{ key: string; status_reason: string | null; rationale: string; budget_change_minor: bigint | null; evidence: Record<string, unknown> | null }[]>`
+    select key, status_reason, rationale, budget_change_minor, evidence from autopilot_decisions
     where brand_id = ${brandId} and starts_with(key, ${`cycle-hold:${accountId}:${date}:`}) order by created_at, key`;
-  return rows.map((r) => {
+  const byTarget = new Map<string, { item: HeldItem; reasons: string[] }>();
+  for (const r of rows) {
     const e = r.evidence ?? {};
-    const category = HOLD_CATEGORIES.find((c) => c === e.category) ?? "evidence";
     const amount = r.budget_change_minor === null ? null : BigInt(r.budget_change_minor);
-    return {
-      category, subject: untrustedText(typeof e.subject === "string" ? e.subject : null, 120) || "This item",
-      reason: untrustedText(r.status_reason ?? r.rationale, 300) || "Held", amountMinor: amount !== null && amount > 0n ? amount : null,
-    };
-  });
+    const reason = untrustedText(r.status_reason ?? r.rationale, 300) || "Held";
+    const target = heldTarget({ key: r.key, evidence: e });
+    const seen = byTarget.get(target);
+    if (seen) {
+      if (!seen.reasons.includes(reason)) seen.reasons.push(reason);
+      if (amount !== null && amount > 0n && (seen.item.amountMinor === null || amount > seen.item.amountMinor)) seen.item.amountMinor = amount;
+      continue;
+    }
+    byTarget.set(target, {
+      item: {
+        category: HOLD_CATEGORIES.find((c) => c === e.category) ?? "other", subject: untrustedText(typeof e.subject === "string" ? e.subject : null, 120) || "This item",
+        reason, amountMinor: amount !== null && amount > 0n ? amount : null,
+      },
+      reasons: [reason],
+    });
+  }
+  return [...byTarget.values()].map(({ item, reasons }) => ({ ...item, reason: untrustedText(reasons.join(" "), 600) }));
 }
 
 export interface StripLine {
   accountId: string; name: string; currency: string;
-  /** The day sheet's figures, as stored (null before the noon plan's sheet exists or when the account has no plan). */
+  /** Tonight's figures, live from the stored plan (`tonight`); null when the account has no plan today. */
   tonight: { deltaMinor: bigint; actions: number; vetoUntil: Date | null; heldMinor: bigint } | null;
   text: string;
 }
 
+/** A block of Home or Autopilot that could not be read (its own words; the rest of the page stands). */
+export const BLOCK_UNREADABLE = "Could not be read";
+
 /**
- * The Autopilot strip (D21), one line per account of today's day sheet: before the 10 PM run, tonight's change, the number of
- * actions, the veto deadline while review is open (with the time left on the application clock) and what is held; after the run,
- * what ran, from the stored records. Every figure is the day sheet's (`readDaySheet`), never recomputed. `owner`: only the owner
- * is shown what is held. `source` is the reader's source line for the same accounts.
+ * The Autopilot strip (D21), one line per account: before the 10 PM run, tonight's change, the number of actions, the veto
+ * deadline while review is open (with the time left on the application clock) and what is held, in the words of the plan's state
+ * (`planState`), so it never says something will run when it will not; after the run, what ran, from the stored records. Every
+ * figure is `tonight`'s, read live from the stored plan (the one function Home and the chat call too), so an approve, a
+ * disapprove or an edit shows at once. `owner`: only the owner is shown what is held. `source` is the reader's source line. A line
+ * that cannot be read says so; the rest of the strip stands.
  */
 export async function autopilotTop(tx: Db, brandId: string, now: Date, owner: boolean): Promise<{ lines: StripLine[]; source: string }> {
   const today = manilaDate(now);
-  const sheet = await readDaySheet(tx, brandId, today);
   const facts = await tx<{ meta_id: string; name: string | null; currency: string | null }[]>`
     select g.meta_id, ma.name, ma.currency from asset_grants g join meta_assets ma on ma.id = g.asset_id where g.brand_id = ${brandId} and g.kind = 'ad_account'`;
   const nameOf = (id: string) => facts.find((f) => f.meta_id === id)?.name || "Ad account";
-  const accountIds = sheet ? sheet.accounts.map((a) => a.accountId) : (await getSettings(tx, brandId)).accountIds.filter((id) => facts.some((f) => f.meta_id === id));
-  const plans = sheet ? await currentPlans(tx, brandId, today) : [];
-  const [cut] = sheet ? await tx<{ finished_at: Date | null }[]>`
+  const plans = await currentPlans(tx, brandId, today);
+  const settings = (await getSettings(tx, brandId)).accountIds;
+  const accountIds = [...new Set([...settings, ...plans.map((p) => p.adAccountMetaId)])].filter((id) => facts.some((f) => f.meta_id === id)).sort();
+  const [cut] = await tx<{ finished_at: Date | null }[]>`
     select finished_at from cycle_runs where brand_id = ${brandId} and routine = 'cutoff' and slot >= ${manilaAt(today, "00:00")} and slot < ${manilaAt(today, "24:00")}
-    order by started_at desc limit 1` : [];
+    order by started_at desc limit 1`;
   const lines: StripLine[] = [];
   for (const id of accountIds) {
-    const a = sheet?.accounts.find((x) => x.accountId === id) ?? null;
-    const currency = a?.currency || facts.find((f) => f.meta_id === id)?.currency || "";
-    const base = { accountId: id, name: nameOf(id), currency };
-    if (!a || !a.planId) { lines.push({ ...base, tonight: null, text: a?.noPlanReason ?? NO_PLAN_YET }); continue; }
-    const tonight = { deltaMinor: BigInt(a.tonightDeltaMinor), actions: a.tonightActions, vetoUntil: a.vetoUntil ? new Date(a.vetoUntil) : null, heldMinor: BigInt(a.heldMinor) };
-    const held = owner ? tonight.heldMinor : 0n;
-    const p = plans.find((x) => x.id === a.planId) ?? plans.find((x) => x.adAccountMetaId === id);
-    const finished = cut?.finished_at ? new Date(cut.finished_at) : null;
-    if (p && (p.status === "done" || finished)) {
-      const ran = a.recordKeys.filter((k) => k.startsWith("cycle:")).length;
-      const notRun = a.recordKeys.filter((k) => k.startsWith("cycle-not:")).length;
-      lines.push({ ...base, tonight, text: afterRunStrip(ranNotice({ ...p, cutoffFinishedAt: finished }), { ran, notRun, heldMinor: held }, currency) });
-      continue;
+    const base = { accountId: id, name: nameOf(id), currency: facts.find((f) => f.meta_id === id)?.currency || "" };
+    try {
+      const t = await savepoint(tx, (sp) => tonightOf(sp, brandId, id, now, today));
+      const currency = t.currency || base.currency;
+      if (!t.planId) { lines.push({ ...base, currency, tonight: null, text: t.noPlanReason ?? NO_PLAN_YET }); continue; }
+      const tonight = { deltaMinor: t.deltaMinor, actions: t.actions, vetoUntil: t.vetoUntil, heldMinor: t.heldMinor };
+      const held = owner ? t.heldMinor : 0n;
+      const p = plans.find((x) => x.id === t.planId) ?? plans.find((x) => x.adAccountMetaId === id);
+      const finished = cut?.finished_at ? new Date(cut.finished_at) : null;
+      if (p && (p.status === "done" || finished)) {
+        const ran = t.recordKeys.filter((k) => k.startsWith("cycle:")).length;
+        const notRun = t.recordKeys.filter((k) => k.startsWith("cycle-not:")).length;
+        lines.push({ ...base, currency, tonight, text: afterRunStrip(ranNotice({ ...p, cutoffFinishedAt: finished }), { ran, notRun, heldMinor: held }, currency) });
+        continue;
+      }
+      const state = p ? planState(p, now, today, t.live) : "draft";
+      lines.push({ ...base, currency, tonight, text: stripForState(state, { ...tonight, heldMinor: held }, currency, now, manilaAt(today, "20:00")) });
+    } catch (e) {
+      log.warn("autopilot: a strip line could not be read", { block: "tonight", error: (e as Error)?.constructor?.name ?? "unknown" });
+      lines.push({ ...base, tonight: null, text: BLOCK_UNREADABLE });
     }
-    const veto = tonight.vetoUntil && now < tonight.vetoUntil ? tonight.vetoUntil : null;
-    lines.push({ ...base, tonight, text: tonightStrip({ ...tonight, vetoUntil: veto, heldMinor: held }, currency, now) });
   }
   return { lines, source: await sourceLine(tx, brandId, accountIds, now) };
 }

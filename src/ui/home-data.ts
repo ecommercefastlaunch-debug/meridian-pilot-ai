@@ -3,7 +3,9 @@ import { addDaysLocal } from "@/domain/slots";
 import { manilaAt, manilaDate } from "@/cycle/clock";
 import { shortDate } from "@/cycle/format";
 import { currentPlans } from "@/cycle/plans";
-import { LAST_CHANGE_YOU, ownerNumbers, verifiedProfit, type LastChange, type OwnerNumbers, type VerifiedProfit, type Window } from "@/cycle/numbers";
+import { dateRange, LAST_CHANGE_YOU, ownerNumbers, VERIFIED_LABEL, verifiedProfit, type LastChange, type OwnerNumbers, type VerifiedProfit, type Window } from "@/cycle/numbers";
+import { savepoint } from "@/cycle/records";
+import { log } from "@/lib/log";
 
 /**
  * Home's answer first (D18): one block per selected account with the owner-numbers reader's own figures, and one button that
@@ -14,6 +16,10 @@ import { LAST_CHANGE_YOU, ownerNumbers, verifiedProfit, type LastChange, type Ow
 export const HOME_BUTTON = { see: "See today's plan", review: "Review today's plan", ran: "See what ran" } as const;
 export const LAST_CHANGE_LABEL = "Last change";
 export const ROOM_LEFT_LABEL = "Room left today";
+/** Each account block's figures are that account's whole total (chosen here, plain words). */
+export const ACCOUNT_TOTAL = "Account total: everything this account runs, prospecting and retargeting together";
+/** A Home block that could not be read (the rest of Home stands). */
+export const HOME_UNREADABLE = "Could not be read";
 /** No change has run or been seen yet (chosen here). */
 export const NO_CHANGE_YET = "No change yet";
 
@@ -41,29 +47,64 @@ export function lastSevenDays(now: Date): Window {
   return { from: addDaysLocal(to, -6), to };
 }
 
-export interface HomeBlock { accountName: string; numbers: OwnerNumbers; button: { label: string; href: string } }
+export interface HomeBlock { accountId: string; accountName: string; scope: string; numbers: OwnerNumbers | null; error: string | null }
 
 /**
- * One block per account (in the order given) for `window` (default: the last 7 complete days), and verified net profit once per
- * currency of those accounts (the brand's figure for that currency, never per account). Throws for an account that is not the
- * brand's (the reader's own check).
+ * The verified line's title: what it covers. Orders cannot be split by ad account, so the figure is the brand's for that currency:
+ * "Verified net profit, all PHP accounts" when the brand has more accounts in that currency than are selected, then the final
+ * dates it covers ("…, Dec 1 to Dec 11").
  */
-export async function homeBlocks(tx: Db, brandId: string, accountIds: string[], now: Date, window: Window = lastSevenDays(now)): Promise<{ blocks: HomeBlock[]; verified: VerifiedProfit[] }> {
+export function verifiedTitle(v: VerifiedProfit, allAccounts: boolean): string {
+  return [VERIFIED_LABEL, allAccounts ? `all ${v.currency} accounts` : null, v.covered ? dateRange(v.covered) : null].filter(Boolean).join(", ");
+}
+
+export interface HomeVerified { row: VerifiedProfit; title: string }
+
+/**
+ * One block per account (in the order given) for `window` (default: the last 7 complete days), named as the rest of Home names
+ * the account (the brand's own label, else Meta's name); verified net profit once per currency of those accounts (the brand's
+ * figure for that currency, never per account), titled for what it covers; and the ONE button, under all blocks. A block that
+ * throws is contained: it says "Could not be read" and the error's class is logged (no data). Throws for an account that is
+ * not the brand's (the reader's own check), before any block is built.
+ */
+export async function homeBlocks(tx: Db, brandId: string, accountIds: string[], now: Date, window: Window = lastSevenDays(now)): Promise<{ blocks: HomeBlock[]; verified: HomeVerified[]; button: { label: string; href: string } }> {
   const today = manilaDate(now);
   const plans = await currentPlans(tx, brandId, today);
   const [cut] = await tx<{ finished_at: Date | null }[]>`
     select finished_at from cycle_runs where brand_id = ${brandId} and routine = 'cutoff' and slot >= ${manilaAt(today, "00:00")} and slot < ${manilaAt(today, "24:00")}
     order by started_at desc limit 1`;
-  const names = accountIds.length ? await tx<{ meta_id: string; name: string | null }[]>`
-    select g.meta_id, ma.name from asset_grants g join meta_assets ma on ma.id = g.asset_id where g.brand_id = ${brandId} and g.kind = 'ad_account' and g.meta_id = any(${accountIds})` : [];
+  const accounts = await tx<{ meta_id: string; label: string | null; currency: string | null }[]>`
+    select g.meta_id, coalesce((select ba.name from brand_accounts ba where ba.brand_id = g.brand_id and ba.ad_account_meta_id = g.meta_id), ma.name) as label, ma.currency
+    from asset_grants g join meta_assets ma on ma.id = g.asset_id where g.brand_id = ${brandId} and g.kind = 'ad_account'`;
+  const unknown = accountIds.find((id) => !accounts.some((a) => a.meta_id === id));
+  if (unknown) throw new Error("This ad account is not connected to this brand");
   const blocks: HomeBlock[] = [];
   for (const id of accountIds) {
-    const numbers = await ownerNumbers(tx, brandId, id, window, now);
-    const p = plans.find((x) => x.adAccountMetaId === id) ?? null;
-    const button = homeButton(p ? { status: p.status, reviewClosesAt: p.reviewClosesAt, cutoffFinishedAt: cut?.finished_at ? new Date(cut.finished_at) : null } : null, now, brandId);
-    blocks.push({ accountName: names.find((n) => n.meta_id === id)?.name || "Ad account", numbers, button });
+    const accountName = accounts.find((n) => n.meta_id === id)?.label || "Ad account";
+    try {
+      const numbers = await savepoint(tx, (sp) => ownerNumbers(sp, brandId, id, window, now));
+      blocks.push({ accountId: id, accountName, scope: ACCOUNT_TOTAL, numbers, error: null });
+    } catch (e) {
+      log.warn("home: a block could not be read", { block: "account", error: (e as Error)?.constructor?.name ?? "unknown" });
+      blocks.push({ accountId: id, accountName, scope: ACCOUNT_TOTAL, numbers: null, error: HOME_UNREADABLE });
+    }
   }
-  const currencies = new Set(blocks.map((b) => b.numbers.currency).filter(Boolean));
-  const verified = blocks.length ? (await verifiedProfit(tx, brandId, window, now)).filter((v) => currencies.has(v.currency)) : [];
-  return { blocks, verified };
+  // one button for the page: review while any selected account's plan is open for review; what ran once every plan ran
+  const finished = cut?.finished_at ? new Date(cut.finished_at) : null;
+  const buttons = accountIds.map((id) => {
+    const p = plans.find((x) => x.adAccountMetaId === id) ?? null;
+    return homeButton(p ? { status: p.status, reviewClosesAt: p.reviewClosesAt, cutoffFinishedAt: finished } : null, now, brandId);
+  });
+  const button = buttons.find((b) => b.label === HOME_BUTTON.review) ?? (buttons.length && buttons.every((b) => b.label === HOME_BUTTON.ran) ? buttons[0] : homeButton(null, now, brandId));
+  const currencies = new Set(blocks.map((b) => b.numbers?.currency).filter((c): c is string => !!c));
+  let verified: HomeVerified[] = [];
+  if (blocks.length) {
+    try {
+      const rows = (await savepoint(tx, (sp) => verifiedProfit(sp, brandId, window, now))).filter((v) => currencies.has(v.currency));
+      verified = rows.map((row) => ({ row, title: verifiedTitle(row, accounts.filter((a) => a.currency === row.currency).length > accountIds.filter((id) => accounts.find((a) => a.meta_id === id)?.currency === row.currency).length) }));
+    } catch (e) {
+      log.warn("home: a block could not be read", { block: "verified", error: (e as Error)?.constructor?.name ?? "unknown" });
+    }
+  }
+  return { blocks, verified, button };
 }

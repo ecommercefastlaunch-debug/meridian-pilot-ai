@@ -200,13 +200,14 @@ export const HELD_TODAY = "Held today";
 /** Shown in the strip before the noon plan exists (chosen here: the brief gives no sentence for it). */
 export const NO_PLAN_YET = "Tonight: no plan yet";
 /** The plain group of each hold category, in the order "Held today" lists them. */
-export const HOLD_GROUP: Record<HoldCategory, string> = {
-  economics: "Does not pass the profit rule", evidence: "Not enough data yet", capacity: "No room", authority: "Not allowed",
+export const HOLD_GROUP: Record<HoldCategory | "other", string> = {
+  economics: "Does not pass the profit rule", evidence: "Not enough data yet", capacity: "No room", authority: "Not allowed", other: "Other",
 };
 
-/** Time left until `until`, whole minutes rounded up: "1 h 12 min", "1 h", "12 min", "0 min" once it has passed. */
+/** Time left until `until`, whole minutes rounded up: "1 h 12 min", "1 h", "12 min"; "closed" once it has passed. */
 export function countdown(until: Date, now: Date): string {
-  const mins = Math.max(0, Math.ceil((until.getTime() - now.getTime()) / 60_000));
+  if (until.getTime() <= now.getTime()) return "closed";
+  const mins = Math.ceil((until.getTime() - now.getTime()) / 60_000);
   const h = Math.floor(mins / 60);
   const m = mins % 60;
   if (h === 0) return `${m} min`;
@@ -223,9 +224,33 @@ export function tonightStrip(s: { deltaMinor: bigint; actions: number; vetoUntil
   const parts = [s.actions === 0 ? "Tonight: nothing to run"
     : s.deltaMinor === 0n ? `Tonight: ${actionsWord(s.actions)}, no change in daily spend`
     : `Tonight: ${effect(s.deltaMinor, currency)} in ${actionsWord(s.actions)}`];
-  if (s.vetoUntil) parts.push(`you can veto until ${clock(s.vetoUntil)} (${countdown(s.vetoUntil, now)})`);
+  // a deadline already past never reads as open: the part says the review closed
+  if (s.vetoUntil) parts.push(s.vetoUntil > now ? `you can veto until ${clock(s.vetoUntil)} (${countdown(s.vetoUntil, now)})` : REVIEW_CLOSED);
   if (s.heldMinor > 0n) parts.push(`${perDay(s.heldMinor, currency)} held`);
   return parts.join(" · ");
+}
+
+/** The strip's part once review has closed and the run has not finished (chosen here). */
+export const REVIEW_CLOSED = "review closed";
+/** Noon to 8 PM: the plan is made but not published (chosen here). */
+export const reviewOpensAt = (at: Date) => `plan made, review opens at ${clock(at)}`;
+/** Nothing will run tonight: the plan's state in the page's own words (`PLAN_STATE_LABEL`). */
+export const NOTHING_RUNS = "Tonight: nothing runs";
+
+/**
+ * The strip's line for a plan's state (`planState`), so it never says something will run when it will not: a plan with no
+ * authority, an expired plan or a cycle that is not live reads "Tonight: nothing runs · <the page's label for that state>";
+ * a draft (noon to 8 PM) says when review opens; review open shows the veto deadline; review closed says so. `heldMinor` is 0 for
+ * a member (what is held is the owner's).
+ */
+export function stripForState(state: string, s: { deltaMinor: bigint; actions: number; vetoUntil: Date | null; heldMinor: bigint }, currency: string, now: Date, opensAt: Date): string {
+  const held = s.heldMinor > 0n ? ` · ${perDay(s.heldMinor, currency)} held` : "";
+  if (["no_authority", "expired", "not_live", "not_live_review", "superseded"].includes(state)) {
+    return `${NOTHING_RUNS} · ${PLAN_STATE_LABEL[state === "not_live_review" ? "not_live" : state]}${held}`;
+  }
+  if (state === "draft") return `${tonightStrip({ ...s, vetoUntil: null, heldMinor: 0n }, currency, now)} · ${reviewOpensAt(opensAt)}${held}`;
+  if (state === "locked") return tonightStrip({ ...s, vetoUntil: s.vetoUntil ?? now }, currency, now);
+  return tonightStrip(s, currency, now);
 }
 
 /**

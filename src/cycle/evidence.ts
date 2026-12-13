@@ -6,13 +6,13 @@ import { effectivePolicy } from "@/domain/policy";
 import { cashCeiling } from "@/domain/budget";
 import { addDaysLocal, localDate } from "@/domain/slots";
 import { adsetWindow, type Window } from "@/autopilot/loop";
-import { accountSlots, candidateVersion, exploreCandidates, hypothesisFor, judge, offeredCandidate, sourceOff, OPEN_STATES, parseStoredOrganic, rankedCandidates, testAudienceName, testEvidence, type Candidate, type TestEvidence, type TestRow, type Verdict } from "@/autopilot/discovery";
+import { BROAD_AUDIENCE, accountSlots, candidateVersion, exploreCandidates, hypothesisFor, judge, offeredCandidate, sourceOff, OPEN_STATES, parseStoredOrganic, rankedCandidates, testAudienceName, testEvidence, type Candidate, type TestEvidence, type TestRow, type Verdict } from "@/autopilot/discovery";
 import { CurrencyError, currentEconomics, thresholds, type Thresholds } from "@/autopilot/economics";
 import { recentDecisions } from "@/autopilot/decisions";
 import { getSettings, type AutopilotSettings } from "@/autopilot/settings";
 import { loadPromotedMediaBuyerSkill } from "@/audience/skill";
 import { activeAuthorization, type CycleAction, type CycleAuthorization } from "./authorization";
-import { allowedMoves, envelopes, exploreOrder, type AllowedMove, type CandidateLine, type Hold, type MovesInput, type NextUp, type ScalingLine, type StopInput, type TestLine } from "./moves";
+import { allowedMoves, envelopes, exploreOrder, TESTING_HOLD, type AllowedMove, type CandidateLine, type Hold, type MovesInput, type NextUp, type ScalingLine, type StopInput, type TestLine } from "./moves";
 import { manilaDate } from "./clock";
 import { exploreSlots, organicSummary, type OrganicStanding } from "@/autopilot/organic-rank";
 import { neutralAssetName, ownAssetName } from "@/library/names";
@@ -387,7 +387,7 @@ async function collect(tx: Db, brandId: string, adAccountId: string, now: Date) 
   else if (auth.currency && auth.currency !== currency) holds.unshift({ subject: acct.name, category: "authority", reason: `The standing authorization is in ${auth.currency}; this account reports in ${currency}. Nothing changes until they match.` });
   else authorized = auth.actions as CycleAction[];
   const testsStopped = s.discoveryStopped || (s.suppressTestsUntil !== null && s.suppressTestsUntil > now);
-  if (testsStopped && candidates.length) holds.push({ subject: "Testing", category: "authority", reason: `New tests are stopped${s.discoveryStoppedReason || s.suppressReason ? ` (${s.discoveryStoppedReason ?? s.suppressReason})` : ""}, so no test is launched.` });
+  if (testsStopped && candidates.length) holds.push({ subject: TESTING_HOLD, category: "authority", testing: true, reason: `New tests are stopped${s.discoveryStoppedReason || s.suppressReason ? ` (${s.discoveryStoppedReason ?? s.suppressReason})` : ""}, so no test is launched.` });
 
   // this account's testing room: its funded tests in its currency only (slotView is brand-wide)
   const slots = await accountSlots(tx, brandId, adAccountId, currency, auth ?? { daily_budget_minor: null, test_daily_minor: null }, now);
@@ -509,9 +509,9 @@ export async function offeredCandidates(tx: Db, brandId: string, adAccountId: st
   const c = await collect(tx, brandId, adAccountId, now);
   const r = allowedMoves(c.input);
   const launchKeys = r.moves.filter((m) => m.kind === "launch_test" && m.candidateKey)
-    .map((m) => ({ candidateKey: m.candidateKey!, audienceRef: typeof m.proposed.audienceRef === "string" ? m.proposed.audienceRef : "broad" }));
+    .map((m) => ({ candidateKey: m.candidateKey!, audienceRef: typeof m.proposed.audienceRef === "string" ? m.proposed.audienceRef : BROAD_AUDIENCE.ref }));
   const why = c.slots.openSlots > 0 && launchKeys.length === 0
-    ? r.holds.find((h) => h.subject === "Testing" && h.category !== "capacity") ?? r.holds.find((h) => !!h.candidateKey) ?? r.holds.find((h) => h.category === "authority") ?? null
+    ? r.holds.find((h) => h.testing && h.category !== "capacity") ?? r.holds.find((h) => !!h.candidateKey) ?? r.holds.find((h) => h.category === "authority") ?? null
     : null;
   return { lines: c.input.candidates, nextUp: r.nextUp, openSlots: c.slots.openSlots, exploreSlots: exploreSlots(c.slots.openSlots), launchKeys, launchHold: why?.reason ?? null };
 }

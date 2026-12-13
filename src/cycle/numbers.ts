@@ -9,7 +9,7 @@ import { perDay, shortDate, when } from "./format";
 import { manilaDate } from "./clock";
 import { daysOf, localMidnight, uncoveredDays } from "./increases";
 import { localDate, addDaysLocal } from "@/domain/slots";
-import { readDaySheet, roomLeft } from "./records";
+import { roomLeftWhy, tonight as tonightOf } from "./records";
 
 /**
  * One reader for the owner's figures (D14-D17). Home, Autopilot, the chat and the morning summary take their numbers from here,
@@ -66,12 +66,14 @@ export function needsSpend(days: string[]): string {
 }
 /** The accounts of one currency keep their days in different time zones, so orders cannot be cut to the same days. */
 export const NEEDS_ONE_TZ = "Needs accounts in one time zone";
+/** An account's time zone is not known (Meta has not given it yet), so its days cannot be cut. */
+export const NEEDS_TZ = "Needs this account's time zone from Meta; refresh the account";
 /** The offer's values are in another currency than the account's figures: no conversion is assumed. */
 export const currencyMismatch = (offerCurrency: string, accountCurrency: string) =>
   `This offer's values are in ${offerCurrency}; this account reports in ${accountCurrency}, so profit is not shown`;
-/** Only part of the window's days have final figures: shown with the plain figures so a partial window is never read as a full one. */
 /** ROAS as screens and the summary print it: two decimals (the reader keeps the exact ratio). */
 export const roasShown = (roas: number) => Math.round(roas * 100) / 100;
+/** Only part of the window's days have final figures: shown with the plain figures so a partial window is never read as a full one. */
 export const partialLine = (covered: number, total: number) => `Complete for ${covered} of ${total} days`;
 export const matchedLine = (m: number, t: number) => `${m} of ${t} orders matched to an ad`;
 export const MULTI_OFFER = "Not shown for accounts with more than one offer";
@@ -100,6 +102,8 @@ export interface OwnerNumbers {
   spendMinor: bigint | null; purchases: number | null; valueMinor: bigint | null; cppMinor: bigint | null; roas: number | null;
   est: EstProfit; untiedPurchases: number; offers: number;
   lastChange: LastChange | null; roomLeftMinor: bigint | null;
+  /** Why the room left is not given (null when it is). */
+  roomLeftReason: string | null;
   tonight: { deltaMinor: bigint; actions: number; vetoUntil: Date | null; heldMinor: bigint } | null;
   source: string;
 }
@@ -196,7 +200,7 @@ async function windowTotals(tx: Db, brandId: string, accountId: string, goalEven
  * matured, or it has no rows and an insights sync finished after it matured. A day that is today or later in the account's time
  * zone is never final. Without a time zone nothing is final.
  */
-async function notFinal(tx: Db, brandId: string, a: Pick<Account, "id" | "tz">, w: Window, lagHours: number, now: Date): Promise<string[]> {
+export async function notFinalDays(tx: Db, brandId: string, a: Pick<Account, "id" | "tz">, w: Window, lagHours: number, now: Date): Promise<string[]> {
   const days = daysOf(w.from, w.to);
   if (!a.tz) return days;
   const rows = new Map((await tx<{ d: string; fetched: Date }[]>`
@@ -308,10 +312,11 @@ export async function ownerNumbers(tx: Db, brandId: string, adAccountId: string,
   const has = t.days > 0 && currency !== "";
   const { est, untied } = has ? await estimate(tx, t, m, currency) : { est: { kind: "missing", text: NO_DATA } as EstProfit, untied: 0 };
   const totalDays = daysOf(window.from, window.to).length;
-  const coveredDays = totalDays - (await notFinal(tx, brandId, acct, window, s.conversionLagHours, now)).length;
+  const coveredDays = totalDays - (await notFinalDays(tx, brandId, acct, window, s.conversionLagHours, now)).length;
 
-  const sheet = await readDaySheet(tx, brandId, manilaDate(now));
-  const day = sheet?.accounts.find((a) => a.accountId === adAccountId) ?? null;
+  // tonight, live from the stored plan (the one function every surface calls), never the noon snapshot
+  const tn = await tonightOf(tx, brandId, adAccountId, now);
+  const room = currency ? await roomLeftWhy(tx, brandId, adAccountId, currency) : { minor: null, reason: NO_DATA };
   return {
     accountId: adAccountId, currency, window, days: t.days, noData: has ? null : NO_DATA,
     coveredDays, totalDays, partial: coveredDays < totalDays ? partialLine(coveredDays, totalDays) : null,
@@ -321,8 +326,8 @@ export async function ownerNumbers(tx: Db, brandId: string, adAccountId: string,
     roas: has && t.spendMinor > 0n ? Number(t.valueMinor) / Number(t.spendMinor) : null,
     est, untiedPurchases: untied, offers: m.offers.length,
     lastChange: currency ? await lastChange(tx, brandId, adAccountId, currency, now) : null,
-    roomLeftMinor: currency ? await roomLeft(tx, brandId, adAccountId, currency) : null,
-    tonight: day ? { deltaMinor: BigInt(day.tonightDeltaMinor), actions: day.tonightActions, vetoUntil: day.vetoUntil ? new Date(day.vetoUntil) : null, heldMinor: BigInt(day.heldMinor) } : null,
+    roomLeftMinor: room.minor, roomLeftReason: room.reason,
+    tonight: tn.planId ? { deltaMinor: tn.deltaMinor, actions: tn.actions, vetoUntil: tn.vetoUntil, heldMinor: tn.heldMinor } : null,
     source: await sourceLine(tx, brandId, [adAccountId], now),
   };
 }
@@ -345,7 +350,10 @@ export async function verifiedProfit(tx: Db, brandId: string, window: Window, no
   const s = await getSettings(tx, brandId);
   const accounts = (await accountsOf(tx, brandId, null)).filter((a): a is Account & { currency: string } => !!a.currency);
   const currencies = [...new Set(accounts.map((a) => a.currency))].sort();
-  const [brandOffers] = await tx<{ n: number }[]>`select count(*)::int as n from offers where brand_id = ${brandId} and archived_at is null`;
+  // an offer archived inside the window is still on record for it (its orders may be in it). The window's first day starts no
+  // earlier anywhere than 14 hours before its UTC midnight: counting from there can only find more offers, never fewer
+  const windowStart = new Date(Date.parse(`${window.from}T00:00:00Z`) - 14 * 3_600_000);
+  const [brandOffers] = await tx<{ n: number }[]>`select count(*)::int as n from offers where brand_id = ${brandId} and (archived_at is null or archived_at >= ${windowStart})`;
   const days = daysOf(window.from, window.to);
   const out: VerifiedProfit[] = [];
   const none = (currency: string, needs: string, matched: VerifiedProfit["matched"] = null): VerifiedProfit =>
@@ -359,11 +367,12 @@ export async function verifiedProfit(tx: Db, brandId: string, window: Window, no
       const m = await offerMap(tx, brandId, a.id);
       if (m.offers.length > 1) multi = true;
       for (const o of m.offers) offers.add(o);
-      missingDays.push(...(await notFinal(tx, brandId, a, window, s.conversionLagHours, now)));
+      missingDays.push(...(await notFinalDays(tx, brandId, a, window, s.conversionLagHours, now)));
     }
     if (multi || offers.size > 1) { out.push(none(currency, MULTI_OFFER)); continue; }
     const offerId = [...offers][0] ?? null;
     if (!offerId) { out.push(none(currency, NO_OFFER)); continue; }
+    if (inCurrency.some((a) => !a.tz)) { out.push(none(currency, NEEDS_TZ)); continue; }
     const zones = new Set(inCurrency.map((a) => a.tz));
     const tz = zones.size === 1 ? [...zones][0] : null;
     if (!tz) { out.push(none(currency, NEEDS_ONE_TZ)); continue; }

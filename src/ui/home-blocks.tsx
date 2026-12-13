@@ -1,8 +1,8 @@
 import Link from "next/link";
 import { BTN } from "@/ui/components";
 import { amount, perDay } from "@/ui/cycle/labels";
-import { EST_NOTE, estLabel, matchedLine, PROFIT_UNVERIFIED, roasShown, untiedLine, type OwnerNumbers, type VerifiedProfit } from "@/cycle/numbers";
-import { LAST_CHANGE_LABEL, lastChangeText, ROOM_LEFT_LABEL, type HomeBlock } from "./home-data";
+import { EST_NOTE, estLabel, matchedLine, PROFIT_UNVERIFIED, roasShown, untiedLine, type OwnerNumbers } from "@/cycle/numbers";
+import { LAST_CHANGE_LABEL, lastChangeText, ROOM_LEFT_LABEL, type HomeBlock, type HomeVerified } from "./home-data";
 
 /** Room left could not be read (chosen here: shown instead of a figure, never 0). */
 const ROOM_UNKNOWN = "Could not be read";
@@ -36,22 +36,34 @@ function Estimate({ n, setupHref }: { n: OwnerNumbers; setupHref: string }) {
 }
 
 /**
- * Home's answer first (D18): per selected account the spend, purchases, cost per purchase and ROAS, then (owner only, as no other
- * part of Home shows them) the estimate, the last change and the room left, the source line and the one button; verified net
- * profit once per currency under all blocks (owner only). Every figure is the reader's; this component only formats.
+ * Home's answer first (D18): per selected account (labelled as that account's whole total) the spend, purchases, cost per purchase
+ * and ROAS, then (owner only, as no other part of Home shows them) the estimate, the last change and the room left, and the source
+ * line; under all blocks, verified net profit once per currency, titled for what it covers (owner only), and the page's ONE
+ * primary button. A block that could not be read says so. Every figure is the reader's; this component only formats.
  */
-export function HomeBlocks({ blocks, verified, brandId, owner }: { blocks: HomeBlock[]; verified: VerifiedProfit[]; brandId: string; owner: boolean }) {
+export function HomeBlocks({ blocks, verified, button, brandId, owner }: { blocks: HomeBlock[]; verified: HomeVerified[]; button: { label: string; href: string }; brandId: string; owner: boolean }) {
   if (blocks.length === 0) return null;
   const setupHref = `/b/${brandId}/autopilot#setup`;
-  const many = new Set(verified.map((v) => v.currency)).size > 1;
+  const many = new Set(verified.map((v) => v.row.currency)).size > 1;
   return (
     <section aria-label="How your ads are doing" className="mb-6 space-y-3">
       {blocks.map((b) => {
         const n = b.numbers;
+        if (!n) {
+          return (
+            <article key={b.accountId} className="rounded-[10px] border border-rule bg-card">
+              <h2 className="border-b border-rule px-4 py-2.5 text-[15px] font-semibold">{b.accountName}</h2>
+              <p className="px-4 py-3 text-[14px] text-ink-soft">{b.error}</p>
+            </article>
+          );
+        }
         const gone = n.noData ?? "No figures yet";
         return (
-          <article key={n.accountId} className="rounded-[10px] border border-rule bg-card">
-            <h2 className="border-b border-rule px-4 py-2.5 text-[15px] font-semibold">{b.accountName}</h2>
+          <article key={b.accountId} className="rounded-[10px] border border-rule bg-card">
+            <div className="border-b border-rule px-4 py-2.5">
+              <h2 className="text-[15px] font-semibold">{b.accountName}</h2>
+              <p className="text-[13px] text-ink-soft">{b.scope}</p>
+            </div>
             <dl className="grid grid-cols-2 md:grid-cols-4">
               <Cell label="Spend" value={n.spendMinor !== null ? amount(n.spendMinor, n.currency) : null} missing={gone} />
               <Cell label="Purchases" value={n.purchases !== null ? String(n.purchases) : null} missing={gone} />
@@ -65,19 +77,18 @@ export function HomeBlocks({ blocks, verified, brandId, owner }: { blocks: HomeB
                   <Line label={estLabel(n.window)}><Estimate n={n} setupHref={setupHref} /></Line>
                   {n.untiedPurchases > 0 ? <p className="text-[13px] text-ink-soft">{untiedLine(n.untiedPurchases)}</p> : null}
                   <Line label={LAST_CHANGE_LABEL}>{lastChangeText(n.lastChange)}</Line>
-                  <Line label={ROOM_LEFT_LABEL}><span className="tabular-nums">{n.roomLeftMinor !== null ? perDay(n.roomLeftMinor, n.currency) : ROOM_UNKNOWN}</span></Line>
+                  <Line label={ROOM_LEFT_LABEL}><span className="tabular-nums">{n.roomLeftMinor !== null ? perDay(n.roomLeftMinor, n.currency) : n.roomLeftReason ?? ROOM_UNKNOWN}</span></Line>
                 </dl>
               ) : null}
               <p className="text-[13px] text-ink-soft">{n.source}</p>
-              <Link href={b.button.href} className={`${BTN.primary} w-full sm:w-auto`}>{b.button.label}</Link>
             </div>
           </article>
         );
       })}
       {owner && verified.length ? (
         <dl className="space-y-2 rounded-[10px] border border-rule bg-card px-4 py-3 text-[14px]">
-          {verified.map((v) => (
-            <Line key={v.currency} label={many ? `${v.label} (${v.currency})` : v.label}>
+          {verified.map(({ row: v, title }) => (
+            <Line key={v.currency} label={many && !title.includes(`all ${v.currency}`) ? `${title} (${v.currency})` : title}>
               {v.minor !== null ? (
                 <>
                   <span className="font-semibold tabular-nums">{amount(v.minor, v.currency)}</span>{v.matched ? <span className="text-[13px] text-ink-soft"> · {matchedLine(v.matched.matched, v.matched.total)}</span> : null}
@@ -90,6 +101,7 @@ export function HomeBlocks({ blocks, verified, brandId, owner }: { blocks: HomeB
           ))}
         </dl>
       ) : null}
+      <Link href={button.href} className={`${BTN.primary} w-full sm:w-auto`}>{button.label}</Link>
     </section>
   );
 }

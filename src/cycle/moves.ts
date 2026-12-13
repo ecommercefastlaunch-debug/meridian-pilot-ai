@@ -330,8 +330,12 @@ export type HoldCategory = "economics" | "evidence" | "capacity" | "authority";
 export interface Hold {
   subject: string; reason: string; category: HoldCategory; metrics?: Record<string, unknown>;
   metaId?: string; testId?: string; candidateKey?: string; failedChecks?: string[]; amountMinor?: bigint;
+  /** The account's testing as a whole is held (no new test tonight), not one candidate or ad set. */
+  testing?: true;
 }
-type HoldIds = Pick<Hold, "metaId" | "testId" | "candidateKey" | "failedChecks" | "amountMinor">;
+type HoldIds = Pick<Hold, "metaId" | "testId" | "candidateKey" | "failedChecks" | "amountMinor" | "testing">;
+/** The subject a whole-testing hold is shown under. */
+export const TESTING_HOLD = "Testing";
 
 /** The plain words for a failed check, as a hold record names it. Checks with no owner-facing name are left out. */
 const CHECK_LABEL: Partial<Record<FailedCheck, string>> = {
@@ -349,6 +353,7 @@ function holdIds(ids: HoldIds | undefined): HoldIds {
   if (ids.metaId) out.metaId = ids.metaId;
   if (ids.testId) out.testId = ids.testId;
   if (ids.candidateKey) out.candidateKey = ids.candidateKey;
+  if (ids.testing) out.testing = true;
   if (ids.failedChecks?.length) out.failedChecks = ids.failedChecks;
   if (ids.amountMinor !== undefined && ids.amountMinor > 0n) out.amountMinor = ids.amountMinor;
   return out;
@@ -867,7 +872,7 @@ export function allowedMoves(i: MovesInput): { moves: AllowedMove[]; holds: Hold
   const testDaily = i.testDailyMinor;
   if (testDaily === null || testDaily <= 0n) {
     // only when launching is authorized: without authority (none, a currency mismatch, automation stopped) that hold already says why
-    if (i.candidates.length && authorized.has("launch_test")) hold("Testing", "authority", CONFIRM_TEST_AMOUNT);
+    if (i.candidates.length && authorized.has("launch_test")) hold(TESTING_HOLD, "authority", CONFIRM_TEST_AMOUNT, undefined, { testing: true });
   } else {
     const free = allocation - i.committedTestMinor;
     const open = free > 0n ? free / testDaily : 0n;
@@ -896,13 +901,13 @@ export function allowedMoves(i: MovesInput): { moves: AllowedMove[]; holds: Hold
     // listed as next up, even when no slot is open today
     const todays = calendarAt(earliestStart(cycleDate));
     const blocked = "blocked" in todays ? todays.blocked : null;
-    if (blocked && ranked.length && authorized.has("launch_test")) { calendarHeld.add(blocked); hold("Testing", "authority", blocked); }
+    if (blocked && ranked.length && authorized.has("launch_test")) { calendarHeld.add(blocked); hold(TESTING_HOLD, "authority", blocked, undefined, { testing: true }); }
     let offered = 0;
     for (const cd of picked) {
       const cal = calendarAt(cd.startAt ?? earliestStart(cycleDate));
       if ("blocked" in cal) {
         // the authorization cannot bound or finish a test: no launch is offered (once per reason)
-        if (authorized.has("launch_test") && !calendarHeld.has(cal.blocked)) { calendarHeld.add(cal.blocked); hold("Testing", "authority", cal.blocked); }
+        if (authorized.has("launch_test") && !calendarHeld.has(cal.blocked)) { calendarHeld.add(cal.blocked); hold(TESTING_HOLD, "authority", cal.blocked, undefined, { testing: true }); }
         continue;
       }
       // an input read from JSON (the skill's decision scenarios) has no audience: the broad one, as every launch before audiences
@@ -937,7 +942,7 @@ export function allowedMoves(i: MovesInput): { moves: AllowedMove[]; holds: Hold
     const tomorrow = earliestStart(addDaysLocal(cycleDate, 1)).toISOString();
     if (!blocked && calendarHeld.size === 0) for (const cd of ranked.filter((x) => !chosen.has(x) && (x.audienceRef ?? "broad") === "broad").slice(0, NEXT_UP_MAX)) nextUp.push({ candidateKey: cd.key, name: cd.name, rank: cd.rank, earliestStartAt: tomorrow });
     if (ranked.length > picked.length) {
-      hold("Testing", "capacity", `${ranked.length - picked.length} more candidate(s) wait for a funded test slot: ${fmt(i.committedTestMinor)} of the ${fmt(allocation)} testing budget is committed${offered ? ` and ${offered} new test(s) are offered` : ""}; ${fmt(unassigned)} is left, less than one ${fmt(testDaily)} test.`);
+      hold(TESTING_HOLD, "capacity", `${ranked.length - picked.length} more candidate(s) wait for a funded test slot: ${fmt(i.committedTestMinor)} of the ${fmt(allocation)} testing budget is committed${offered ? ` and ${offered} new test(s) are offered` : ""}; ${fmt(unassigned)} is left, less than one ${fmt(testDaily)} test.`, undefined, { testing: true });
     }
   }
 

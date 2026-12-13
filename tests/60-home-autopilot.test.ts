@@ -1,6 +1,7 @@
 import { afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { db, sys } from "./helpers";
-import { at, cycleBrand, cycleSeed, setNow, stampSync } from "./cycle-helpers";
+import { at, baseAuthorization, cycleBrand, cycleSeed, secondAccount, setNow, stampSync } from "./cycle-helpers";
+import { saveCycleAuthorization } from "@/cycle/authorization";
 import type { DemoIds } from "@/demo/seed";
 import { withBrandScope } from "@/lib/db";
 import { resetEnvCache } from "@/lib/env";
@@ -8,10 +9,11 @@ import { setAgentProvider } from "@/agents/llm";
 import { ask } from "@/autopilot/chat";
 import { recordDecision } from "@/autopilot/decisions";
 import { decisionEvidence } from "@/cycle/evidence";
-import { readDaySheet, writeDaySheet, OBSERVED_LABEL } from "@/cycle/records";
+import { NO_PLAN, readDaySheet, recordNoPlanDay, tonight, OBSERVED_LABEL } from "@/cycle/records";
+import { editAction, publishPlans, reviewAction } from "@/cycle/plans";
 import { NEEDS_ORDERS, VERIFIED_LABEL, estLabel, ownerNumbers, verifiedProfit } from "@/cycle/numbers";
 import { CYCLE_TOOLS } from "@/mcp/cycle-tools";
-import { HOME_BUTTON, LAST_CHANGE_LABEL, ROOM_LEFT_LABEL, homeBlocks, homeButton, lastChangeText } from "@/ui/home-data";
+import { ACCOUNT_TOTAL, HOME_BUTTON, LAST_CHANGE_LABEL, ROOM_LEFT_LABEL, homeBlocks, homeButton, lastChangeText, verifiedTitle } from "@/ui/home-data";
 import { autopilotTop, heldToday, loadCycle, metaPicture } from "@/ui/autopilot-data";
 import { HELD_TODAY, HOLD_GROUP, REVIEW_PLAN, countdown, tonightStrip, verdictLine } from "@/ui/cycle/labels";
 import { thumbImgAttrs } from "@/ui/thumb-img";
@@ -70,13 +72,24 @@ async function plan(o: { status?: string; actions?: Array<{ kind: string; impact
 }
 
 /** A noon hold record as recordNoon stores it (key, category, subject, cleaned reason, amount). */
-async function hold(target: string, category: string, subject: string, reason: string, amount: bigint | null) {
+async function hold(target: string, category: string, subject: string, reason: string, amount: bigint | null, keyTarget = target) {
   await sys((tx) => recordDecision(tx, {
-    brandId: brand, key: `cycle-hold:${acct}:${D}:${target}`, kind: "hold", adAccountId: acct, adsetMetaId: target, rationale: reason, statusReason: reason, status: "held",
+    brandId: brand, key: `cycle-hold:${acct}:${D}:${keyTarget}`, kind: "hold", adAccountId: acct, adsetMetaId: target, rationale: reason, statusReason: reason, status: "held",
     budgetChangeMinor: amount, currency: "PHP", ruleRef: "cycle:noon", source: "loop", createdAt: at(D, "12:00"),
     evidence: { disposition: "held", links: {}, expected: null, target, subject, category, failedChecks: [], figures: { amountMinor: amount?.toString() ?? null, category } },
   }, { notion: false }));
 }
+
+/** A noon draft (plan(), status draft, no deadline) published by the real 8 PM routine: nothing writes the day sheet by hand. */
+async function publishedPlan(o: Parameters<typeof plan>[0] = {}) {
+  const p = await plan({ ...o, status: "draft" });
+  await db()`update daily_plans set published_at = null, review_closes_at = null where id = ${p.planId}`;
+  await setNow(at(D, "20:00"));
+  await sys((tx) => publishPlans(tx, brand, at(D, "20:00"), "test"));
+  return p;
+}
+const strip = async (now: Date, owner = true) => (await withBrandScope([brand], (tx) => autopilotTop(tx, brand, now, owner))).lines;
+const OWNER = () => ({ id: ids.users.owner, role: "owner" as const });
 
 describe("the strip at the top of Autopilot", () => {
   it("the strip reads tonight's amount, the veto time and what is held", () => {
@@ -85,32 +98,87 @@ describe("the strip at the top of Autopilot", () => {
       .toBe("Tonight: +PHP 600/day in 3 actions · you can veto until 10:00 PM (1 h 12 min) · PHP 450/day held");
     expect(tonightStrip({ deltaMinor: PHP(200), actions: 1, vetoUntil: null, heldMinor: 0n }, "PHP", now)).toBe("Tonight: +PHP 200/day in 1 action");
     expect(countdown(at(D, "22:00"), at(D, "21:48"))).toBe("12 min");
-    expect(countdown(at(D, "22:00"), at(D, "22:30"))).toBe("0 min");
+    // past the deadline the window never reads as open
+    expect(countdown(at(D, "22:00"), at(D, "22:30"))).toBe("closed");
+    expect(tonightStrip({ deltaMinor: PHP(200), actions: 1, vetoUntil: at(D, "22:00"), heldMinor: 0n }, "PHP", at(D, "22:00"))).toBe("Tonight: +PHP 200/day in 1 action · review closed");
     expect(REVIEW_PLAN).toBe("Review plan");
   });
 
-  it("the strip's amount, count, deadline and held spend equal the day sheet", async () => {
-    await plan();
+  it("published by the 8 PM routine, the strip shows the stored veto deadline, and the day sheet has it on record", async () => {
+    await publishedPlan();
     await hold(A, "economics", "Home answer winner", "The extra spend cost PHP 500.00 a purchase, above the PHP 400.00 limit.", PHP(450));
     const now = at(D, "20:48");
     await setNow(now);
-    const sheet = await sys((tx) => writeDaySheet(tx, brand, D, now));
-    const top = await withBrandScope([brand], (tx) => autopilotTop(tx, brand, now, true));
-    const s = sheet.accounts.find((a) => a.accountId === acct)!;
-    const line = top.lines.find((l) => l.accountId === acct)!;
-    expect(line.tonight).toEqual({ deltaMinor: BigInt(s.tonightDeltaMinor), actions: s.tonightActions, vetoUntil: new Date(s.vetoUntil!), heldMinor: BigInt(s.heldMinor) });
+    const [line] = await strip(now);
     expect(line.tonight).toEqual({ deltaMinor: PHP(600), actions: 3, vetoUntil: at(D, "22:00"), heldMinor: PHP(450) });
     expect(line.text).toBe("Tonight: +PHP 600/day in 3 actions · you can veto until 10:00 PM (1 h 12 min) · PHP 450/day held");
-    // the same figures the owner-numbers reader gives Home and the chat
+    // the routine wrote the 8 PM state (the deadline) on record; nothing here wrote a sheet
+    const sheet = await sys((tx) => readDaySheet(tx, brand, D));
+    expect(sheet!.accounts.find((a) => a.accountId === acct)).toMatchObject({ vetoUntil: at(D, "22:00").toISOString(), tonightActions: 3 });
+    // the one function every surface calls
+    const t = await sys((tx) => tonight(tx, brand, acct, now));
+    expect({ deltaMinor: t.deltaMinor, actions: t.actions, vetoUntil: t.vetoUntil, heldMinor: t.heldMinor }).toEqual(line.tonight);
     const n = await sys((tx) => ownerNumbers(tx, brand, acct, { from: "2026-12-09", to: "2026-12-11" }, now));
     expect(n.tonight).toEqual(line.tonight);
-    expect(top.source).toBe("Meta, synced Dec 10, 7:00 AM");
+    expect((await withBrandScope([brand], (tx) => autopilotTop(tx, brand, now, true))).source).toBe("Meta, synced Dec 10, 7:00 AM");
     // a member who is not the owner is not shown what is held (held today is the owner's)
-    const member = await withBrandScope([brand], (tx) => autopilotTop(tx, brand, now, false));
-    expect(member.lines[0].text).toBe("Tonight: +PHP 600/day in 3 actions · you can veto until 10:00 PM (1 h 12 min)");
-    // once review has closed the veto part is gone; after the 10 PM run the strip says what ran, from the stored records
-    await setNow(at(D, "22:30"));
-    expect((await withBrandScope([brand], (tx) => autopilotTop(tx, brand, at(D, "22:01"), true))).lines[0].text).toBe("Tonight: +PHP 600/day in 3 actions · PHP 450/day held");
+    expect((await strip(now, false))[0].text).toBe("Tonight: +PHP 600/day in 3 actions · you can veto until 10:00 PM (1 h 12 min)");
+    // once review has closed the strip says so, and never that the window is open
+    expect((await strip(at(D, "22:01")))[0].text).toBe("Tonight: +PHP 600/day in 3 actions · review closed · PHP 450/day held");
+  });
+
+  it("disapproving one of three actions lowers the amount and the count on the strip and on Home at once", async () => {
+    const { actionIds } = await publishedPlan();
+    const now = at(D, "20:40");
+    await setNow(now);
+    await sys((tx) => reviewAction(tx, brand, OWNER(), actionIds[0], "disapprove", "app", now));
+    const [line] = await strip(now);
+    expect(line.tonight).toMatchObject({ deltaMinor: PHP(300), actions: 2 });
+    expect(line.text).toBe("Tonight: +PHP 300/day in 2 actions · you can veto until 10:00 PM (1 h 20 min)");
+    const n = await sys((tx) => ownerNumbers(tx, brand, acct, { from: "2026-12-09", to: "2026-12-11" }, now));
+    expect(n.tonight).toEqual(line.tonight);
+    const home = await sys((tx) => homeBlocks(tx, brand, [acct], now));
+    expect(home.blocks[0].numbers!.tonight).toEqual(line.tonight);
+  });
+
+  it("an edited plan shows the new version's figures: the edit counts once it is approved", async () => {
+    const { actionIds } = await publishedPlan();
+    await db()`update plan_actions set previous = ${db().json({ dailyBudgetMinor: String(PHP(1000)) } as never)}, proposed = ${db().json({ dailyBudgetMinor: String(PHP(1300)) } as never)} where id = ${actionIds[0]}`;
+    const now = at(D, "20:40");
+    await setNow(now);
+    const next = await sys((tx) => editAction(tx, brand, OWNER(), actionIds[0], { dailyBudgetMinor: PHP(1200) }, now));
+    expect(next.version).toBe(2);
+    // an edit waits for approval: silence does not cover it, so it is not counted yet
+    expect((await strip(now))[0].tonight).toMatchObject({ deltaMinor: PHP(300), actions: 2 });
+    const [edited] = await db()<{ id: string }[]>`select id from plan_actions where plan_id = ${next.id} and material_edit`;
+    await sys((tx) => reviewAction(tx, brand, OWNER(), edited.id, "approve", "app", now));
+    const [line] = await strip(now);
+    expect(line.tonight).toMatchObject({ deltaMinor: PHP(500), actions: 3 });
+    expect((await sys((tx) => tonight(tx, brand, acct, now))).planVersion).toBe(2);
+  });
+
+  it("from noon to 8 PM the strip says the plan is made and when review opens", async () => {
+    await plan({ status: "draft" });
+    await db()`update daily_plans set published_at = null, review_closes_at = null where brand_id = ${brand}`;
+    expect((await strip(at(D, "15:00")))[0].text).toBe("Tonight: +PHP 600/day in 3 actions · plan made, review opens at 8:00 PM");
+  });
+
+  it("a plan with no authority, an expired plan or a cycle that is not live: the strip says nothing runs", async () => {
+    await plan({ status: "no_authority" });
+    expect((await strip(at(D, "20:30")))[0].text).toBe("Tonight: nothing runs · Skipped: no standing authorization");
+    await db()`update daily_plans set status = 'expired' where brand_id = ${brand}`;
+    expect((await strip(at(D, "20:30")))[0].text).toBe("Tonight: nothing runs · Expired");
+    await db()`update daily_plans set status = 'published' where brand_id = ${brand}`;
+    await db()`update cycle_settings set enabled = false where brand_id = ${brand}`;
+    try {
+      expect((await strip(at(D, "20:30")))[0].text).toBe("Tonight: nothing runs · Not live");
+      await db()`update cycle_settings set enabled = true where brand_id = ${brand}`;
+      await db()`update autopilot_settings set status = 'stopped' where brand_id = ${brand}`;
+      expect((await strip(at(D, "20:30")))[0].text).toBe("Tonight: nothing runs · Not live");
+    } finally {
+      await db()`update cycle_settings set enabled = true where brand_id = ${brand}`;
+      await db()`update autopilot_settings set status = 'running' where brand_id = ${brand}`;
+    }
   });
 
   it("after the 10 PM run the strip says what ran, from the stored records", async () => {
@@ -124,14 +192,38 @@ describe("the strip at the top of Autopilot", () => {
     }
     const now = at(D, "22:10");
     await setNow(now);
-    await sys((tx) => writeDaySheet(tx, brand, D, now));
-    const top = await withBrandScope([brand], (tx) => autopilotTop(tx, brand, now, true));
-    expect(top.lines[0].text).toBe("Ran at 10:02 PM · 1 change ran · 1 did not run");
+    expect((await strip(now))[0].text).toBe("Ran at 10:02 PM · 1 change ran · 1 did not run");
   });
 
-  it("before noon there is no day sheet and the strip says no plan yet", async () => {
-    const top = await withBrandScope([brand], (tx) => autopilotTop(tx, brand, at(D, "09:00"), true));
-    expect(top.lines.map((l) => l.text)).toEqual(["Tonight: no plan yet"]);
+  it("before noon the strip says no plan yet; a day with no plan gives its stored reason", async () => {
+    expect((await strip(at(D, "09:00"))).map((l) => l.text)).toEqual(["Tonight: no plan yet"]);
+    await sys((tx) => recordNoPlanDay(tx, brand, acct, D, at(D, "12:30")));
+    try {
+      expect((await strip(at(D, "20:30"))).map((l) => l.text)).toEqual([NO_PLAN]);
+    } finally {
+      await db()`delete from autopilot_decisions where brand_id = ${brand} and key = ${`cycle-day:${acct}:${D}`}`;
+    }
+  });
+
+  it("two accounts: one line each, from each account's own plan", async () => {
+    const [g] = await db()<{ brand_id: string }[]>`select brand_id from asset_grants where kind = 'ad_account' and meta_id = 'act_demo_ash'`;
+    const ash = await secondAccount(brand);
+    try {
+      await plan();
+      const [p] = await db()<{ id: string }[]>`insert into daily_plans (brand_id, ad_account_meta_id, cycle_date, version, status, currency, published_at, review_closes_at, submitted_by, summary)
+        values (${brand}, ${ash}, ${D}::date, 1, 'published', 'PHP', ${at(D, "20:00")}, ${at(D, "22:00")}, 'test', 'Tonight') returning id`;
+      await db()`insert into plan_actions (plan_id, brand_id, ad_account_meta_id, kind, level, meta_id, idempotency_key, spend_impact_minor, exec_status, proposed)
+        values (${p.id}, ${brand}, ${ash}, 'budget_increase', 'adset', 'demo_ha_ash', ${`plan:ha:${p.id}:0`}, ${PHP(150)}, 'not_dispatched', ${db().json({ dailyBudgetMinor: String(PHP(150)) } as never)})`;
+      await sys((tx) => saveCycleAuthorization(tx, brand, baseAuthorization(ash), OWNER()));
+      const lines = await strip(at(D, "20:48"));
+      expect(lines.map((l) => [l.accountId, l.text])).toEqual([
+        [acct, "Tonight: +PHP 600/day in 3 actions · you can veto until 10:00 PM (1 h 12 min)"],
+        [ash, "Tonight: +PHP 150/day in 1 action · you can veto until 10:00 PM (1 h 12 min)"],
+      ].sort((a, b) => a[0].localeCompare(b[0])));
+    } finally {
+      await db()`delete from cycle_authorizations where brand_id = ${brand} and ad_account_meta_id = ${ash}`;
+      await db()`update asset_grants set brand_id = ${g.brand_id} where kind = 'ad_account' and meta_id = ${ash}`;
+    }
   });
 });
 
@@ -145,10 +237,24 @@ describe("held today", () => {
       { category: "economics", subject: "Home answer winner", reason: "The extra spend cost PHP 500.00 a purchase, above the PHP 400.00 limit.", amountMinor: PHP(500) },
       { category: "evidence", subject: "Fresh test", reason: "Not enough matured days yet.", amountMinor: null },
     ]);
-    expect(HOLD_GROUP).toEqual({ economics: "Does not pass the profit rule", evidence: "Not enough data yet", capacity: "No room", authority: "Not allowed" });
+    expect(HOLD_GROUP).toEqual({ economics: "Does not pass the profit rule", evidence: "Not enough data yet", capacity: "No room", authority: "Not allowed", other: "Other" });
     expect(HELD_TODAY).toBe("Held today");
     // another day's holds and other records are not today's
     expect(await withBrandScope([brand], (tx) => heldToday(tx, brand, acct, "2026-12-11"))).toEqual([]);
+  });
+
+  it("two holds on one target show its amount once with both reasons, so the items add up to the strip's held total", async () => {
+    await publishedPlan();
+    await hold(A, "economics", "Home answer winner", "Costs too much per purchase.", PHP(450));
+    await hold(A, "capacity", "Home answer winner", "No room in today's budget.", PHP(300), `${A}:2`);
+    await hold("demo_ha_odd", "mystery", "Odd one", "Held for a reason with no group.", null);
+    const holds = await withBrandScope([brand], (tx) => heldToday(tx, brand, acct, D));
+    expect(holds).toEqual([
+      { category: "economics", subject: "Home answer winner", reason: "Costs too much per purchase. No room in today's budget.", amountMinor: PHP(450) },
+      { category: "other", subject: "Odd one", reason: "Held for a reason with no group.", amountMinor: null },
+    ]);
+    const total = holds.reduce((x, h) => x + (h.amountMinor ?? 0n), 0n);
+    expect((await strip(at(D, "20:48")))[0].tonight!.heldMinor).toBe(total);
   });
 
   it("a long stored subject or reason is clipped, and stays text", async () => {
@@ -230,18 +336,20 @@ describe("Home", () => {
     const now = at("2026-12-10", "09:00");
     await setNow(now);
     const { blocks, verified } = await sys((tx) => homeBlocks(tx, brand, [acct], now));
-    expect(blocks[0].numbers.est).toEqual({ kind: "estimate", minor: PHP(3200), basis: "verified" });
-    expect(verified).toEqual([expect.objectContaining({ currency: "PHP", needs: "Needs your order records", covered: null, label: VERIFIED_LABEL })]);
+    expect(blocks[0].numbers!.est).toEqual({ kind: "estimate", minor: PHP(3200), basis: "verified" });
+    expect(verified.map((v) => v.row)).toEqual([expect.objectContaining({ currency: "PHP", needs: "Needs your order records", covered: null, label: VERIFIED_LABEL })]);
+    expect(verified[0].title).toBe(VERIFIED_LABEL);
     expect(NEEDS_ORDERS).toBe("Needs your order records");
     // Home's verified line is the reader's own for the same window (the same covered dates on every surface)
-    expect(verified).toEqual(await sys((tx) => verifiedProfit(tx, brand, blocks[0].numbers.window, now)));
+    expect(verified.map((v) => v.row)).toEqual(await sys((tx) => verifiedProfit(tx, brand, blocks[0].numbers!.window, now)));
     // the estimate is for the whole selected window and says so
-    expect(blocks[0].numbers.window).toEqual({ from: "2026-12-03", to: "2026-12-09" });
-    expect(estLabel(blocks[0].numbers.window)).toBe("Est. profit after ads, Dec 3 to Dec 9");
+    expect(blocks[0].numbers!.window).toEqual({ from: "2026-12-03", to: "2026-12-09" });
+    expect(estLabel(blocks[0].numbers!.window)).toBe("Est. profit after ads, Dec 3 to Dec 9");
     // every cell is the reader's own figure for the same window
-    const n = await sys((tx) => ownerNumbers(tx, brand, acct, blocks[0].numbers.window, now));
+    const n = await sys((tx) => ownerNumbers(tx, brand, acct, blocks[0].numbers!.window, now));
     expect(blocks[0].numbers).toEqual(n);
-    expect(blocks[0]).toMatchObject({ accountName: expect.any(String), button: { label: HOME_BUTTON.see, href: `/b/${brand}/autopilot#plan` } });
+    expect(blocks[0]).toMatchObject({ accountName: expect.any(String), scope: ACCOUNT_TOTAL, error: null });
+    expect(ACCOUNT_TOTAL).toBe("Account total: everything this account runs, prospecting and retargeting together");
     expect(blocks[0].accountName).not.toBe(acct);
     expect(n).toMatchObject({ spendMinor: PHP(4000), purchases: 12, cppMinor: 33333n, roas: 1.8 });
     // the brand's role sees the same; another brand's scope sees nothing of it
@@ -255,9 +363,29 @@ describe("Home", () => {
     await plan();
     const now = at(D, "20:05");
     await setNow(now);
-    const { blocks } = await sys((tx) => homeBlocks(tx, brand, [acct], now, { from: "2026-12-11", to: "2026-12-11" }));
+    const { blocks, button } = await sys((tx) => homeBlocks(tx, brand, [acct], now, { from: "2026-12-11", to: "2026-12-11" }));
     expect(blocks[0].numbers).toMatchObject({ window: { from: "2026-12-11", to: "2026-12-11" }, spendMinor: PHP(500), purchases: 1 });
-    expect(blocks[0].button.label).toBe(HOME_BUTTON.review);
+    // one button for the page, under all blocks
+    expect(button).toEqual({ label: HOME_BUTTON.review, href: `/b/${brand}/autopilot#plan` });
+  });
+
+  it("verified profit is shown once, titled for all the currency's accounts when only some are selected, and blocks use the brand's account label", async () => {
+    const [g] = await db()<{ brand_id: string }[]>`select brand_id from asset_grants where kind = 'ad_account' and meta_id = 'act_demo_ash'`;
+    const ash = await secondAccount(brand);
+    await db()`insert into brand_accounts (brand_id, ad_account_meta_id, page_meta_id, name) values (${brand}, ${acct}, 'demo_page_rd', 'Account 1') on conflict do nothing`;
+    try {
+      const now = at("2026-12-10", "09:00");
+      const one = await sys((tx) => homeBlocks(tx, brand, [acct], now));
+      expect(one.verified.map((v) => v.title)).toEqual(["Verified net profit, all PHP accounts"]);
+      expect(one.blocks[0].accountName).toBe("Account 1");
+      const both = await sys((tx) => homeBlocks(tx, brand, [acct, ash], now));
+      expect(both.verified.map((v) => v.title)).toEqual(["Verified net profit"]);
+      expect(verifiedTitle({ currency: "PHP", minor: 1n, matched: null, needs: null, covered: { from: "2026-12-01", to: "2026-12-11" }, label: "", notFinal: null }, true))
+        .toBe("Verified net profit, all PHP accounts, Dec 1 to Dec 11");
+    } finally {
+      await db()`delete from brand_accounts where brand_id = ${brand} and ad_account_meta_id = ${acct}`;
+      await db()`update asset_grants set brand_id = ${g.brand_id} where kind = 'ad_account' and meta_id = ${ash}`;
+    }
   });
 
   it("labels say the last change and the room left in plain words", () => {

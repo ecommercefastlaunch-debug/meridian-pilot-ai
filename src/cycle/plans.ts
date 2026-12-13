@@ -339,6 +339,8 @@ export async function publishPlans(tx: Db, brandId: string, now: Date, caller: C
   await tx`insert into cycle_summaries (brand_id, kind, cycle_date, body) values (${brandId}, 'evening', ${cycleDate}, ${tx.json(summary as never)})
     on conflict (brand_id, kind, cycle_date) do update set body = excluded.body, created_at = now()`;
   await audit(tx, { brandId, actor: `system:cycle:${caller}`, action: "cycle.plans_published", detail: { cycleDate, plans: published.map((p) => p.id), actions: total } });
+  // the 8 PM state (the veto deadline just set) on record; a failed write changes nothing that runs
+  await safely(tx, brandId, `sheet:${cycleDate}`, async (sp) => { await writeDaySheet(sp, brandId, cycleDate, now); });
   return published;
 }
 

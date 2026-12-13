@@ -640,7 +640,7 @@ describe("the reviewed card states one calendar", () => {
     try {
       const e = await sys((tx) => decisionEvidence(tx, brand, acct, at("2027-01-05", "12:00")));
       expect(e.allowedMoves.filter((m) => m.kind === "launch_test")).toEqual([]);
-      expect(e.holds).toContainEqual({ subject: "Testing", category: "authority", reason: DAYS_TOO_FEW });
+      expect(e.holds).toContainEqual({ subject: "Testing", category: "authority", testing: true, reason: DAYS_TOO_FEW });
       expect(JSON.stringify(e.holds)).not.toContain("Too close to the last day");
     } finally {
       await db()`update autopilot_settings set test_max_days = 5 where brand_id = ${brand}`;

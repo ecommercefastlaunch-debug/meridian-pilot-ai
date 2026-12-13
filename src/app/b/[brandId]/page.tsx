@@ -124,7 +124,7 @@ export default async function Home({ params, searchParams }: { params: Promise<{
       </header>
       <FlashMessages msg={sp.msg} error={sp.error} />
 
-      <HomeBlocks blocks={data.home.blocks} verified={data.home.verified} brandId={brandId} owner={ctx.role === "owner"} />
+      <HomeBlocks blocks={data.home.blocks} verified={data.home.verified} button={data.home.button} brandId={brandId} owner={ctx.role === "owner"} />
 
       <section aria-label="Headline numbers" className="space-y-3">
         {rows.length === 0 ? (

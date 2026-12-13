@@ -10,11 +10,11 @@ import { importCrmEvents, type CrmBatch } from "@/domain/crm";
 import { afterEach } from "vitest";
 import { publishMorningSummary } from "@/cycle/summary";
 import { runDailyLearning } from "@/cycle/learning";
-import { OBSERVED_LABEL } from "@/cycle/records";
+import { OBSERVED_LABEL, ROOM_NOT_CONNECTED, ROOM_OTHER_CURRENCY, roomLeftWhy } from "@/cycle/records";
 import {
   EST_LABEL, EST_NOTE, LAST_CHANGE_US, LAST_CHANGE_YOU, MULTI_OFFER, NEEDS_ORDERS, PROFIT_UNVERIFIED, VERIFIED_LABEL,
   matchedLine, needsCosts, ownerNumbers, sourceLine, untiedLine, verifiedProfit,
-  NEEDS_ONE_TZ, currencyMismatch, needsCostEntries, needsRealCosts, needsSpend, partialLine, roasShown,
+  NEEDS_ONE_TZ, NEEDS_TZ, currencyMismatch, needsCostEntries, needsRealCosts, needsSpend, partialLine, roasShown,
 } from "@/cycle/numbers";
 
 /**
@@ -108,7 +108,8 @@ describe("the estimate", () => {
 describe("verified net profit", () => {
   const batch = (events: CrmBatch["events"]): CrmBatch => ({ source: "shop", events });
   /** Orders carry no offer: with a second offer on record there is no verified figure, so these cases set the Bundle aside. */
-  const shelve = (offer: string, on: boolean) => db()`update offers set archived_at = ${on ? new Date() : null} where id = ${offer}`;
+  /** Archived well before every window here (an offer archived inside a window still counts for it). */
+  const shelve = (offer: string, on: boolean) => db()`update offers set archived_at = ${on ? at("2026-11-01", "00:00") : null} where id = ${offer}`;
   /**
    * Verified profit needs every window day's ad spend final (read after the day matured): these cases read on Dec 13, after a
    * refresh at 7 AM that read the window again. Rows inserted by `insight` are stamped as read then.
@@ -242,6 +243,34 @@ describe("verified net profit", () => {
     expect(v.matched).toEqual({ matched: 6, total: 11 });
   });
 
+  it("an offer archived inside the window still counts as an offer on record for it", async () => {
+    await insight(A, "2026-12-08", PHP(100), 1);
+    await db()`insert into offer_costs (offer_id, brand_id, currency, payment_fee_bp, payment_fee_fixed_minor, variable_cost_minor) values (${ids.offers.masterclass}, ${brand}, 'PHP', 0, 0, 0)`;
+    await sys((tx) => importCrmEvents(tx, brand, batch([order("o-1", "purchase", 600, "demo_ad_1")])));
+    expect((await vp())[0]).toMatchObject({ minor: PHP(500), needs: null });
+    // the Bundle archived on Dec 8, inside the Dec 7 to Dec 9 window: its orders may be in it
+    await db()`update offers set archived_at = ${at("2026-12-08", "10:00")} where id = ${bundle}`;
+    expect((await vp())[0]).toMatchObject({ minor: null, needs: MULTI_OFFER });
+    // archived before the window: not on record for it
+    await db()`update offers set archived_at = ${at("2026-12-06", "10:00")} where id = ${bundle}`;
+    expect((await vp())[0]).toMatchObject({ minor: PHP(500), needs: null });
+  });
+
+  it("an account whose time zone is unknown has its own words; room left says why it is not given", async () => {
+    await insight(A, "2026-12-08", PHP(100), 1);
+    await sys((tx) => importCrmEvents(tx, brand, batch([order("o-1", "purchase", 600, "demo_ad_1")])));
+    const [m] = await db()<{ id: string; tz: string | null }[]>`select ma.id, ma.timezone_name as tz from asset_grants g join meta_assets ma on ma.id = g.asset_id where g.meta_id = ${acct}`;
+    await db()`update meta_assets set timezone_name = null where id = ${m.id}`;
+    try {
+      expect((await vp())[0]).toMatchObject({ minor: null, needs: NEEDS_TZ });
+      expect(NEEDS_TZ).toBe("Needs this account's time zone from Meta; refresh the account");
+    } finally {
+      await db()`update meta_assets set timezone_name = ${m.tz} where id = ${m.id}`;
+    }
+    expect(await sys((tx) => roomLeftWhy(tx, brand, "act_demo_not_here", "PHP"))).toEqual({ minor: null, reason: ROOM_NOT_CONNECTED });
+    expect(await sys((tx) => roomLeftWhy(tx, brand, acct, "USD"))).toEqual({ minor: null, reason: ROOM_OTHER_CURRENCY });
+  });
+
   it("orders are cut at the accounts' own midnights", async () => {
     await db()`insert into offer_costs (offer_id, brand_id, currency, payment_fee_bp, payment_fee_fixed_minor, variable_cost_minor) values (${ids.offers.masterclass}, ${brand}, 'PHP', 0, 0, 0)`;
     for (const d of ["2026-12-07", "2026-12-08", "2026-12-09"]) await insight(A, d, 0n, 0);
@@ -355,7 +384,7 @@ describe("where the figures come from", () => {
     await expect(withBrandScope([ids.brands.shop], (tx) => ownerNumbers(tx, brand, acct, W, NINE))).rejects.toThrow();
   });
 
-  it("the last change names who made it, and tonight comes from the day sheet", async () => {
+  it("the last change names who made it, and tonight is read live from the stored plan", async () => {
     const changed = at("2026-12-06", "22:05");
     await db()`delete from autopilot_decisions where brand_id = ${brand} and key = 'cycle:on-last'`;
     await sys((tx) => recordDecision(tx, {
@@ -381,12 +410,24 @@ describe("where the figures come from", () => {
       holdCounts: { economics: 1, evidence: 0, capacity: 0, authority: 0 }, recordKeys: [] }] };
     await db()`insert into cycle_summaries (brand_id, kind, cycle_date, body) values (${brand}, 'daily', '2026-12-10', ${db().json(sheet as never)})
       on conflict (brand_id, kind, cycle_date) do update set body = excluded.body`;
+    // a stored sheet is a snapshot: tonight is read live from the stored plan (two actions, PHP 300/day) and its hold records
+    const [p] = await db()<{ id: string }[]>`insert into daily_plans (brand_id, ad_account_meta_id, cycle_date, version, status, currency, published_at, review_closes_at, submitted_by, summary)
+      values (${brand}, ${acct}, '2026-12-10', 1, 'published', 'PHP', ${at("2026-12-10", "20:00")}, ${at("2026-12-10", "22:00")}, 'test', 'Tonight') returning id`;
+    for (const [i, impact] of [PHP(200), PHP(100)].entries()) {
+      await db()`insert into plan_actions (plan_id, brand_id, ad_account_meta_id, kind, level, meta_id, idempotency_key, spend_impact_minor, exec_status)
+        values (${p.id}, ${brand}, ${acct}, 'budget_increase', 'adset', ${`demo_on_t${i}`}, ${`plan:on:${p.id}:${i}`}, ${impact}, 'not_dispatched')`;
+    }
+    await sys((tx) => recordDecision(tx, { brandId: brand, key: `cycle-hold:${acct}:2026-12-10:${A}`, kind: "hold", adAccountId: acct, adsetMetaId: A, rationale: "Held", statusReason: "Held",
+      status: "held", budgetChangeMinor: PHP(450), currency: "PHP", ruleRef: "cycle:noon", source: "loop", createdAt: at("2026-12-10", "12:00"),
+      evidence: { disposition: "held", links: {}, expected: null, target: A, subject: "Winner", category: "economics" } }, { notion: false }));
     try {
       n = await sys((tx) => ownerNumbers(tx, brand, acct, W, NINE));
-      expect(n.tonight).toEqual({ deltaMinor: PHP(600), actions: 3, vetoUntil: at("2026-12-10", "22:00"), heldMinor: PHP(450) });
-      expect(typeof n.roomLeftMinor === "bigint" || n.roomLeftMinor === null).toBe(true);
+      expect(n.tonight).toEqual({ deltaMinor: PHP(300), actions: 2, vetoUntil: at("2026-12-10", "22:00"), heldMinor: PHP(450) });
+      expect(typeof n.roomLeftMinor === "bigint" || n.roomLeftReason !== null).toBe(true);
     } finally {
       await db()`delete from cycle_summaries where brand_id = ${brand} and kind = 'daily'`;
+      await db()`delete from daily_plans where id = ${p.id}`;
+      await db()`delete from autopilot_decisions where brand_id = ${brand} and starts_with(key, 'cycle-hold:')`;
     }
   });
 });

@@ -9,7 +9,8 @@ import { accountContext } from "@/domain/guards";
 import { effectivePolicy } from "@/domain/policy";
 import { recordDecision, type DecisionInput } from "@/autopilot/decisions";
 import { getSettings } from "@/autopilot/settings";
-import { manilaAt } from "./clock";
+import { manilaAt, manilaDate } from "./clock";
+import { cycleState } from "./authorization";
 import type { DecisionEvidence } from "./evidence";
 import type { Hold, HoldCategory } from "./moves";
 import { toAction, toPlan, type PlanActionRow, type PlanRow } from "./plans";
@@ -370,70 +371,127 @@ export interface DaySheet { date: string; writtenAt: string; accounts: DaySheetA
 /** Actions that are part of tonight's run: not vetoed, removed or ended without running. */
 const TONIGHT_EXEC = ["not_dispatched", "deferred", "dispatched", "executed", "ambiguous"];
 
-/** Today's room left in the account's general budget (the 10 PM run's own check); null when it cannot be read. */
-export async function roomLeft(tx: Db, brandId: string, accountId: string, currency: string): Promise<bigint | null> {
+/**
+ * "Will run tonight": the one filter for tonight's change and action count (the day sheet, the strip, Home and the chat). An
+ * action counts while its run state can still run or has run, it is not disapproved or invalidated, and it is not a materially
+ * edited action still waiting for approval (the 10 PM run never sends one: silence does not cover an edit).
+ */
+export function willRunTonight(a: Pick<PlanActionRow, "execStatus" | "reviewStatus" | "materialEdit">): boolean {
+  return TONIGHT_EXEC.includes(a.execStatus) && !["disapproved", "invalidated"].includes(a.reviewStatus) && !(a.materialEdit && a.reviewStatus === "pending");
+}
+
+/** Why the room left could not be given (chosen here, plain words). */
+export const ROOM_NOT_CONNECTED = "This account is not connected";
+export const ROOM_OTHER_CURRENCY = "This account reports in another currency";
+export const ROOM_UNREADABLE = "Could not be read";
+
+/** Today's room left in the account's general budget (the 10 PM run's own check), or why it cannot be given. */
+export async function roomLeftWhy(tx: Db, brandId: string, accountId: string, currency: string): Promise<{ minor: bigint; reason: null } | { minor: null; reason: string }> {
   try {
     // its own savepoint: a failed read here leaves the day sheet's other figures standing
     return await savepoint(tx, async (sp) => {
       const ctx = await accountContext(sp, brandId, accountId);
-      if (!ctx?.currency || ctx.currency !== currency) return null;
+      if (!ctx?.currency) return { minor: null, reason: ROOM_NOT_CONNECTED };
+      if (ctx.currency !== currency) return { minor: null, reason: ROOM_OTHER_CURRENCY };
       const policy = await effectivePolicy(sp, brandId, accountId);
       const h = await budgetHeadroom(sp, { tenantId: ctx.tenantId, brandId, adAccountId: accountId, budgetOwnerMetaId: null, currency, policy });
-      if (!h.ok) return 0n;
-      return h.checks.reduce<bigint | null>((m, c) => (m === null || c.limit - c.used < m ? c.limit - c.used : m), null);
+      if (!h.ok) return { minor: 0n, reason: null };
+      const m = h.checks.reduce<bigint | null>((x, c) => (x === null || c.limit - c.used < x ? c.limit - c.used : x), null);
+      return m === null ? { minor: null, reason: ROOM_UNREADABLE } : { minor: m, reason: null };
     });
-  } catch {
-    return null;
+  } catch (e) {
+    log.warn("records: room left could not be read", { brandId, error: (e as Error)?.constructor?.name ?? "unknown" });
+    return { minor: null, reason: ROOM_UNREADABLE };
   }
 }
 
+/** Today's room left in the account's general budget; null when it cannot be given (`roomLeftWhy` says why). */
+export async function roomLeft(tx: Db, brandId: string, accountId: string, currency: string): Promise<bigint | null> {
+  return (await roomLeftWhy(tx, brandId, accountId, currency)).minor;
+}
+
+/** What one account's plan does tonight, from the live stored plan and records (see `tonight`). */
+export interface Tonight {
+  accountId: string; date: string; currency: string;
+  /** The current plan version (null: no plan), its stored status and the veto deadline it stores (review_closes_at). */
+  planId: string | null; planVersion: number | null; planStatus: string | null; vetoUntil: Date | null;
+  /** The cycle is live for this account (switched on, not stopped, and the account has a standing authorization). */
+  live: boolean;
+  /** Why there is no plan, when there is none and it is known. */
+  noPlanReason: string | null;
+  /** Tonight's change and the number of actions that will run (`willRunTonight`). */
+  deltaMinor: bigint; actions: number;
+  /** Held spend (each target once, its largest amount) and the holds per group, from the stored hold records. */
+  heldMinor: bigint; holdCounts: Record<HoldCategory, number>;
+  /** The day's record keys (holds, omissions, the no-plan day, and what ran or did not run). */
+  recordKeys: string[];
+}
+
 /**
- * The day sheet (D2): one per brand and Manila date in `cycle_summaries` kind 'daily', rewritten whole each time. Per account:
- * the plan or why there is none, tonight's change and action count, the veto deadline, room left, held spend, holds by group
- * and that day's record keys. Database only; it reads records, it never decides anything.
+ * The one answer to "what will happen tonight" for an account and Manila date (default: today), read live from the CURRENT plan
+ * version's stored actions, the plan's stored deadline and the stored records: the strip, Home, the chat and the day sheet all
+ * call it, so an owner's approve, disapprove or edit shows at once. Read-only; it decides nothing and writes nothing.
+ */
+export async function tonight(tx: Db, brandId: string, accountId: string, now: Date, date: string = manilaDate(now)): Promise<Tonight> {
+  const [row] = await tx`select * from daily_plans where brand_id = ${brandId} and ad_account_meta_id = ${accountId} and cycle_date = ${date}::date and status <> 'superseded' order by version desc limit 1`;
+  const plan = row ? toPlan(row) : null;
+  const [acct] = await tx<{ currency: string | null }[]>`select ma.currency from asset_grants g join meta_assets ma on ma.id = g.asset_id where g.brand_id = ${brandId} and g.kind = 'ad_account' and g.meta_id = ${accountId}`;
+  const currency = plan?.currency ?? acct?.currency ?? "";
+  const actions = plan ? (await tx`select * from plan_actions where plan_id = ${plan.id} order by priority, created_at, id`).map(toAction) : [];
+  const run = actions.filter(willRunTonight);
+  const prefix = `${accountId}:${date}:`;
+  const dayRecords = await tx<{ key: string; status: string; status_reason: string | null; evidence: Record<string, unknown>; budget_change_minor: bigint | null }[]>`
+    select key, status, status_reason, evidence, budget_change_minor from autopilot_decisions where brand_id = ${brandId}
+      and (key like ${`cycle-hold:${prefix}%`} or key like ${`cycle-omit:${prefix}%`} or key = ${keys.day(accountId, date)}
+        or key = any(${actions.flatMap((a) => [keys.ran(a.id), keys.notRun(a.id)])}))
+    order by key`;
+  const holdCounts: Record<HoldCategory, number> = { economics: 0, evidence: 0, capacity: 0, authority: 0 };
+  // held spend counts each target once: the largest amount among that target's holds (two holds on one ad set are one budget)
+  const heldByTarget = new Map<string, bigint>();
+  for (const h of dayRecords.filter((r) => r.key.startsWith("cycle-hold:"))) {
+    const cat = h.evidence?.category as HoldCategory | undefined;
+    if (cat && cat in holdCounts) holdCounts[cat] += 1;
+    if (h.budget_change_minor === null || BigInt(h.budget_change_minor) <= 0n) continue;
+    const target = heldTarget(h);
+    const amount = BigInt(h.budget_change_minor);
+    if ((heldByTarget.get(target) ?? 0n) < amount) heldByTarget.set(target, amount);
+  }
+  // the day's own record says why; else, from 8 PM, the reason follows when the cycle was switched on (never NO_PLAN for a day nothing was due)
+  const [cs] = await tx<{ enabled: boolean; enabled_at: Date | null }[]>`select enabled, enabled_at from cycle_settings where brand_id = ${brandId}`;
+  const dayRecord = dayRecords.find((r) => r.key === keys.day(accountId, date));
+  const reason = plan ? null : dayRecord ? dayRecord.status_reason ?? NO_PLAN : now >= manilaAt(date, "20:00") ? noPlanReason(cs, date) : null;
+  const state = await cycleState(tx, brandId, now);
+  const live = state.live && state.accounts.some((a) => a.id === accountId && !!a.authorization);
+  return {
+    accountId, date, currency, planId: plan?.id ?? null, planVersion: plan?.version ?? null, planStatus: plan?.status ?? null, vetoUntil: plan?.reviewClosesAt ?? null,
+    live, noPlanReason: reason, deltaMinor: run.reduce((x, a) => x + a.spendImpactMinor, 0n), actions: run.length,
+    heldMinor: [...heldByTarget.values()].reduce((x, y) => x + y, 0n), holdCounts, recordKeys: dayRecords.map((r) => r.key),
+  };
+}
+
+/** A hold record's target: `evidence.target`; an older row's key without the ":2", ":3" suffix of a second hold on the same target. */
+export const heldTarget = (h: { key: string; evidence: Record<string, unknown> | null }) =>
+  typeof h.evidence?.target === "string" ? h.evidence.target : h.key.replace(/:\d+$/, "");
+
+/**
+ * The day sheet (D2): one per brand and Manila date in `cycle_summaries` kind 'daily', rewritten whole each time: the stored
+ * snapshot for history and for past days. Per account, `tonight`'s answer at the time of writing (the plan or why there is none,
+ * tonight's change and action count, the veto deadline, held spend, holds by group, the day's record keys) and the room left.
+ * Database only; it reads records, it never decides anything. Screens read `tonight` for today and this sheet for a past date.
  */
 export async function writeDaySheet(tx: Db, brandId: string, date: string, now: Date): Promise<DaySheet> {
   const s = await getSettings(tx, brandId);
-  const plans = (await tx`select * from daily_plans where brand_id = ${brandId} and cycle_date = ${date}::date and status <> 'superseded' order by ad_account_meta_id, version desc`).map(toPlan);
-  const accountIds = [...new Set([...s.accountIds, ...plans.map((p) => p.adAccountMetaId)])].sort();
-  const [cs] = await tx<{ enabled: boolean; enabled_at: Date | null }[]>`select enabled, enabled_at from cycle_settings where brand_id = ${brandId}`;
-  const dueReason = noPlanReason(cs, date);
+  const plans = await tx<{ ad_account_meta_id: string }[]>`select distinct ad_account_meta_id from daily_plans where brand_id = ${brandId} and cycle_date = ${date}::date and status <> 'superseded'`;
+  const accountIds = [...new Set([...s.accountIds, ...plans.map((p) => p.ad_account_meta_id)])].sort();
   const accounts: DaySheetAccount[] = [];
   for (const accountId of accountIds) {
-    const plan = plans.find((p) => p.adAccountMetaId === accountId) ?? null;
-    const [acct] = await tx<{ currency: string | null }[]>`select ma.currency from asset_grants g join meta_assets ma on ma.id = g.asset_id where g.brand_id = ${brandId} and g.kind = 'ad_account' and g.meta_id = ${accountId}`;
-    const currency = plan?.currency ?? acct?.currency ?? "";
-    const actions = plan ? (await tx`select * from plan_actions where plan_id = ${plan.id} order by priority, created_at, id`).map(toAction) : [];
-    const tonight = actions.filter((a) => TONIGHT_EXEC.includes(a.execStatus) && !["disapproved", "invalidated"].includes(a.reviewStatus));
-    const prefix = `${accountId}:${date}:`;
-    const dayRecords = await tx<{ key: string; status: string; status_reason: string | null; evidence: Record<string, unknown>; budget_change_minor: bigint | null }[]>`
-      select key, status, status_reason, evidence, budget_change_minor from autopilot_decisions where brand_id = ${brandId}
-        and (key like ${`cycle-hold:${prefix}%`} or key like ${`cycle-omit:${prefix}%`} or key = ${keys.day(accountId, date)}
-          or key = any(${actions.flatMap((a) => [keys.ran(a.id), keys.notRun(a.id)])}))
-      order by key`;
-    const holdRows = dayRecords.filter((r) => r.key.startsWith("cycle-hold:"));
-    const holdCounts: Record<HoldCategory, number> = { economics: 0, evidence: 0, capacity: 0, authority: 0 };
-    // held spend counts each target once: the largest amount among that target's holds (two holds on one ad set are one budget)
-    const heldByTarget = new Map<string, bigint>();
-    for (const h of holdRows) {
-      const cat = h.evidence?.category as HoldCategory | undefined;
-      if (cat && cat in holdCounts) holdCounts[cat] += 1;
-      if (h.budget_change_minor === null || BigInt(h.budget_change_minor) <= 0n) continue;
-      // an older row has no `evidence.target`: its key without the ":2", ":3" suffix of a second hold on the same target
-      const target = typeof h.evidence?.target === "string" ? h.evidence.target : h.key.replace(/:\d+$/, "");
-      const amount = BigInt(h.budget_change_minor);
-      if ((heldByTarget.get(target) ?? 0n) < amount) heldByTarget.set(target, amount);
-    }
-    const held = [...heldByTarget.values()].reduce((x, y) => x + y, 0n);
-    // the day's own record says why; else, from 8 PM, the reason follows when the cycle was switched on (never NO_PLAN for a day nothing was due)
-    const dayRecord = dayRecords.find((r) => r.key === keys.day(accountId, date));
-    const reason = plan ? null : dayRecord ? dayRecord.status_reason ?? NO_PLAN : now >= manilaAt(date, "20:00") ? dueReason : null;
-    const room = currency ? await roomLeft(tx, brandId, accountId, currency) : null;
+    const t = await tonight(tx, brandId, accountId, now, date);
+    const room = t.currency ? await roomLeft(tx, brandId, accountId, t.currency) : null;
     accounts.push({
-      accountId, currency, planId: plan?.id ?? null, planVersion: plan?.version ?? null, noPlanReason: reason,
-      tonightDeltaMinor: tonight.reduce((x, a) => x + a.spendImpactMinor, 0n).toString(), tonightActions: tonight.length,
-      vetoUntil: plan?.reviewClosesAt ? plan.reviewClosesAt.toISOString() : null, roomLeftMinor: room === null ? null : room.toString(),
-      heldMinor: held.toString(), holdCounts, recordKeys: dayRecords.map((r) => r.key),
+      accountId, currency: t.currency, planId: t.planId, planVersion: t.planVersion, noPlanReason: t.noPlanReason,
+      tonightDeltaMinor: t.deltaMinor.toString(), tonightActions: t.actions,
+      vetoUntil: t.vetoUntil ? t.vetoUntil.toISOString() : null, roomLeftMinor: room === null ? null : room.toString(),
+      heldMinor: t.heldMinor.toString(), holdCounts: t.holdCounts, recordKeys: t.recordKeys,
     });
   }
   const sheet: DaySheet = { date, writtenAt: now.toISOString(), accounts };

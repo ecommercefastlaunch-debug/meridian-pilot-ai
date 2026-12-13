@@ -147,9 +147,9 @@ describe("allowed moves and the profit rule", () => {
     expect(ok.moves[0].proposed).toMatchObject({ endAt: new Date(START.getTime() + 4 * 86_400_000).toISOString(), maxCommitmentMinor: "120000" });
     const close = allowedMoves(input({ candidates: cands(1), authorizationExpiresAt: new Date(START.getTime() + 2 * 86_400_000) }));
     expect(close.moves).toEqual([]);
-    expect(close.holds).toContainEqual({ subject: "Testing", category: "authority", reason: "Too close to the last day of your authorization to finish a test" });
+    expect(close.holds).toContainEqual({ subject: "Testing", category: "authority", testing: true, reason: "Too close to the last day of your authorization to finish a test" });
     const none = allowedMoves(input({ candidates: cands(1), authorizationExpiresAt: null }));
-    expect(none.holds).toContainEqual({ subject: "Testing", category: "authority", reason: "A new test needs the last day of your authorization, so it ends on time. Set one in Setup" });
+    expect(none.holds).toContainEqual({ subject: "Testing", category: "authority", testing: true, reason: "A new test needs the last day of your authorization, so it ends on time. Set one in Setup" });
     // no launch, nothing listed for tomorrow (the same block applies), and no hold says a test is offered
     const many = allowedMoves(input({ candidates: cands(5), authorizationExpiresAt: null }));
     for (const r of [none, many]) {
