@@ -31,7 +31,11 @@ export const NO_EVIDENCE = "No decisions recorded for this campaign's ad sets ye
  * has no word for are named here: an increase still being measured, one that was set back, and one with no figure to show.
  */
 export const MEASURING = "Still measuring";
-export const REVERSED = "Reversed";
+/**
+ * An increase whose reverse ran, in words apart from Autopilot's "Reverse" (a reverse only proposed): "Set back to PHP 1,000/day
+ * on Dec 8", with the record's own earlier budget and the day the reverse ran (the account's date; left out when not stored).
+ */
+export const reversedText = (previousMinor: bigint, currency: string, on: string | null) => `Set back to ${perDay(previousMinor, currency)}${on ? ` on ${shortDate(on)}` : ""}`;
 /** An increase with no figure to show (its review expired, or it was held before it could be measured), with the stored reason. */
 export const notMeasured = (reason: string | null) => `Not measured${reason ? `: ${untrustedText(reason, 160)}` : ""}`;
 export const LIMIT_NOT_RECORDED = "limit not recorded";
@@ -89,7 +93,7 @@ const numOrNull = (v: unknown): number | null => (typeof v === "number" && Numbe
 interface IncreaseRow {
   campaign: string; owner: string; owner_level: string; owner_name: string | null; current: bigint | null; previous_budget_minor: bigint; new_budget_minor: bigint; currency: string;
   effective_at: Date; account_timezone: string; status: string; status_reason: string | null; assessment: Record<string, unknown> | null; offer_id: string | null;
-  economics_version: number | null; audience_ref: string | null; edits_checked: EditsChecked | null;
+  economics_version: number | null; audience_ref: string | null; edits_checked: EditsChecked | null; resolved_at: Date | null;
 }
 
 /** Memoized reads shared by every line of one call: a limit per (offer, version), an audience name per ref. */
@@ -131,7 +135,9 @@ function verdictOf(r: IncreaseRow): { words: string; figures: boolean } {
   switch (r.status) {
     case "unresolved": return { words: MEASURING, figures: false };
     case "expired": return { words: notMeasured(r.status_reason), figures: false };
-    case "reversed": return { words: REVERSED, figures: !!r.assessment };
+    case "reversed": return {
+      words: reversedText(BigInt(r.previous_budget_minor), r.currency, r.resolved_at ? localDate(r.account_timezone, new Date(r.resolved_at)) : null), figures: !!r.assessment,
+    };
     default: // passed, held
       if (!r.assessment || !isVerdict(v)) return { words: notMeasured(r.status_reason), figures: false };
       return { words: verdictWords(v), figures: true };
@@ -157,7 +163,7 @@ export async function campaignLines(tx: Db, brandId: string, accountIds: string[
   const increases = await tx<IncreaseRow[]>`
     select distinct on (o.campaign_meta_id) o.campaign_meta_id as campaign, r.budget_owner_meta_id as owner, o.level as owner_level, o.name as owner_name, o.daily_budget_minor as current,
       r.previous_budget_minor, r.new_budget_minor, r.currency, r.effective_at, r.account_timezone, r.status, r.status_reason, r.assessment, r.offer_id, r.economics_version, r.audience_ref,
-      r.edits_checked
+      r.edits_checked, r.resolved_at
     from increase_records r join meta_objects o on o.brand_id = r.brand_id and o.meta_id = r.budget_owner_meta_id and o.ad_account_meta_id = r.ad_account_meta_id
     where r.brand_id = ${brandId} and r.ad_account_meta_id = any(${accountIds}) and o.level in ('campaign', 'adset') and o.campaign_meta_id is not null
       and (${only}::text is null or o.campaign_meta_id = ${only})
@@ -314,7 +320,8 @@ export async function campaignEvidence(tx: Db, brandId: string, campaignMetaId: 
     const ev = actionId ? choiceOf.get(actionId) : undefined;
     const mine = !!ev && !!o.viewer.userId && ev.user_id === o.viewer.userId;
     const notRun = disposition && !["ran", "held", "judged", "retired"].includes(disposition);
-    const why = notRun && r.status_reason ? untrustedText(r.status_reason, 200) : "";
+    // a veto's label already says it was disapproved: its stored reason ("Disapproved") is not repeated
+    const why = notRun && disposition !== "vetoed" && r.status_reason ? untrustedText(r.status_reason, 200) : "";
     const label = disposition === "vetoed" && mine && ev?.choice === "disapprove" ? VETOED_BY_YOU : DISPOSITION[disposition ?? ""] ?? (r.status === "held" ? DISPOSITION.held : "Recorded");
     const status = `${label}${why && why !== reason ? `: ${why}` : ""}`;
     const failed = Array.isArray(e.failedChecks) ? e.failedChecks.filter((x): x is string => typeof x === "string").map((x) => untrustedText(x, 60)).filter(Boolean) : [];

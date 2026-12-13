@@ -129,9 +129,13 @@ describe("the campaign line", () => {
   });
 
   it("after a reverse the line states the record's move and the budget now", async () => {
-    await raise({ status: "reversed", assessment: assessment({ verdict: "reverse" }) });
+    const { recordId } = await raise({ status: "reversed", assessment: assessment({ verdict: "reverse" }) });
+    await db()`update increase_records set resolved_at = ${at("2026-12-08", "22:03")} where id = ${recordId}`;
     await db()`update meta_objects set daily_budget_minor = ${PHP(1000)} where brand_id = ${brand} and meta_id = 'adset61_a'`;
-    expect(await lineOf()).toBe(`${MOVE} · now PHP 1,000/day · +PHP 1,000 spend, +2 purchases · cost per extra purchase PHP 500 (limit PHP 400) · Reversed · Observed before and after`);
+    const text = await lineOf();
+    expect(text).toBe(`${MOVE} · now PHP 1,000/day · +PHP 1,000 spend, +2 purchases · cost per extra purchase PHP 500 (limit PHP 400) · Set back to PHP 1,000/day on Dec 8 · Observed before and after`);
+    // a reverse that ran never reads like Autopilot's "Reverse" (one only proposed)
+    expect(text).not.toMatch(/\bReverse/);
   });
 
   it("a measured result checked by snapshots only says so after the observed label", async () => {
@@ -304,9 +308,9 @@ describe("the evidence section", () => {
     await record({ key: `cycle-not:${vetoed.id}`, kind: "pause", adset: "adset61_a", campaign: "camp61_a", rationale: "Pause the ad set", status: "rejected", statusReason: "Disapproved",
       evidence: { disposition: "vetoed", links: { actionId: vetoed.id, review: { choice: "disapprove", via: "app", at: at("2026-12-10", "20:40").toISOString() } } }, at: at("2026-12-10", "22:00") });
     const mine = await sys((tx) => campaignEvidence(tx, brand, "camp61_a", { viewer: { role: "owner", userId: owner.id } }));
-    expect(mine[0]).toMatchObject({ status: "Not run: you disapproved it: Disapproved", choice: "You disapproved in the app, Dec 10, 8:40 PM" });
+    expect(mine[0]).toMatchObject({ status: "Not run: you disapproved it", choice: "You disapproved in the app, Dec 10, 8:40 PM" });
     const other = await sys((tx) => campaignEvidence(tx, brand, "camp61_a", { viewer: { role: "owner", userId: "00000000-0000-4000-8000-0000000000ff" } }));
-    expect(other[0].status).toBe("Not run: it was disapproved: Disapproved");
+    expect(other[0].status).toBe("Not run: it was disapproved");
     // the record's stored choice (in the app, 8:40 PM) wins over a later event on the plan (in chat)
     await db()`insert into plan_review_events (brand_id, plan_id, action_id, plan_version, user_id, choice, via, at) values (${brand}, ${p.id}, null, 1, ${owner.id}, 'approve', 'chat', ${at("2026-12-10", "21:00")})`;
     expect((await sys((tx) => campaignEvidence(tx, brand, "camp61_a", { viewer: { role: "owner", userId: owner.id } })))[0].choice).toMatch(/disapproved in the app, Dec 10, 8:40 PM$/);
