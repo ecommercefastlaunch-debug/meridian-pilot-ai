@@ -34,6 +34,19 @@ import { toAction, toPlan, type PlanActionRow, type PlanRow } from "./plans";
 
 export const OBSERVED_LABEL = "Observed before and after";
 export const NO_PLAN = "No plan was made: the noon call did not arrive";
+/** The day automation was switched on after noon: no plan was due, so none is missing. */
+export const SWITCHED_ON_LATE = "Automation was switched on after noon, so no plan was due";
+
+/**
+ * Why a Manila date has no plan, judged by when the daily cycle was switched on: on before that day's noon -> NO_PLAN; switched on
+ * later that day -> SWITCHED_ON_LATE; off, or switched on after the day -> null (nothing was due, nothing to say).
+ */
+export function noPlanReason(cs: { enabled: boolean; enabled_at: Date | null } | undefined, date: string): string | null {
+  if (!cs?.enabled || !cs.enabled_at) return null;
+  if (cs.enabled_at <= manilaAt(date, "12:00")) return NO_PLAN;
+  if (cs.enabled_at < manilaAt(date, "24:00")) return SWITCHED_ON_LATE;
+  return null;
+}
 export const LATER_VERSION = "Chosen in a later version of the plan";
 /** Every record key below except `cycle:` (a change that ran) starts with it; readers of lessons leave them out. */
 export const RECORD_ONLY_PREFIX = "cycle-";
@@ -100,8 +113,11 @@ function figuresOf(m: Record<string, unknown> | null | undefined): Record<string
 export const RECORD_MISSING_TITLE = "A decision record was not saved";
 const RECORD_MISSING_BODY = "Ads Pilot could not save the record of a decision. What runs is not affected; the next routine writes it again where it can.";
 
-/** Runs fn in a savepoint of the caller's transaction (or a new transaction on the pool), so its failure rolls back only itself. */
-function savepoint<T>(db: Db, fn: (sp: Db) => Promise<T>): Promise<T> {
+/**
+ * Runs fn in a savepoint of the caller's transaction (or a new transaction on the pool), so its failure rolls back only itself.
+ * The one helper for this (records.ts, revalidate.ts): fn must run every statement on the handle it is given.
+ */
+export function savepoint<T>(db: Db, fn: (sp: Db) => Promise<T>): Promise<T> {
   return ("begin" in db ? db.begin((t) => fn(t as unknown as Db)) : (db as unknown as { savepoint: (f: (sp: Db) => Promise<T>) => Promise<T> }).savepoint(fn)) as Promise<T>;
 }
 
@@ -234,7 +250,9 @@ export function notRunDisposition(a: Pick<PlanActionRow, "execStatus" | "reviewS
 /** Records each of these actions that ended without running, each in its own savepoint (see `safely`). */
 export async function recordNotRunRows(tx: Db, brandId: string, actionIds: string[], now: Date): Promise<void> {
   if (actionIds.length === 0) return;
-  const rows = (await tx`select * from plan_actions where brand_id = ${brandId} and id = any(${actionIds}) order by created_at, id`).map(toAction);
+  // even the read runs in a savepoint: a failure here raises the alert and the routine goes on with the same result
+  let rows: PlanActionRow[] = [];
+  await safely(tx, brandId, "cycle-not:read", async (sp) => { rows = (await sp`select * from plan_actions where brand_id = ${brandId} and id = any(${actionIds}) order by created_at, id`).map(toAction); });
   for (const a of rows) {
     const d = notRunDisposition(a);
     if (!d) continue;
@@ -266,7 +284,7 @@ export async function recordNoon(tx: Db, brandId: string, accountId: string, dat
         ...base, key, kind: "hold", adsetMetaId: h.metaId ?? null, testId: h.testId ?? null, rationale: text(h.reason) || "Held", statusReason: text(h.reason) || null, status: "held",
         budgetChangeMinor: amount,
         evidence: {
-          disposition: "held", links: { ...links, ...(h.candidateKey ? { candidateKey: h.candidateKey } : {}) }, expected: null, subject: text(h.subject, 200), category: h.category,
+          disposition: "held", links: { ...links, ...(h.candidateKey ? { candidateKey: h.candidateKey } : {}) }, expected: null, target: holdTarget(h), subject: text(h.subject, 200), category: h.category,
           failedChecks: h.failedChecks ?? [], figures: { ...figuresOf(h.metrics), amountMinor: amount?.toString() ?? null, category: h.category },
         },
       });
@@ -283,7 +301,10 @@ export async function recordNoon(tx: Db, brandId: string, accountId: string, dat
       };
       const figures = { ...figuresOf(m.metrics), spendImpactMinor: String(m.spendImpactMinor) };
       if (chosen.has(m.moveId)) {
-        // chosen now after an earlier version left it out: that record says so; otherwise nothing is written for a chosen move
+        // chosen now after an earlier version left it out: that record says so; otherwise nothing is written for a chosen move.
+        // Not reachable through submitPlan today (one submission per account and day, ALREADY_SUBMITTED), so a later version
+        // cannot exist yet; kept so that a record never claims "omitted" for a move a later version did choose, should a
+        // second submission ever be allowed (tests/56 drives it by calling recordNoon again).
         const [prior] = await tx<{ status: string }[]>`select status from autopilot_decisions where brand_id = ${brandId} and key = ${key}`;
         if (prior && prior.status === "held") {
           await recordOnly(tx, { ...common, status: "planned", statusReason: LATER_VERSION, evidence: { disposition: "omitted", links: moveLinks, expected: text(m.reason) || null, figures } });
@@ -318,7 +339,7 @@ export async function recordTest(tx: Db, brandId: string, testId: string, state:
   const [t] = await tx<{ id: string; ad_account_meta_id: string; campaign_meta_id: string | null; adset_meta_id: string | null; ad_meta_id: string | null; state: string; state_reason: string | null; currency: string; candidate_id: string | null }[]>`
     select id, ad_account_meta_id, campaign_meta_id, adset_meta_id, ad_meta_id, state, state_reason, currency, candidate_id from discovery_tests where id = ${testId} and brand_id = ${brandId}`;
   if (!t) return;
-  const [c] = t.candidate_id ? await tx<{ key: string }[]>`select key from discovery_candidates where id = ${t.candidate_id}` : [];
+  const [c] = t.candidate_id ? await tx<{ key: string }[]>`select key from discovery_candidates where id = ${t.candidate_id} and brand_id = ${brandId}` : [];
   const kind: DecisionInput["kind"] = state === "retired" || t.state === "stopped" ? "stop_test" : t.state === "ready_to_scale" ? "promote" : "continue";
   const reason = state === "retired" ? "Retired, not retried automatically" : text(t.state_reason) || t.state;
   await recordOnly(tx, {
@@ -328,11 +349,11 @@ export async function recordTest(tx: Db, brandId: string, testId: string, state:
   });
 }
 
-/** A day on which no plan was made for the account: one record with NO_PLAN (written at 8 AM the next day). */
-export async function recordNoPlanDay(tx: Db, brandId: string, accountId: string, date: string, now: Date): Promise<void> {
+/** A day on which no plan was made for the account: one record with its reason, NO_PLAN by default (written at 8 AM the next day). */
+export async function recordNoPlanDay(tx: Db, brandId: string, accountId: string, date: string, now: Date, reason: string = NO_PLAN): Promise<void> {
   const [a] = await tx<{ currency: string | null }[]>`select ma.currency from asset_grants g join meta_assets ma on ma.id = g.asset_id where g.brand_id = ${brandId} and g.kind = 'ad_account' and g.meta_id = ${accountId}`;
   await recordOnly(tx, {
-    brandId, key: keys.day(accountId, date), kind: "no_action", adAccountId: accountId, rationale: NO_PLAN, status: statusOf("no_plan"), statusReason: NO_PLAN,
+    brandId, key: keys.day(accountId, date), kind: "no_action", adAccountId: accountId, rationale: reason, status: statusOf("no_plan"), statusReason: reason,
     currency: a?.currency ?? null, ruleRef: "cycle:day", source: "loop", createdAt: now, evidence: { disposition: "no_plan", links: {}, expected: null },
   });
 }
@@ -350,7 +371,7 @@ export interface DaySheet { date: string; writtenAt: string; accounts: DaySheetA
 const TONIGHT_EXEC = ["not_dispatched", "deferred", "dispatched", "executed", "ambiguous"];
 
 /** Today's room left in the account's general budget (the 10 PM run's own check); null when it cannot be read. */
-async function roomLeft(tx: Db, brandId: string, accountId: string, currency: string): Promise<bigint | null> {
+export async function roomLeft(tx: Db, brandId: string, accountId: string, currency: string): Promise<bigint | null> {
   try {
     // its own savepoint: a failed read here leaves the day sheet's other figures standing
     return await savepoint(tx, async (sp) => {
@@ -375,6 +396,8 @@ export async function writeDaySheet(tx: Db, brandId: string, date: string, now: 
   const s = await getSettings(tx, brandId);
   const plans = (await tx`select * from daily_plans where brand_id = ${brandId} and cycle_date = ${date}::date and status <> 'superseded' order by ad_account_meta_id, version desc`).map(toPlan);
   const accountIds = [...new Set([...s.accountIds, ...plans.map((p) => p.adAccountMetaId)])].sort();
+  const [cs] = await tx<{ enabled: boolean; enabled_at: Date | null }[]>`select enabled, enabled_at from cycle_settings where brand_id = ${brandId}`;
+  const dueReason = noPlanReason(cs, date);
   const accounts: DaySheetAccount[] = [];
   for (const accountId of accountIds) {
     const plan = plans.find((p) => p.adAccountMetaId === accountId) ?? null;
@@ -383,23 +406,31 @@ export async function writeDaySheet(tx: Db, brandId: string, date: string, now: 
     const actions = plan ? (await tx`select * from plan_actions where plan_id = ${plan.id} order by priority, created_at, id`).map(toAction) : [];
     const tonight = actions.filter((a) => TONIGHT_EXEC.includes(a.execStatus) && !["disapproved", "invalidated"].includes(a.reviewStatus));
     const prefix = `${accountId}:${date}:`;
-    const dayRecords = await tx<{ key: string; status: string; evidence: Record<string, unknown>; budget_change_minor: bigint | null }[]>`
-      select key, status, evidence, budget_change_minor from autopilot_decisions where brand_id = ${brandId}
+    const dayRecords = await tx<{ key: string; status: string; status_reason: string | null; evidence: Record<string, unknown>; budget_change_minor: bigint | null }[]>`
+      select key, status, status_reason, evidence, budget_change_minor from autopilot_decisions where brand_id = ${brandId}
         and (key like ${`cycle-hold:${prefix}%`} or key like ${`cycle-omit:${prefix}%`} or key = ${keys.day(accountId, date)}
           or key = any(${actions.flatMap((a) => [keys.ran(a.id), keys.notRun(a.id)])}))
       order by key`;
     const holdRows = dayRecords.filter((r) => r.key.startsWith("cycle-hold:"));
     const holdCounts: Record<HoldCategory, number> = { economics: 0, evidence: 0, capacity: 0, authority: 0 };
-    let held = 0n;
+    // held spend counts each target once: the largest amount among that target's holds (two holds on one ad set are one budget)
+    const heldByTarget = new Map<string, bigint>();
     for (const h of holdRows) {
       const cat = h.evidence?.category as HoldCategory | undefined;
       if (cat && cat in holdCounts) holdCounts[cat] += 1;
-      if (h.budget_change_minor !== null && BigInt(h.budget_change_minor) > 0n) held += BigInt(h.budget_change_minor);
+      if (h.budget_change_minor === null || BigInt(h.budget_change_minor) <= 0n) continue;
+      // an older row has no `evidence.target`: its key without the ":2", ":3" suffix of a second hold on the same target
+      const target = typeof h.evidence?.target === "string" ? h.evidence.target : h.key.replace(/:\d+$/, "");
+      const amount = BigInt(h.budget_change_minor);
+      if ((heldByTarget.get(target) ?? 0n) < amount) heldByTarget.set(target, amount);
     }
-    const noPlan = !plan && (dayRecords.some((r) => r.key === keys.day(accountId, date)) || now >= manilaAt(date, "20:00"));
+    const held = [...heldByTarget.values()].reduce((x, y) => x + y, 0n);
+    // the day's own record says why; else, from 8 PM, the reason follows when the cycle was switched on (never NO_PLAN for a day nothing was due)
+    const dayRecord = dayRecords.find((r) => r.key === keys.day(accountId, date));
+    const reason = plan ? null : dayRecord ? dayRecord.status_reason ?? NO_PLAN : now >= manilaAt(date, "20:00") ? dueReason : null;
     const room = currency ? await roomLeft(tx, brandId, accountId, currency) : null;
     accounts.push({
-      accountId, currency, planId: plan?.id ?? null, planVersion: plan?.version ?? null, noPlanReason: noPlan ? NO_PLAN : null,
+      accountId, currency, planId: plan?.id ?? null, planVersion: plan?.version ?? null, noPlanReason: reason,
       tonightDeltaMinor: tonight.reduce((x, a) => x + a.spendImpactMinor, 0n).toString(), tonightActions: tonight.length,
       vetoUntil: plan?.reviewClosesAt ? plan.reviewClosesAt.toISOString() : null, roomLeftMinor: room === null ? null : room.toString(),
       heldMinor: held.toString(), holdCounts, recordKeys: dayRecords.map((r) => r.key),

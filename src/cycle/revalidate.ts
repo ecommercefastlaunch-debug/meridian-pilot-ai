@@ -13,7 +13,7 @@ import { reviewIncreases } from "./increases";
 import { cycleLock } from "./invalidate";
 import { allowedMoves, type AllowedMove, type CandidateLine, type Hold, type MovesInput } from "./moves";
 import { toAction, toPlan, type PlanActionRow, type PlanRow } from "./plans";
-import { recordNotRun, safely } from "./records";
+import { recordNotRun, safely, savepoint } from "./records";
 
 /**
  * Revalidation (finish-core decision 7): at the 18:00 refresh and inside the cutoff before the first dispatch, the stored plan
@@ -128,10 +128,7 @@ async function recordRemoved(tx: Db, brandId: string, removed: Revalidation["rem
   for (const r of removed) await safely(tx, brandId, `cycle-not:${r.actionId}`, (sp) => recordNotRun(sp, brandId, r.actionId, "removed", r.reason, now));
 }
 
-/** Runs fn in a savepoint of the caller's transaction (or in a new transaction on the pool), so its failure rolls back only itself. */
-function savepoint<T>(db: Db, fn: (sp: Db) => Promise<T>): Promise<T> {
-  return "begin" in db ? (db.begin((t) => fn(t as Db)) as Promise<T>) : (db.savepoint((t) => fn(t as Db)) as Promise<T>);
-}
+
 
 /**
  * Flags today's open actions whose object changed or vanished on Meta since the plan was made. Reads only our own tables.

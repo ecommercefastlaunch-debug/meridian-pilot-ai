@@ -16,7 +16,11 @@ import { runCutoff, expireStalePlans } from "@/cycle/cutoff";
 import { recheckPlans } from "@/cycle/revalidate";
 import { reconcileUnknownWrites } from "@/cycle/unknown-writes";
 import { publishMorningSummary } from "@/cycle/summary";
-import { keys, LATER_VERSION, NO_PLAN, readDaySheet, recordNoon, safely } from "@/cycle/records";
+import { runDailyLearning } from "@/cycle/learning";
+import { adoptLegacyIncreases } from "@/cycle/increases";
+import { untrustedText } from "@/lib/untrusted";
+import { NO_LAST_DAY } from "@/cycle/calendar";
+import { keys, LATER_VERSION, NO_PLAN, readDaySheet, recordNoon, safely, SWITCHED_ON_LATE, writeDaySheet } from "@/cycle/records";
 
 /**
  * A record for every decision, run or not (R9-R14, D1-D8), on the simulated Meta adapter with synthetic data: holds, omitted
@@ -127,6 +131,8 @@ beforeAll(async () => {
   ({ brand, acct, ids, owner } = await cycleBrand());
   // a 50% step: the PHP 300 ready test's promotion can be measured
   await measurableStep(brand, owner);
+  // the daily cycle was switched on well before the days these cases run (a no-plan day is only "missing" when a plan was due)
+  await db()`update cycle_settings set enabled_at = ${at("2026-12-01", "09:00")} where brand_id = ${brand}`;
   await sys((tx) => saveSettings(tx, brand, { allowReverse: true }, `user:${owner.id}`));
   await setNow(NOON);
   await resetMeta();
@@ -201,18 +207,67 @@ describe("records at noon", () => {
 
   it("noon evidence offers exactly the candidate lines offeredCandidates reads, and nothing is written by reading them", async () => {
     const seed = cycleSeed(brand, acct, ids, at(D, "11:30"));
-    await seed.candidate("Records candidate A", 90);
-    await seed.candidate("Records candidate B", 80);
+    // more ranked candidates than the evidence shows (20), plus low-ranked posts with no organic numbers: the per-route cut
+    // keeps the exploration lines, so a plain top-20-by-rank cut would give a different list
+    for (let i = 0; i < 24; i++) await seed.candidate(`Records candidate ${i}`, 50 + i);
+    const [sources] = await db()<{ creative_sources: string[] }[]>`select creative_sources from autopilot_settings where brand_id = ${brand}`;
+    const explore: string[] = [];
+    for (let i = 0; i < 3; i++) {
+      const asset = await seed.postCandidate(`Records candidate explore ${i}`, 1 + i, `demo_page_rd_rec_explore_${i}`);
+      const organic = { standing: { route: "explore", reason: "No organic numbers yet" }, signal: null, publishedAt: at(D, `0${i + 1}:00`).toISOString() };
+      const [c] = await db()<{ key: string }[]>`update discovery_candidates set organic = ${db().json(organic)} where brand_id = ${brand} and asset_id = ${asset} returning key`;
+      explore.push(c.key);
+    }
     const before = await db()<{ n: number }[]>`select (select count(*) from autopilot_decisions)::int + (select count(*) from discovery_candidates)::int + (select count(*) from cycle_summaries)::int as n`;
     const o = await sys((tx) => offeredCandidates(tx, brand, acct, NOON));
     const ev = await sys((tx) => decisionEvidence(tx, brand, acct, NOON));
-    expect(o.lines.length).toBeGreaterThan(0);
+    expect(o.lines.length).toBe(20);
+    const keysOut = o.lines.map((x) => x.key);
+    for (const k of explore) expect(keysOut, "an exploration line kept by the per-route cut").toContain(k);
+    // the cut matters here: the 20 best ranks alone would leave every exploration line out
+    // (a line's rank is its place in the list; the stored rank decides a plain cut)
+    const stored = await db()<{ key: string }[]>`select key from discovery_candidates where brand_id = ${brand} and hook like 'Records candidate %' and status = 'eligible' order by rank desc, key limit 20`;
+    expect(stored.some((c) => explore.includes(c.key))).toBe(false);
+    expect(ev.candidates.map((x) => x.key)).toEqual(keysOut);
     expect(ev.candidates).toEqual(o.lines.map((x) => ({ key: x.key, sourceType: x.sourceType, assetId: x.assetId, postId: x.postId, name: x.name, rank: x.rank, why: x.why, route: x.route, organic: x.organic })));
     expect(ev.nextUp).toEqual(o.nextUp);
     expect(o.exploreSlots).toBe(Math.floor(o.openSlots / 3));
     const after = await db()<{ n: number }[]>`select (select count(*) from autopilot_decisions)::int + (select count(*) from discovery_candidates)::int + (select count(*) from cycle_summaries)::int as n`;
     expect(after[0].n).toBe(before[0].n);
     await db()`delete from discovery_candidates where brand_id = ${brand} and hook like 'Records candidate %'`;
+    await db()`update autopilot_settings set creative_sources = ${sources.creative_sources} where brand_id = ${brand}`;
+  });
+});
+
+describe("what the noon plan would launch", () => {
+  it("launchKeys are exactly the plan's launch moves, and a blocked calendar names its reason", async () => {
+    const seed = cycleSeed(brand, acct, ids, at(D, "11:30"));
+    for (let i = 0; i < 3; i++) await seed.candidate(`Launch keys candidate ${i}`, 10 + i);
+    try {
+      const o = await sys((tx) => offeredCandidates(tx, brand, acct, NOON));
+      const ev = await sys((tx) => decisionEvidence(tx, brand, acct, NOON));
+      const launches = ev.allowedMoves.filter((m) => m.kind === "launch_test");
+      expect(o.openSlots).toBeGreaterThan(0);
+      expect(launches.length).toBeGreaterThan(0);
+      expect(o.launchKeys).toEqual(launches.map((m) => ({ candidateKey: m.candidateKey, audienceRef: m.proposed.audienceRef ?? "broad" })));
+      expect(o.launchHold).toBeNull();
+
+      // the authorization has no last day: no test can be bounded, so none is offered, and the hold says why
+      const [auth] = await db()<{ id: string; expires_at: Date | null }[]>`select id, expires_at from cycle_authorizations where brand_id = ${brand} and ad_account_meta_id = ${acct} and revoked_at is null`;
+      await db()`update cycle_authorizations set expires_at = null where id = ${auth.id}`;
+      try {
+        const blocked = await sys((tx) => offeredCandidates(tx, brand, acct, NOON));
+        expect(blocked.openSlots).toBeGreaterThan(0);
+        expect(blocked.launchKeys).toEqual([]);
+        expect(blocked.launchHold).toBe(NO_LAST_DAY);
+        const evBlocked = await sys((tx) => decisionEvidence(tx, brand, acct, NOON));
+        expect(evBlocked.allowedMoves.filter((m) => m.kind === "launch_test")).toEqual([]);
+      } finally {
+        await db()`update cycle_authorizations set expires_at = ${auth.expires_at} where id = ${auth.id}`;
+      }
+    } finally {
+      await db()`delete from discovery_candidates where brand_id = ${brand} and hook like 'Launch keys candidate %'`;
+    }
   });
 });
 
@@ -222,18 +277,26 @@ describe("records never run", () => {
     const money = await reserved();
     await setNow(NOON);
     const holdKey = `cycle-hold:${acct}:${D}:${SCALE}`;
-    const { plan, rejected } = await sys((tx) => submitPlan(tx, brand, { account: acct, summary: "Try the hold", actions: [{ move_id: holdKey }, { move_id: "Records held winner" }] }, NOON, "test"));
+    // the plan has real actions beside the hold (a promotion that reserves money, funded by a pause), so the checks below guard
+    // the record code and not an empty plan
+    const real = [moveOf("pause", LOSER), moveOf("budget_increase", READY)];
+    const { plan, rejected } = await sys((tx) => submitPlan(tx, brand, { account: acct, summary: "Try the hold",
+      actions: [{ move_id: holdKey }, { move_id: "Records held winner" }, ...real.map((m) => ({ move_id: m }))] }, NOON, "test"));
     expect(rejected).toEqual([{ move_id: holdKey, reason: NOT_ALLOWED }, { move_id: "Records held winner", reason: NOT_ALLOWED }]);
     expect((await records(brand, holdKey))).toHaveLength(1);
     expect(await reserved()).toBe(money);
-    const [{ n }] = await db()<{ n: number }[]>`select count(*)::int as n from plan_actions where plan_id = ${plan.id}`;
-    expect(n).toBe(0);
+    const actions = await db()<{ meta_id: string }[]>`select meta_id from plan_actions where plan_id = ${plan.id} order by meta_id`;
+    expect(actions.map((a) => a.meta_id)).toEqual([LOSER, READY].sort());
     await setNow(EIGHT);
     await sys((tx) => publishPlans(tx, brand, EIGHT, "test"));
     const c = countingFactory();
     await cutoff(TEN, c.factory);
+    expect(c.writes.filter((w) => w.endsWith(READY)).length).toBeGreaterThan(0);
     expect(c.writes.filter((w) => w.endsWith(SCALE))).toEqual([]);
-    expect(await reserved()).toBe(money);
+    const byTarget = await db()<{ target: string; n: number }[]>`select p.target_meta_id as target, count(*)::int as n from budget_reservations r join proposals p on p.id = r.proposal_id
+      where p.brand_id = ${brand} and p.proposed_by = 'agent:cycle' group by p.target_meta_id`;
+    expect(byTarget.find((r) => r.target === READY)?.n ?? 0).toBeGreaterThan(0);
+    expect(byTarget.find((r) => r.target === SCALE)).toBeUndefined();
   });
 
   it("a record that fails to write changes nothing that runs", async () => {
@@ -295,13 +358,11 @@ describe("records at cutoff and after", () => {
 
   it("an action not run by 11:59 PM, and one whose write failed, each get one cycle-not record", async () => {
     const p = await published([moveOf("pause", TEST), moveOf("pause", LOSER)]);
-    const failing = hookFactory((prop, args) => { if (prop === "setStatus" && args[1] === TEST) throw new Error("Ad set is archived"); });
     // LOSER is never reached: Meta asks the cutoff to wait every time it is read
     const busy = hookFactory((prop, args) => {
       if (prop === "setStatus" && args[1] === TEST) throw new Error("Ad set is archived");
       if (prop === "getObject" && args[1] === LOSER) throw new MetaApiError("throttled", "Meta asked us to slow down");
     });
-    void failing;
     await cutoff(TEN, busy);
     await setNow(at(NEXT, "00:05"));
     await sys((tx) => expireStalePlans(tx, brand, at(NEXT, "00:05")));
@@ -430,9 +491,121 @@ describe("days and readers", () => {
       values (${brand}, ${`cycle-test:00000000-0000-0000-0000-000000000000:retired`}, 'stop_test', ${acct}, 'Retired record', 'test', 'loop', 'executed', now())`;
     const lessons = await sys((tx) => recentDecisions(tx, brand, 50));
     expect(lessons.some((d) => d.key.startsWith("cycle-"))).toBe(false);
+    // an ordinary decision the planner does read, so the check below is not empty
+    await db()`insert into autopilot_decisions (brand_id, key, kind, ad_account_meta_id, rationale, rule_ref, source, status, created_at)
+      values (${brand}, 'test-rec:lesson', 'pause', ${acct}, 'Ordinary lesson record', 'test', 'loop', 'executed', now())`;
     const ev = await sys((tx) => decisionEvidence(tx, brand, acct, NOON));
-    expect(ev.priorLessons.some((l) => /Retired record|Not chosen/.test(l.lesson))).toBe(false);
+    expect(ev.priorLessons.some((l) => l.lesson.startsWith("Ordinary lesson record"))).toBe(true);
+    // what the planner's lessons are built from is each decision's rationale: none of the record-only rows' rationales is there
+    const recordOnly = (await db()<{ rationale: string }[]>`select rationale from autopilot_decisions where brand_id = ${brand} and key like 'cycle-%'`).map((r) => r.rationale);
+    expect(recordOnly.length).toBeGreaterThan(1);
+    expect(ev.priorLessons.some((l) => recordOnly.some((r) => l.lesson.startsWith(r.slice(0, 40))))).toBe(false);
     const cards = await sys((tx) => buildCards(tx, brand, "activity", { account: acct }));
     expect(JSON.stringify(cards)).not.toMatch(/Retired record/);
+  });
+
+  it("learning's day entry counts only the changes that ran; held and omitted equal their records", async () => {
+    // the promotion is left out (an omitted move); of the two pauses one is vetoed: one change runs
+    const p = await published([moveOf("pause", TEST), moveOf("pause", LOSER)]);
+    await sys((tx) => reviewAction(tx, brand, owner, byMove(p.actions, moveOf("pause", TEST)).id, "disapprove", "app", at(D, "21:00")));
+    await cutoff(TEN, countingFactory().factory);
+    await setNow(at(D, "23:00"));
+    await runDailyLearning(brand, at(D, "23:00"), { caller: "test" });
+    const ran = await records(brand, "cycle:");
+    expect(ran).toHaveLength(1);
+    // record-only rows of every kind are there, so the filter is what keeps them out of the count
+    for (const prefix of ["cycle-hold:", "cycle-omit:", "cycle-not:"]) expect((await records(brand, prefix)).length, prefix).toBeGreaterThan(0);
+    const kinds = new Map<string, number>();
+    for (const r of ran) kinds.set(r.kind, (kinds.get(r.kind) ?? 0) + 1);
+    const expected = [...kinds].sort(([a], [b]) => a.localeCompare(b)).map(([k, n]) => `${n} ${k.replace(/_/g, " ")}`).join(", ");
+    const [entry] = await db()<{ payload: Record<string, unknown> }[]>`select payload from notion_outbox where brand_id = ${brand} and stable_key = ${`day:${D}`}`;
+    expect(entry.payload.changed).toBe(expected);
+    const held = await records(brand, `cycle-hold:${acct}:${D}:`);
+    const omitted = (await records(brand, `cycle-omit:${acct}:${D}:`)).filter((r) => r.status === "held");
+    expect(entry.payload.held).toBe(held.length);
+    expect(entry.payload.omitted).toBe(omitted.length);
+  });
+
+  it("a day on which automation was switched on after noon says no plan was due", async () => {
+    await db()`update cycle_settings set enabled_at = ${at(D, "15:00")} where brand_id = ${brand}`;
+    try {
+      await setNow(at(NEXT, "08:00"));
+      const s = await sys((tx) => publishMorningSummary(tx, brand, at(NEXT, "08:00")));
+      expect(s.exceptions).not.toContain("No plan was made yesterday");
+      const r = await records(brand, keys.day(acct, D));
+      expect(r).toHaveLength(1);
+      expect(r[0]).toMatchObject({ status_reason: SWITCHED_ON_LATE });
+      expect(SWITCHED_ON_LATE).toBe("Automation was switched on after noon, so no plan was due");
+      const sheet = await sys((tx) => readDaySheet(tx, brand, D));
+      expect(sheet!.accounts.find((a) => a.accountId === acct)!.noPlanReason).toBe(SWITCHED_ON_LATE);
+      // the 8 PM rule of the day sheet follows the same switch-on time, with no day record at all
+      await db()`delete from autopilot_decisions where brand_id = ${brand} and key = ${keys.day(acct, D)}`;
+      const late = await sys((tx) => writeDaySheet(tx, brand, D, at(D, "21:00")));
+      expect(late.accounts.find((a) => a.accountId === acct)!.noPlanReason).toBe(SWITCHED_ON_LATE);
+      // switched on only after the day: nothing was due, nothing is said
+      await db()`update cycle_settings set enabled_at = ${at(NEXT, "07:00")} where brand_id = ${brand}`;
+      const none = await sys((tx) => writeDaySheet(tx, brand, D, at(D, "21:00")));
+      expect(none.accounts.find((a) => a.accountId === acct)!.noPlanReason).toBeNull();
+    } finally {
+      await db()`update cycle_settings set enabled_at = ${at("2026-12-01", "09:00")} where brand_id = ${brand}`;
+    }
+  });
+
+  it("held spend on the day sheet counts each target once", async () => {
+    await setNow(NOON);
+    await sys((tx) => submitPlan(tx, brand, { account: acct, summary: "Nothing today", actions: [] }, NOON, "test"));
+    const sheetHeld = async () => BigInt((await sys((tx) => writeDaySheet(tx, brand, D, NOON))).accounts.find((a) => a.accountId === acct)!.heldMinor);
+    const before = await sheetHeld();
+    const [h] = await db()<{ key: string; evidence: Record<string, unknown>; budget_change_minor: bigint | null }[]>`
+      select key, evidence, budget_change_minor from autopilot_decisions where brand_id = ${brand} and key like ${`cycle-hold:${acct}:${D}:%`} and budget_change_minor > 0 order by key limit 1`;
+    expect(h, "a hold with an amount").toBeTruthy();
+    const amount = BigInt(h.budget_change_minor!);
+    // a second hold on the same target with the same amount: one budget, counted once
+    await db()`insert into autopilot_decisions (brand_id, key, kind, ad_account_meta_id, rationale, rule_ref, source, status, budget_change_minor, currency, evidence)
+      values (${brand}, ${`${h.key}:2`}, 'hold', ${acct}, 'Second hold', 'cycle:noon', 'loop', 'held', ${amount}, 'PHP', ${db().json(h.evidence as never)})`;
+    expect(await sheetHeld()).toBe(before);
+    // a larger one on the same target: the largest counts, once
+    await db()`update autopilot_decisions set budget_change_minor = ${amount + PHP(50)} where brand_id = ${brand} and key = ${`${h.key}:2`}`;
+    expect(await sheetHeld()).toBe(before + PHP(50));
+    // older rows carry no `evidence.target`: the key without its ":2" suffix names the target, so the pair still counts once
+    const { target: _t, ...old } = h.evidence;
+    await db()`update autopilot_decisions set evidence = ${db().json(old as never)} where brand_id = ${brand} and key in (${h.key}, ${`${h.key}:2`})`;
+    await db()`update autopilot_decisions set budget_change_minor = ${amount} where brand_id = ${brand} and key = ${`${h.key}:2`}`;
+    expect(await sheetHeld()).toBe(before);
+  });
+
+  it("an address glued to a name with a dot is removed; the name alone is kept", () => {
+    expect(untrustedText("Mr.Smith-evah.ph", 200)).not.toMatch(/evah\.ph/);
+    expect(untrustedText("Order from Mr.Smith-evah.ph today", 200)).toBe("Order from today");
+    expect(untrustedText("Mr.Smith", 200)).toBe("Mr.Smith");
+    for (const kept of ["Buy now.Shop today", "Dr.Me", "Mr.Co", "St.Louis"]) expect(untrustedText(kept, 200)).toBe(kept);
+  });
+
+  it("a record that is not a change is never adopted as an ad set's increase", async () => {
+    const LEGACY = "demo_rec_legacy";
+    const seed = cycleSeed(brand, acct, ids, at(D, "11:30"));
+    const testId = await seed.discoveryTest({ adset: LEGACY, campaign: "demo_rec_c_legacy", state: "scaling", daily: PHP(1000), startedAt: at("2026-11-20", "10:00"), key: "rec:legacy" });
+    const [p] = await db()<{ id: string }[]>`
+      insert into proposals (brand_id, action, target_level, target_meta_id, params, rationale, rule_ref, proposed_by, input_hash, idempotency_key, status, executed_at, result)
+      values (${brand}, 'change_budget', 'adset', ${LEGACY}, ${db().json({ new_daily_budget_minor: String(PHP(1200)), ad_account_id: acct })}, 'Raise', 'test.legacy', 'agent:cycle',
+        'h-rec-legacy', 'rec-legacy', 'executed', ${at("2026-12-06", "10:00")}, ${db().json({ daily_budget_minor: String(PHP(1200)) })})
+      returning id`;
+    await db()`insert into audit_log (brand_id, actor, action, target, proposal_id, detail) values (${brand}, 'system:executor', 'execution.change_budget', ${`adset:${LEGACY}`}, ${p.id},
+      ${db().json({ before: { daily_budget_minor: String(PHP(1000)) } })})`;
+    // the only decision naming the proposal is a hold record carrying the same old amount: never adopted
+    await db()`insert into autopilot_decisions (brand_id, key, kind, ad_account_meta_id, adset_meta_id, rationale, rule_ref, source, status, proposal_id, old_value)
+      values (${brand}, ${`cycle-hold:${acct}:${D}:${LEGACY}`}, 'increase', ${acct}, ${LEGACY}, 'Held', 'cycle:noon', 'loop', 'held', ${p.id}, ${db().json({ dailyBudgetMinor: String(PHP(1000)) })})`;
+    try {
+      expect(await sys((tx) => adoptLegacyIncreases(tx, brand, NOON))).toBe(0);
+      expect(await db()`select 1 from increase_records where budget_owner_meta_id = ${LEGACY}`).toHaveLength(0);
+      // the same row as an ordinary decision is adopted: the seed is a real legacy increase, so the filter is what refused it
+      await db()`update autopilot_decisions set key = 'test-rec:legacy' where brand_id = ${brand} and proposal_id = ${p.id}`;
+      expect(await sys((tx) => adoptLegacyIncreases(tx, brand, NOON))).toBe(1);
+    } finally {
+      await db()`delete from increase_records where budget_owner_meta_id = ${LEGACY}`;
+      await db()`delete from autopilot_decisions where brand_id = ${brand} and proposal_id = ${p.id}`;
+      await db()`delete from proposals where id = ${p.id}`;
+      await db()`delete from discovery_tests where id = ${testId}`;
+    }
   });
 });

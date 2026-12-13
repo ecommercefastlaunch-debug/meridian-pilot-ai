@@ -344,7 +344,14 @@ async function settleHeldLaunch(tx: Db, brandId: string, proposalId: string, now
     const [found] = refs.length ? await tx<{ n: number }[]>`select count(*)::int as n from meta_objects m
       where m.brand_id = ${brandId} and m.ad_account_meta_id = ${o.account} and m.last_synced_at >= ${ss.attempt} and m.status = 'ACTIVE'
         and exists (select 1 from unnest(${refs}::text[]) r(ref) where position(r.ref in coalesce(m.name, '')) > 0)` : [{ n: 0 }];
-    const anyOn = made.some((x) => seen.get(x.meta_id!) === "ACTIVE") || found.n > 0;
+    // stricter than the name: an object renamed in Ads Manager loses the reference, so any ACTIVE ad set or ad the complete sync
+    // shows under a campaign this launch itself created (by stored id) keeps the money held. Everything under such a campaign was
+    // created after the launch was sent, so no time filter is needed (and no database clock is compared).
+    const campaigns = made.filter((x) => x.step_key === "campaign").map((x) => x.meta_id!);
+    const [under] = campaigns.length ? await tx<{ n: number }[]>`select count(*)::int as n from meta_objects m
+      where m.brand_id = ${brandId} and m.ad_account_meta_id = ${o.account} and m.last_synced_at >= ${ss.attempt} and m.status = 'ACTIVE'
+        and m.level in ('adset', 'ad') and m.campaign_meta_id = any(${campaigns})` : [{ n: 0 }];
+    const anyOn = made.some((x) => seen.get(x.meta_id!) === "ACTIVE") || found.n > 0 || under.n > 0;
     outcome = anyOn ? "held" : "released";
   } else {
     const on = (k: (key: string) => boolean) => made.filter((x) => k(x.step_key)).map((x) => seen.get(x.meta_id!) === "ACTIVE");

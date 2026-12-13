@@ -495,12 +495,25 @@ async function candidateLines(tx: Db, brandId: string, adAccountId: string, now:
  *   shows each line's key, source, ids, name, rank, why, route and organic standing; none while new tests are stopped);
  * - `nextUp`: the ranked candidates beyond today's open test slots, for tomorrow's earliest slot (the evidence's `nextUp`);
  * - `openSlots`: the account's open, fully funded test slots today, and `exploreSlots`: how many of them the exploration
- *   route keeps (one in three).
+ *   route keeps (one in three);
+ * - `launchKeys`: exactly the candidates the noon plan would offer as new tests: the candidate key and audience of each
+ *   `launch_test` move `allowedMoves` produced for this evidence, in the moves' order (after every check it makes: the
+ *   calendar, the cash ceiling, the test amount, the authorization);
+ * - `launchHold`: when there are open slots but no launch move, the reason of the hold that explains it (the "Testing" hold's
+ *   sentence, such as the calendar's, else a candidate's own hold such as the cash ceiling's, else the authorization's); null
+ *   otherwise.
  */
-export async function offeredCandidates(tx: Db, brandId: string, adAccountId: string, now: Date): Promise<{ lines: CandidateLine[]; nextUp: NextUp[]; openSlots: number; exploreSlots: number }> {
+export async function offeredCandidates(tx: Db, brandId: string, adAccountId: string, now: Date): Promise<{
+  lines: CandidateLine[]; nextUp: NextUp[]; openSlots: number; exploreSlots: number; launchKeys: Array<{ candidateKey: string; audienceRef: string }>; launchHold: string | null;
+}> {
   const c = await collect(tx, brandId, adAccountId, now);
   const r = allowedMoves(c.input);
-  return { lines: c.input.candidates, nextUp: r.nextUp, openSlots: c.slots.openSlots, exploreSlots: exploreSlots(c.slots.openSlots) };
+  const launchKeys = r.moves.filter((m) => m.kind === "launch_test" && m.candidateKey)
+    .map((m) => ({ candidateKey: m.candidateKey!, audienceRef: typeof m.proposed.audienceRef === "string" ? m.proposed.audienceRef : "broad" }));
+  const why = c.slots.openSlots > 0 && launchKeys.length === 0
+    ? r.holds.find((h) => h.subject === "Testing" && h.category !== "capacity") ?? r.holds.find((h) => !!h.candidateKey) ?? r.holds.find((h) => h.category === "authority") ?? null
+    : null;
+  return { lines: c.input.candidates, nextUp: r.nextUp, openSlots: c.slots.openSlots, exploreSlots: exploreSlots(c.slots.openSlots), launchKeys, launchHold: why?.reason ?? null };
 }
 
 /**
