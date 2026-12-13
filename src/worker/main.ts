@@ -41,7 +41,7 @@ createServer(async (req, res) => {
     try {
       await sql()`select 1`;
       const healthy = Date.now() - lastLoopAt < 5 * 60_000;
-      res.writeHead(healthy ? 200 : 503, { "content-type": "application/json" }).end(JSON.stringify({ ok: healthy, lastLoopAt: new Date(lastLoopAt).toISOString() }));
+      res.writeHead(healthy ? 200 : 503, { "content-type": "application/json" }).end(JSON.stringify({ ok: healthy, lastLoopAt: new Date(lastLoopAt).toISOString(), version: process.env.APP_VERSION ?? null }));
     } catch {
       res.writeHead(503).end('{"ok":false}');
     }

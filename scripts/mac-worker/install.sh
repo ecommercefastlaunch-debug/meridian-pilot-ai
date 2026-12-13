@@ -27,8 +27,25 @@ LABEL="com.rdmorales.meta-ads-autopilot-worker.$ENV_NAME"
 PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
 LOG="$HOME/Library/Logs/meta-ads-autopilot-worker-$ENV_NAME.log"
 
-if [ "${2:-}" = "--remove" ]; then
+# Stop the service and wait until its worker has exited. On SIGTERM the worker lets running jobs finish
+# their step for up to 10 seconds and keeps its port meanwhile; a new worker started before then crashes
+# with EADDRINUSE while the old one still answers the health check.
+WORKER_MATCH="$APP_DIR/node_modules/"
+stop_service() {
   launchctl bootout "gui/$(id -u)" "$PLIST" 2>/dev/null || true
+  for _ in $(seq 1 30); do
+    pgrep -u "$(id -u)" -f "$WORKER_MATCH" >/dev/null || return 0
+    sleep 1
+  done
+  echo "The old $ENV_NAME worker did not stop within 30 seconds; stopping it now."
+  pkill -TERM -u "$(id -u)" -f "$WORKER_MATCH" || true
+  sleep 3
+  pkill -KILL -u "$(id -u)" -f "$WORKER_MATCH" || true
+  sleep 1
+}
+
+if [ "${2:-}" = "--remove" ]; then
+  stop_service
   rm -f "$PLIST" "$RUNNER"
   echo "Removed the $ENV_NAME worker service. Settings stay in $ENV_FILE; code stays in $APP_DIR."
   exit 0
@@ -114,18 +131,25 @@ cat > "$PLIST" <<EOF
   <key>StandardErrorPath</key><string>$LOG</string>
 </dict></plist>
 EOF
-launchctl bootout "gui/$(id -u)" "$PLIST" 2>/dev/null || true
+stop_service
+if HOLDER="$(lsof -nP -iTCP:"$PORT" -sTCP:LISTEN 2>/dev/null | tail -n +2)" && [ -n "$HOLDER" ]; then
+  echo "Port $PORT is still in use, so the worker cannot start. Stop this process, then run this again:"
+  echo "$HOLDER"
+  exit 1
+fi
 launchctl bootstrap "gui/$(id -u)" "$PLIST"
 
 echo "5/5 Health check on http://127.0.0.1:$PORT/healthz"
+VERSION="$(git -C "$APP_DIR" rev-parse --short HEAD)"
 for _ in $(seq 1 30); do
-  if out="$(curl -fsS "http://127.0.0.1:$PORT/healthz" 2>/dev/null)"; then
-    echo "Worker is running: $out"
+  # only the worker just started counts: it reports the commit it runs
+  if out="$(curl -fsS "http://127.0.0.1:$PORT/healthz" 2>/dev/null)" && [[ "$out" == *"\"version\":\"$VERSION\""* ]]; then
+    echo "Worker $VERSION is running: $out"
     echo "Log: $LOG"
     exit 0
   fi
   sleep 2
 done
-echo "The worker did not answer within 60 seconds. Last lines of $LOG:"
+echo "Worker $VERSION did not answer within 60 seconds${out:+ (last answer: $out)}. Last lines of $LOG:"
 tail -20 "$LOG" || true
 exit 1
