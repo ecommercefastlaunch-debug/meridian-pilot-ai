@@ -1794,6 +1794,7 @@ describe("test lifecycle (finish-core)", () => {
       await refreshData(brand, at(NEXT, "00:00"), { caller: "test", factory: c.factory });
       expect((await cycleTest()).state).toBe("failed");
       expect(await reservation()).toBe("released");
+      expect(byMove(await actionsNow(), a.moveId!)).toMatchObject({ execStatus: "failed", skipReason: "The launch did not reach Meta" });
       const [n] = await db()<{ n: number }[]>`select count(*)::int as n from alerts where brand_id = ${brand} and dedupe_key = ${`cycle_unconfirmed:${a.id}`} and resolved_at is null`;
       expect(n.n).toBe(0);
       expect(c.writes).toEqual([]);

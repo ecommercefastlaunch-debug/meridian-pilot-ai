@@ -854,6 +854,8 @@ async function followTest(tx: Db, first: FollowedTest, now: Date, ctx: () => Pro
  * (the held reservation is released), its batch and the approval that was still open are failed, and the "check it in
  * Ads Manager" alert of its plan action is resolved. Database only; each update is guarded by the status it changes.
  */
+export const LAUNCH_NOT_ON_META = "The launch did not reach Meta";
+
 async function closeFailedLaunch(tx: Db, t: FollowedTest): Promise<void> {
   if (!t.batch_id) return;
   const [b] = await tx<{ proposal_id: string | null }[]>`select proposal_id from schedule_batches where id = ${t.batch_id}`;
@@ -862,6 +864,9 @@ async function closeFailedLaunch(tx: Db, t: FollowedTest): Promise<void> {
     await tx`update proposals set status = 'failed', status_reason = 'Nothing of this test can spend on Meta' where id = ${b.proposal_id} and status in ('approved', 'executing')`;
   }
   await tx`update schedule_batches set status = 'failed', updated_at = now() where id = ${t.batch_id} and status not in ('failed', 'cancelled')`;
+  // the unconfirmed launch action is settled: it did not reach Meta (one a read-back already settled keeps its status)
+  await tx`update plan_actions set exec_status = 'failed', skip_reason = ${LAUNCH_NOT_ON_META}
+    where brand_id = ${t.brand_id} and kind = 'launch_test' and idempotency_key = ${t.idempotency_key} and exec_status = 'ambiguous'`;
   const actions = await tx<{ id: string }[]>`select id from plan_actions where brand_id = ${t.brand_id} and kind = 'launch_test' and idempotency_key = ${t.idempotency_key}`;
   for (const a of actions) await resolveAlert(tx, t.brand_id, `cycle_unconfirmed:${a.id}`);
 }
