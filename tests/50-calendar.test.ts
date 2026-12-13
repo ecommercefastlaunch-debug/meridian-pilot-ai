@@ -30,6 +30,9 @@ import { runCutoff } from "@/cycle/cutoff";
 import { getSettings, saveSettings } from "@/autopilot/settings";
 import { calendarLine } from "@/ui/cycle/labels";
 import type { AdapterFactory } from "@/domain/executor";
+import { adapterForConnection } from "@/meta";
+import type { MetaAdapter } from "@/meta/types";
+import { MetaApiError } from "@/meta/errors";
 
 /**
  * The noon plan sets the calendar (brief step 8; decisions 9 to 12 and 16): each launch move carries its exact Manila start
@@ -480,6 +483,43 @@ describe("revoked authority", () => {
       expect(await alertsOf()).toHaveLength(before + 2);
     } finally {
       await db()`update discovery_tests set audience_ref = 'broad' where id = ${t.id}`;
+    }
+  });
+});
+
+describe("a test whose switch-on answer was lost (M2)", () => {
+  it("is listed by the end-of-authorization alert as may be on Meta, found through its batch", async () => {
+    const day = "2026-12-25";
+    await endEarlierTests();
+    await db()`update discovery_candidates set status = 'eligible' where brand_id = ${brand} and source = 'drive' and video_id is not null and status = 'testing'`;
+    await sys((tx) => saveCycleAuthorization(tx, brand, baseAuthorization(acct), owner));
+    const a = await plannedLaunch(day);
+    // the switch-on is sent and its answer is lost before it applies: everything stays paused, the test is unknown
+    const factory: AdapterFactory = async (connectionId, priority) => {
+      const inner = await adapterForConnection(connectionId, priority);
+      return new Proxy(inner, {
+        get(target, prop, receiver) {
+          const v = Reflect.get(target, prop, receiver);
+          if (typeof prop !== "string" || typeof v !== "function") return v;
+          return async (...args: unknown[]) => {
+            if (prop === "setStatus" && args[2] === "ACTIVE") throw new MetaApiError("ambiguous", "Network failure or timeout on setStatus: AbortError");
+            return v.apply(target, args);
+          };
+        },
+      }) as MetaAdapter;
+    };
+    await cutoff(at(day, "22:00"), factory);
+    expect((await actionOf(a.id)).execStatus).toBe("ambiguous");
+    const [t] = await db()<{ id: string; state: string }[]>`select t.id, t.state from discovery_tests t where t.brand_id = ${brand} and t.idempotency_key = ${a.idempotencyKey}`;
+    expect(t.state).toBe("unknown");
+    try {
+      const r = await sys((tx) => revokeCycleAuthorization(tx, brand, acct, owner, at(day, "22:10")));
+      expect(r.stillScheduled).toEqual([expect.objectContaining({ testId: t.id, mayBeOnMeta: true, startAt: at(day, "22:30"), dailyMinor: PHP(300) })]);
+      const [alert] = await db()<{ body: string }[]>`select body from alerts where brand_id = ${brand} and dedupe_key = ${`cycle_revoked:${r.authorizationId}`}`;
+      expect(alert.body).toContain("(may be on Meta, starts Dec 25, 10:30 PM, PHP 300.00 a day)");
+    } finally {
+      await sys((tx) => saveCycleAuthorization(tx, brand, baseAuthorization(acct), owner));
+      await endEarlierTests();
     }
   });
 });

@@ -185,14 +185,18 @@ const shownName = (t: string | null | undefined): string | null => {
 
 /**
  * This account's tests in state `scheduled`, or `unknown` (the launch answer was lost, so it may be on Meta), whose schedule
- * item starts after `now`, oldest start first. Read from our own tables only. Each is named by its creative (the library
+ * item (found through the test's batch, since an unknown test is not linked to it) starts after `now`, oldest start first. Read from our own tables only. Each is named by its creative (the library
  * asset's name), else its ad set's name, else "a test starting <Manila time>".
  */
 export async function scheduledCommitments(tx: Db, brandId: string, adAccountId: string, now: Date): Promise<ScheduledCommitment[]> {
   const rows = await tx<{ id: string; state: string; audience_ref: string; asset_name: string | null; adset_name: string | null; adset_meta_id: string | null; slot_start: Date; slot_end: Date | null; daily_budget_minor: bigint; currency: string }[]>`
     select t.id, t.state, t.audience_ref, la.name as asset_name, o.name as adset_name, coalesce(t.adset_meta_id, i.adset_meta_id) as adset_meta_id, i.slot_start, i.slot_end,
       t.daily_budget_minor, t.currency
-    from discovery_tests t join schedule_items i on i.id = t.schedule_item_id and i.brand_id = t.brand_id
+    from discovery_tests t
+      -- through the test's batch: a test whose launch answer was lost (unknown) is never linked to its item, yet its item
+      -- holds the start; its own linked item first, else the batch's first (one item per cycle test's batch)
+      join lateral (select x.* from schedule_items x where x.brand_id = t.brand_id and (x.id = t.schedule_item_id or x.batch_id = t.batch_id)
+        order by (x.id = t.schedule_item_id) desc nulls last, x.created_at, x.id limit 1) i on true
       left join discovery_candidates c on c.id = t.candidate_id and c.brand_id = t.brand_id
       left join library_assets la on la.id = c.asset_id and la.brand_id = t.brand_id
       left join meta_objects o on o.brand_id = t.brand_id and o.level = 'adset' and o.meta_id = coalesce(t.adset_meta_id, i.adset_meta_id)
