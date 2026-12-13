@@ -204,6 +204,17 @@ export function stopBreach(stop: StopInput | null | undefined, currency: string)
   return null;
 }
 
+/**
+ * One account's money envelopes under its standing authorization: the testing allocation (20% of the daily budget) and
+ * the scaling envelope (what is left after the reserve), with what the scaling ad sets already use. An unconfirmed
+ * reserve counts as 0 here; allowedMoves then holds every increase, promotion and resume, so it funds nothing.
+ */
+export function envelopes(i: Pick<MovesInput, "dailyBudgetMinor" | "reserveMinor" | "scaling" | "otherScalingCommittedMinor">): { allocationMinor: bigint; scalingMinor: bigint; scalingCommittedMinor: bigint } {
+  const allocationMinor = (i.dailyBudgetMinor * TEST_ALLOCATION_PCT) / 100n;
+  const raw = i.dailyBudgetMinor - (i.reserveMinor ?? 0n) - allocationMinor;
+  return { allocationMinor, scalingMinor: raw > 0n ? raw : 0n, scalingCommittedMinor: i.scaling.reduce((a, l) => a + l.dailyBudgetMinor, i.otherScalingCommittedMinor) };
+}
+
 export function allowedMoves(i: MovesInput): { moves: AllowedMove[]; holds: Hold[] } {
   const c = i.currency;
   const fmt = (v: bigint) => formatMoney(v, c);
@@ -244,12 +255,9 @@ export function allowedMoves(i: MovesInput): { moves: AllowedMove[]; holds: Hold
   }
 
   // ---------------------------------------------------------------- envelopes (copied from slotView / scalingEnvelope)
-  const allocation = (i.dailyBudgetMinor * TEST_ALLOCATION_PCT) / 100n;
   // an unconfirmed reserve funds nothing (every increase, promotion and resume is held below); 0 only keeps the metrics defined
   const reserveMinor = i.reserveMinor ?? 0n;
-  const scalingTotalRaw = i.dailyBudgetMinor - reserveMinor - allocation;
-  const scalingTotal = scalingTotalRaw > 0n ? scalingTotalRaw : 0n;
-  const scalingCommitted = i.scaling.reduce((a, l) => a + l.dailyBudgetMinor, i.otherScalingCommittedMinor);
+  const { allocationMinor: allocation, scalingMinor: scalingTotal, scalingCommittedMinor: scalingCommitted } = envelopes(i);
   /** Budgets freed by pause moves on scaling ad sets; an increase drawing on one lists it in fundedBy. */
   const freedByPauses: Array<{ moveId: string; leftMinor: bigint }> = [];
   /** Money taken from pauses so far, and money reserved by funded moves so far. */

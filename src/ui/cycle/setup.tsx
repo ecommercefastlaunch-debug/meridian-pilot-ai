@@ -193,10 +193,6 @@ export function Setup({ c, v, ctx, offers, videos, tactics, hidden, canChangeGui
               <div className="grid grid-cols-2 gap-3 md:grid-cols-3">
                 <Field label="Currency"><input name="currency" defaultValue={s.currency ?? ""} className={inputCls} /></Field>
                 <Field label="Markets" hint="Country codes"><input name="markets" defaultValue={s.markets.join(", ")} placeholder="PH" className={inputCls} /></Field>
-                <Field label="Total a day"><input name="dailyBudget" inputMode="decimal" defaultValue={typed(s.dailyBudgetMinor, s.currency)} className={inputCls} /></Field>
-                <Field label="Reserve a day" hint="Never assigned"><input name="reserve" inputMode="decimal" defaultValue={typed(s.reserveMinor, s.currency)} className={inputCls} /></Field>
-                <Field label="Testing a day"><input name="testAllocation" inputMode="decimal" defaultValue={typed(s.testAllocationMinor, s.currency)} className={inputCls} /></Field>
-                <Field label="Per test a day"><input name="testDaily" inputMode="decimal" defaultValue={typed(s.testDailyMinor, s.currency)} className={inputCls} /></Field>
                 <Field label="Most one test spends"><input name="testMaxSpend" inputMode="decimal" defaultValue={typed(s.testMaxSpendMinor, s.currency)} className={inputCls} /></Field>
                 <Field label="Days per test"><input name="testMaxDays" type="number" min={2} max={30} defaultValue={s.testMaxDays} className={inputCls} /></Field>
                 <Field label="Purchases to scale"><input name="minPurchases" type="number" min={1} max={50} defaultValue={s.minPurchases} className={inputCls} /></Field>
@@ -207,7 +203,7 @@ export function Setup({ c, v, ctx, offers, videos, tactics, hidden, canChangeGui
               <label className="flex min-h-11 items-center gap-2 text-[14px]"><input type="checkbox" name="allowReverse" defaultChecked={s.allowReverse} /> Undo an increase that lost money (otherwise it only stops raising)</label>
             </fieldset>
             {isOwner ? <Button tone="quiet">Save limits</Button> : <p className="text-[13px] text-ink-soft">Only the owner can change spending limits.</p>}
-            <p className="text-[13px] text-ink-soft">The noon plan uses these. A plan already published keeps the amounts it was made with.</p>
+            <p className="text-[13px] text-ink-soft">The noon plan uses these. The daily budget, the test amount and the amount kept unassigned are set for each ad account in its authorization. A plan already published keeps the amounts it was made with.</p>
           </form>
         </Section>
 

@@ -39,6 +39,7 @@ vi.mock("@/cycle/cutoff", async (orig) => {
 
 const actions = await import("@/app/b/[brandId]/autopilot/actions");
 const appActions = await import("@/app/actions");
+const settingsActions = await import("@/app/actions-autopilot");
 const { savePolicyVersion } = await import("@/domain/policy");
 
 let brand = "";
@@ -138,6 +139,23 @@ describe("Autopilot page actions refuse on the server", () => {
     expect(r.error).toBe("Set the cost per purchase to stop above, or leave the number of days empty");
     const after = await db()<{ n: number }[]>`select count(*)::int as n from cycle_authorizations where brand_id = ${brand}`;
     expect(after[0].n).toBe(before[0].n);
+  });
+
+  it("the brand limits form leaves the per-account amounts alone and saves everything else", async () => {
+    await signInAs(users.owner);
+    const amounts = async () => (await db()<{ d: string | null; r: string | null; a: string | null; t: string | null }[]>`
+      select daily_budget_minor::text d, reserve_minor::text r, test_allocation_minor::text a, test_daily_minor::text t from autopilot_settings where brand_id = ${brand}`)[0];
+    const before = await amounts();
+    // a stale form (or a hand-made post) still sends the four amounts the cycle reads from each account's authorization
+    const r = await post(settingsActions.saveAutopilotSettingsAction, {
+      currency: "PHP", markets: "PH", accountIds: "act_demo_ph", creativeSources: "drive", dailyBudget: "9999", reserve: "999", testAllocation: "2222", testDaily: "444",
+      testMaxSpend: "1500", testMaxDays: "6", minPurchases: "4", lagHours: "48", scaleStep: "15", cooldown: "72", allowReverse: "on",
+    });
+    expect(r.error).toBeNull();
+    expect(await amounts()).toEqual(before);
+    const [s] = await db()<{ test_max_spend_minor: bigint; test_max_days: number; min_purchases: number; conversion_lag_hours: number; scale_step_pct: number; scale_cooldown_hours: number; allow_reverse: boolean }[]>`
+      select test_max_spend_minor, test_max_days, min_purchases, conversion_lag_hours, scale_step_pct, scale_cooldown_hours, allow_reverse from autopilot_settings where brand_id = ${brand}`;
+    expect(s).toEqual({ test_max_spend_minor: 150000n, test_max_days: 6, min_purchases: 4, conversion_lag_hours: 48, scale_step_pct: 15, scale_cooldown_hours: 72, allow_reverse: true });
   });
 
   it("an owner of one brand in a multi-brand tenant cannot change the global media-buyer guidance", async () => {

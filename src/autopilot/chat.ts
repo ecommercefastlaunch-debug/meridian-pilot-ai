@@ -17,16 +17,15 @@ import { ClaudeCliError, runClaudeCli } from "@/agents/runtime/claude-cli";
 import { enqueue, NonRetryableError } from "@/jobs/queue";
 import { workerStatus } from "@/ui/worker-status";
 import { activeAuthorization, enableCycle, pauseCycle } from "@/cycle/authorization";
-import { TEST_ALLOCATION_PCT } from "@/cycle/moves";
+import { accountMoney } from "@/cycle/evidence";
 import { manilaAt, manilaDate, slotFor } from "@/cycle/clock";
 import { runApprovedNow, type CutoffReport } from "@/cycle/cutoff";
 import { currentPlans, disapprovedToday, DISAPPROVED_TODAY, editAction, reviewAction, reviewAll, toAction, type PlanActionRow } from "@/cycle/plans";
 import { findYouTubeLinks } from "@/study/links";
 import { addStudyLinks, describeAdd } from "@/study/study";
 import { getSettings, liftTestSuppression, resumeDiscovery, saveSettings, SettingsError, stopDiscovery, suppressTests, type SettingsPatch } from "./settings";
-import { slotView, rankedCandidates, refreshCandidates, DiscoveryError } from "./discovery";
+import { rankedCandidates, refreshCandidates, DiscoveryError } from "./discovery";
 import { describeRoutine, listRoutines, routineCard, stopRoutine } from "./routines";
-import { scalingEnvelope } from "./loop";
 import { currentEconomics, saveEconomics, thresholds } from "./economics";
 import { recentDecisions, recordDecision } from "./decisions";
 
@@ -180,8 +179,12 @@ async function facts(tx: Db, brandId: string, sel: ChatContext): Promise<{ f: Re
   // the per-test amount and the reserve are the account authorization's, as the noon plan reads them; never the brand settings
   const authTestDaily = auth?.test_daily_minor != null ? BigInt(auth.test_daily_minor) : null;
   const authReserve = auth?.reserve_minor != null ? BigInt(auth.reserve_minor) : null;
-  const slots = await slotView(tx, s);
-  const env = await scalingEnvelope(tx, s);
+  // testing room and scaling envelope exactly as tonight's plan counts them for this account; never the brand settings
+  const money = auth && acct ? await accountMoney(tx, brandId, acct, now).catch((e) => { if (e instanceof UserError) return null; throw e; }) : null;
+  const NO_AUTH = "no active authorization for this account";
+  const mfmt = (v: bigint) => formatMoney(v, money?.currency ?? authCurrency ?? c);
+  const slotConstraint = !money ? NO_AUTH : money.perTestMinor === null ? "The test amount is not set for this account, so no test slot is funded"
+    : money.openSlots === 0 ? `No test slot is free: ${mfmt(money.committedTestMinor)} of the ${mfmt(money.allocationMinor)} testing budget is committed and ${mfmt(money.unassignedMinor)} is less than one ${mfmt(money.perTestMinor)} test` : null;
   const campaigns = await tx<{ meta_id: string; name: string; status: string | null; daily_budget_minor: bigint | null; spend: bigint | null; purchases: string | null; value: string | null; clicks: string | null }[]>`
     select o.meta_id, o.name, o.status, o.daily_budget_minor, sum(d.spend_minor)::bigint as spend, sum(coalesce((d.actions->>'purchase')::numeric, 0))::text as purchases,
       sum(coalesce((d.action_values->>'purchase')::numeric, 0))::text as value, sum(d.link_clicks)::text as clicks
@@ -221,11 +224,12 @@ async function facts(tx: Db, brandId: string, sel: ChatContext): Promise<{ f: Re
     now_local: `${localDate(tz, now)} ${localTime(tz, now)} (${["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"][localWeekday(tz, now)]}), time zone ${tz}`,
     autopilot: {
       status: s.status, currency: c, daily_budget: authBudget !== null ? formatMoney(authBudget, authCurrency ?? c) : "no active authorization for this account", reserve: authReserve !== null ? formatMoney(authReserve, authCurrency ?? c) : "not set for this account",
-      testing_budget: authBudget !== null ? formatMoney((authBudget * TEST_ALLOCATION_PCT) / 100n, authCurrency ?? c) : "no active authorization for this account", budget_source: "the account authorization on the Autopilot page (daily budget, testing budget, per-test amount and reserve); chat cannot change them",
+      testing_budget: money ? mfmt(money.allocationMinor) : NO_AUTH, budget_source: "the account authorization on the Autopilot page (daily budget, testing budget, per-test amount and reserve); chat cannot change them",
       per_test_daily: authTestDaily !== null ? formatMoney(authTestDaily, authCurrency ?? c) : "not set for this account",
       max_spend_per_test: s.testMaxSpendMinor ? formatMoney(s.testMaxSpendMinor, c) : "not agreed", test_days: s.testMaxDays, purchases_to_scale: s.minPurchases, wait_hours_for_late_purchases: s.conversionLagHours,
-      scale_step_pct: s.scaleStepPct, testing_stopped_until: s.suppressTestsUntil, free_test_slots: slots.openSlots, testing_committed: formatMoney(slots.committedMinor, c), slot_constraint: slots.constraint,
-      scaling_committed: formatMoney(env.scalingCommittedMinor, c), scaling_budget: formatMoney(env.scalingMinor, c),
+      scale_step_pct: s.scaleStepPct, testing_stopped_until: s.suppressTestsUntil, free_test_slots: money ? (money.perTestMinor === null ? "not set for this account" : money.openSlots) : NO_AUTH,
+      testing_committed: money ? mfmt(money.committedTestMinor) : NO_AUTH, slot_constraint: slotConstraint,
+      scaling_committed: money ? mfmt(money.scalingCommittedMinor) : NO_AUTH, scaling_budget: money ? mfmt(money.scalingMinor) : NO_AUTH,
       new_tests_stopped: s.discoveryStopped, managed_accounts: s.accountIds,
     },
     context: {
@@ -349,6 +353,7 @@ export function fixtureReply(text: string, f: Record<string, unknown>): ChatRepl
   if (f.study_links) return { reply: "I'll study them and put the lessons on the Autopilot page. Lessons are research to test inside your limits; they never raise a budget.", actions: [], question: null };
   if (/pause (the )?(autopilot|daily cycle)/.test(t)) return { reply: "Pausing the daily cycle. Ads keep running as they are; nothing runs at 10 PM.", actions: [{ type: "pause_autopilot", reason: text.slice(0, 200) }], question: null };
   if (/budget|spend more|scale/.test(t) && !/\d/.test(t)) return { reply: "How much more a day, and for which campaign or for Autopilot in total? I won't guess a budget.", actions: [], question: "What daily amount should I propose?" };
+  if (ap.daily_budget === "no active authorization for this account") return { reply: `Autopilot is ${ap.status}. This account has no active authorization, so no amounts are set and nothing runs at 10 PM.`, actions: [], question: null };
   return { reply: `Autopilot is ${ap.status}. Testing ${ap.testing_committed} of ${ap.testing_budget} a day, scaling ${ap.scaling_committed} of ${ap.scaling_budget}. ${ap.slot_constraint ?? ""}`.trim(), actions: [], question: null };
 }
 

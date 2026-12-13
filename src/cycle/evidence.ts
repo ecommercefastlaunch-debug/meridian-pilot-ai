@@ -10,7 +10,7 @@ import { recentDecisions } from "@/autopilot/decisions";
 import { getSettings, type AutopilotSettings } from "@/autopilot/settings";
 import { loadPromotedMediaBuyerSkill } from "@/audience/skill";
 import { activeAuthorization, type CycleAction, type CycleAuthorization } from "./authorization";
-import { allowedMoves, OTHER_OFFER, type AllowedMove, type CandidateLine, type Hold, type MovesInput, type ScalingLine, type StopInput, type TestLine } from "./moves";
+import { allowedMoves, envelopes, OTHER_OFFER, type AllowedMove, type CandidateLine, type Hold, type MovesInput, type ScalingLine, type StopInput, type TestLine } from "./moves";
 import { manilaDate } from "./clock";
 import { EVENT_ACTION_TYPE } from "@/domain/measurement";
 
@@ -362,6 +362,38 @@ export async function movesInputFor(tx: Db, brandId: string, adAccountId: string
   return (await collect(tx, brandId, adAccountId, now)).input;
 }
 
+/** What is left of the testing room after the open slots are funded (less than one test). */
+function unassignedOf(slots: { allocationMinor: bigint; committedMinor: bigint; perTestMinor: bigint | null; openSlots: number }): bigint {
+  const free = slots.allocationMinor - slots.committedMinor;
+  return free > 0n ? free - BigInt(slots.openSlots) * (slots.perTestMinor ?? 0n) : 0n;
+}
+
+/** One account's money today exactly as the noon plan counts it (the same collect, accountSlots and envelopes). */
+export interface AccountMoney {
+  currency: string;
+  allocationMinor: bigint;
+  committedTestMinor: bigint;
+  /** Null: the test amount is not confirmed for this account. */
+  perTestMinor: bigint | null;
+  openSlots: number;
+  unassignedMinor: bigint;
+  /** Null: the reserve is not confirmed for this account. */
+  reserveMinor: bigint | null;
+  scalingMinor: bigint;
+  scalingCommittedMinor: bigint;
+}
+
+/** Null when the account has no active standing authorization: then no amount is set, and none is assumed. */
+export async function accountMoney(tx: Db, brandId: string, adAccountId: string, now: Date): Promise<AccountMoney | null> {
+  const c = await collect(tx, brandId, adAccountId, now);
+  if (!c.auth) return null;
+  const e = envelopes(c.input);
+  return {
+    currency: c.acct.currency, allocationMinor: c.slots.allocationMinor, committedTestMinor: c.slots.committedMinor, perTestMinor: c.slots.perTestMinor,
+    openSlots: c.slots.openSlots, unassignedMinor: unassignedOf(c.slots), reserveMinor: c.input.reserveMinor, scalingMinor: e.scalingMinor, scalingCommittedMinor: e.scalingCommittedMinor,
+  };
+}
+
 export async function decisionEvidence(tx: Db, brandId: string, adAccountId: string, now: Date): Promise<DecisionEvidence> {
   const c = await collect(tx, brandId, adAccountId, now);
   const { input, fmt, s } = c;
@@ -369,8 +401,7 @@ export async function decisionEvidence(tx: Db, brandId: string, adAccountId: str
 
   // the ledger is the account's testing room, the same numbers as the launch rule in allowedMoves
   const { allocationMinor: allocation, perTestMinor: testDaily, openSlots: open } = c.slots;
-  const free = allocation - c.slots.committedMinor;
-  const unassigned = free > 0n ? free - BigInt(open) * (testDaily ?? 0n) : 0n;
+  const unassigned = unassignedOf(c.slots);
 
   const decisions = await recentDecisions(tx, brandId, 10);
   const tactics = await tx<{ topic: string; claim: string; updated_at: Date }[]>`

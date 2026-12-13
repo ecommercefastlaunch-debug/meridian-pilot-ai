@@ -51,10 +51,10 @@ export async function saveAutopilotSettingsAction(fd: FormData) {
     if (!/^[A-Z]{3}$/.test(currency)) throw new UserError("Choose the budget currency");
     const markets = field(fd, "markets").toUpperCase().split(/[\s,]+/).filter(Boolean);
     if (markets.some((m) => !/^[A-Z]{2}$/.test(m))) throw new UserError("Markets are two-letter country codes, like PH or PH, SG");
+    // the daily budget, testing budget, per-test amount and reserve are each account's, on its authorization: this form neither
+    // reads nor clears the brand columns (the retired loop's tests still read them)
     const patch: SettingsPatch = {
       accountIds: list(fd, "accountIds"), offerIds: list(fd, "offerIds"), creativeSources: list(fd, "creativeSources"), currency, markets,
-      dailyBudgetMinor: money(fd, "dailyBudget", currency, "Total daily budget", true), reserveMinor: money(fd, "reserve", currency, "Reserve") ?? 0n,
-      testAllocationMinor: money(fd, "testAllocation", currency, "Testing budget"), testDailyMinor: money(fd, "testDaily", currency, "Daily budget per test"),
       testMaxSpendMinor: money(fd, "testMaxSpend", currency, "Most one test may spend"), testMaxDays: int(fd, "testMaxDays", "Days per test", 2, 30),
       minPurchases: int(fd, "minPurchases", "Purchases needed to scale", 1, 50), conversionLagHours: int(fd, "lagHours", "Hours to wait for late purchases", 0, 168),
       scaleStepPct: int(fd, "scaleStep", "Increase per step", 5, 50), scaleCooldownHours: int(fd, "cooldown", "Hours between increases", 24, 168),
