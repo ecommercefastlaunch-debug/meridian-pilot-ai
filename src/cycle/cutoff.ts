@@ -11,7 +11,7 @@ import { applySnapshot, getStoredObject, stateHash } from "@/domain/objects";
 import { effectivePolicy, type Action } from "@/domain/policy";
 import { ApprovalError, createProposal, decideProposal, getProposal, type ProposalRow } from "@/domain/proposals";
 import { localTime } from "@/domain/slots";
-import { candidateByKey, DiscoveryError, offeredCandidate, postFingerprint, reconcileTests, testCreative } from "@/autopilot/discovery";
+import { candidateByKey, DiscoveryError, offeredCandidate, postFingerprint, reconcileTests, testCreative, versionComparable } from "@/autopilot/discovery";
 import { recordDecision, type DecisionInput } from "@/autopilot/decisions";
 import { getSettings } from "@/autopilot/settings";
 import { LaunchError, requireStandingOwner, type StandingApproval } from "@/launch/batch";
@@ -499,9 +499,10 @@ async function runLaunch(c: RunCtx, a: PlanActionRow, markSent: () => void): Pro
     }
     if (!pre.sent) {
       if ("missing" in livePost) return settle(a, { status: "skipped", reason: POST_GONE });
-      // the post as Meta shows it now must be the post planned (an action stored before versions existed has none to compare)
+      // the post as Meta shows it now must be the post planned (an action stored before versions existed, or planned on a post
+      // whose library row holds other posts too, has no version to compare: only its existence and fit are judged)
       const now = `post:${postFingerprint({ ctaType: livePost.ctaType ?? null, ctaLink: livePost.ctaLink ?? null, mediaType: livePost.mediaType, videoId: livePost.videoId, message: livePost.message })}`;
-      if (a.assetVersion && now !== a.assetVersion) return settle(a, { status: "skipped", reason: SOURCE_CHANGED });
+      if (versionComparable(a.assetVersion) && now !== a.assetVersion) return settle(a, { status: "skipped", reason: SOURCE_CHANGED });
     }
   }
   const standing: StandingApproval = { authorizationId: c.auth.id, adAccountId: c.plan.adAccountMetaId, approvedBy: c.auth.approved_by!, note: c.note, ruleRef: `cycle:${a.id}` };

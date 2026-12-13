@@ -556,6 +556,8 @@ export interface StandingApproval {
 export async function approveStandingBatch(tx: Db, brandId: string, batchId: string, seenVersion: number, standing: StandingApproval): Promise<{ proposalId: string; ads: number }> {
   return approveFolderBatchAs(tx, brandId, batchId, seenVersion, { kind: "standing", standing }, standing.note, { enqueue: false });
 }
+/** Why the daily cycle does not approve copy the claims check sent to a person (also revalidation's reason for such a launch). */
+export const CLAIMS_REVIEW_CYCLE = "The claims check asked a person to read this copy; the daily cycle does not approve it";
 export const STANDING_OTHER_ACCOUNT = "This test is not in the account the standing authorization covers";
 export const STANDING_AUTH_ENDED = "This account's standing authorization changed or ended";
 
@@ -588,7 +590,7 @@ async function approveFolderBatchAs(tx: Db, brandId: string, batchId: string, se
   if (sum.blockers.length) throw new LaunchError(sum.blockers.join(". "));
   if (who.kind !== "user") {
     const flagged = await tx`select 1 from schedule_items i join variants v on v.id = i.variant_id where i.batch_id = ${batchId} and v.internal_screening = 'needs_review'`;
-    if (flagged.length) throw new LaunchError(who.kind === "standing" ? "The claims check asked a person to read this copy; the daily cycle does not approve it" : "The claims check asked a person to read this copy; Autopilot does not approve it");
+    if (flagged.length) throw new LaunchError(who.kind === "standing" ? CLAIMS_REVIEW_CYCLE : "The claims check asked a person to read this copy; Autopilot does not approve it");
   }
   const actor = who.kind === "user" ? `user:${who.user.id}` : who.kind === "standing" ? "agent:cycle" : "agent:autopilot";
   const [t] = await tx<{ id: string; version: number; ad_account_meta_id: string; currency: string; timezone: string; start_at: Date; end_at: Date; budget_basis: string; test_daily_budget_minor: bigint; lifetime_budget_minor: bigint | null; existing_adset_meta_id: string | null; parent_campaign_meta_id: string | null }[]>`

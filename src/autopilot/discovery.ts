@@ -224,6 +224,14 @@ export function postFingerprint(p: { ctaType: string | null; ctaLink: string | n
   return createHash("sha256").update(JSON.stringify([p.ctaType, norm(p.ctaLink), p.mediaType, p.videoId, (p.message ?? "").slice(0, 2000)])).digest("hex");
 }
 
+/** The prefix of a post's unversioned marker: its library row holds more than one post, so none has details of its own. */
+export const SHARED_POST = "post:shared:";
+
+/** Whether a version can show a change: false for none, and for a shared row's post (SHARED_POST). */
+export function versionComparable(v: string | null | undefined): boolean {
+  return !!v && !v.startsWith(SHARED_POST);
+}
+
 /**
  * The version of the creative a candidate stands for, derived (no version is stored): for a Drive video its content hash
  * plus the copy variant, for a Drive file without a video its library row's bytes (or id), for a Page post the
@@ -231,6 +239,11 @@ export function postFingerprint(p: { ctaType: string | null; ctaLink: string | n
  * replaced or did not pass screening, the library row or the post is missing or unavailable): such a candidate is not offered.
  * A Drive file without a video and without a content hash falls back to its library row id, which never changes, so such
  * a version cannot show that the file was replaced.
+ * A post whose library row holds more than one story key (an identical-bytes merge, an upload merge, a manual link) has no
+ * stored details of its own: the row keeps whichever post the sync wrote last. Its version is the unversioned marker
+ * `post:shared:<row id>` (SHARED_POST), which never shows a change: revalidation and the 10 PM run judge only whether
+ * the post is still there, usable and fits the offer, never its fingerprint. The complete fix, a fingerprint from the
+ * per-post records the organic sync stores, lands with the joined track.
  */
 export async function candidateVersion(tx: Db, brandId: string, c: Pick<Candidate, "source" | "asset_id" | "video_id" | "variant_id" | "post_id">): Promise<string | null> {
   if (c.source === "drive") {
@@ -248,11 +261,14 @@ export async function candidateVersion(tx: Db, brandId: string, c: Pick<Candidat
     return a ? `asset:${a.content_sha256 ?? a.id}` : null;
   }
   if (!c.post_id) return null;
-  const [p] = await tx<{ details: Record<string, unknown>; availability: string }[]>`
-    select a.details, a.availability from library_asset_keys k join library_assets a on a.id = k.asset_id
+  const [p] = await tx<{ id: string; details: Record<string, unknown>; availability: string; stories: number }[]>`
+    select a.id, a.details, a.availability,
+      (select count(distinct s.meta_key)::int from library_asset_keys s where s.brand_id = a.brand_id and s.asset_id = a.id and s.key_kind = 'story') as stories
+    from library_asset_keys k join library_assets a on a.id = k.asset_id
     where k.brand_id = ${brandId} and k.key_kind = 'story' and k.meta_key = ${c.post_id}
     order by (a.merged_into is null) desc, a.created_at limit 1`;
   if (!p || p.availability === "unavailable") return null;
+  if (p.stories > 1) return `${SHARED_POST}${p.id}`;
   const d = p.details ?? {};
   const s = (v: unknown) => (typeof v === "string" ? v : null);
   return `post:${postFingerprint({ ctaType: s(d.cta_type), ctaLink: s(d.cta_link), mediaType: s(d.media_type), videoId: s(d.page_video_id), message: s(d.message) })}`;

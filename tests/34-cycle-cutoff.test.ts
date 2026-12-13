@@ -778,6 +778,23 @@ describe("new tests at the cutoff", () => {
     }
   });
 
+  it("copy that fails the claims check after noon is removed with that reason, and nothing is written for it", async () => {
+    const launch = await launchMove();
+    await published([moveOf("pause", TEST), launch]);
+    const [cand] = await db()<{ video_id: string }[]>`select video_id from discovery_candidates where brand_id = ${brand} and asset_id = ${launchAsset}`;
+    await db()`update variants set internal_screening = 'failed' where video_id = ${cand.video_id}`;
+    try {
+      const c = countingFactory();
+      await cutoff(TEN, c.factory);
+      const a = byMove(await actionsNow(), launch);
+      expect({ exec: a.execStatus, review: a.reviewStatus }).toEqual({ exec: "skipped", review: "invalidated" });
+      expect(a.skipReason).toBe("No longer qualifies: The copy no longer passes the claims check. The next plan is made at 12:00 PM on 2026-12-13.");
+      expect(c.writes).toEqual([`setStatus:${TEST}`]);
+    } finally {
+      await db()`update variants set internal_screening = 'passed' where video_id = ${cand.video_id}`;
+    }
+  });
+
   it("two candidates of one creative in one plan: only the approved one runs, with its own copy", async () => {
     // a second passed copy variant of the same video and offer, newer than the first: two candidates of one library row
     const [first] = await db()<{ key: string; video_id: string; variant_id: string; offer_id: string }[]>`

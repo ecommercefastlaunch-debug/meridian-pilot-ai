@@ -51,7 +51,9 @@ describe("the candidate key", () => {
     const { plan } = await sys((tx) => submitPlan(tx, brand, { account: acct, summary: "Test one post.", actions: [{ move_id: launchMoveId(key) }] }, NOON, "test"));
     const [a] = await db()`select id, candidate_key, source_type, source_ref, asset_version, post_id from plan_actions where plan_id = ${plan.id}`;
     expect(a).toMatchObject({ candidate_key: key, source_type: "post", source_ref: "demo_page_rd_902", post_id: "demo_page_rd_902" });
-    expect(a.asset_version).toMatch(/^post:[0-9a-f]{64}$/);
+    // its library row holds Post one too, so it has no details of its own: the unversioned marker of that row (a post alone on its row has its fingerprint)
+    const [row] = await db()<{ asset_id: string }[]>`select asset_id from library_asset_keys where brand_id = ${brand} and key_kind = 'story' and meta_key = 'demo_page_rd_902'`;
+    expect(a.asset_version).toBe(`post:shared:${row.asset_id}`);
     await sys((tx) => publishPlans(tx, brand, at(D, "20:00"), "test"));
     const v2 = await sys((tx) => editAction(tx, brand, owner, a.id, { dailyBudgetMinor: PHP(250) }, at(D, "20:30")));
     const [b] = await db()`select candidate_key, asset_version from plan_actions where plan_id = ${v2.id}`;
@@ -129,8 +131,7 @@ describe("the launch uses the planned candidate", () => {
   it("two posts on one library row: the planned post is the ad, never its sibling", async () => {
     // the row holding demo_page_rd_901 and _902 was marked unavailable above; it is listed again
     await db()`update library_assets set availability = 'available' where id = (select asset_id from library_asset_keys where meta_key = 'demo_page_rd_902')`;
-    // the shared library row holds one set of details (Post one's); the post on Meta shows the same, so it is unchanged since noon
-    await DemoAdapter.humanEdit(db(), "demo_page_rd_902", { message: "Post one" });
+    // the shared library row holds one set of details (Post one's) while Meta shows Post two's own text: the post is unversioned, never "changed"
     await plan([launchMoveId(`post:demo_page_rd_902:${ids.offers.masterclass}`)], NEXT);
     await cutoff(at(NEXT, "22:00"));
     const [t] = await db()`select t.source_ref, i.ad_meta_id from discovery_tests t join schedule_items i on i.batch_id = t.batch_id where t.brand_id = ${brand} and t.created_by = 'agent:cycle'`;
@@ -269,5 +270,44 @@ describe("a changed or missing source removes the launch", () => {
     await sys((tx) => advanceTests(tx, brand));
     const [row] = await db()<{ state: string; state_reason: string }[]>`select state, state_reason from discovery_tests where id = ${q.id}`;
     expect(row).toEqual({ state: "failed", state_reason: "The post behind this creative can no longer be found" });
+  });
+});
+
+// ------------------------------------------------------------------ posts sharing a library row (A3 review)
+
+describe("posts sharing a library row", () => {
+  beforeEach(async () => {
+    await db()`update discovery_candidates set status = 'tested' where brand_id = ${brand} and status = 'eligible'`;
+    await db()`update discovery_tests set state = 'cancelled' where brand_id = ${brand} and state <> 'cancelled'`; // the earlier cases' tests are over
+  });
+
+  it("two posts with different captions on one row: each launches its own story, neither is judged changed; a deleted one is skipped", async () => {
+    const key = (post: string) => `post:${post}:${ids.offers.masterclass}`;
+    const row = await seed.postCandidate("Caption one", 95, "demo_page_rd_913");
+    await seed.postCandidate("Caption two, a different text", 94, "demo_page_rd_914", { assetId: row }); // the row keeps Caption one's details
+    const e = await sys((tx) => decisionEvidence(tx, brand, acct, at("2026-12-23", "12:00")));
+    expect(e.allowedMoves.map((m) => m.moveId)).toEqual(expect.arrayContaining([launchMoveId(key("demo_page_rd_913")), launchMoveId(key("demo_page_rd_914"))]));
+    for (const [post, day] of [["demo_page_rd_913", "2026-12-23"], ["demo_page_rd_914", "2026-12-24"]]) {
+      // the previous day's test is over: its money is no longer held
+      await db()`update budget_reservations set status = 'released' where brand_id = ${brand} and status in ('held', 'committed')`;
+      await db()`update schedule_items set status = 'completed' where brand_id = ${brand} and status in ('meta_scheduled', 'eligible', 'delivering')`;
+      const p = await plan([launchMoveId(key(post))], day);
+      const a = p.actions.find((x) => x.kind === "launch_test")!;
+      expect((await sys((tx) => revalidatePlans(tx, brand, at(day, "18:00")))).removed).toEqual([]);
+      await cutoff(at(day, "22:00"));
+      expect(await actionOf(a.id)).toMatchObject({ execStatus: "executed", skipReason: null });
+      const [t] = await db()`select t.source_ref, i.ad_meta_id from discovery_tests t join schedule_items i on i.batch_id = t.batch_id where t.brand_id = ${brand} and t.idempotency_key = ${a.idempotencyKey}`;
+      const [cr] = await db()`select c.data->>'story_id' as story from demo_meta_state c join demo_meta_state ad on ad.kind = 'ad' and c.meta_id = ad.data->>'creative_id'
+        where c.kind = 'creative' and ad.meta_id = ${t.ad_meta_id}`;
+      expect({ ref: t.source_ref, story: cr.story }).toEqual({ ref: post, story: post });
+    }
+    // a third post on the row, deleted on Meta after the plan: skipped as gone, nothing sent
+    await seed.postCandidate("Caption three", 93, "demo_page_rd_915", { assetId: row });
+    const p = await plan([launchMoveId(key("demo_page_rd_915"))], "2026-12-25");
+    const a = p.actions.find((x) => x.kind === "launch_test")!;
+    await DemoAdapter.humanEdit(db(), "demo_page_rd_915", { unavailable: true });
+    const c = countingFactory(); await cutoff(at("2026-12-25", "22:00"), c.factory);
+    expect(await actionOf(a.id)).toMatchObject({ execStatus: "skipped", skipReason: "The post is no longer available" });
+    expect(c.writes).toEqual([]);
   });
 });

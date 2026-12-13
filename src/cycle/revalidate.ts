@@ -2,7 +2,8 @@ import type { Db } from "@/lib/db";
 import { UserError } from "@/lib/errors";
 import { overdelivered } from "@/domain/budget";
 import { effectivePolicy } from "@/domain/policy";
-import { candidateByKey, candidateVersion, FUNDED_STATES, offeredCandidate, reconcileTests, type Candidate } from "@/autopilot/discovery";
+import { candidateByKey, candidateVersion, FUNDED_STATES, offeredCandidate, reconcileTests, versionComparable, type Candidate } from "@/autopilot/discovery";
+import { CLAIMS_REVIEW_CYCLE } from "@/launch/batch";
 import { getSettings } from "@/autopilot/settings";
 import { activeAuthorization } from "./authorization";
 import { manilaDate, nextPlanLabel } from "./clock";
@@ -41,20 +42,21 @@ export const SOURCE_CHANGED = "The creative changed after the plan";
 export const POST_GONE = "The post is no longer available";
 /** The Drive creative a launch was planned on can no longer be used (its file, video or copy variant is gone or replaced). */
 export const CREATIVE_GONE = "The creative is no longer available";
-/** The planned copy variant now waits for a person's claims review (the standing approval's own words, src/launch/batch.ts). */
-const CLAIMS_REVIEW = "The claims check asked a person to read this copy; the daily cycle does not approve it";
+/** The planned copy variant was screened again and no longer passes. */
+export const CLAIMS_FAILED = "The copy no longer passes the claims check";
 
 /**
  * Whether a candidate is still the creative an action was planned on, from our own tables: null when it is, else why not.
  * The version is re-derived (candidateVersion): none means the source is not usable now. A stored version is compared
  * only when it can show a change: an empty one (an action stored before versions existed) never matches "any version"
- * and never removes by itself, and a Drive file without a video or a content hash is versioned by its row id, which
- * never changes, so for it only "gone" can be told, not "changed".
+ * and never removes by itself, a Drive file without a video or a content hash is versioned by its row id, which
+ * never changes, so for it only "gone" can be told, not "changed", and a post whose library row holds other posts too
+ * (SHARED_POST, then or now) has no details of its own to compare.
  */
 export async function sourceCheck(tx: Db, brandId: string, c: Pick<Candidate, "source" | "asset_id" | "video_id" | "variant_id" | "post_id">, stored: string | null): Promise<string | null> {
   const version = await candidateVersion(tx, brandId, c);
   if (version === null) return c.source === "post" ? POST_GONE : await driveGone(tx, c);
-  const unversioned = !stored || (c.source === "drive" && !c.video_id && stored === `asset:${c.asset_id}`);
+  const unversioned = !versionComparable(stored) || !versionComparable(version) || (c.source === "drive" && !c.video_id && stored === `asset:${c.asset_id}`);
   return unversioned || version === stored ? null : SOURCE_CHANGED;
 }
 
@@ -229,12 +231,13 @@ async function judge(tx: Db, brandId: string, plan: PlanRow, all: PlanActionRow[
   return out;
 }
 
-/** Why a Drive candidate has no version now: its copy variant was replaced, or waits for a person, or the creative is gone. */
+/** Why a Drive candidate has no version now: its copy variant was replaced, waits for a person or failed screening, or the creative is gone. */
 async function driveGone(tx: Db, c: Pick<Candidate, "video_id" | "variant_id">): Promise<string> {
   if (!c.video_id || !c.variant_id) return CREATIVE_GONE;
   const [v] = await tx<{ superseded: boolean; screening: string }[]>`select superseded_by is not null as superseded, internal_screening as screening from variants where id = ${c.variant_id}`;
   if (v?.superseded) return SOURCE_CHANGED;
-  if (v?.screening === "needs_review") return CLAIMS_REVIEW;
+  if (v?.screening === "needs_review") return CLAIMS_REVIEW_CYCLE;
+  if (v?.screening === "failed") return CLAIMS_FAILED;
   return CREATIVE_GONE;
 }
 
