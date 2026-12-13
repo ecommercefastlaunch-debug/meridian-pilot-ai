@@ -245,11 +245,13 @@ function fromOutcome(o: ExecOutcome): Pick<Finish, "status" | "reason"> {
 }
 
 function proposalShape(a: PlanActionRow): { action: Action; params: Record<string, unknown> } | null {
+  // a promotion's completing move also sets the ad set's end date (the authorization's last day, as reviewed)
+  const end = typeof (a.proposed ?? {}).endTime === "string" ? { new_end_time: String((a.proposed ?? {}).endTime) } : {};
   if (a.kind === "pause") return { action: "pause", params: {} };
-  if (a.kind === "resume") return { action: "resume", params: {} };
+  if (a.kind === "resume") return { action: "resume", params: { ...end } };
   if (a.kind === "budget_increase" || a.kind === "budget_decrease") {
     const next = minor((a.proposed ?? {}).dailyBudgetMinor);
-    return next === null || next <= 0n ? null : { action: "change_budget", params: { new_daily_budget_minor: next.toString() } };
+    return next === null || next <= 0n ? null : { action: "change_budget", params: { new_daily_budget_minor: next.toString(), ...end } };
   }
   return null;
 }

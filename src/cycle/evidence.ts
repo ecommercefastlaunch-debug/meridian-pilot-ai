@@ -112,7 +112,7 @@ const clean = (t: string) => t.replace(/\S*@\S*/g, "[removed]").replace(/\+?\d{2
 
 const daysInclusive = (from: string, to: string) => Math.round((Date.parse(`${to}T00:00:00Z`) - Date.parse(`${from}T00:00:00Z`)) / 86_400_000) + 1;
 
-interface AdsetRow { meta_id: string; campaign_meta_id: string | null; name: string; status: string | null; daily_budget_minor: bigint | null; management: string }
+interface AdsetRow { meta_id: string; campaign_meta_id: string | null; name: string; status: string | null; daily_budget_minor: bigint | null; management: string; end_time: Date | null }
 interface ChangeRow { id: string; target_meta_id: string; action: string; executed_at: Date }
 
 /** The deterministic inputs for allowedMoves, plus what the bundle shows around them. */
@@ -158,7 +158,7 @@ async function collect(tx: Db, brandId: string, adAccountId: string, now: Date) 
     order by created_at, id`;
   const adsetIds = [...new Set(tests.map((t) => t.adset_meta_id).filter((x): x is string => !!x))];
   const adsets = new Map((await tx<AdsetRow[]>`
-    select meta_id, campaign_meta_id, name, status, daily_budget_minor, management from meta_objects
+    select meta_id, campaign_meta_id, name, status, daily_budget_minor, management, end_time from meta_objects
     where brand_id = ${brandId} and ad_account_meta_id = ${adAccountId} and level = 'adset' and meta_id = any(${adsetIds})`).map((r) => [r.meta_id, r]));
   // the last change on each ad set: the latest executed proposal that reached Meta by `now`
   const changes = new Map((await tx<ChangeRow[]>`
@@ -185,7 +185,7 @@ async function collect(tx: Db, brandId: string, adAccountId: string, now: Date) 
   const campaignOf = (t: TestRow) => adsets.get(t.adset_meta_id ?? "")?.campaign_meta_id ?? t.campaign_meta_id;
   const campaignIds = [...new Set(tests.filter((t) => t.adset_meta_id).map(campaignOf).filter((x): x is string => !!x))];
   const campaigns = new Map((await tx<AdsetRow[]>`
-    select meta_id, campaign_meta_id, name, status, daily_budget_minor, management from meta_objects
+    select meta_id, campaign_meta_id, name, status, daily_budget_minor, management, end_time from meta_objects
     where brand_id = ${brandId} and ad_account_meta_id = ${adAccountId} and level = 'campaign' and meta_id = any(${campaignIds})`).map((r) => [r.meta_id, r]));
   /**
    * Ads Pilot changes an ad set only when both its own mirror row and its campaign's are managed (the owner opted the
@@ -278,10 +278,12 @@ async function collect(tx: Db, brandId: string, adAccountId: string, now: Date) 
     if (!open || (t.adset_meta_id && scalingIds.has(t.adset_meta_id))) continue;
     // its budget still counts as committed (accountSlots sums the tests themselves); it is only left out of the moves
     if (unmanaged(t)) { holds.push({ subject: name, reason: notManaged(name) }); continue; }
+    const mirror = adsets.get(t.adset_meta_id ?? "");
     testLines.push({
       testId: t.id, adsetMetaId: t.adset_meta_id, campaignMetaId: t.campaign_meta_id, name, state: t.state, startedAt: t.started_at ? new Date(t.started_at) : null,
       pausedAt: t.paused_at ? new Date(t.paused_at) : null, spendMinor: BigInt(t.spend_minor), dailyBudgetMinor: BigInt(t.daily_budget_minor), maxSpendMinor: BigInt(t.max_spend_minor),
       maxDays: t.max_days, evidence: ev, verdict, otherOffer: (t.offer_id ?? null) !== offerId,
+      adsetStatus: mirror?.status ?? null, endTime: mirror?.end_time ? new Date(mirror.end_time) : null,
     });
     if (t.adset_meta_id && !windows.some((w) => w.metaId === t.adset_meta_id)) {
       const change = changes.get(t.adset_meta_id);
@@ -323,6 +325,7 @@ async function collect(tx: Db, brandId: string, adAccountId: string, now: Date) 
     thresholds: th, scaling, tests: testLines, candidates: testsStopped ? [] : candidates, committedTestMinor: slots.committedMinor,
     otherScalingCommittedMinor: otherScaling, scalingExposureUnknown: exposureUnknown, scaleStepPct: s.scaleStepPct,
     scaleCooldownHours: s.scaleCooldownHours, allowReverse: s.allowReverse, minPurchases: s.minPurchases, now, stop, cash, testMaxDays: s.testMaxDays,
+    authorizationExpiresAt: auth?.expires_at ? new Date(auth.expires_at) : null,
   };
   return { acct: { id: adAccountId, name: acct.name, currency, timezone: tz }, s, auth, th, offerId, input, slots, holds, windows, shownTests, candidates, fmt };
 }

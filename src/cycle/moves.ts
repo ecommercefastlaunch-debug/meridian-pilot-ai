@@ -3,6 +3,7 @@ import type { TestEvidence, Verdict } from "@/autopilot/discovery";
 import { formatMoney } from "@/lib/money";
 import { cashCeilingReason, overdelivered, testWindowDays } from "@/domain/budget";
 import type { CycleAction } from "./authorization";
+import { manilaDate } from "./clock";
 
 /**
  * What the noon plan may pick from. Pure and deterministic: the same evidence always gives the same
@@ -86,8 +87,12 @@ export interface TestLine {
   state: string;
   /** discovery_tests.started_at; null until delivery starts. */
   startedAt: Date | null;
-  /** discovery_tests.paused_at; set while the ad set is paused (e.g. a winner judged while awaiting attribution). */
+  /** discovery_tests.paused_at: when its ad set was last recorded paused. Display only; whether it is paused now is `adsetStatus`. */
   pausedAt: Date | null;
+  /** The ad set's status in the mirror (meta_objects.status); "PAUSED" is what "paused" means here. Null when not synced. */
+  adsetStatus: string | null;
+  /** The ad set's end time in the mirror (meta_objects.end_time); null when it has none or is not synced. */
+  endTime: Date | null;
   /** discovery_tests.spend_minor (lifetime spend recorded on the test). */
   spendMinor: bigint;
   /** discovery_tests.daily_budget_minor */
@@ -162,6 +167,8 @@ export interface MovesInput {
   cash?: { roomMinor: bigint; daysToExpiry: number; ceilingMinor?: bigint } | { blocked: string } | null;
   /** Days a new test runs (autopilot_settings.test_max_days); its window touches one more account day. Absent: charged to the authorization's last day. */
   testMaxDays?: number;
+  /** The standing authorization's last moment (expires_at). A promotion sets the ad set's end date to it; null: no promotion is offered. */
+  authorizationExpiresAt: Date | null;
 }
 
 /**
@@ -190,6 +197,7 @@ export const CONFIRM_RESERVE = "Confirm the reserve for this account";
 const PRIORITY: Record<PlanActionKind, number> = { pause: 10, resume: 25, budget_decrease: 20, budget_increase: 30, launch_test: 40 };
 export const OTHER_OFFER = "Economics for this offer differ from the plan's offer; set them per offer first.";
 export const EXPOSURE_UNKNOWN = "Spending on some managed ad sets is unknown; sync first.";
+export const NO_END_DATE = "Promotion needs the last day of your authorization, to set the ad set's end date";
 const KIND_WORDS: Record<PlanActionKind, string> = { pause: "pause", resume: "resume", budget_decrease: "budget decrease", budget_increase: "budget increase", launch_test: "launch a test" };
 
 const s = (v: bigint | null | undefined) => (v === null || v === undefined ? null : v.toString());
@@ -257,7 +265,7 @@ export function allowedMoves(i: MovesInput): { moves: AllowedMove[]; holds: Hold
     for (const l of i.scaling) pause(l.adsetMetaId, l.name, l.dailyBudgetMinor);
     // a scheduled test is already on Meta and switches itself on at its start: it is paused too, once its ad set id is known
     for (const t of i.tests) {
-      if (!["scheduled", "testing", "ready_to_scale"].includes(t.state) || t.pausedAt || !t.adsetMetaId) continue;
+      if (!["scheduled", "testing", "ready_to_scale"].includes(t.state) || t.adsetStatus === "PAUSED" || !t.adsetMetaId) continue;
       pause(t.adsetMetaId, t.name, t.dailyBudgetMinor);
     }
     return { moves, holds };
@@ -366,7 +374,7 @@ export function allowedMoves(i: MovesInput): { moves: AllowedMove[]; holds: Hold
     const atLimit = t.startedAt !== null && (spent >= t.maxSpendMinor || hours >= t.maxDays * 24);
     if (effective === "ready_to_scale" && t.adsetMetaId) { promotions.push(t); continue; }
     if (t.state !== "testing" && t.state !== "ready_to_scale") continue; // launching has nothing on Meta; awaiting_attribution is already paused
-    if (t.pausedAt) continue; // never pause an ad set that is already paused
+    if (t.adsetStatus === "PAUSED") continue; // never pause an ad set that is already paused
     const judgedPause = t.verdict?.pause === true;
     if (!atLimit && !judgedPause) continue;
     if (!t.adsetMetaId) { holds.push({ subject: t.name, reason: `Should be paused, but its ad set id is not known yet.` }); continue; }
@@ -459,7 +467,7 @@ export function allowedMoves(i: MovesInput): { moves: AllowedMove[]; holds: Hold
   for (const t of promotions) {
     const subject = t.name;
     const verdictText = t.verdict?.reason ?? "Ready to scale.";
-    const paused = t.pausedAt !== null;
+    const paused = t.adsetStatus === "PAUSED";
     const spent = t.spendMinor > t.evidence.spendMinor ? t.spendMinor : t.evidence.spendMinor;
     const hours = t.startedAt ? hoursBetween(t.startedAt, i.now) : 0;
     const atLimit = t.startedAt !== null && (spent >= t.maxSpendMinor || hours >= t.maxDays * 24);
@@ -467,6 +475,9 @@ export function allowedMoves(i: MovesInput): { moves: AllowedMove[]; holds: Hold
     const pauseInstead = () => { if (atLimit && !paused) offer(testPause(t, true, spent, hours, fmt), subject); };
     const waiting = paused ? "It stays paused until there is room." : atLimit ? "It reached its approved test limit, so it waits until there is room." : `It keeps running at ${fmt(t.dailyBudgetMinor)} as a test.`;
     if (i.reserveMinor === null) { holds.push({ subject, reason: CONFIRM_RESERVE }); pauseInstead(); continue; }
+    // the ad set keeps the test's end date on Meta unless the promotion moves it, so without a last day there is no promotion
+    const expires = i.authorizationExpiresAt;
+    if (expires === null) { holds.push({ subject, reason: NO_END_DATE }); pauseInstead(); continue; }
     if (t.otherOffer) { holds.push({ subject, reason: OTHER_OFFER }); pauseInstead(); continue; }
     if (thProblem) { holds.push({ subject, reason: thProblem }); pauseInstead(); continue; }
     if (i.scalingExposureUnknown) { holds.push({ subject, reason: `${EXPOSURE_UNKNOWN} ${t.name} is ready to scale. ${waiting}` }); pauseInstead(); continue; }
@@ -500,13 +511,17 @@ export function allowedMoves(i: MovesInput): { moves: AllowedMove[]; holds: Hold
     }
     chargeCash(need, null);
     const funded = pauseIds.length ? ` Funded by pausing ${pauseIds.join(", ")}.` : "";
+    // the completing move (the increase, or the resume when there is no raise) moves the end date to the authorization's last day
+    const endDate = { previous: { endTime: t.endTime ? t.endTime.toISOString() : null }, proposed: { endTime: expires.toISOString() } };
+    const endText = ` Its end date moves to ${manilaDate(expires)}, the last day of your authorization.`;
     const metrics = { rule: "promote", testId: t.testId, spendMinor: spent.toString(), purchases: t.evidence.purchases, maxCppMinor: s(maxCpp), minRoas: th.minRoas, stepPct: i.scaleStepPct, envelopeChargeMinor: need.toString(), ...envBefore };
     let resumeId: string | null = null;
     if (paused) {
       const r = offer({
         kind: "resume", level: "adset", metaId: t.adsetMetaId, assetId: null, postId: null,
-        previous: { status: "PAUSED", dailyBudgetMinor: t.dailyBudgetMinor.toString() }, proposed: { status: "ACTIVE" }, spendImpactMinor: t.dailyBudgetMinor, fundedBy: pauseIds,
-        reason: `${resumeReason}${funded}`, metrics,
+        previous: { status: "PAUSED", dailyBudgetMinor: t.dailyBudgetMinor.toString(), ...(raise ? {} : endDate.previous) },
+        proposed: { status: "ACTIVE", ...(raise ? {} : endDate.proposed) }, spendImpactMinor: t.dailyBudgetMinor, fundedBy: pauseIds,
+        reason: `${resumeReason}${funded}${raise ? "" : endText}`, metrics,
       }, subject);
       if (!r) continue;
       resumeId = r.moveId;
@@ -514,8 +529,8 @@ export function allowedMoves(i: MovesInput): { moves: AllowedMove[]; holds: Hold
     if (raise) {
       offer({
         kind: "budget_increase", level: "adset", metaId: t.adsetMetaId, assetId: null, postId: null,
-        previous: { dailyBudgetMinor: t.dailyBudgetMinor.toString() }, proposed: { dailyBudgetMinor: next.toString() }, spendImpactMinor: inc,
-        fundedBy: resumeId ? [resumeId, ...pauseIds] : pauseIds, reason: `${raiseReason}${funded}`, metrics,
+        previous: { dailyBudgetMinor: t.dailyBudgetMinor.toString(), ...endDate.previous }, proposed: { dailyBudgetMinor: next.toString(), ...endDate.proposed }, spendImpactMinor: inc,
+        fundedBy: resumeId ? [resumeId, ...pauseIds] : pauseIds, reason: `${raiseReason}${funded}${endText}`, metrics,
       }, subject);
     }
   }

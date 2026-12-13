@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { thresholds, type Economics } from "@/autopilot/economics";
 import { allowedMoves, CONFIRM_RESERVE, type CandidateLine, type MovesInput, type ScalingLine, type TestLine } from "@/cycle/moves";
 import type { CycleAction } from "@/cycle/authorization";
+import { endDateLine } from "@/ui/cycle/labels";
 
 /** Major units (PHP, USD) to minor units. */
 const m = (n: number) => BigInt(n) * 100n;
@@ -30,7 +31,7 @@ function line(o: { id?: string; budget?: number; before?: W; after?: W; recent?:
 function input(o: {
   currency?: string; revenue?: number; desired?: number; before?: W; after?: W; matured?: boolean; scaling?: ScalingLine[]; tests?: TestLine[]; candidates?: CandidateLine[];
   authorized?: CycleAction[]; dailyBudget?: number; reserve?: number | null; testDaily?: number | null; committed?: number; allowReverse?: boolean; minPurchases?: number;
-  otherScaling?: number; exposureUnknown?: boolean; cash?: MovesInput["cash"];
+  otherScaling?: number; exposureUnknown?: boolean; cash?: MovesInput["cash"]; authorizationExpiresAt?: Date | null;
 } = {}): MovesInput {
   const currency = o.currency ?? "PHP";
   const revenue = o.revenue ?? 600;
@@ -40,6 +41,7 @@ function input(o: {
     scaling: o.scaling ?? (o.before || o.after || o.matured !== undefined ? [line({ before: o.before, after: o.after, matured: o.matured, revenue })] : []),
     tests: o.tests ?? [], candidates: o.candidates ?? [], committedTestMinor: m(o.committed ?? 0), otherScalingCommittedMinor: m(o.otherScaling ?? 0), scalingExposureUnknown: o.exposureUnknown ?? false, scaleStepPct: 20, scaleCooldownHours: 48,
     allowReverse: o.allowReverse ?? false, minPurchases: o.minPurchases ?? 3, now: NOW, cash: o.cash ?? null,
+    authorizationExpiresAt: o.authorizationExpiresAt === undefined ? new Date("2027-01-12T15:59:59Z") : o.authorizationExpiresAt,
   };
 }
 
@@ -49,7 +51,7 @@ function test(o: Partial<TestLine> = {}): TestLine {
   return {
     testId: "t1", adsetMetaId: "as_test", campaignMetaId: "c_test", name: "Test 1", state: "testing", startedAt: daysAgo(1), pausedAt: null, spendMinor: m(250), dailyBudgetMinor: m(300),
     maxSpendMinor: m(900), maxDays: 3, evidence: { spendMinor: m(250), purchases: 0, valueMinor: 0n, impressions: 2000, linkClicks: 30, days: 1, lastDate: "2026-12-11", fetchedAt: NOW },
-    verdict: null, otherOffer: false, ...o,
+    verdict: null, otherOffer: false, adsetStatus: "ACTIVE", endTime: null, ...o,
   };
 }
 
@@ -159,7 +161,7 @@ describe("allowed moves and the profit rule", () => {
 describe("fix round 1: paused winners, purchase volume, over-committed scaling", () => {
   const winnerVerdict = { state: "ready_to_scale", reason: "Ready to scale after attribution: PHP 900.00 spent, 4 purchase(s), CPP PHP 225.00.", pause: false };
   const pausedWinner = (o: Partial<TestLine> = {}) => test({
-    testId: "t_win", adsetMetaId: "as_tw", name: "Winner test", state: "awaiting_attribution", startedAt: daysAgo(4), pausedAt: daysAgo(1), spendMinor: m(900),
+    testId: "t_win", adsetMetaId: "as_tw", name: "Winner test", state: "awaiting_attribution", startedAt: daysAgo(4), pausedAt: daysAgo(1), adsetStatus: "PAUSED", spendMinor: m(900),
     evidence: { ...test().evidence, spendMinor: m(900), purchases: 4, valueMinor: m(2400) }, verdict: winnerVerdict, ...o,
   });
   // PHP 4,000 scaling envelope; an ad set in cooldown holds PHP 3,640, leaving exactly PHP 360 = PHP 300 + 20%
@@ -201,14 +203,14 @@ describe("fix round 1: paused winners, purchase volume, over-committed scaling",
   });
 
   it("a running winner at its limit without room: the pause is offered and the hold says it waits, not that it is paused (I8)", () => {
-    const r = allowedMoves(input({ scaling: [full(4000)], tests: [pausedWinner({ state: "ready_to_scale", pausedAt: null })] }));
+    const r = allowedMoves(input({ scaling: [full(4000)], tests: [pausedWinner({ state: "ready_to_scale", pausedAt: null, adsetStatus: "ACTIVE" })] }));
     expect(r.moves.filter((x) => x.metaId === "as_tw").map((x) => x.kind)).toEqual(["pause"]);
     const hold = r.holds.find((h) => h.subject === "Winner test");
     expect(hold?.reason).toMatch(/It reached its approved test limit, so it waits until there is room\.$/);
   });
 
   it("an already-paused test at its limit is not paused again", () => {
-    const r = allowedMoves(input({ tests: [test({ state: "testing", startedAt: daysAgo(4), pausedAt: daysAgo(0.5) })] }));
+    const r = allowedMoves(input({ tests: [test({ state: "testing", startedAt: daysAgo(4), pausedAt: daysAgo(0.5), adsetStatus: "PAUSED" })] }));
     expect(r.moves.find((x) => x.kind === "pause")).toBeUndefined();
   });
 
@@ -277,7 +279,7 @@ describe("the standing authorization's stop conditions (I5)", () => {
   const day = (date: string, spend: number, purchases: number) => ({ date, spendMinor: m(spend), purchases });
   // a winner that would otherwise be raised, a running test, a paused test and two candidates for launch
   const world = (stop: MovesInput["stop"]) => ({
-    ...input({ before: { spend: 3000, purchases: 10 }, after: { spend: 4000, purchases: 20 }, tests: [test({ testId: "t_run", adsetMetaId: "as_run", name: "Running test" }), test({ testId: "t_off", adsetMetaId: "as_off", name: "Paused test", pausedAt: daysAgo(1) })], candidates: cands(2) }),
+    ...input({ before: { spend: 3000, purchases: 10 }, after: { spend: 4000, purchases: 20 }, tests: [test({ testId: "t_run", adsetMetaId: "as_run", name: "Running test" }), test({ testId: "t_off", adsetMetaId: "as_off", name: "Paused test", pausedAt: daysAgo(1), adsetStatus: "PAUSED" })], candidates: cands(2) }),
     stop,
   });
   const kinds = (r: ReturnType<typeof allowedMoves>) => r.moves.map((x) => `${x.kind}:${x.metaId ?? x.assetId}`).sort();
@@ -326,7 +328,7 @@ describe("the standing authorization's stop conditions (I5)", () => {
   });
 
   it("a breach never offers a resume of a paused winner", () => {
-    const winner = test({ testId: "t_win", adsetMetaId: "as_ready", name: "Paused winner", state: "ready_to_scale", pausedAt: daysAgo(1), verdict: { state: "ready_to_scale", reason: "Ready.", pause: false } as never });
+    const winner = test({ testId: "t_win", adsetMetaId: "as_ready", name: "Paused winner", state: "ready_to_scale", pausedAt: daysAgo(1), adsetStatus: "PAUSED", verdict: { state: "ready_to_scale", reason: "Ready.", pause: false } as never });
     const r = allowedMoves({ ...input({ tests: [winner] }), stop: { cppMinor: m(400), cppDays: 1, roasBp: null, days: [day("2026-12-09", 900, 1)], window: null } });
     expect(r.moves).toEqual([]);
   });
@@ -341,5 +343,45 @@ describe("the cash ceiling", () => {
     const held = allowedMoves(input({ cash: { roomMinor: 83_999n, daysToExpiry: 2 }, after }));
     expect(held.moves.find((x) => x.kind === "budget_increase")).toBeUndefined();
     expect(held.holds.find((h) => h.subject === "Ad set as_win")?.reason).toMatch(/^Cash ceiling:/);
+  });
+});
+
+describe("promotion end date (task 8)", () => {
+  it("a promotion states the end date it sets", () => {
+    const exp = new Date("2027-01-12T15:59:59Z");
+    const r = allowedMoves(input({ tests: [test({ state: "ready_to_scale", verdict: { state: "ready_to_scale", reason: "Ready to scale.", pause: false }, endTime: new Date("2026-12-17T02:00:00Z") })], authorizationExpiresAt: exp }));
+    const m = r.moves.find((x) => x.kind === "budget_increase")!;
+    expect(m.previous.endTime).toBe("2026-12-17T02:00:00.000Z");
+    expect(m.proposed.endTime).toBe(exp.toISOString());
+    expect(m.reason).toMatch(/Its end date moves to 2027-01-12, the last day of your authorization\.$/);
+  });
+
+  it("without a last day on the authorization, promotion is not offered", () => {
+    const r = allowedMoves(input({ tests: [test({ state: "ready_to_scale", verdict: { state: "ready_to_scale", reason: "Ready to scale.", pause: false } })], authorizationExpiresAt: null }));
+    expect(r.moves.find((x) => x.kind === "budget_increase" || x.kind === "resume")).toBeUndefined();
+    expect(r.holds).toContainEqual({ subject: "Test 1", reason: "Promotion needs the last day of your authorization, to set the ad set's end date" });
+  });
+
+  it("a paused winner whose step is too small to raise: the resume completes the promotion and carries the end date", () => {
+    const exp = new Date("2027-01-12T15:59:59Z");
+    const winner = test({ state: "ready_to_scale", dailyBudgetMinor: 4n, adsetStatus: "PAUSED", pausedAt: daysAgo(1), verdict: { state: "ready_to_scale", reason: "Ready to scale.", pause: false } });
+    const r = allowedMoves(input({ tests: [winner], authorizationExpiresAt: exp }));
+    const resume = r.moves.find((x) => x.kind === "resume")!;
+    expect(r.moves.find((x) => x.kind === "budget_increase")).toBeUndefined();
+    expect(resume.previous.endTime).toBeNull();
+    expect(resume.proposed.endTime).toBe(exp.toISOString());
+    expect(resume.reason).toMatch(/Its end date moves to 2027-01-12, the last day of your authorization\.$/);
+  });
+
+  it("paused means the ad set is paused on Meta, not a stored pause time", () => {
+    // a pause time is recorded but the ad set is running again: it is paused at its limit like any running test
+    const r = allowedMoves(input({ tests: [test({ state: "testing", startedAt: daysAgo(4), pausedAt: daysAgo(0.5), adsetStatus: "ACTIVE" })] }));
+    expect(r.moves.map((x) => x.kind)).toEqual(["pause"]);
+  });
+
+  it("the review card states the end date in Manila dates", () => {
+    expect(endDateLine({ endTime: null }, { endTime: "2027-01-12T15:59:59.000Z" })).toBe("End date: none → Jan 12");
+    expect(endDateLine({ endTime: "2026-12-17T02:00:00.000Z" }, { endTime: "2027-01-12T15:59:59.000Z" })).toBe("End date: Dec 17 → Jan 12");
+    expect(endDateLine({ dailyBudgetMinor: "30000" }, { dailyBudgetMinor: "36000" })).toBeNull();
   });
 });

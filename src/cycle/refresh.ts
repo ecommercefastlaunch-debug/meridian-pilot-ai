@@ -5,12 +5,14 @@ import { reconcileTests, refreshCandidates } from "@/autopilot/discovery";
 import { syncNotion } from "@/autopilot/notion-sync";
 import { tick } from "@/jobs/scheduler";
 import { LaneDeferred } from "@/meta/lanes";
+import { log } from "@/lib/log";
 import { adapterForConnection } from "@/meta";
 import type { AdapterFactory } from "@/domain/executor";
 import { manilaDate, slotFor } from "./clock";
 import { beginRun, finishRun, type Caller } from "./runs";
 import { cycleState } from "./authorization";
 import { expireStalePlans } from "./expire";
+import { reconcileUnknownWrites } from "./unknown-writes";
 import { cycleLock } from "./invalidate";
 
 export type AccountStatus = "done" | "partial" | "deferred" | "failed";
@@ -27,7 +29,8 @@ const defaultFactory: AdapterFactory = (id, p) => adapterForConnection(id, p);
 const LEVEL_WORD: Record<string, string> = { campaign: "campaign", adset: "ad set", ad: "ad" };
 
 /**
- * Read-only refresh that Duet calls four times a day. It syncs every granted ad account, runs the schedule monitor,
+ * Read-only refresh that Duet calls four times a day. It reads back writes whose outcome was unknown (reconcileUnknownWrites),
+ * syncs every granted ad account, runs the schedule monitor,
  * brings the tests up to date with what that verified (reconcileTests), runs the enqueue-only housekeeping, and at
  * 18:00 Manila re-checks today's plans. It never writes to Meta.
  * A cut-short run is stored as partial and the next call for the same slot resumes it.
@@ -52,6 +55,10 @@ export async function refreshData(brandId: string, now: Date, opts: { caller: Ca
     if (status === "running") await tx`update cycle_runs set result = ${tx.json(report as never)} where id = ${begun.run.id}`;
     else await finishRun(tx, begun.run.id, status, report as unknown as Record<string, unknown>);
   });
+
+  // writes whose outcome was unknown are read back first (read-only), so the sync below never takes our own applied
+  // change for a person's edit, and reconcileTests follows what they settle (decision 4)
+  await reconcileUnknownWrites(brandId, now, factory).catch((e) => log.warn("refresh: unknown writes not reconciled", { brandId, error: e instanceof Error ? e.message : String(e) }));
 
   for (const acct of accounts) {
     if (prior.get(acct.id)?.status === "done") { acct.status = "done"; continue; }

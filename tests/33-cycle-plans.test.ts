@@ -381,6 +381,9 @@ describe("edits and cancel", () => {
     const edited = (await actionsOf(v2.id)).find((r) => r.carried_from === inc.id)!;
     expect(edited).toMatchObject({ spend_impact_minor: PHP(30), material_edit: true, review_status: "pending" });
     expect(edited.proposed.dailyBudgetMinor).toBe(String(PHP(330)));
+    // a promotion keeps the end date it was reviewed with
+    expect(edited.proposed.endTime).toBe(inc.proposed!.endTime);
+    expect(typeof edited.proposed.endTime).toBe("string");
     // the bound stays the rules' offer, not the last edit: back up to PHP 360 is still allowed, PHP 361 is not
     await expect(sys((tx) => editAction(tx, brand, owner, edited.id, { dailyBudgetMinor: PHP(361) }, at(D, "20:35")))).rejects.toThrow(SMALLER);
     await sys((tx) => editAction(tx, brand, owner, edited.id, { dailyBudgetMinor: PHP(360) }, at(D, "20:36")));

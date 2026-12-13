@@ -22,6 +22,7 @@ import { currentPlans, editAction, publishPlans, reviewAction, submitPlan, type 
 import { refreshData } from "@/cycle/refresh";
 import { CUTOFF_DEADLINE_MS, eligibleActions, expireStalePlans, runApprovedNow, runCutoff } from "@/cycle/cutoff";
 import { withdrawAction } from "@/cycle/expire";
+import { reconcileUnknownWrites } from "@/cycle/unknown-writes";
 import { describeCutoff } from "@/ui/cycle/labels";
 
 /**
@@ -233,8 +234,8 @@ describe("the 10 PM cutoff", () => {
     expect(byMove(rows, moveOf("pause", LOSER))).toMatchObject({ execStatus: "executed", skipReason: null });
     expect(byMove(rows, moveOf("budget_increase", READY))).toMatchObject({ execStatus: "executed", skipReason: null });
     expect(byMove(rows, moveOf("pause", TEST))).toMatchObject({ execStatus: "skipped", skipReason: "You disapproved this" });
-    // the pause that funds the increase runs first, then the increase, at the stored value
-    expect(c.writes).toEqual([`setStatus:${LOSER}`, `setDailyBudget:${READY}`]);
+    // the pause that funds the increase runs first, then the increase, at the stored value, then the promotion's end date
+    expect(c.writes).toEqual([`setStatus:${LOSER}`, `setDailyBudget:${READY}`, `setAdSetSchedule:${READY}`]);
     const inc = byMove(rows, moveOf("budget_increase", READY));
     const [o] = await db()<{ daily_budget_minor: bigint; status: string }[]>`select daily_budget_minor, status from meta_objects where meta_id = ${READY}`;
     expect(String(o.daily_budget_minor)).toBe(String((inc.proposed as { dailyBudgetMinor: string }).dailyBudgetMinor));
@@ -439,7 +440,7 @@ describe("the 10 PM cutoff", () => {
     rows = await actionsNow();
     expect(byMove(rows, moveOf("pause", LOSER)).execStatus).toBe("executed");
     expect(byMove(rows, moveOf("budget_increase", READY))).toMatchObject({ execStatus: "executed", skipReason: null });
-    expect(c.writes).toEqual([`setStatus:${LOSER}`, `setDailyBudget:${READY}`]);
+    expect(c.writes).toEqual([`setStatus:${LOSER}`, `setDailyBudget:${READY}`, `setAdSetSchedule:${READY}`]);
   });
 
   it("if that funding pause finally fails, the increase is skipped for want of funding and never sent (R30)", async () => {
@@ -1315,6 +1316,53 @@ describe("test lifecycle (finish-core)", () => {
     }
   });
 
+  /** Makes the launch's ad set step look unanswered (its create call timed out), and the test unknown. */
+  const unanswered = async (t: CycleTest) => {
+    const [b] = await db()<{ launch_id: string }[]>`select launch_id from schedule_batches where id = ${t.batch_id}`;
+    await db()`update launch_steps set status = 'ambiguous', meta_id = null where launch_id = ${b.launch_id} and (step_key = 'adset' or step_key like 'adset:%')`;
+    await db()`update discovery_tests set state = 'unknown', state_reason = 'Part of this test may be on Meta; check it in Ads Manager', updated_at = ${at(D, "22:20")} where id = ${t.id}`;
+    return b.launch_id;
+  };
+
+  it("an unknown launch found later by its client reference is followed again, with no write to Meta", async () => {
+    await launched();
+    const t = await cycleTest();
+    const item = await itemOf(t.batch_id);
+    const launchId = await unanswered(t);
+    // while the ad set step is unknown the test stays unknown, its slot kept
+    expect((await sys((tx) => reconcileTests(tx, brand, at(D, "22:30")))).changed).toEqual([]);
+    expect((await cycleTest()).state).toBe("unknown");
+    const c = countingFactory();
+    const r = await reconcileUnknownWrites(brand, at(D, "22:40"), c.factory);
+    expect(r).toEqual({ settled: [], stillUnknown: 0 });
+    const [step] = await db()<{ status: string; meta_id: string | null }[]>`select status, meta_id from launch_steps where launch_id = ${launchId} and (step_key = 'adset' or step_key like 'adset:%')`;
+    expect(step).toEqual({ status: "done", meta_id: item.adset_meta_id });
+    await sys((tx) => reconcileTests(tx, brand, at(D, "22:41")));
+    expect(await cycleTest()).toMatchObject({ state: expect.stringMatching(/^(scheduled|testing)$/), adset_meta_id: item.adset_meta_id });
+    expect(c.writes).toEqual([]);
+  });
+
+  it("an unknown launch that left nothing able to spend fails and frees its slot", async () => {
+    await launched();
+    const t = await cycleTest();
+    const item = await itemOf(t.batch_id);
+    await unanswered(t);
+    // the ad set was never created (the search finds nothing), and what was created is paused on Meta (seen by a sync)
+    await db()`update demo_meta_state set data = data || '{"name":"renamed by hand","status":"ARCHIVED"}'::jsonb where meta_id = ${item.adset_meta_id}`;
+    await db()`update demo_meta_state set data = data || '{"status":"PAUSED"}'::jsonb where meta_id = any(${[item.campaign_meta_id, item.ad_meta_id]})`;
+    await db()`update schedule_items set status = 'failed', campaign_meta_id = null, adset_meta_id = null, ad_meta_id = null where id = ${item.id}`;
+    await db()`update discovery_tests set campaign_meta_id = null, adset_meta_id = null, ad_meta_id = null where id = ${t.id}`;
+    const c = countingFactory();
+    await reconcileUnknownWrites(brand, at(D, "22:40"), c.factory);
+    // before a sync that saw Meta after the test became unknown, the mirror may predate our own writes: it stays unknown
+    expect((await sys((tx) => reconcileTests(tx, brand, at(D, "22:41")))).changed).toEqual([]);
+    await setNow(at(D, "22:45"));
+    await syncStructure(brand, acct);
+    await sys((tx) => reconcileTests(tx, brand, at(D, "22:50")));
+    expect((await cycleTest()).state).toBe("failed");
+    expect(c.writes).toEqual([]);
+  });
+
   it("no lifecycle refresh writes to Meta", async () => {
     await launched();
     const c = countingFactory();
@@ -1324,5 +1372,128 @@ describe("test lifecycle (finish-core)", () => {
     }
     expect(c.writes).toEqual([]);
     expect((await cycleTest()).state).not.toBe("launching");
+  });
+});
+
+describe("promotion end date and unknown writes (task 8)", () => {
+  const readyTest = async () => (await db()<{ id: string; state: string }[]>`select id, state from discovery_tests where brand_id = ${brand} and idempotency_key = 'co:ready'`)[0];
+  const committed = async () => {
+    const [auth] = await db()<CycleAuthorization[]>`select * from cycle_authorizations where brand_id = ${brand} and revoked_at is null`;
+    return (await sys((tx) => accountSlots(tx, brand, acct, "PHP", auth))).committedMinor;
+  };
+  const endTimeOnMeta = async (metaId: string) => (await db()<{ end_time: string | null }[]>`select data->>'end_time' as end_time from demo_meta_state where meta_id = ${metaId}`)[0].end_time;
+  const reservationOf = async (proposalId: string | null) => (await db()<{ status: string }[]>`select status from budget_reservations where proposal_id = ${proposalId}`)[0]?.status;
+
+  /**
+   * The demo adapter, except that `op` times out: with `applies` the call reaches Meta first. The next two reads of the
+   * object then fail too, so the outcome stays unknown at the cutoff.
+   */
+  function timeoutOn(op: string, applies: boolean): { factory: AdapterFactory; writes: string[] } {
+    const writes: string[] = [];
+    let failReads = 0;
+    const factory: AdapterFactory = async (connectionId, priority) => {
+      const inner = await adapterForConnection(connectionId, priority);
+      return new Proxy(inner, {
+        get(target, prop, receiver) {
+          const v = Reflect.get(target, prop, receiver);
+          if (typeof prop !== "string" || typeof v !== "function") return v;
+          return async (...args: unknown[]) => {
+            if (prop === "getObject" && failReads > 0) { failReads -= 1; throw new MetaApiError("transient", "Meta is temporarily unavailable"); }
+            if (/^set/.test(prop)) writes.push(`${prop}:${String(prop === "setAdSetSchedule" ? args[0] : args[1])}`);
+            if (prop === op) {
+              if (applies) await v.apply(target, args);
+              failReads = 2;
+              throw new MetaApiError("ambiguous", `Network failure or timeout on ${prop}: AbortError`);
+            }
+            return v.apply(target, args);
+          };
+        },
+      }) as MetaAdapter;
+    };
+    return { factory, writes };
+  }
+
+  it("a promotion extends the end date, reads it back, and only then is the test scaling; its slot is freed once", async () => {
+    const p = await published([moveOf("pause", LOSER), moveOf("budget_increase", READY)]);
+    const inc = byMove(p.actions, moveOf("budget_increase", READY));
+    const [auth] = await db()<{ expires_at: Date }[]>`select expires_at from cycle_authorizations where brand_id = ${brand} and revoked_at is null`;
+    expect(inc.proposed).toMatchObject({ endTime: auth.expires_at.toISOString() });
+    const before = await committed();
+    const c = countingFactory();
+    await cutoff(TEN, c.factory);
+    expect(byMove(await actionsNow(), moveOf("budget_increase", READY)).execStatus).toBe("executed");
+    expect(await endTimeOnMeta(READY)).toBe(auth.expires_at.toISOString());
+    expect((await readyTest()).state).toBe("scaling");
+    expect(await committed()).toBe(before - 30000n);
+    const n = c.writes.length;
+    await cutoff(at(D, "22:30"), c.factory);
+    expect(c.writes.length).toBe(n);
+    expect((await readyTest()).state).toBe("scaling");
+    expect(await committed()).toBe(before - 30000n);
+  });
+
+  it("a promotion whose end date does not read back is not scaling", async () => {
+    await published([moveOf("pause", LOSER), moveOf("budget_increase", READY)]);
+    const h = hookFactory((prop) => { if (prop === "setAdSetSchedule") throw new MetaApiError("invalid", "x"); });
+    await cutoff(TEN, h.factory);
+    expect(byMove(await actionsNow(), moveOf("budget_increase", READY)).execStatus).toBe("failed");
+    expect((await readyTest()).state).toBe("ready_to_scale");
+  });
+
+  it("an unknown budget write is settled by a later read-back and never sent again", async () => {
+    await published([moveOf("pause", LOSER), moveOf("budget_increase", READY)]);
+    // the whole change reaches Meta (budget, then end date), but the answer to its last write is lost
+    const t = timeoutOn("setAdSetSchedule", true);
+    await cutoff(TEN, t.factory);
+    const a = byMove(await actionsNow(), moveOf("budget_increase", READY));
+    expect(a.execStatus).toBe("ambiguous");
+    expect(await reservationOf(a.proposalId)).toBe("held");
+    expect((await readyTest()).state).toBe("ready_to_scale");
+    const c = countingFactory();
+    const r = await reconcileUnknownWrites(brand, at(NEXT, "00:05"), c.factory);
+    expect(r).toEqual({ settled: [{ proposalId: a.proposalId, outcome: "executed" }], stillUnknown: 0 });
+    expect(await reservationOf(a.proposalId)).toBe("committed");
+    const after = byMove(await actionsNow(), moveOf("budget_increase", READY));
+    expect(after.execStatus).toBe("executed");
+    expect(after.receipt).toMatchObject({ outcome: "reconciled", proposal_id: a.proposalId });
+    expect(c.writes).toEqual([]);
+    // settled once: a second pass finds nothing, and the cutoff never sends it again
+    expect(await reconcileUnknownWrites(brand, at(NEXT, "00:06"), c.factory)).toEqual({ settled: [], stillUnknown: 0 });
+    await cutoff(at(D, "22:30"), c.factory);
+    expect(c.writes).toEqual([]);
+    // the promotion is now verified, so the test scales
+    await sys((tx) => reconcileTests(tx, brand, at(NEXT, "00:07")));
+    expect((await readyTest()).state).toBe("scaling");
+  });
+
+  it("an unknown write that did not apply is released", async () => {
+    await published([moveOf("pause", LOSER), moveOf("budget_increase", READY)]);
+    const t = timeoutOn("setDailyBudget", false);
+    await cutoff(TEN, t.factory);
+    const a = byMove(await actionsNow(), moveOf("budget_increase", READY));
+    expect(a.execStatus).toBe("ambiguous");
+    expect(await reservationOf(a.proposalId)).toBe("held");
+    // the end date was never sent after the unknown budget write
+    expect(t.writes.filter((w) => w.startsWith("setAdSetSchedule"))).toEqual([]);
+    const c = countingFactory();
+    const r = await reconcileUnknownWrites(brand, at(NEXT, "00:05"), c.factory);
+    expect(r.settled).toEqual([{ proposalId: a.proposalId, outcome: "failed" }]);
+    expect(await reservationOf(a.proposalId)).toBe("released");
+    const after = byMove(await actionsNow(), moveOf("budget_increase", READY));
+    expect(after).toMatchObject({ execStatus: "failed", skipReason: "Read back later: the change is not on Meta" });
+    expect(c.writes).toEqual([]);
+    expect((await readyTest()).state).toBe("ready_to_scale");
+  });
+
+  it("an unknown write stays unknown, its money held, while Meta cannot be read", async () => {
+    await published([moveOf("pause", LOSER), moveOf("budget_increase", READY)]);
+    await cutoff(TEN, timeoutOn("setDailyBudget", true).factory);
+    const a = byMove(await actionsNow(), moveOf("budget_increase", READY));
+    // every ad set read fails (countingFactory keys a read by its first text argument, the level)
+    const down = countingFactory({ fail: { adset: () => new MetaApiError("transient", "Meta is temporarily unavailable") } });
+    expect(await reconcileUnknownWrites(brand, at(NEXT, "00:05"), down.factory)).toEqual({ settled: [], stillUnknown: 1 });
+    expect(await reservationOf(a.proposalId)).toBe("held");
+    expect(byMove(await actionsNow(), moveOf("budget_increase", READY)).execStatus).toBe("ambiguous");
+    expect(down.writes).toEqual([]);
   });
 });

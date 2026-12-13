@@ -584,7 +584,7 @@ export function judge(t: Pick<TestRow, "state" | "started_at" | "max_spend_minor
 
 export interface TestChange { testId: string; from: string; to: string; reason: string }
 
-type FollowedTest = TestRow & { schedule_item_id: string | null };
+type FollowedTest = TestRow & { schedule_item_id: string | null; updated_at: Date };
 interface ItemFact {
   id: string; status: string; status_reason: string | null; campaign_meta_id: string | null; adset_meta_id: string | null; ad_meta_id: string | null;
   slot_start: Date | null; slot_end: Date | null;
@@ -611,12 +611,27 @@ interface Facts {
   ambiguous(): Promise<boolean>;
   lastPauseAt(): Promise<Date | null>;
   verdict(): Promise<Verdict | null>;
+  /** An executed promotion of this test that set its end date (the plan action the cutoff settled, or a read-back settled later). */
+  promoted(): Promise<boolean>;
+  /** What the test's launch left on Meta (batchFootprint): the ids it created and the steps whose outcome is unknown. */
+  footprint(): Promise<{ ids: string[]; unsure: string[] }>;
+  /**
+   * The ids known not to be able to spend, judged only on a complete structure sync of the account that finished after the
+   * test became unknown (before it, the mirror may predate our own writes, such as a launch switching its ads on): paused,
+   * archived or deleted in the mirror, or not listed by that sync (gone from Meta). Empty without such a sync.
+   */
+  cannotSpend(ids: string[]): Promise<Set<string>>;
 }
 interface Rule { from: readonly string[]; apply(f: Facts): Promise<Change | null> }
 
 const GONE = ["failed", "cancelled", "missed"];
 const MAYBE_ON_META = "Part of this test may be on Meta; check it in Ads Manager";
 const PAUSED_EARLY = "Paused before it delivered";
+/**
+ * An `unknown` launch is resolved once no step's outcome is unknown and its schedule item has the Meta ids it read back:
+ * from then on it is followed like any other launch (rules 1-3).
+ */
+const resolved = async (f: Facts, it: ItemFact | null): Promise<boolean> => f.t.state !== "unknown" || (!!it?.adset_meta_id && !(await f.unsure()));
 const linkOf = (it: ItemFact) => ({ campaign: it.campaign_meta_id, adset: it.adset_meta_id, ad: it.ad_meta_id, item: it.id });
 const onMeta = (it: ItemFact) => `campaign ${it.campaign_meta_id}, ad set ${it.adset_meta_id}, ad ${it.ad_meta_id}`;
 
@@ -638,21 +653,21 @@ const RULES: Rule[] = [
     return { to: "stopped", reason: PAUSED_EARLY, ids: it?.adset_meta_id ? linkOf(it) : undefined, pausedAt: (await f.lastPauseAt()) ?? f.now, decided: true, candidate: { status: "tested", reason: null } };
   } },
   // 1. created on Meta and read back, start still ahead
-  { from: ["launching"], apply: async (f) => {
+  { from: ["launching", "unknown"], apply: async (f) => {
     const it = await f.item();
-    if (!it?.adset_meta_id || !["meta_scheduled", "eligible"].includes(it.status)) return null;
+    if (!it?.adset_meta_id || !["meta_scheduled", "eligible"].includes(it.status) || !(await resolved(f, it))) return null;
     return { to: "scheduled", reason: `On Meta: ${onMeta(it)}${it.slot_start ? `; starts ${it.slot_start.toISOString()}` : ""}`, ids: linkOf(it) };
   } },
   // 2. delivery observed in Insights
-  { from: ["launching", "scheduled"], apply: async (f) => {
+  { from: ["launching", "scheduled", "unknown"], apply: async (f) => {
     const it = await f.item();
-    if (it?.status !== "delivering") return null;
+    if (it?.status !== "delivering" || !(await resolved(f, it))) return null;
     return { to: "testing", reason: `Delivering on Meta: ${onMeta(it)}`, ids: linkOf(it), startedAt: it.slot_start ?? f.now };
   } },
   // 3. its window ended after delivery
-  { from: ["launching", "scheduled", "testing"], apply: async (f) => {
+  { from: ["launching", "scheduled", "testing", "unknown"], apply: async (f) => {
     const it = await f.item();
-    if (it?.status !== "completed") return null;
+    if (it?.status !== "completed" || !(await resolved(f, it))) return null;
     return { to: "awaiting_attribution", reason: `Its window ended${it.slot_end ? ` ${it.slot_end.toISOString()}` : ""}; late purchases are counted before it is judged`, ids: linkOf(it), startedAt: it.slot_start ?? f.t.started_at ?? f.now, pausedAt: it.slot_end ?? f.now };
   } },
   // 4. the launch did not happen, and nothing of it may be left on Meta
@@ -686,6 +701,21 @@ const RULES: Rule[] = [
     if (!gone && !(f.t.state === "scaling" && st === "PAUSED")) return null;
     return { to: "stopped", reason: gone ? `Its ad set was ${st!.toLowerCase()} on Meta` : "Its ad set was paused on Meta; it no longer scales", pausedAt: f.t.paused_at ?? f.now, decided: true, candidate: { status: "tested", reason: null } };
   } },
+  // 9. promoted: the promotion ran and its read-back confirmed the new end date (an executed plan action), so it scales
+  { from: ["ready_to_scale", "testing", "awaiting_attribution"], apply: async (f) => {
+    if (!(await f.promoted())) return null;
+    return { to: "scaling", reason: "Promoted: the budget and the end date read back from Meta", decided: true };
+  } },
+  // 10. an unknown launch turned out to leave nothing that can spend: no step is unknown any more, and every object it
+  // created is gone (the latest complete sync did not see it), archived, deleted or paused in the mirror
+  { from: ["unknown"], apply: async (f) => {
+    if (await f.unsure()) return null;
+    const { ids } = await f.footprint();
+    const off = await f.cannotSpend(ids);
+    if (ids.some((id) => !off.has(id))) return null;
+    const reason = ids.length ? "Nothing of this test can spend on Meta" : "Nothing of this test reached Meta";
+    return { to: "failed", reason, decided: true, candidate: { status: "blocked", reason } };
+  } },
 ];
 
 function factsOf(tx: Db, t: FollowedTest, now: Date, ctx: () => Promise<{ s: AutopilotSettings; maxDataAge: number }>): Facts {
@@ -694,6 +724,7 @@ function factsOf(tx: Db, t: FollowedTest, now: Date, ctx: () => Promise<{ s: Aut
       select i.id, i.status, i.status_reason, i.campaign_meta_id, i.adset_meta_id, i.ad_meta_id, i.slot_start, i.slot_end,
         (i.first_delivery_at is not null or exists (select 1 from schedule_events e where e.item_id = i.id and e.to_status in ('delivering', 'completed'))) as delivered
       from schedule_items i where i.batch_id = ${t.batch_id} order by i.created_at, i.id limit 1`)[0] ?? null : null);
+  const footprint = once(async () => (t.batch_id ? batchFootprint(tx, t.batch_id) : { ids: [], unsure: [] }));
   /** The test's ad set: its own link, else the one its launch read back. */
   const adsetId = async () => t.adset_meta_id ?? (await item())?.adset_meta_id ?? null;
   return {
@@ -702,7 +733,22 @@ function factsOf(tx: Db, t: FollowedTest, now: Date, ctx: () => Promise<{ s: Aut
       const id = await adsetId();
       return id ? (await tx<{ status: string | null }[]>`select status from meta_objects where brand_id = ${t.brand_id} and level = 'adset' and meta_id = ${id}`)[0]?.status ?? null : null;
     }),
-    unsure: once(async () => !!t.batch_id && (await batchFootprint(tx, t.batch_id)).unsure.length > 0),
+    unsure: once(async () => (await footprint()).unsure.length > 0),
+    footprint,
+    cannotSpend: async (ids) => {
+      if (!ids.length) return new Set<string>();
+      const [ss] = await tx<{ attempt: Date }[]>`select last_attempt_at as attempt from sync_state
+        where brand_id = ${t.brand_id} and ad_account_meta_id = ${t.ad_account_meta_id} and kind = 'structure'
+          and last_success_at >= last_attempt_at and last_attempt_at > ${t.updated_at}`;
+      if (!ss) return new Set<string>();
+      const seen = await tx<{ meta_id: string; status: string | null }[]>`select meta_id, status from meta_objects
+        where brand_id = ${t.brand_id} and meta_id = any(${ids}) and last_synced_at >= ${ss.attempt}`;
+      const live = new Set(seen.filter((o) => !["PAUSED", "ARCHIVED", "DELETED"].includes(o.status ?? "")).map((o) => o.meta_id));
+      return new Set(ids.filter((id) => !live.has(id)));
+    },
+    promoted: once(async () => (await tx`
+      select 1 from plan_actions where brand_id = ${t.brand_id} and exec_status = 'executed' and evidence->>'rule' = 'promote' and evidence->>'testId' = ${t.id}
+        and jsonb_typeof(proposed->'endTime') = 'string' limit 1`).length > 0),
     ambiguous: once(async () => (await tx`select 1 from plan_actions where brand_id = ${t.brand_id} and kind = 'launch_test' and idempotency_key = ${t.idempotency_key} and exec_status = 'ambiguous' limit 1`).length > 0),
     lastPauseAt: once(async () => {
       const id = await adsetId();

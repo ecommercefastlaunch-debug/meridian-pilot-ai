@@ -114,7 +114,8 @@ function countMeta(wrap?: (a: MetaAdapter) => MetaAdapter) {
 const LAUNCH_OPS = ["uploadVideo", "uploadImage", "createCampaign", "createAdSet", "createCreative", "createAd"];
 
 /**
- * The Meta writes each executed action caused. A pause or budget change is one write on its own object; a test launch
+ * The Meta writes each executed action caused. A pause or budget change is one write on its own object (a promotion's
+ * budget change also sets the ad set's end date); a test launch
  * is one campaign, one ad set and one ad (1:1:1) created once, plus the creative and media they need and the status
  * set on each new object, each once.
  */
@@ -135,7 +136,10 @@ function expectOneWriteEach(writes: string[], executed: PlanActionRow[]) {
   for (const a of executed) {
     const w = per.get(a.id)!;
     if (a.kind === "pause") expect(w, `${a.kind} ${a.metaId}`).toEqual([`setStatus:${a.metaId}`]);
-    else if (a.kind === "budget_increase" || a.kind === "budget_decrease") expect(w, `${a.kind} ${a.metaId}`).toEqual([`setDailyBudget:${a.metaId}`]);
+    // a promotion also moves the ad set's end date to the authorization's last day, once, after the budget
+    else if (a.kind === "budget_increase" || a.kind === "budget_decrease") {
+      expect(w, `${a.kind} ${a.metaId}`).toEqual([`setDailyBudget:${a.metaId}`, ...(typeof a.proposed?.endTime === "string" ? [`setAdSetSchedule:${a.metaId}`] : [])]);
+    }
     else {
       for (const op of ["createCampaign", "createAdSet", "createAd"]) expect(w.filter((x) => x.startsWith(`${op}:`)), `${op} for the test`).toHaveLength(1);
       const r = a.receipt as { campaign: string; adset: string; ad: string };
@@ -616,7 +620,7 @@ describe("a Manila day", () => {
     expect(after.status).toBe("executed");
     const [o] = await db()<{ daily_budget_minor: bigint }[]>`select daily_budget_minor from meta_objects where meta_id = ${READY}`;
     expect(BigInt(o.daily_budget_minor)).toBe(PHP(400));
-    expect(m.writes).toEqual([`setStatus:${LOSER}`, `setDailyBudget:${READY}`, `setDailyBudget:${READY}`]);
+    expect(m.writes).toEqual([`setStatus:${LOSER}`, `setDailyBudget:${READY}`, `setAdSetSchedule:${READY}`, `setDailyBudget:${READY}`]);
   });
 
   it("the 6 PM refresh flags tonight's draft plan when an ad set changed in Ads Manager; the 10 PM run skips it", async () => {

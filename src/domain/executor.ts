@@ -62,7 +62,13 @@ async function spendDelta(db: Db, p: ProposalRow, target: StoredObject | null): 
   return { delta: 0n, ownerMetaId: null };
 }
 
-function desiredMatches(p: ProposalRow, snap: MetaObjectSnapshot): boolean {
+/** The ad set end date a change also sets (a promotion), as an ISO string; null when it sets none. */
+const newEndTime = (p: ProposalRow): string | null => (typeof p.params.new_end_time === "string" ? p.params.new_end_time : null);
+
+/** True when the object read back from Meta is in the state the proposal asked for (including its new end date, if any). */
+export function desiredMatches(p: ProposalRow, snap: MetaObjectSnapshot): boolean {
+  const end = newEndTime(p);
+  if (end !== null && snap.endTime?.toISOString() !== end) return false;
   switch (p.action) {
     case "pause":
     case "emergency_pause":
@@ -77,18 +83,31 @@ function desiredMatches(p: ProposalRow, snap: MetaObjectSnapshot): boolean {
   }
 }
 
-async function performWrite(adapter: MetaAdapter, p: ProposalRow, target: StoredObject): Promise<void> {
+/**
+ * The Meta write(s) for a proposal. A promotion also sets an ad set's end date (params.new_end_time): a budget change
+ * raises the budget first, then moves the end date (if the second write fails, delivery still stops at the old end);
+ * a resume moves the end date first, then switches the ad set on (it never runs without its new end date).
+ * `wrote` is called after each write that Meta accepted.
+ */
+async function performWrite(adapter: MetaAdapter, p: ProposalRow, target: StoredObject, wrote: () => void): Promise<void> {
   const level = target.level;
+  const end = level === "adset" ? newEndTime(p) : null;
   switch (p.action) {
     case "pause":
     case "emergency_pause":
-      return adapter.setStatus(level, target.meta_id, "PAUSED");
+      await adapter.setStatus(level, target.meta_id, "PAUSED");
+      return wrote();
     case "resume":
     case "activate":
-      return adapter.setStatus(level, target.meta_id, "ACTIVE");
+      if (end !== null) { await adapter.setAdSetSchedule(target.meta_id, null, end); wrote(); }
+      await adapter.setStatus(level, target.meta_id, "ACTIVE");
+      return wrote();
     case "change_budget":
       if (level !== "campaign" && level !== "adset") throw new MetaApiError("invalid", "Budgets live on campaigns or ad sets");
-      return adapter.setDailyBudget(level, target.meta_id, BigInt(String(p.params.new_daily_budget_minor)));
+      await adapter.setDailyBudget(level, target.meta_id, BigInt(String(p.params.new_daily_budget_minor)));
+      wrote();
+      if (end !== null) { await adapter.setAdSetSchedule(target.meta_id, null, end); wrote(); }
+      return;
     default:
       throw new MetaApiError("invalid", `Action ${p.action} is not executed by executeProposal`);
   }
@@ -174,12 +193,16 @@ export async function executeProposal(proposalId: string, actor: Actor, factory:
     return withSystem((tx) => abort(tx, p, reserved, err));
   }
 
+  let writes = 0;
   try {
-    await performWrite(adapter, p, target);
+    await performWrite(adapter, p, target, () => { writes += 1; });
   } catch (err) {
     if (err instanceof MetaApiError && err.errorClass === "ambiguous") {
       return reconcileAmbiguous(adapter, p, target, reserved, actor);
     }
+    // part of a two-step change already reached Meta: record what Meta has before failing, so the mirror (and the
+    // ledger, which counts it) show the change that did apply. The proposal fails; it is never sent again.
+    if (writes > 0) return partialFailure(adapter, p, target, reserved, err);
     return withSystem((tx) => abort(tx, p, reserved, err));
   }
   return readBackAndFinish(adapter, p, target, reserved, actor);
@@ -210,7 +233,7 @@ async function readBackAndFinish(adapter: MetaAdapter, p: ProposalRow, target: S
     }
     if (p.action === "resume" || p.action === "activate") await tx`update meta_objects set pause_reason = null where meta_id = ${target.meta_id}`;
     if (reserved) await settleReservation(tx, p.id, "committed");
-    await tx`update proposals set status = 'executed', executed_at = ${await clockOf(tx)}, result = ${tx.json(jsonSafe({ status: snap.status, effective_status: snap.effectiveStatus, daily_budget_minor: snap.dailyBudgetMinor }) as never)} where id = ${p.id}`;
+    await tx`update proposals set status = 'executed', executed_at = ${await clockOf(tx)}, result = ${tx.json(jsonSafe({ status: snap.status, effective_status: snap.effectiveStatus, daily_budget_minor: snap.dailyBudgetMinor, ...(newEndTime(p) ? { end_time: snap.endTime?.toISOString() ?? null } : {}) }) as never)} where id = ${p.id}`;
     await audit(tx, {
       brandId: p.brand_id,
       actor: actorKey(actor),
@@ -220,6 +243,17 @@ async function readBackAndFinish(adapter: MetaAdapter, p: ProposalRow, target: S
       detail: { before: { status: target.status, daily_budget_minor: target.daily_budget_minor }, after: { status: snap.status, effective_status: snap.effectiveStatus, daily_budget_minor: snap.dailyBudgetMinor } },
     });
     return { status: "executed", detail: `${p.action} confirmed: status ${snap.status}${snap.dailyBudgetMinor !== null ? `, daily budget ${snap.dailyBudgetMinor}` : ""}` } as ExecOutcome;
+  });
+}
+
+/** The first write of a two-step change applied and the second failed: read back what Meta has, then fail. */
+async function partialFailure(adapter: MetaAdapter, p: ProposalRow, target: StoredObject, reserved: boolean, err: unknown): Promise<ExecOutcome> {
+  const snap = await adapter.getObject(target.level, target.meta_id).catch(() => null);
+  const msg = `${err instanceof Error ? err.message : String(err)} (part of the change reached Meta; it is not sent again)`;
+  return withSystem(async (tx) => {
+    if (snap) await applySnapshot(tx, p.brand_id, snap, { kind: "own_write", proposalId: p.id });
+    if (reserved) await settleReservation(tx, p.id, "released");
+    return finish(tx, p, "failed", msg);
   });
 }
 
