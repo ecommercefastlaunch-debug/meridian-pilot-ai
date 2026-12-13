@@ -105,6 +105,20 @@ describe("evidence", () => {
     expect(b).toEqual(a);
   });
 
+  it("I8: a scaling ad set past its end date is held as ended and offered no raise", async () => {
+    // promoted under an authorization whose last day was Dec 11 (Manila): Meta stopped it at the end of that day
+    await db()`update meta_objects set end_time = ${new Date("2026-12-11T15:59:59Z")} where meta_id = ${SCALE}`;
+    try {
+      const e = await sys((tx) => decisionEvidence(tx, brand, acct, NOW));
+      expect(e.allowedMoves.filter((m) => m.metaId === SCALE)).toEqual([]);
+      expect(e.holds.filter((h) => h.subject === "Masterclass winner")).toEqual([{ subject: "Masterclass winner", category: "evidence",
+        reason: "Masterclass winner ended on 2026-12-11, the last day of the authorization it was promoted under; it does not restart by itself." }]);
+      expect((await sys((tx) => movesInputFor(tx, brand, acct, NOW))).scaling.some((l) => l.adsetMetaId === SCALE)).toBe(false);
+    } finally {
+      await db()`update meta_objects set end_time = null where meta_id = ${SCALE}`;
+    }
+  });
+
   it("an authorization limited to other campaigns leaves the scaling ad set out", async () => {
     await db()`update cycle_authorizations set campaign_ids = ${["c_somewhere_else"]} where brand_id = ${brand} and revoked_at is null`;
     try {

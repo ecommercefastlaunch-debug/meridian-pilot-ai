@@ -203,7 +203,8 @@ On the brand's **Autopilot** page (owner only):
      again starts a new total (the form shows what was spent under the current one, and is never prefilled,
      so leaving the field empty saves no total limit). It counts only what Ads Pilot manages. Other campaigns
      in this account are outside it;
-   - **Last day it lasts**. The 10 PM run stops after it.
+   - **Last day it lasts**. The 10 PM run stops after it. Winners stop on the last day of the authorization
+     they were promoted under.
 
    Press **Save authorization**.
 
@@ -348,7 +349,9 @@ increase set. It goes back to the amount Meta confirmed before the increase. If 
 since, nothing is restored.
 
 A promotion also moves the ad set's end date to the last day of your authorization, so a winner keeps
-running after its test window. Without a last day, no promotion is offered.
+running after its test window. Without a last day, no promotion is offered. Winners stop on the last day of
+the authorization they were promoted under: saving a new authorization does not restart them, and the plan
+shows each one as ended.
 
 ## 6. Emergency stop
 

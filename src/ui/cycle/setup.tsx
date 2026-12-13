@@ -133,6 +133,7 @@ function Authorization({ c, a, isOwner, hidden }: { c: CycleView; a: CycleView["
                   <span className="font-medium">Last day it lasts</span>
                   <input id={fid("until")} name="expiresOn" type="date" required className={`${inputCls} mt-1`} />
                   <span className="mt-0.5 block text-xs text-ink-soft">The authorization&rsquo;s last day is when the 10 PM run stops.</span>
+                  <span className="mt-0.5 block text-xs text-ink-soft">Winners stop on the last day of the authorization they were promoted under. A new authorization does not restart them.</span>
                 </label>
               </div>
               <SubmitButton className={BTN.primary} pendingLabel="Saving">Save authorization</SubmitButton>

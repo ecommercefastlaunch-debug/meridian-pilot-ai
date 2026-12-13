@@ -254,6 +254,11 @@ async function collect(tx: Db, brandId: string, adAccountId: string, now: Date) 
     if (unmanaged(t)) { holds.push({ subject: name, category: "authority", reason: notManaged(name) }); stillSpends(o, campaign); continue; }
     if (o.status !== "ACTIVE") { holds.push({ subject: name, category: "evidence", reason: `${name} is ${String(o.status ?? "not active").toLowerCase()} on Meta, so it is left as it is.` }); continue; }
     if (o.daily_budget_minor === null) { holds.push({ subject: name, category: "evidence", reason: `${name} has no ad set daily budget, so its budget is not managed here.` }); stillSpends(o, campaign); continue; }
+    // a promotion moved its end date to its authorization's last day; past it Meta no longer delivers, and nothing restarts it
+    if (o.end_time && o.end_time <= now) {
+      holds.push({ subject: name, category: "evidence", reason: `${name} ended on ${localDate(tz, o.end_time)}, the last day of the authorization it was promoted under; it does not restart by itself.` });
+      continue;
+    }
     const change = changes.get(id) ?? null;
     const startDay = t.started_at ? localDate(tz, t.started_at) : today;
     // the change day mixes the old and new budgets, so both windows leave it out (loop.ts does the same)
