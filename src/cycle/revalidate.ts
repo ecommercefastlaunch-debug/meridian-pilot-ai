@@ -13,6 +13,7 @@ import { reviewIncreases } from "./increases";
 import { cycleLock } from "./invalidate";
 import { allowedMoves, type AllowedMove, type CandidateLine, type Hold, type MovesInput } from "./moves";
 import { toAction, toPlan, type PlanActionRow, type PlanRow } from "./plans";
+import { recordNotRun, safely } from "./records";
 
 /**
  * Revalidation (finish-core decision 7): at the 18:00 refresh and inside the cutoff before the first dispatch, the stored plan
@@ -113,10 +114,18 @@ export async function revalidatePlans(tx: Db, brandId: string, now: Date, opts: 
       if (opts.planId) await sp`update daily_plans set revalidated_at = ${now} where id = ${opts.planId}`;
       return out;
     });
-    return { removed: [...removed, ...judgedOut], error: null };
+    const all = [...removed, ...judgedOut];
+    await recordRemoved(tx, brandId, all, now);
+    return { removed: all, error: null };
   } catch (e) {
+    await recordRemoved(tx, brandId, removed, now);
     return { removed, error: e instanceof Error ? e.message : String(e) };
   }
+}
+
+/** Each removed action gets its record ("removed", with its reason), each in its own savepoint: records never change what runs. */
+async function recordRemoved(tx: Db, brandId: string, removed: Revalidation["removed"], now: Date): Promise<void> {
+  for (const r of removed) await safely(tx, brandId, `cycle-not:${r.actionId}`, (sp) => recordNotRun(sp, brandId, r.actionId, "removed", r.reason, now));
 }
 
 /** Runs fn in a savepoint of the caller's transaction (or in a new transaction on the pool), so its failure rolls back only itself. */
@@ -150,6 +159,7 @@ export async function recheckPlans(tx: Db, brandId: string, now: Date): Promise<
     await tx`update plan_actions set review_status = 'invalidated', invalid_reason = ${reason} where id = ${r.id}`;
     flagged.push({ actionId: r.id, reason });
   }
+  await recordRemoved(tx, brandId, flagged, now);
   return flagged;
 }
 

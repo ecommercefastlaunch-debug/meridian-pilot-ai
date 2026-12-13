@@ -23,6 +23,7 @@ import { getSettings, type AutopilotSettings } from "./settings";
 import { proposeChange } from "./act";
 import { recordDecision } from "./decisions";
 import { batchFootprint } from "@/cycle/expire";
+import { keys as recordKeys, recordTest, safely } from "@/cycle/records";
 import { MIN_START_LEAD_MINUTES, START_PASSED } from "@/cycle/calendar";
 import { manilaDate } from "@/cycle/clock";
 import { approvedAudiences, AUDIENCE_GONE, BROAD, broadTestOpen, otherAudienceUsed, secondAudienceAllowed, SECOND_AUDIENCE_OFF, taken, validRef, type AudienceOption } from "@/cycle/audiences";
@@ -44,9 +45,11 @@ import { approvedAudiences, AUDIENCE_GONE, BROAD, broadTestOpen, otherAudienceUs
  * may be on Meta (an ambiguous write or a lost readback), so it is left as it is and the owner checks it; testing:
  * delivering. A failed, stopped, cancelled or inconclusive test frees its slot.
  */
-/** A creative Meta refused when the 10 PM run created it (M6): set aside until its source changes. */
+/** A creative Meta refused when the 10 PM run created it (M6): set aside until its source changes or 7 days have passed (C4). */
 export const creativeRefusedReason = (at: Date): string =>
-  `Meta refused this creative on ${new Intl.DateTimeFormat("en-US", { timeZone: "Asia/Manila", month: "short", day: "numeric", year: "numeric" }).format(at)}; it is not offered again until its source changes`;
+  `Meta refused this creative on ${new Intl.DateTimeFormat("en-US", { timeZone: "Asia/Manila", month: "short", day: "numeric", year: "numeric" }).format(at)}; it is not offered again until its source changes or 7 days have passed`;
+/** How long a refused creative is set aside when its source does not change (an unversioned post or file is never blocked for good). */
+const REFUSED_BLOCK_MS = 7 * 86_400_000;
 /** A post whose link button goes elsewhere: the post's own link is never echoed (it is untrusted text). */
 export const POST_LINK_NOT_APPROVED = "The post's link button goes to a page that is not an approved link of the offers in scope";
 export const OPEN_STATES = ["launching", "scheduled", "unknown", "testing", "awaiting_attribution", "ready_to_scale", "scaling"] as const;
@@ -395,7 +398,9 @@ export async function refreshCandidates(db: Db, brandId: string, s?: AutopilotSe
   }
 
   // a creative Meta refused at the 10 PM run (marked on its failed launch's receipt) is not offered again while its source is
-  // the version that was refused; a new version (new copy, a changed post or media) is offered again (M6)
+  // the version that was refused; a new version (new copy, a changed post or media) is offered again (M6), and so is the same
+  // version 7 days after the refusal, by the application clock (C4)
+  const refusedNow = await appNow(db);
   const refused = await db<{ key: string; version: string | null; at: Date }[]>`
     select distinct on (candidate_key) candidate_key as key, asset_version as version, coalesce((receipt->>'at')::timestamptz, dispatched_at, created_at) as at from plan_actions
     where brand_id = ${brandId} and kind = 'launch_test' and exec_status = 'failed' and candidate_key is not null and receipt->>'creativeRefused' = 'true'
@@ -403,6 +408,7 @@ export async function refreshCandidates(db: Db, brandId: string, s?: AutopilotSe
   for (const f of refused) {
     const r = rows.find((x) => x.key === f.key);
     if (!r || r.status !== "eligible" || !f.version) continue;
+    if (refusedNow.getTime() - new Date(f.at).getTime() >= REFUSED_BLOCK_MS) continue;
     if ((await candidateVersion(db, brandId, r)) === f.version) { r.status = "blocked"; r.blocked_reason = creativeRefusedReason(f.at); }
   }
 
@@ -1102,6 +1108,8 @@ interface Change {
   pausedAt?: Date | null;
   decided?: boolean;
   candidate?: { status: "blocked" | "tested"; reason: string | null };
+  /** The change is a verdict on synced results (rule 7): the test gets a "judged" record. */
+  judged?: boolean;
 }
 /** The verified facts about one test, read from this database only; each is read once, when a rule first asks. */
 interface Facts {
@@ -1204,7 +1212,7 @@ const RULES: Rule[] = [
   { from: ["testing", "awaiting_attribution"], apply: async (f) => {
     const v = await f.verdict();
     if (!v || v.pause !== false || v.state === f.t.state) return null;
-    return { to: v.state, reason: v.reason, decided: true, candidate: ["inconclusive", "stopped"].includes(v.state) ? { status: "tested", reason: null } : undefined };
+    return { to: v.state, reason: v.reason, decided: true, judged: true, candidate: ["inconclusive", "stopped"].includes(v.state) ? { status: "tested", reason: null } : undefined };
   } },
   // 8. its ad set is gone from Meta, or a scaling winner was switched off
   { from: ["scheduled", "testing", "ready_to_scale", "scaling"], apply: async (f) => {
@@ -1343,10 +1351,31 @@ async function followTest(tx: Db, first: FollowedTest, now: Date, ctx: () => Pro
         where id = ${t.candidate_id}`;
     } else if (!(OPEN_STATES as readonly string[]).includes(c.to)) await releaseAfterSecondAudience(tx, t);
     if (t.state === "unknown" && c.to === "failed") await closeFailedLaunch(tx, t);
+    await testRecords(tx, t, row, c, f, now, ctx);
     changed.push({ testId: t.id, from: t.state, to: c.to, reason: c.reason });
     t = row;
   }
   return changed;
+}
+
+/** Ad set statuses that cannot spend: a test whose ad set reads one of these was verified off on Meta. */
+const OFF_ON_META = ["PAUSED", "ARCHIVED", "DELETED"];
+
+/**
+ * The records of a test's change (cycle/records.ts): a verdict is "judged"; a test verified off on Meta whose creative is now
+ * marked tested is "retired" (never retried on its own, never deleted). Records only, each in its own savepoint: they never
+ * change the test or what runs.
+ */
+async function testRecords(tx: Db, before: FollowedTest, row: FollowedTest, c: Change, f: Facts, now: Date, ctx: () => Promise<{ s: AutopilotSettings; maxDataAge: number }>): Promise<void> {
+  const retired = c.candidate?.status === "tested" && before.audience_ref === "broad" && !!before.candidate_id && OFF_ON_META.includes((await f.adsetStatus()) ?? "");
+  if (!c.judged && !retired) return;
+  const write = (state: "judged" | "retired") => safely(tx, row.brand_id, recordKeys.test(row.id, state), async (sp) => {
+    const ev = await testEvidence(sp, row, (await ctx()).s.goalEvent);
+    const spent = BigInt(row.spend_minor) > ev.spendMinor ? BigInt(row.spend_minor) : ev.spendMinor;
+    await recordTest(sp, row.brand_id, row.id, state, { spendMinor: spent.toString(), purchases: ev.purchases }, now);
+  });
+  if (c.judged) await write("judged");
+  if (retired) await write("retired");
 }
 
 /** The audience of a second-audience test, as its batch's copied row names it (cleaned and bounded when copied). */
@@ -1390,7 +1419,8 @@ async function closeFailedLaunch(tx: Db, t: FollowedTest): Promise<void> {
     await settleReservation(tx, b.proposal_id, "released");
     await tx`update proposals set status = 'failed', status_reason = 'Nothing of this test can spend on Meta' where id = ${b.proposal_id} and status in ('approved', 'executing')`;
   }
-  await tx`update schedule_batches set status = 'failed', updated_at = now() where id = ${t.batch_id} and status not in ('failed', 'cancelled')`;
+  // a batch already scheduled on Meta (read back live by a later sync) keeps that status: what it put on Meta stays its record
+  await tx`update schedule_batches set status = 'failed', updated_at = now() where id = ${t.batch_id} and status not in ('failed', 'cancelled', 'scheduled')`;
   // the unconfirmed launch action is settled: it did not reach Meta (one a read-back already settled keeps its status)
   await tx`update plan_actions set exec_status = 'failed', skip_reason = ${LAUNCH_NOT_ON_META}
     where brand_id = ${t.brand_id} and kind = 'launch_test' and idempotency_key = ${t.idempotency_key} and exec_status = 'ambiguous'`;

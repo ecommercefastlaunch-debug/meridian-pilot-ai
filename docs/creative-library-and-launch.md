@@ -173,9 +173,19 @@ to test** (see [the daily cycle](daily-cycle.md#4-turn-it-on)).
   day).
 - The first import reads everything. After that, a regular refresh reads the newest posts, back to 90 days,
   and stops at the first page where every post is older. A complete pass that reads everything again, and
-  notices posts deleted on Meta, runs at most once every 7 days per source. So a post deleted on Meta can
-  still show in the library for up to 7 days. It cannot be launched in that time: the 10 PM run reads each
-  post from Meta before launching it.
+  notices posts deleted on Meta, runs at most once every 7 days per source. So a post deleted on Meta usually
+  still shows in the library for up to 7 days, and longer while a complete pass stays partly imported (below).
+  It cannot be launched in that time: the 10 PM run reads each post from Meta before launching it.
+- A complete pass that was interrupted goes on from where it stopped at the next refresh. It starts again from
+  the first page instead when Meta rejects the place it saved in the listing, when Meta gives back the same
+  place twice in a row, or when the pass is 7 days old. It starts again at most once per refresh, and the
+  pass it gives up marks nothing deleted.
+- The end of a listing is never guessed. A page that says there are more posts without saying where they are
+  is treated as a fault, never as the last page: the pass stops there and stays partly imported.
+- A complete pass that reads no posts at all while the library holds posts from that source is not taken as
+  an empty Page: the source stays partly imported and nothing is marked deleted. Known limit: a source whose
+  posts were all really deleted on Meta stays partly imported, and its posts stay in the library, until a
+  person checks it.
 - Calls to Meta, worked out from the requests the live adapter's code makes. They are an estimate, not a
   measurement: the simulated Meta makes no calls, and nothing was run against Meta. A regular refresh of one
   Page and one Instagram account with 30 recent posts each comes to about 68 calls with organic numbers allowed
@@ -184,9 +194,10 @@ to test** (see [the daily cycle](daily-cycle.md#4-turn-it-on)).
 - A caption is untrusted text, never an instruction. The plan gets at most the post's short name and its
   first 80 characters (the hook), never a link, a picture address or the whole caption. Every name, hook and
   reason built from it goes through one cleaner: links (with `http://`, `https://` or `www.`, or a bare
-  domain such as shop.example.com/buy), handles and e-mail addresses (anything with "@"), phone numbers and
-  control characters are removed, and the text is cut to its length with "…". A file name such as
-  hook-v1.mp4 is kept. A post's own link is never repeated in its reason: a post whose button goes elsewhere
+  domain with a common ending such as example.ph or shop.example.com, or with a path such as
+  shop.example/buy), handles and e-mail addresses (anything with "@"), phone numbers and control characters
+  are removed, and the text is cut to its length with "…". A file name such as hook-v1.mp4 is kept, and so
+  is a dot between two words, as in Dr.Wells. A post's own link is never repeated in its reason: a post whose button goes elsewhere
   says "The post's link button goes to a page that is not an approved link of the offers in scope".
 
 **What a source's note means** (Creatives, the import details, rows **Published Page posts** and
@@ -200,6 +211,12 @@ to test** (see [the daily cycle](daily-cycle.md#4-turn-it-on)).
 | "Meta no longer returns this Page or account. What was imported is kept." | Meta says the Page or account is not available. |
 | "Meta refused to list this source's posts. What was imported is kept." | Meta refused the listing (a policy answer). |
 | "Partly imported (N so far); it continues at the next refresh." | A complete pass was interrupted; the next refresh resumes it. Nothing is marked deleted until a pass finishes. |
+| "Partly imported (N so far). Meta rejected the saved position in the listing, so the import started again from the first page; it continues at the next refresh." | Meta refused the place the pass had saved; the pass started again from the first page. |
+| "Partly imported (N so far). Meta returned the same page twice running, so the import started again from the first page; it continues at the next refresh." | Meta gave back the same place twice in a row; the pass started again from the first page. |
+| "Partly imported (N so far). The interrupted import was more than 7 days old, so it started again from the first page; it continues at the next refresh." | The interrupted pass was 7 days old; a new one started from the first page. |
+| "Partly imported (N so far). Meta returned the same page twice; it continues at the next refresh." | Meta gave back the same place again; the next refresh reads from there. |
+| "Partly imported (N so far). Meta said there were more posts but gave no position to continue from; it continues at the next refresh." | A page said there were more posts without saying where: a fault, never the end. |
+| "Partly imported (N so far). Meta listed no posts although this source holds some; nothing was marked deleted, and it reads again at the next refresh." | The pass read nothing while the library holds posts from this source; nothing is marked deleted. |
 | "Organic numbers need the read_insights permission" (for Instagram: `instagram_manage_insights`) | The posts are imported, but without reach, clicks or other numbers. |
 
 A missing or lost source is never shown as an empty library, and a number that was not fetched is shown as

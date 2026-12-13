@@ -4,6 +4,7 @@ import { withSystem } from "@/lib/db";
 import { appNow } from "@/lib/clock";
 import { env } from "@/lib/env";
 import { neutralAssetName, ownAssetName } from "@/library/names";
+import { untrustedText } from "@/lib/untrusted";
 import { UserError } from "@/lib/errors";
 import { log } from "@/lib/log";
 import { formatMoney, parseDecimalToMinor } from "@/lib/money";
@@ -997,7 +998,7 @@ export async function liveStates(tx: Db, brandId: string, actionIds: string[]): 
 }
 
 /** Verified records the reply refers to, read here from the database; the model never writes them. */
-async function buildCards(tx: Db, brandId: string, show: "candidates" | "activity" | "routines", sel: ChatContext): Promise<Cards> {
+export async function buildCards(tx: Db, brandId: string, show: "candidates" | "activity" | "routines", sel: ChatContext): Promise<Cards> {
   const base = `/b/${brandId}`;
   const s = await getSettings(tx, brandId);
   if (show === "candidates") {
@@ -1008,7 +1009,8 @@ async function buildCards(tx: Db, brandId: string, show: "candidates" | "activit
     // the asset's own name, else the hook, else a neutral name (as the noon evidence does): never the candidate key or a Meta id
     const cardName = (c: (typeof rows)[number]) => {
       const r = c.asset_id ? nm.get(c.asset_id) : undefined;
-      return ownAssetName(r?.name) || c.hook || neutralAssetName(r?.kind ?? (c.source === "drive" ? null : c.source), r?.at ?? null);
+      // cleaned first, then the fallback: a name or hook made only of a link or a handle never leaves the card unnamed
+      return untrustedText(ownAssetName(r?.name), 120) || untrustedText(c.hook, 120) || neutralAssetName(r?.kind ?? (c.source === "drive" ? null : c.source), r?.at ?? null);
     };
     return { kind: "candidates", items: rows.map((c) => ({ assetId: c.asset_id, name: cardName(c), source: c.source === "post" ? "Existing post" : c.source === "instagram" ? "Instagram post" : "From Drive", hook: c.hook, rank: Math.round(c.rank), evidence: c.reasons, href: c.asset_id ? `${base}/creatives?open=${c.asset_id}` : `${base}/creatives` })) };
   }
@@ -1025,7 +1027,7 @@ async function buildCards(tx: Db, brandId: string, show: "candidates" | "activit
   const from = day.kind === "exact" ? day.utc : day.kind === "ambiguous" ? day.earlier : new Date(now.getTime() - 86_400_000);
   const decisions = await tx<{ id: string; created_at: Date; kind: string; rationale: string; status: string; campaign_meta_id: string | null; test_id: string | null }[]>`
     select id, created_at, kind, rationale, status, campaign_meta_id, test_id from autopilot_decisions
-    where brand_id = ${brandId} and created_at >= ${from} and status in ('executed', 'queued') and (${acct}::text is null or ad_account_meta_id is null or ad_account_meta_id = ${acct})
+    where brand_id = ${brandId} and created_at >= ${from} and status in ('executed', 'queued') and key not like 'cycle-%' and (${acct}::text is null or ad_account_meta_id is null or ad_account_meta_id = ${acct})
     order by created_at desc limit 15`;
   const proposals = await tx<{ id: string; executed_at: Date; action: string; target_meta_id: string | null; status: string }[]>`
     select p.id, p.executed_at, p.action, p.target_meta_id, p.status from proposals p where p.brand_id = ${brandId} and p.status = 'executed' and p.executed_at >= ${from}

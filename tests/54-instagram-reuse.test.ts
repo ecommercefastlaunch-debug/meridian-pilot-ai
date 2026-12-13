@@ -179,7 +179,7 @@ describe("an Instagram post becomes an ad from its own media id", () => {
     await setNow(at(NEXT2, "12:00"));
     await sys((tx) => refreshCandidates(tx, brand));
     const why = creativeRefusedReason(new Date(r.at));
-    expect(why).toMatch(/^Meta refused this creative on [A-Z][a-z]{2} \d{1,2}, \d{4}; it is not offered again until its source changes$/);
+    expect(why).toMatch(/^Meta refused this creative on [A-Z][a-z]{2} \d{1,2}, \d{4}; it is not offered again until its source changes or 7 days have passed$/);
     expect(await sys((tx) => candidateByKey(tx, brand, key("demo_ig_rd_image_1")))).toMatchObject({ status: "blocked", blocked_reason: why });
     const e = await sys((tx) => decisionEvidence(tx, brand, acct, at(NEXT2, "12:00")));
     expect(e.allowedMoves.some((m) => m.candidateKey === key("demo_ig_rd_image_1"))).toBe(false);
@@ -327,6 +327,31 @@ describe("more Instagram cases (J2 review)", () => {
     } finally {
       // the plan is only read here: it is taken away so the cases below can plan the same post
       await db()`delete from daily_plans where brand_id = ${brand} and cycle_date = ${addDaysLocal(TODAY, 10)}`;
+    }
+  });
+
+  it("C2: an Instagram post whose caption is only a link gets the neutral name on the card, in the reason and on the chat card", async () => {
+    const day = addDaysLocal(TODAY, 10);
+    await db()`update organic_posts set caption = 'https://shop.example.com/buy' where brand_id = ${brand} and source_id = 'demo_ig_rd_image_1'`;
+    await reset("demo_ig_rd_image_1");
+    try {
+      const p = await planned(key("demo_ig_rd_image_1"), day);
+      // the card's title reads the move's name (ui/autopilot-data.ts: an Instagram post has no library asset)
+      const name = (p.proposed as { name?: string }).name;
+      expect(name).toMatch(/^an Instagram post( from .+)?$/);
+      expect(p.reason?.startsWith(`Test ${name} at `)).toBe(true);
+      expect(p.reason).not.toContain("Test  at");
+      const before = process.env.CHAT_PROVIDER;
+      process.env.CHAT_PROVIDER = "api"; resetEnvCache();
+      const t = await ask(brand, owner, { threadId: null, clientId: "ig-card-link-0001-xxxx", text: "Which creatives should I test next?", context: { account: acct } })
+        .finally(() => { if (before === undefined) delete process.env.CHAT_PROVIDER; else process.env.CHAT_PROVIDER = before; resetEnvCache(); });
+      const items = t.cards?.kind === "candidates" ? t.cards.items : [];
+      const img = items.find((i) => i.source === "Instagram post" && i.hook === "https://shop.example.com/buy");
+      expect(img, JSON.stringify(items.map((i) => i.name))).toBeTruthy();
+      expect(img!.name).toMatch(/^an Instagram post( from .+)?$/);
+    } finally {
+      await db()`delete from daily_plans where brand_id = ${brand} and cycle_date = ${day}`;
+      await db()`update organic_posts set caption = 'Masterclass doors open soon.' where brand_id = ${brand} and source_id = 'demo_ig_rd_image_1'`;
     }
   });
 

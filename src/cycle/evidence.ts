@@ -14,7 +14,7 @@ import { loadPromotedMediaBuyerSkill } from "@/audience/skill";
 import { activeAuthorization, type CycleAction, type CycleAuthorization } from "./authorization";
 import { allowedMoves, envelopes, exploreOrder, type AllowedMove, type CandidateLine, type Hold, type MovesInput, type NextUp, type ScalingLine, type StopInput, type TestLine } from "./moves";
 import { manilaDate } from "./clock";
-import { organicSummary, type OrganicStanding } from "@/autopilot/organic-rank";
+import { exploreSlots, organicSummary, type OrganicStanding } from "@/autopilot/organic-rank";
 import { neutralAssetName, ownAssetName } from "@/library/names";
 import { BROAD, nextAudience, secondAudienceAllowed, taken, type AudienceOption } from "./audiences";
 import { EVENT_ACTION_TYPE } from "@/domain/measurement";
@@ -115,8 +115,11 @@ export interface DecisionEvidence {
   priorLessons: Array<{ kind: string; when: string; outcome: string; lesson: string }>;
   skill: { version: string; guidance: string };
   allowedMoves: EvidenceMove[];
-  holds: Hold[];
+  /** Hold with its amount as a decimal string (minor units), so it can go over MCP. */
+  holds: EvidenceHold[];
 }
+
+export type EvidenceHold = Omit<Hold, "amountMinor"> & { amountMinor?: string };
 
 const LESSON_MAX = 300;
 const GUIDANCE_MAX = 6000;
@@ -219,6 +222,12 @@ async function collect(tx: Db, brandId: string, adAccountId: string, now: Date) 
     select distinct on (target_meta_id) id, target_meta_id, action, executed_at from proposals
     where brand_id = ${brandId} and target_meta_id = any(${adsetIds}) and status = 'executed' and executed_at is not null and executed_at <= ${now}
     order by target_meta_id, executed_at desc, id desc`).map((r) => [r.target_meta_id, r]));
+  // the last executed budget change, activation or resume on each ad set: what the executor's cooldown guard counts
+  const spendChanges = new Map((await tx<{ target_meta_id: string; executed_at: Date }[]>`
+    select distinct on (target_meta_id) target_meta_id, executed_at from proposals
+    where brand_id = ${brandId} and target_meta_id = any(${adsetIds}) and status = 'executed' and action in ('change_budget', 'activate', 'resume')
+      and executed_at is not null and executed_at <= ${now}
+    order by target_meta_id, executed_at desc, id desc`).map((r) => [r.target_meta_id, new Date(r.executed_at)]));
   // the last executed raise on each ad set: a change_budget above the budget the executor saw before it (one that cannot be
   // told apart from a raise counts as one). It must have a record, or the planner holds the ad set (decision 5).
   const raises = new Map<string, { id: string; executedAt: Date }>();
@@ -360,6 +369,7 @@ async function collect(tx: Db, brandId: string, adAccountId: string, now: Date) 
       pausedAt: t.paused_at ? new Date(t.paused_at) : null, spendMinor: BigInt(t.spend_minor), dailyBudgetMinor: BigInt(t.daily_budget_minor), maxSpendMinor: BigInt(t.max_spend_minor),
       maxDays: t.max_days, evidence: ev, verdict, thresholds: await thFor(t.offer_id ?? null),
       adsetStatus: mirror?.status ?? null, endTime: mirror?.end_time ? new Date(mirror.end_time) : null, baseline,
+      lastSpendChangeAt: t.adset_meta_id ? spendChanges.get(t.adset_meta_id) ?? null : null,
     });
     if (t.adset_meta_id && !windows.some((w) => w.metaId === t.adset_meta_id)) {
       const change = changes.get(t.adset_meta_id);
@@ -368,6 +378,47 @@ async function collect(tx: Db, brandId: string, adAccountId: string, now: Date) 
     }
   }
 
+  const candidates = await candidateLines(tx, brandId, adAccountId, now, auth);
+
+  // ---------------------------------------------------------------- authority
+  let authorized: CycleAction[] = [];
+  if (!auth) holds.unshift({ subject: acct.name, category: "authority", reason: "No standing authorization for this account, so nothing changes. The owner can approve one in Settings." });
+  else if (ctl?.stopped) holds.unshift({ subject: acct.name, category: "authority", reason: "Automation is stopped for this brand, so nothing changes." });
+  else if (auth.currency && auth.currency !== currency) holds.unshift({ subject: acct.name, category: "authority", reason: `The standing authorization is in ${auth.currency}; this account reports in ${currency}. Nothing changes until they match.` });
+  else authorized = auth.actions as CycleAction[];
+  const testsStopped = s.discoveryStopped || (s.suppressTestsUntil !== null && s.suppressTestsUntil > now);
+  if (testsStopped && candidates.length) holds.push({ subject: "Testing", category: "authority", reason: `New tests are stopped${s.discoveryStoppedReason || s.suppressReason ? ` (${s.discoveryStoppedReason ?? s.suppressReason})` : ""}, so no test is launched.` });
+
+  // this account's testing room: its funded tests in its currency only (slotView is brand-wide)
+  const slots = await accountSlots(tx, brandId, adAccountId, currency, auth ?? { daily_budget_minor: null, test_daily_minor: null }, now);
+  const stop = auth ? await stopInput(tx, auth, adAccountId, tz, maturedBy, s.goalEvent) : null;
+  // the authorization's hard cash ceiling: what reserveBudget will enforce at the cutoff, so nothing is offered that it would refuse
+  const cc = await cashCeiling(tx, brandId, adAccountId, now);
+  const cash: MovesInput["cash"] = cc.ceilingMinor === null ? null
+    : cc.blocked ? { blocked: cc.blocked }
+    : cc.daysToExpiry === null || cc.roomMinor === null ? { blocked: "The cash ceiling cannot be guaranteed: the authorization has no last day" }
+    : { roomMinor: cc.roomMinor, daysToExpiry: cc.daysToExpiry, ceilingMinor: cc.ceilingMinor };
+  const input: MovesInput = {
+    currency, authorized, dailyBudgetMinor: auth?.daily_budget_minor != null ? BigInt(auth.daily_budget_minor) : 0n, reserveMinor: big(auth?.reserve_minor), testDailyMinor: big(auth?.test_daily_minor),
+    scaling, tests: testLines, candidates: testsStopped ? [] : candidates, committedTestMinor: slots.committedMinor,
+    otherScalingCommittedMinor: otherScaling, scalingExposureUnknown: exposureUnknown, scaleStepPct: s.scaleStepPct,
+    // the brand's per-change limits, as the 10 PM run enforces them (budgetHeadroom): no step is offered above them
+    maxIncreasePctBp: policy.brand?.max_increase_pct_bp ?? null, maxIncreaseMinor: big(policy.brand?.max_increase_minor),
+    // noon waits for the longer of "Between increases" and the policy's "Cooldown between changes", which 10 PM enforces (D24)
+    scaleCooldownHours: s.scaleCooldownHours, policyCooldownHours: policy.brand?.cooldown_hours ?? null,
+    allowReverse: s.allowReverse, minPurchases: s.minPurchases, now, stop, cash, testMaxDays: s.testMaxDays,
+    // the brand's most per test, as createTest applies it: only when its settings are in this account's currency
+    conversionLagHours: s.conversionLagHours, testMaxSpendCapMinor: s.currency === currency ? s.testMaxSpendMinor : null,
+    authorizationExpiresAt: auth?.expires_at ? new Date(auth.expires_at) : null,
+  };
+  return { acct: { id: adAccountId, name: acct.name, currency, timezone: tz }, s, auth, th, offerId, input, slots, holds, windows, shownTests, candidates, fmt };
+}
+
+/**
+ * The candidate lines the noon evidence offers for an account (best first): eligible, their source switched on, the audience
+ * pair not taken, a usable version, and the per-route cut. Read-only: database only, no write, no job, no Meta call.
+ */
+async function candidateLines(tx: Db, brandId: string, adAccountId: string, now: Date, auth: CycleAuthorization | null): Promise<CandidateLine[]> {
   // ---------------------------------------------------------------- candidates (best first; ties broken by key so the order never depends on the database)
   // only a candidate whose source is usable now has a version, and only such a candidate is offered (decision 2). Each line is one
   // (candidate, audience) pair (decisions 13 and 14): an eligible candidate with the broad audience unless that pair is already
@@ -417,15 +468,16 @@ async function collect(tx: Db, brandId: string, adAccountId: string, now: Date) 
   const offerNames = new Map(offerRows.map((r) => [r.id, r.name]));
   // an Instagram post's button goes to its offer's first approved landing page (createTest): its host is named with the offer
   const hosts = new Map(offerRows.map((r) => [r.id, landingHost(r.approved_urls[0])]));
-  const candidates: CandidateLine[] = ranked.map((c, k) => ({
+  return ranked.map((c, k) => ({
     key: c.key, sourceType: c.source, sourceRef: c.ref, assetVersion: c.version, offerId: c.offer_id,
     assetId: c.source === "drive" ? c.asset_id : null, postId: c.source !== "drive" ? c.post_id : null,
-    name: clip(clean((c.asset_id && assetNames.get(c.asset_id)) || c.hook || neutral(c)), 120), rank: k + 1, why: clip(clean((c.reasons ?? []).join("; ")), LESSON_MAX),
+    // cleaned first, then the fallback: a name made only of what the cleaner removes (a link, a handle) is never shown empty
+    name: clip(clean((c.asset_id && assetNames.get(c.asset_id)) || "") || clean(c.hook ?? "") || clean(neutral(c)), 120), rank: k + 1, why: clip(clean((c.reasons ?? []).join("; ")), LESSON_MAX),
     // the server's own sentence from the candidate's fields (createTest stores the same on the test), never the model's. It names
     // the creative as its card does (the asset's name, else its hook), never by an internal id; each untrusted part is cleaned
     // and bounded on its own, so the sanitizer never reads across the words the server writes around them
     hypothesis: clip(hypothesisFor({
-      source: c.source, name: part((c.asset_id && assetNames.get(c.asset_id)) || c.hook, 80), hook: part(c.hook, 120),
+      source: c.source, name: part(c.asset_id ? assetNames.get(c.asset_id) : null, 80) ?? part(c.hook, 80), hook: part(c.hook, 120),
       offerName: part(c.offer_id ? offerNames.get(c.offer_id) ?? null : null, 80) ?? "the offer", audienceName: part(c.audience.name, 80) ?? "a broad audience",
       landingHost: c.source === "instagram" && c.offer_id ? hosts.get(c.offer_id) ?? null : null,
     }), LESSON_MAX),
@@ -434,36 +486,21 @@ async function collect(tx: Db, brandId: string, adAccountId: string, now: Date) 
     ...organicLine(c),
   }));
 
-  // ---------------------------------------------------------------- authority
-  let authorized: CycleAction[] = [];
-  if (!auth) holds.unshift({ subject: acct.name, category: "authority", reason: "No standing authorization for this account, so nothing changes. The owner can approve one in Settings." });
-  else if (ctl?.stopped) holds.unshift({ subject: acct.name, category: "authority", reason: "Automation is stopped for this brand, so nothing changes." });
-  else if (auth.currency && auth.currency !== currency) holds.unshift({ subject: acct.name, category: "authority", reason: `The standing authorization is in ${auth.currency}; this account reports in ${currency}. Nothing changes until they match.` });
-  else authorized = auth.actions as CycleAction[];
-  const testsStopped = s.discoveryStopped || (s.suppressTestsUntil !== null && s.suppressTestsUntil > now);
-  if (testsStopped && candidates.length) holds.push({ subject: "Testing", category: "authority", reason: `New tests are stopped${s.discoveryStoppedReason || s.suppressReason ? ` (${s.discoveryStoppedReason ?? s.suppressReason})` : ""}, so no test is launched.` });
+}
 
-  // this account's testing room: its funded tests in its currency only (slotView is brand-wide)
-  const slots = await accountSlots(tx, brandId, adAccountId, currency, auth ?? { daily_budget_minor: null, test_daily_minor: null }, now);
-  const stop = auth ? await stopInput(tx, auth, adAccountId, tz, maturedBy, s.goalEvent) : null;
-  // the authorization's hard cash ceiling: what reserveBudget will enforce at the cutoff, so nothing is offered that it would refuse
-  const cc = await cashCeiling(tx, brandId, adAccountId, now);
-  const cash: MovesInput["cash"] = cc.ceilingMinor === null ? null
-    : cc.blocked ? { blocked: cc.blocked }
-    : cc.daysToExpiry === null || cc.roomMinor === null ? { blocked: "The cash ceiling cannot be guaranteed: the authorization has no last day" }
-    : { roomMinor: cc.roomMinor, daysToExpiry: cc.daysToExpiry, ceilingMinor: cc.ceilingMinor };
-  const input: MovesInput = {
-    currency, authorized, dailyBudgetMinor: auth?.daily_budget_minor != null ? BigInt(auth.daily_budget_minor) : 0n, reserveMinor: big(auth?.reserve_minor), testDailyMinor: big(auth?.test_daily_minor),
-    scaling, tests: testLines, candidates: testsStopped ? [] : candidates, committedTestMinor: slots.committedMinor,
-    otherScalingCommittedMinor: otherScaling, scalingExposureUnknown: exposureUnknown, scaleStepPct: s.scaleStepPct,
-    // the brand's per-change limits, as the 10 PM run enforces them (budgetHeadroom): no step is offered above them
-    maxIncreasePctBp: policy.brand?.max_increase_pct_bp ?? null, maxIncreaseMinor: big(policy.brand?.max_increase_minor),
-    scaleCooldownHours: s.scaleCooldownHours, allowReverse: s.allowReverse, minPurchases: s.minPurchases, now, stop, cash, testMaxDays: s.testMaxDays,
-    // the brand's most per test, as createTest applies it: only when its settings are in this account's currency
-    conversionLagHours: s.conversionLagHours, testMaxSpendCapMinor: s.currency === currency ? s.testMaxSpendMinor : null,
-    authorizationExpiresAt: auth?.expires_at ? new Date(auth.expires_at) : null,
-  };
-  return { acct: { id: adAccountId, name: acct.name, currency, timezone: tz }, s, auth, th, offerId, input, slots, holds, windows, shownTests, candidates, fmt };
+/**
+ * The plan's own answer for "Next to test", for a brand and account at `now`. Read-only (database only; no insert, update or
+ * delete, no job, no Meta call), built by the same code the noon evidence uses, so it never disagrees with the plan:
+ * - `lines`: exactly the offered candidate lines the noon evidence builds (the same list and order as its `candidates`, which
+ *   shows each line's key, source, ids, name, rank, why, route and organic standing; none while new tests are stopped);
+ * - `nextUp`: the ranked candidates beyond today's open test slots, for tomorrow's earliest slot (the evidence's `nextUp`);
+ * - `openSlots`: the account's open, fully funded test slots today, and `exploreSlots`: how many of them the exploration
+ *   route keeps (one in three).
+ */
+export async function offeredCandidates(tx: Db, brandId: string, adAccountId: string, now: Date): Promise<{ lines: CandidateLine[]; nextUp: NextUp[]; openSlots: number; exploreSlots: number }> {
+  const c = await collect(tx, brandId, adAccountId, now);
+  const r = allowedMoves(c.input);
+  return { lines: c.input.candidates, nextUp: r.nextUp, openSlots: c.slots.openSlots, exploreSlots: exploreSlots(c.slots.openSlots) };
 }
 
 /**
@@ -585,7 +622,7 @@ export async function decisionEvidence(tx: Db, brandId: string, adAccountId: str
     priorLessons,
     skill: { version: skill.version, guidance: clip(body, GUIDANCE_MAX) },
     allowedMoves: r.moves.map((m) => ({ ...m, spendImpactMinor: m.spendImpactMinor.toString(), spendImpact: fmt(m.spendImpactMinor) })),
-    holds: [...c.holds, ...r.holds],
+    holds: [...c.holds, ...r.holds].map(({ amountMinor, ...h }) => (amountMinor !== undefined ? { ...h, amountMinor: amountMinor.toString() } : h)),
   };
 }
 

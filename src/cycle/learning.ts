@@ -15,6 +15,7 @@ import { cycleLock } from "./invalidate";
 import { beginRun, finishRun, type Caller } from "./runs";
 import { increaseByProposal, recordThresholds, reviewIncreases, type IncreaseRecord, type IncreaseStatus } from "./increases";
 import { MEASURED } from "./moves";
+import { safely, writeDaySheet } from "./records";
 import { accountFacts, windowFigures, CONTRIBUTION_NOTE, offerThresholds, type AccountFacts, type WindowFigures } from "./summary";
 
 /**
@@ -77,6 +78,8 @@ export async function runDailyLearning(brandId: string, now: Date, opts: { calle
       // first: increases whose review days have matured are judged against their frozen baselines (decision 5)
       await reviewIncreases(tx, brandId, now);
       const r = await learn(tx, brandId, s.cycleDate, now);
+      // the day sheet's final state for the cycle date (a record only; a failure raises an alert and learning goes on)
+      await safely(tx, brandId, `sheet:${s.cycleDate}`, async (sp) => { await writeDaySheet(sp, brandId, s.cycleDate, now); });
       await audit(tx, { brandId, actor: `system:cycle:${opts.caller}`, action: "cycle.learning", detail: { slot: s.slot.toISOString(), caller: opts.caller, revisited: r.revisited } });
       return r;
     });
@@ -248,8 +251,13 @@ async function dailySummary(tx: Db, brandId: string, cycleDate: string, now: Dat
     ? `Revisited 0 decisions. ${waiting ? `${waiting} still inside the conversion lag.` : "None were due."}`
     : `Revisited ${labelled.length} decision${labelled.length === 1 ? "" : "s"}: ${counts("supported")} supported, ${counts("contradicted")} contradicted, ${counts("inconclusive")} inconclusive, ${counts("observational")} observational.${waiting ? ` ${waiting} still inside the conversion lag.` : ""}`;
 
+  // records that did not run are not queued one by one (D4): the day entry carries their counts
+  const [notRun] = await tx<{ held: number; omitted: number }[]>`
+    select count(*) filter (where key like ${`cycle-hold:%:${cycleDate}:%`})::int as held,
+      count(*) filter (where key like ${`cycle-omit:%:${cycleDate}:%`} and status = 'held')::int as omitted
+    from autopilot_decisions where brand_id = ${brandId} and (key like ${`cycle-hold:%:${cycleDate}:%`} or key like ${`cycle-omit:%:${cycleDate}:%`})`;
   await queueNotion(tx, brandId, "daily_summary", `day:${cycleDate}`, {
-    title: `Ads Pilot learning: ${cycleDate}`, date: cycleDate, status: "Learned", changed, cost, earned, needs_evidence: needs, next,
+    title: `Ads Pilot learning: ${cycleDate}`, date: cycleDate, status: "Learned", changed, cost, earned, needs_evidence: needs, next, held: notRun?.held ?? 0, omitted: notRun?.omitted ?? 0,
   });
   return line;
 }

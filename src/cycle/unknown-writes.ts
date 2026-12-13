@@ -1,7 +1,7 @@
 import { withSystem, type Db } from "@/lib/db";
 import { jsonSafe } from "@/lib/json";
 import { log } from "@/lib/log";
-import { audit, resolveAlert } from "@/domain/audit";
+import { audit, raiseAlert, resolveAlert } from "@/domain/audit";
 import { settleReservation } from "@/domain/budget";
 import { desiredMatches, promotionIncompleteAlert, type AdapterFactory } from "@/domain/executor";
 import { accountContext } from "@/domain/guards";
@@ -10,8 +10,10 @@ import type { ProposalRow } from "@/domain/proposals";
 import { MetaApiError } from "@/meta/errors";
 import type { MetaObjectSnapshot, ObjectLevel } from "@/meta/types";
 import { batchFootprint } from "./expire";
+import { MONEY_STAYS } from "@/launch/publish";
 import { toAction, type PlanActionRow } from "./plans";
 import { recordAfterExecuted } from "./record-after";
+import { recordNotRunRows, recordRan, safely } from "./records";
 
 /**
  * Settles writes whose outcome was unknown (decision 4) by reading Meta again later. It only reads (getObject,
@@ -88,7 +90,11 @@ export async function reconcileUnknownWrites(brandId: string, now: Date, factory
     if (!executed) continue;
     result.settled.push({ proposalId: p.id, outcome });
     // after the settlement committed: a settled increase is recorded like one the cutoff confirmed (never throws)
-    for (const a of executed) await recordAfterExecuted(brandId, a, p.id, now);
+    for (const a of executed) {
+      await recordAfterExecuted(brandId, a, p.id, now);
+      // its record again, now linking the increase record just written (same key: still one row)
+      if (a.kind === "budget_increase" || a.kind === "budget_decrease") await withSystem((tx) => safely(tx, brandId, `cycle:${a.id}`, (sp) => recordRan(sp, brandId, a, p.id, null, now)));
+    }
   }
 
   // ---------------------------------------------------------------- launch steps of cycle tests left without an answer
@@ -132,9 +138,10 @@ async function settleGone(tx: Db, p: ProposalRow, now: Date): Promise<boolean> {
   if (!row) return false;
   await settleReservation(tx, p.id, "released");
   const receipt = { proposal_id: p.id, outcome: "reconciled", settled: "failed", detail: GONE_FROM_META, meta_id: p.target_meta_id, at: now.toISOString() };
-  await tx`update plan_actions set exec_status = 'failed', skip_reason = ${GONE_FROM_META}, receipt = coalesce(receipt, '{}'::jsonb) || ${tx.json(jsonSafe(receipt) as never)}
-    where brand_id = ${p.brand_id} and proposal_id = ${p.id} and exec_status = 'ambiguous'`;
+  const failed = await tx<{ id: string }[]>`update plan_actions set exec_status = 'failed', skip_reason = ${GONE_FROM_META}, receipt = coalesce(receipt, '{}'::jsonb) || ${tx.json(jsonSafe(receipt) as never)}
+    where brand_id = ${p.brand_id} and proposal_id = ${p.id} and exec_status = 'ambiguous' returning id`;
   await resolveAlert(tx, p.brand_id, `ambiguous:${p.id}`);
+  await recordNotRunRows(tx, p.brand_id, failed.map((r) => r.id), now);
   return true;
 }
 
@@ -169,8 +176,13 @@ async function settleProposal(tx: Db, p: ProposalRow, snap: MetaObjectSnapshot, 
       receipt = coalesce(receipt, '{}'::jsonb) || ${tx.json(jsonSafe(receipt) as never)}
     where brand_id = ${p.brand_id} and proposal_id = ${p.id} and exec_status = 'ambiguous' returning *`;
   await resolveAlert(tx, p.brand_id, `ambiguous:${p.id}`);
+  // the record of each settled action (D8): a write the read-back found applied gets the same record as a normal run, under the
+  // same key (so never two); one found not applied is recorded as failed
+  const settled = actions.map(toAction);
+  if (outcome === "executed") for (const a of settled) await safely(tx, p.brand_id, `cycle:${a.id}`, (sp) => recordRan(sp, p.brand_id, a, p.id, null, now));
+  else await recordNotRunRows(tx, p.brand_id, settled.map((a) => a.id), now);
   // the executed plan actions: their increase records are written by the caller, after this commits
-  return outcome === "executed" ? actions.map(toAction) : [];
+  return outcome === "executed" ? settled : [];
 }
 
 /**
@@ -180,12 +192,23 @@ async function settleProposal(tx: Db, p: ProposalRow, snap: MetaObjectSnapshot, 
  * settled as the launch's own success path would have settled them (the item to meta_scheduled with its Meta ids), so
  * the schedule monitor and reconcileTests follow it from there. Database only: it never calls Meta. A launch that stopped
  * part-way (a step whose outcome is unknown) or whose objects are not all active is left to reconcileTests (row 10).
- * Returns the tests it brought back.
+ * A launch read back live also closes the batch's "launch failed" alert. A launch only partly on Meta (some of its levels
+ * exist, its ad does not) is left unknown as before, and the owner is asked once to check it (launch_partly_on), in level
+ * words only: never a name or an id. Returns the tests it brought back.
  */
+export const PARTLY_ON_TITLE = "A test launch is only partly on Meta";
+/** The levels a launch created, in plain words ("the campaign", "the campaign and ad set"); never names or ids. */
+function levelWords(keys: string[]): string {
+  const words = [keys.includes("campaign") ? "campaign" : null, keys.some((k) => k === "adset" || k.startsWith("adset:")) ? "ad set" : null].filter((x): x is string => !!x);
+  return `the ${words.join(" and ")}`;
+}
+export const partlyOnBody = (named: string) =>
+  `Meta has ${named} of tonight's test but not all of it. Nothing of it can spend: it was left paused. Ads Pilot will not send it again or remove it. Remove it in Ads Manager if you do not want it.`;
+
 export async function followUnknownLaunches(brandId: string, now: Date): Promise<string[]> {
   return withSystem(async (tx) => {
-    const tests = await tx<{ id: string; batch_id: string; ad_account_meta_id: string; idempotency_key: string; updated_at: Date; launch_id: string; batch_status: string; proposal_id: string | null }[]>`
-      select t.id, t.batch_id, t.ad_account_meta_id, t.idempotency_key, t.updated_at, b.launch_id, b.status as batch_status, b.proposal_id
+    const tests = await tx<{ id: string; batch_id: string; ad_account_meta_id: string; idempotency_key: string; updated_at: Date; launch_id: string; batch_status: string; batch_version: number; proposal_id: string | null }[]>`
+      select t.id, t.batch_id, t.ad_account_meta_id, t.idempotency_key, t.updated_at, b.launch_id, b.status as batch_status, b.version as batch_version, b.proposal_id
       from discovery_tests t join schedule_batches b on b.id = t.batch_id
       where t.brand_id = ${brandId} and t.state = 'unknown' and t.created_by = 'agent:cycle' and b.launch_id is not null
         and b.status not in ('scheduling', 'scheduled', 'partially_failed')
@@ -200,6 +223,20 @@ export async function followUnknownLaunches(brandId: string, now: Date): Promise
         where brand_id = ${brandId} and ad_account_meta_id = ${t.ad_account_meta_id} and kind = 'structure'
           and last_success_at >= last_attempt_at and last_attempt_at > ${t.updated_at}`;
       if (!ss) continue;
+      const madeKeys = (await tx<{ step_key: string }[]>`select step_key from launch_steps where launch_id = ${t.launch_id} and meta_id is not null
+        and (step_key in ('campaign', 'adset') or step_key like 'adset:%' or step_key like 'ad:%')`).map((r) => r.step_key);
+      if (!madeKeys.some((k) => k.startsWith("ad:"))) {
+        // some levels exist and the ad does not: nothing more is sent or removed; the owner is asked to check it, once
+        const actions = await tx<{ id: string }[]>`select id from plan_actions where brand_id = ${brandId} and kind = 'launch_test'
+          and idempotency_key = ${t.idempotency_key} and exec_status = 'ambiguous' order by created_at, id`;
+        for (const a of actions) {
+          const key = `launch_partly:${a.id}`;
+          if ((await tx`select 1 from alerts where brand_id = ${brandId} and dedupe_key = ${key} limit 1`).length) continue;
+          await raiseAlert(tx, { brandId, severity: "warning", kind: "launch_partly_on", title: PARTLY_ON_TITLE, body: partlyOnBody(levelWords(madeKeys)),
+            dedupeKey: key, adAccountMetaId: t.ad_account_meta_id, link: "/autopilot", evidence: { actionId: a.id, batchId: t.batch_id, testId: t.id } });
+        }
+        continue;
+      }
       const active = await tx<{ meta_id: string }[]>`select meta_id from meta_objects
         where brand_id = ${brandId} and meta_id = any(${made.ids}) and last_synced_at >= ${ss.attempt} and status = 'ACTIVE'`;
       if (active.length !== made.ids.length) continue;
@@ -227,9 +264,13 @@ export async function followUnknownLaunches(brandId: string, now: Date): Promise
       }
       const receipt = { proposal_id: t.proposal_id, test_id: t.id, batch_id: t.batch_id, campaign: steps.get("campaign") ?? null, adset, ad: ads[0], outcome: "reconciled", settled: "executed",
         detail: "Read back later: the test is live on Meta", at: now.toISOString() };
-      const settled = await tx<{ id: string }[]>`update plan_actions set exec_status = 'executed', skip_reason = null, receipt = coalesce(receipt, '{}'::jsonb) || ${tx.json(jsonSafe(receipt) as never)}
-        where brand_id = ${brandId} and kind = 'launch_test' and idempotency_key = ${t.idempotency_key} and exec_status = 'ambiguous' returning id`;
+      const settled = await tx`update plan_actions set exec_status = 'executed', skip_reason = null, receipt = coalesce(receipt, '{}'::jsonb) || ${tx.json(jsonSafe(receipt) as never)}
+        where brand_id = ${brandId} and kind = 'launch_test' and idempotency_key = ${t.idempotency_key} and exec_status = 'ambiguous' returning *`;
       for (const a of settled) await resolveAlert(tx, brandId, `cycle_unconfirmed:${a.id}`);
+      // the same record as a launch the cutoff confirmed (D8), once by its key
+      for (const a of settled.map(toAction)) await safely(tx, brandId, `cycle:${a.id}`, (sp) => recordRan(sp, brandId, a, t.proposal_id, t.id, now));
+      // the launch did happen: the batch's "Meta did not accept a launch batch" alert is no longer true
+      await resolveAlert(tx, brandId, `launch_failed:${t.batch_id}:${t.batch_version}`);
       await audit(tx, { brandId, actor: "system:reconcile", action: "cycle.launch_read_back", target: `test:${t.id}`, detail: { batch: t.batch_id, adset, ads } });
       followed.push(t.id);
     }
@@ -237,3 +278,93 @@ export async function followUnknownLaunches(brandId: string, now: Date): Promise
   });
 }
 
+/** The alert line of a launch held because it was read back live: it now counts as a running ad (replaces MONEY_STAYS). */
+export const READ_BACK_LIVE = "The launch was read back live; it is now counted as a running ad.";
+/** The alert line of a launch held because part of it may be on Meta and Ads Pilot cannot tell which part. */
+export const CHECK_AND_REFRESH = "Ads Pilot cannot tell what part of this launch reached Meta. Check Ads Manager, pause or remove what the launch left there, then press Refresh now.";
+
+/**
+ * A launch that is not the daily cycle's and may be live on Meta (a lost switch-on answer, a sign-in that ended during the
+ * switch-on, a pause-back that failed) kept its reservation held and stamped on its proposal when (X1). This settles that money
+ * after every successful, complete structure sync of the account: syncStructure calls it as its last step, so the scheduled
+ * refresh and the owner's "Refresh now" (the sync_structure job) settle alike, from this one place; a failed or incomplete
+ * sync never reaches it. Only a sync that started after the stamp counts. From what that sync saw of the objects the launch
+ * created (by their stored ids, and by the client reference of a step whose answer was lost):
+ * - every step known: something of it can spend (its campaign, an ad set and an ad all ACTIVE), the money is committed and
+ *   the alert says it now counts as a running ad; nothing can spend, the money is released and the alert resolved;
+ * - a step whose outcome is unknown: nothing of the launch ACTIVE, released and resolved; otherwise the money stays held and
+ *   the alert gains one line asking the owner to check Ads Manager and press Refresh now.
+ * Database only: it never calls or writes to Meta. Each launch settles in its own transaction, apart from the sync and from
+ * the daily cycle's follow-ups, so an error in one settles nothing of it and stops nothing else; each is guarded by its
+ * reservation still being held.
+ */
+export async function settleHeldLaunches(brandId: string, adAccountId: string, now: Date): Promise<void> {
+  const open = await withSystem((tx) => tx<{ proposal_id: string }[]>`
+    select p.id as proposal_id from proposals p join launches l on l.id = (p.result->'may_be_live'->>'launch_id')::uuid and l.brand_id = p.brand_id
+    where p.brand_id = ${brandId} and l.ad_account_meta_id = ${adAccountId} and p.status = 'failed' and p.result ? 'may_be_live'
+      and exists (select 1 from budget_reservations r where r.proposal_id = p.id and r.status = 'held')
+    order by p.created_at, p.id`);
+  for (const o of open) {
+    try {
+      await withSystem((tx) => settleHeldLaunch(tx, brandId, o.proposal_id, now));
+    } catch (e) {
+      log.warn("settleHeldLaunches: a held launch was not settled; the next sync tries again", { brandId, proposal: o.proposal_id, error: e instanceof Error ? e.message.slice(0, 200) : "unknown" });
+    }
+  }
+}
+
+async function settleHeldLaunch(tx: Db, brandId: string, proposalId: string, now: Date): Promise<void> {
+  // from the proposal itself, never through its batch: a batch approved again points at a newer proposal
+  const [o] = await tx<{ batch_id: string | null; alert_key: string | null; launch_id: string; account: string; since: Date }[]>`
+    select p.result->'may_be_live'->>'batch_id' as batch_id, p.result->'may_be_live'->>'alert' as alert_key, l.id as launch_id, l.ad_account_meta_id as account,
+      (p.result->'may_be_live'->>'since')::timestamptz as since
+    from proposals p join launches l on l.id = (p.result->'may_be_live'->>'launch_id')::uuid and l.brand_id = p.brand_id
+    where p.id = ${proposalId} and p.brand_id = ${brandId} and p.status = 'failed'
+      and exists (select 1 from budget_reservations r where r.proposal_id = p.id and r.status = 'held')
+    for update of p`;
+  if (!o) return;
+  const [ss] = await tx<{ attempt: Date }[]>`select last_attempt_at as attempt from sync_state
+    where brand_id = ${brandId} and ad_account_meta_id = ${o.account} and kind = 'structure'
+      and last_success_at >= last_attempt_at and last_attempt_at > ${o.since}`;
+  if (!ss) return;
+  const steps = await tx<{ step_key: string; meta_id: string | null; status: string; client_ref: string | null }[]>`
+    select step_key, meta_id, status, client_ref from launch_steps where launch_id = ${o.launch_id}
+      and (step_key in ('campaign', 'adset') or step_key like 'adset:%' or step_key like 'ad:%')`;
+  const made = steps.filter((x) => x.meta_id);
+  const unsure = steps.filter((x) => !x.meta_id && ["in_flight", "ambiguous"].includes(x.status));
+  const seen = new Map((await tx<{ meta_id: string; status: string | null }[]>`select meta_id, status from meta_objects
+    where brand_id = ${brandId} and meta_id = any(${made.map((x) => x.meta_id!)}) and last_synced_at >= ${ss.attempt}`).map((r) => [r.meta_id, r.status]));
+  // the alert of the failure, by the key stamped with it (older stamps: the batch's open launch_failed alert)
+  const alertKey = o.alert_key ?? (o.batch_id ? (await tx<{ dedupe_key: string }[]>`select dedupe_key from alerts where brand_id = ${brandId} and kind = 'launch_failed'
+    and dedupe_key like ${`launch_failed:${o.batch_id}:%`} and status <> 'resolved' order by created_at desc limit 1`)[0]?.dedupe_key ?? null : null);
+  let outcome: "committed" | "released" | "held";
+  if (unsure.length) {
+    // a step whose answer was lost: its object, if Meta made it, carries the step's client reference in its name
+    const refs = unsure.map((x) => x.client_ref).filter((x): x is string => !!x);
+    const [found] = refs.length ? await tx<{ n: number }[]>`select count(*)::int as n from meta_objects m
+      where m.brand_id = ${brandId} and m.ad_account_meta_id = ${o.account} and m.last_synced_at >= ${ss.attempt} and m.status = 'ACTIVE'
+        and exists (select 1 from unnest(${refs}::text[]) r(ref) where position(r.ref in coalesce(m.name, '')) > 0)` : [{ n: 0 }];
+    const anyOn = made.some((x) => seen.get(x.meta_id!) === "ACTIVE") || found.n > 0;
+    outcome = anyOn ? "held" : "released";
+  } else {
+    const on = (k: (key: string) => boolean) => made.filter((x) => k(x.step_key)).map((x) => seen.get(x.meta_id!) === "ACTIVE");
+    const campaign = on((k) => k === "campaign");
+    const adsets = on((k) => k === "adset" || k.startsWith("adset:"));
+    const ads = on((k) => k.startsWith("ad:"));
+    outcome = campaign.every(Boolean) && (adsets.length === 0 || adsets.some(Boolean)) && ads.some(Boolean) ? "committed" : "released";
+  }
+  if (outcome === "held") {
+    // something of it is on and Ads Pilot cannot tell what: the money stays counted, and the owner is asked once to check it
+    if (alertKey) await tx`update alerts set body = body || ' ' || ${CHECK_AND_REFRESH} where brand_id = ${brandId} and dedupe_key = ${alertKey} and status <> 'resolved'
+      and position(${CHECK_AND_REFRESH} in body) = 0`;
+    return;
+  }
+  await settleReservation(tx, proposalId, outcome);
+  if (alertKey) {
+    if (outcome === "released") await resolveAlert(tx, brandId, alertKey);
+    else await tx`update alerts set body = case when position(${MONEY_STAYS} in body) > 0 then replace(body, ${MONEY_STAYS}, ${READ_BACK_LIVE}) else body || ' ' || ${READ_BACK_LIVE} end
+      where brand_id = ${brandId} and dedupe_key = ${alertKey} and status <> 'resolved' and position(${READ_BACK_LIVE} in body) = 0`;
+  }
+  await audit(tx, { brandId, actor: "system:reconcile", action: "launch.read_back_settled", target: `batch:${o.batch_id ?? "unknown"}`, proposalId,
+    detail: { outcome, synced: ss.attempt, at: now.toISOString(), objects: made.map((x) => ({ step: x.step_key, id: x.meta_id, status: seen.get(x.meta_id!) ?? null })), unsure: unsure.map((x) => x.step_key) } });
+}

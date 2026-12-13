@@ -690,7 +690,8 @@ describe("several Manila days", () => {
   });
 
   // Part 2 final I1: a five-day PHP 300 test with a PHP 1,200 maximum. The pause point is checked at the noon plan and the pause
-  // runs at 10 PM, so the test can pass its pause point by up to a day's spend; this measures by how much. The owner's
+  // runs at 10 PM, so the test can pass its pause point by more than a day's spend; this bounds by how much, in the
+  // simulated Meta (docs/daily-cycle.md gives the range observed). The owner's
   // "Purchases needed to scale" is raised for the run (and put back), so the creative is never judged ready or a loser: the
   // only pause is the one for its maximum.
   it("a five-day PHP 300 test with a PHP 1,200 maximum is paused at the first 10 PM run after the noon that sees PHP 1,200 spent", async () => {
@@ -704,6 +705,8 @@ describe("several Manila days", () => {
       let testId = "";
       let pausedOn = "";
       let spentAtNoon = 0n;
+      let noonBefore = 0n; // the spend the noon plan saw the day before the pause was offered
+      let offeredOn = "";
       for (let n = 0; !pausedOn; n++) {
         expect(n, "paused within its five days and one more").toBeLessThan(7);
         const date = day(n);
@@ -711,9 +714,10 @@ describe("several Manila days", () => {
         const ev = await routine("12:05", "get_decision_evidence", { account: acct }, date);
         const moves = ev.allowedMoves as Array<{ moveId: string; kind: string; metaId: string | null }>;
         const pick = n === 0 ? [launchMoveOf(ev)] : moves.filter((x) => x.kind === "pause" && x.metaId === adset).map((x) => x.moveId);
-        if (n > 0 && pick.length) {
-          const line = (ev.tests as Array<{ adsetMetaId: string | null; spendMinor: string }>).find((x) => x.adsetMetaId === adset)!;
-          spentAtNoon = BigInt(line.spendMinor);
+        if (n > 0) {
+          const line = (ev.tests as Array<{ adsetMetaId: string | null; spendMinor: string }>).find((x) => x.adsetMetaId === adset);
+          const seen = BigInt(line?.spendMinor ?? 0);
+          if (pick.length && !offeredOn) { offeredOn = date; spentAtNoon = seen; } else if (!offeredOn) noonBefore = seen;
         }
         await routine("12:10", "submit_plan", { account: acct, summary: "Follow the test.", actions: pick.map((x) => ({ move_id: x })) }, date);
         await db()`delete from meta_calls`;
@@ -737,11 +741,19 @@ describe("several Manila days", () => {
       const [{ spent }] = await db()<{ spent: bigint }[]>`select coalesce(sum(spend_minor), 0)::bigint as spent from insights_daily where level = 'adset' and object_meta_id = ${adset}`;
       const [tt] = await db()<{ state: string; max_spend_minor: bigint; daily_budget_minor: bigint; started_at: Date }[]>`select state, max_spend_minor, daily_budget_minor, started_at from discovery_tests where id = ${testId}`;
       expect([tt.max_spend_minor, tt.daily_budget_minor]).toEqual([PHP(1200), PHP(300)]);
-      // the noon that offered the pause saw at least the maximum spent; by the 10 PM pause it had spent more, never more
-      // than the maximum plus one day at Meta's 175% of the daily budget
+      // Only bounds that hold in every run: the simulated delivery depends on the ad ids a run produces, so the exact
+      // figures change with run order (this case alone vs the whole file) and are never pinned. The docs give the
+      // range observed (about PHP 1,240 to 1,340 at that noon, about PHP 1,530 to 1,620 in all).
+      // the pause was offered at the first noon that saw the pause point reached (the noon before saw less), and ran that night
+      expect(offeredOn).toBe(pausedOn);
+      expect(noonBefore).toBeLessThan(PHP(1200));
+      // at that noon: at least the pause point, below the planned spend plus one day's amount
       expect(spentAtNoon).toBeGreaterThanOrEqual(PHP(1200));
+      expect(spentAtNoon).toBeLessThan(BigInt(tt.daily_budget_minor) * 5n + BigInt(tt.daily_budget_minor));
+      // after the 10 PM pause: above the pause point, never more than the pause point plus two days at the daily amount
       expect(BigInt(spent)).toBeGreaterThanOrEqual(spentAtNoon);
-      expect(BigInt(spent)).toBeLessThanOrEqual(PHP(1200) + PHP(525));
+      expect(BigInt(spent)).toBeGreaterThan(PHP(1200));
+      expect(BigInt(spent)).toBeLessThanOrEqual(PHP(1200) + 2n * BigInt(tt.daily_budget_minor));
     } finally {
       await sys((tx) => saveSettings(tx, brand, { minPurchases: minBefore }, `user:${owner.id}`));
     }

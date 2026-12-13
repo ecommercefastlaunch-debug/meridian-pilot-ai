@@ -391,7 +391,7 @@ export async function adoptLegacyIncreases(tx: Db, brandId: string, now: Date): 
     }
     if (!p || before === null) continue;
     const [d] = await tx<{ kind: string; old_value: unknown; baseline: unknown }[]>`
-      select kind, old_value, baseline from autopilot_decisions where brand_id = ${brandId} and proposal_id = ${p.id} order by created_at desc, id desc limit 1`;
+      select kind, old_value, baseline from autopilot_decisions where brand_id = ${brandId} and proposal_id = ${p.id} and key not like 'cycle-%' order by created_at desc, id desc limit 1`;
     const old = readBudgetMinor(d?.old_value);
     if (old === null || old !== before) continue;
     const next = readBudgetMinor(p.params.new_daily_budget_minor);

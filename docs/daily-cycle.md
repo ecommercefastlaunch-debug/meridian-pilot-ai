@@ -287,11 +287,15 @@ The noon plan sets each new test's calendar. You never type a date, and Duet nev
 - **Pause point**: **Most one test spends** (Limits), when that is less than the planned spend. A **Most one
   test spends** of 0 means "not set", never "no money". The test is paused once it has spent that much, and
   this is checked at the nightly run, not as it spends: the noon plan sees the spend so far and offers the
-  pause, and the pause runs at 10 PM. So a test can pass its pause point by up to a day's spend. Meta can also
-  spend up to 175% of a daily budget on one day. Measured in the multi-day test (`tests/41-cycle-day.test.ts`,
-  simulated Meta): a five-day PHP 300 test with a PHP 1,200 pause point, started December 1 at 10:30 PM, had
-  PHP 1,241.91 spent when the noon plan of December 5 offered its pause, and PHP 1,532.39 spent in all once
-  the 10 PM run had paused it. After **End this authorization** no pause runs at all (see section 6). The
+  pause, and the pause runs at 10 PM. So a test can pass its pause point by more than a day's spend: spend that
+  reaches the point just after one noon is seen at the next noon and paused that night, about 34 hours of
+  delivery later, and Meta can spend up to 175% of a daily budget on one day. Seen in the multi-day test
+  (`tests/41-cycle-day.test.ts`) against the simulated Meta, which spent above the daily amount: a five-day PHP
+  300 test with a PHP 1,200 pause point, started December 1 at 10:30 PM, had between about PHP 1,240 and PHP
+  1,340 spent when the noon plan of December 5 offered its pause, and between about PHP 1,530 and PHP 1,620
+  spent in all once the 10 PM run had paused it: above the card's planned spend of PHP 1,500, although it was
+  paused a day early. The exact figures change from run to run of the simulator. These are the simulator's
+  numbers; real Meta may deliver differently. After **End this authorization** no pause runs at all (see section 6). The
   account's **Most it may spend in total** counts the worst case: 175% of each daily budget for every day
   left.
 
@@ -350,10 +354,12 @@ offered again in the next plan.
   nothing was sent to Meta. The receipt says which.", "Meta did not accept the ad, so nothing was switched on.
   Meta's answer is in the receipt." or "Not everything was created on Meta as approved, so nothing was
   switched on. Meta's answer is in the receipt.".
-- A creative Meta refuses when the 10 PM run creates it (not a request to wait, an outage or a lost answer) is
-  not offered again while it is the same version: it stays listed with "Meta refused this creative on <date>;
-  it is not offered again until its source changes". A new copy, or a changed post or Instagram media, is
-  offered again.
+- A creative Meta refuses when the 10 PM run creates it (Meta saying the creative itself is invalid or against
+  its policies; never a sign-in, permission or ad account problem, a request to wait, an outage or a lost
+  answer) is not offered again while it is the same version, for up to 7 days: it stays listed with "Meta
+  refused this creative on <date>; it is not offered again until its source changes or 7 days have passed".
+  A new copy, or a changed post or Instagram media, is offered again at once; the same version is offered
+  again 7 days after the refusal.
 - Just before a launch is switched on, the run checks again for **Stop automation**, **Pause the daily
   cycle**, and a changed or ended authorization. If one happened while the launch was being created, nothing
   is switched on and it fails with, for example, "Automation stopped: the launch was created paused on Meta
@@ -366,7 +372,10 @@ offered again in the next plan.
   again. Check it in Ads Manager."
 - A launch that failed or was skipped before anything reached Meta is withdrawn: no test, no schedule and no
   money is left behind. A launch whose answer from Meta was lost stays "Unconfirmed: check Meta" with its
-  money held, as before (see "How a test is followed").
+  money held, as before (see "How a test is followed"). So does one whose Meta sign-in expired or was revoked
+  during the switch-on calls; its launch alert says "Meta sign-in expired or was revoked while the launch was being
+  switched on, so it could not be paused again: <ad …, ad set …, campaign …> may be on. Reconnect Meta in
+  Connections and check Ads Manager now."
 
 ### A second audience
 
@@ -550,7 +559,7 @@ shows each one as ended.
 
 Checked here on December 12, 2026, again on December 13, 2026 after the core fixes (part 1 of finishing
 Ads Pilot), and again on December 14, 2026 after part 2 (tests from published posts and Instagram, and the
-calendar set in the plan), and again on December 14, 2026 after the final fixes to part 2, with the simulated Meta adapter and the simulated clock. No real Meta account, no
+calendar set in the plan), again on December 14, 2026 after the final fixes to part 2, and once more after its last corrections, with the simulated Meta adapter and the simulated clock. No real Meta account, no
 spend.
 
 | Verified here | How | Count |
@@ -565,7 +574,7 @@ spend.
 | An increase whose funding pause Meta asked to wait is never sent unfunded: it waits, runs after the pause, and is skipped (or expires) with the reason if the pause never runs. A finished plan with an unconfirmed change never says "nothing sent" | `tests/34-cycle-cutoff.test.ts`, `tests/35-cycle-learning.test.ts` | pass |
 | A chat budget change during the cutoff waits for the cycle lock (two real database connections), drops nothing already sent, and is made against the new budget | same file | pass |
 | The 6 PM refresh (and the housekeeping it queues) launches nothing | same file | pass |
-| A five-day PHP 300 test with a PHP 1,200 pause point, launched and followed day by day through the connector until its pause: the noon plan offers the pause once it sees PHP 1,200 spent, and the 10 PM run makes it | `tests/41-cycle-day.test.ts` | pass: started December 1, 10:30 PM; PHP 1,241.91 spent at the noon of December 5 that offered the pause; PHP 1,532.39 spent in all after the 10 PM pause (never more than the pause point plus one day at 175%) |
+| A five-day PHP 300 test with a PHP 1,200 pause point, launched and followed day by day through the connector until its pause: the noon plan offers the pause once it sees PHP 1,200 spent, and the 10 PM run makes it | `tests/41-cycle-day.test.ts` | pass: started December 1, 10:30 PM; about PHP 1,240 to PHP 1,340 spent at the noon of December 5 that offered the pause; about PHP 1,530 to PHP 1,620 spent in all after the 10 PM pause, above both the pause point and the planned PHP 1,500 (the simulator's numbers, which change from run to run; real Meta may deliver differently). The test checks only bounds true in every run |
 | Fourteen Manila days in a row (December 1 to 14, then the next 12 AM refresh) through the connector, every routine called twice, nobody reviewing, no test row seeded. The owner's limits for it, saved through the settings form's own path: a 50% increase per step and PHP 600 per test (a 50% step on PHP 600 adds enough spend over the 3 review days to be measured; see "How an increase is measured"). One trace: a Drive creative is launched (December 1, 10 PM; scheduled, its ids read back), delivers (testing from December 2), is judged ready to scale once 72 hours have passed (December 5), and is promoted at the first noon with three full matured days (December 7: PHP 600 to PHP 900 a day, its end date moved to the authorization's last day, baseline December 2 to 4 with about 20 purchases). It then sells less (under 3 purchases a day at PHP 900). The 12 AM refresh on December 13 reviews the raise: held, "No further increase", no extra cost per purchase. That night's learning labels it contradicted, and the next morning summary shows the same verdict. When it stops selling, the plan offers the loss pause (December 14), and after the 10 PM run the test is stopped. Late purchases and partial delivery are not part of this trace: they are covered in `tests/47-increase-records.test.ts` and `tests/34-cycle-cutoff.test.ts`. The trace starts from a Drive creative; a test from a Facebook post, a dark post or an Instagram post is traced in `tests/55-source-traces.test.ts` | same file | pass: 3 actions ran (the launch, the promotion, the pause), 12 Meta writes, all from 10 PM runs; 1 test created, by the cycle; no write outside managed campaigns; no increase offered or planned after the promotion; no token or secret in any of the connector's replies |
 | Tests never reach Meta: outbound Meta traffic is blocked and a live adapter is refused | `tests/42-offline-guard.test.ts` | 2 cases, all pass |
 | One clock: syncs, the data age check, reservations and execution all read the same (simulated) time | `tests/43-time-source.test.ts` | 2 cases, all pass |
@@ -575,14 +584,14 @@ spend.
 | Increase records: frozen baseline, review only on matured days fetched after they matured, late purchases, missing days, outside edits, the reversal | `tests/47-increase-records.test.ts` | 17 cases, all pass |
 | Revalidation at 6 PM and before the first 10 PM write only removes actions; worse results since noon stop an increase | `tests/48-revalidation.test.ts` | 10 cases, all pass |
 | One identity per creative: each copy variant, offer and post is its own candidate and move; the 10 PM run launches exactly the planned one; a disapproval blocks the creative for the day; a changed or deleted creative is removed at 6 PM or skipped at 10 PM; a launch that never reached Meta is withdrawn; a refused post read on a partly sent test is unconfirmed; a library row read in a fixed order; the 0015 rollback, which refuses while plan actions or tests use what 0015 added; rows stored before 0015 and 0016 still run at noon, 6 PM and 10 PM after the upgrade | `tests/49-candidate-key.test.ts` | 20 cases, all pass |
-| The calendar: start 10:30 PM on the plan's day, end on the test's days or the authorization's last day (11:59 PM), "Too close…" and no last day, the card line (planned spend and pause point), "Days per test" under 3 and changed or lowered limits after noon, one cleaner for untrusted names, an owner's start edit (not before 10:30 PM), the 10 PM run sends exactly the reviewed start and end and skips a late one; PHP 5,000 at 20% and PHP 300 a test gives three tests and PHP 100 left; no duplicate launch and one second approved audience, only when ticked; ending an authorization and its alerts, a lost launch answer listed as "may be on Meta" | `tests/50-calendar.test.ts` | 37 cases, all pass |
-| Reading published Page posts, Instagram media and their numbers from the simulated Meta: fields, paging, ids refused before any call, permissions, throttles | `tests/51-organic-adapter.test.ts` | 22 cases, all pass |
-| Importing them: first import, regular refresh back to 90 days, the weekly complete pass that notices deletions, partial passes, lost access and missing permissions as notes (never an empty library), numbers only with their permission, the extra permissions asked for only on purpose; the 0016 rollback, which refuses while Instagram history exists | `tests/52-organic-sync.test.ts` | 40 cases, all pass |
+| The calendar: start 10:30 PM on the plan's day, end on the test's days or the authorization's last day (11:59 PM), "Too close…" and no last day, the card line (planned spend and pause point), "Days per test" under 3 and changed or lowered limits after noon, one cleaner for untrusted names, an owner's start edit (not before 10:30 PM), the 10 PM run sends exactly the reviewed start and end and skips a late one; PHP 5,000 at 20% and PHP 300 a test gives three tests and PHP 100 left; no duplicate launch and one second approved audience, only when ticked; ending an authorization and its alerts, a lost launch answer listed as "may be on Meta"; a dot between two words (Dr.Wells) is not a link | `tests/50-calendar.test.ts` | 38 cases, all pass |
+| Reading published Page posts, Instagram media and their numbers from the simulated Meta: fields, paging, ids refused before any call, permissions, throttles | `tests/51-organic-adapter.test.ts` | 24 cases, all pass |
+| Importing them: first import, regular refresh back to 90 days, the weekly complete pass that notices deletions, partial passes, lost access and missing permissions as notes (never an empty library), numbers only with their permission, the extra permissions asked for only on purpose; the 0016 rollback, which refuses while Instagram history exists | `tests/52-organic-sync.test.ts` | 45 cases, all pass |
 | Ranking by organic numbers within platform, format and age band (reach 500, 3 comparable posts, up to 30 points); the one-in-three exploration slot for published posts with no ranking; organic numbers never reach a budget; a 10 PM post read Meta refuses, or asks to wait for; a post's own link never repeated in its reason | `tests/53-organic-ranking.test.ts` | 22 cases, all pass |
-| Instagram posts: off until the owner ticks them, built from the media's own id (never re-uploaded), each refusal with its reason, a 10 PM read that skips or defers, a lost switch-on answer stays unconfirmed with its money held, one offer per account, unticked Drive and post sources, a creative Meta refused set aside until its source changes | `tests/54-instagram-reuse.test.ts` | 16 cases, all pass |
+| Instagram posts: off until the owner ticks them, built from the media's own id (never re-uploaded), each refusal with its reason, a 10 PM read that skips or defers, a lost switch-on answer stays unconfirmed with its money held, one offer per account, unticked Drive and post sources, a creative Meta refused set aside until its source changes or for 7 days, a caption that is only a link named "an Instagram post" | `tests/54-instagram-reuse.test.ts` | 18 cases, all pass |
 | Each valid source (a Drive video, a published Facebook post, a dark post, an Instagram reel) traced through the connector the way Duet calls it, from the library to the creative the simulated Meta received and one receipt, with the same identity at every step; no token, Meta address or caption tail in any connector reply; an Instagram post made ineligible after noon is skipped with nothing made | `tests/55-source-traces.test.ts` | 6 cases, all pass |
 | A decision still being measured is looked at again at the next night's 11 PM learning, even when that call lands a few seconds earlier in the minute | `tests/35-cycle-learning.test.ts` | 21 cases, all pass |
-| The whole test suite, types, the build and the browser tests | `npm run typecheck`, `npm test`, `npm run build`, `npm run test:e2e` | December 14, 2026, after the final fixes to part 2: types clean, 917 tests in 56 files, all pass, build passes (browser tests not re-run for these fixes). Before them, after part 2: types clean. 897 tests in 56 files, all pass (no test is expected to fail any more: the post-only launch passes). Build passes. Browser tests: 27 of 28 on the full run; the one known flaky phone test (`e2e/floating-assistant.spec.ts`, panel size read right after a window resize) passed 1 of 2 times alone. Earlier record: December 13, 2026, after part 1: 725 tests in 49 files, 724 passed and 1 expected to fail |
+| The whole test suite, types, the build and the browser tests | `npm run typecheck`, `npm test`, `npm run build`, `npm run test:e2e` | December 14, 2026, after the last corrections to part 2: types clean, 930 tests in 56 files, all pass, build passes. The browser tests were run after the final fixes were merged: 28 of 28 pass. The phone-layout case (`e2e/floating-assistant.spec.ts`) is no longer flaky: the test measured the chat panel before it had followed the window size, and the test now waits for it (a change to the test only). Before the final fixes, after part 2: types clean. 897 tests in 56 files, all pass (no test is expected to fail any more: the post-only launch passes). Build passes. Earlier record: December 13, 2026, after part 1: 725 tests in 49 files, 724 passed and 1 expected to fail |
 
 | Depends on you (not checked here) | What to do |
 | --- | --- |
@@ -598,6 +607,15 @@ spend.
 | Choosing to test a second approved audience, or Instagram posts (both off until you tick them) | Section 4 |
 
 ## Known limits of the demo
+
+- A stop (**Stop automation**, **Stop managed delivery**, **Pause the daily cycle** or ending the
+  authorization) is checked just before a launch is switched on. One pressed during the switch-on calls
+  themselves, a window of a few seconds, is not seen by that launch. After a stop near 10 PM, check the run's
+  results.
+- A creative Meta refused is set aside until its source changes or for 7 days. After 7 days the same version
+  is offered again, and Meta may refuse it again.
+- Before ticking **Instagram posts** for a real account, the Instagram creative needs one live check with an
+  account you own (see the table above).
 
 - The media-buyer guidance (`skill_versions`) is one set for the whole installation, not one per tenant: a
   version promoted by one workspace admin is used by every brand's noon plan. With a single tenant (RD's

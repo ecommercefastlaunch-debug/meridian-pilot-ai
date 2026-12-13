@@ -598,6 +598,32 @@ describe("the reviewed card states one calendar", () => {
     expect(audienceName("https://only.example")).toBe("an approved audience");
   });
 
+  it("C3: a bare word with a dot is a link only with a real-looking ending or a path: real words stay", () => {
+    for (const kept of ["Dr.Wells Liver Cleanse", "Vol.2", "1.5 kg", "St.Louis"]) expect(untrustedText(kept, 200)).toBe(kept);
+    expect(untrustedText("Buy at shop.example.com/buy now", 200)).toBe("Buy at now");
+    expect(untrustedText("Short bit.ly/abc link", 200)).toBe("Short link");
+    expect(untrustedText("Visit example.ph today", 200)).toBe("Visit today");
+    expect(untrustedText("See example.com.ph and sample.co.uk", 200)).toBe("See and");
+    expect(untrustedText("Read evah.test/buy first", 200)).toBe("Read first");
+    expect(untrustedText("Anything at https://Dr.Wells or www.wells", 200)).toBe("Anything at or");
+  });
+
+  it("X3: a mixed-case bare word with a dot is kept; a link in one case, with a scheme, www. or a path is removed", () => {
+    for (const kept of ["Buy now.Shop today", "Dr.Me", "Mr.Co", "Dr.Wells Liver Cleanse", "Vol.2", "1.5 kg", "St.Louis"]) expect(untrustedText(kept, 200)).toBe(kept);
+    for (const removed of ["shop.example.com/buy", "bit.ly/abc", "example.ph", "EXAMPLE.COM", "example.com.ph", "http://x.y", "www.x.y"]) {
+      expect(untrustedText(`Go ${removed} now`, 200)).toBe("Go now");
+    }
+    expect(untrustedText("see example.com.", 200)).toBe("see");
+    expect(untrustedText("Shop now (example.com)", 200)).toBe("Shop now");
+  });
+
+  it("A1 review 6: the one-case test reads the dotted host part, so a word glued in front of an address does not save it", () => {
+    for (const glued of ["Order:evah.ph", "Visit-evah.ph", "(example.com)", "Buy:EVAH.PH"]) expect(untrustedText(`Go ${glued} now`, 200)).toBe("Go now");
+    for (const kept of ["Buy now.Shop today", "Dr.Me", "Mr.Co", "Dr.Wells Liver Cleanse", "St.Louis"]) expect(untrustedText(kept, 200)).toBe(kept);
+    // a Title-case address reads as a name and may stay
+    expect(untrustedText("Example.com", 200)).toBe("Example.com");
+  });
+
   it("the hypothesis names the creative by its name, never by an internal id; a name is untrusted text", () => {
     const drive = hypothesisFor({ source: "drive", name: null, hook: "Hook", offerName: "Offer", audienceName: "a broad audience" });
     expect(drive).toBe(`A Drive creative with the hook "Hook" can sell Offer at or below the cost per purchase limit when run on its own to a broad audience.`);
