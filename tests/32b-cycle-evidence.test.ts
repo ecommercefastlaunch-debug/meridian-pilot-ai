@@ -156,7 +156,7 @@ describe("evidence", () => {
         // a campaign-budget scaling ad set whose campaign is not synced: what it spends is unknown
         await db()`update cycle_authorizations set campaign_ids = null where brand_id = ${brand} and revoked_at is null`;
         await db()`delete from discovery_tests where brand_id = ${brand} and idempotency_key = 'fx:big'`;
-        await adset("as_fx_cbo", "c_fx_cbo", "Campaign budget winner", null);
+        await adset("as_fx_cbo", "c_fx_cbo", "Campaign budget winner", null, { campaign: false }); // its campaign is not synced
         await discoveryTest({ adset: "as_fx_cbo", campaign: "c_fx_cbo", state: "scaling", daily: PHP(500), startedAt: at("2026-11-20", "10:00"), key: "fx:cbo" });
         const unknown = await sys((tx) => decisionEvidence(tx, brand, acct, NOW));
         expect((await sys((tx) => movesInputFor(tx, brand, acct, NOW))).scalingExposureUnknown).toBe(true);

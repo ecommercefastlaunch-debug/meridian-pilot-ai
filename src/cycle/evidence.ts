@@ -4,13 +4,13 @@ import { formatMoney } from "@/lib/money";
 import { effectivePolicy } from "@/domain/policy";
 import { addDaysLocal, localDate } from "@/domain/slots";
 import { adsetWindow, type Window } from "@/autopilot/loop";
-import { FUNDED_STATES, judge, OPEN_STATES, rankedCandidates, testEvidence, type TestEvidence, type TestRow, type Verdict } from "@/autopilot/discovery";
+import { accountSlots, judge, OPEN_STATES, rankedCandidates, testEvidence, type TestEvidence, type TestRow, type Verdict } from "@/autopilot/discovery";
 import { CurrencyError, currentEconomics, thresholds, type Thresholds } from "@/autopilot/economics";
 import { recentDecisions } from "@/autopilot/decisions";
 import { getSettings, type AutopilotSettings } from "@/autopilot/settings";
 import { loadPromotedMediaBuyerSkill } from "@/audience/skill";
 import { activeAuthorization, type CycleAction, type CycleAuthorization } from "./authorization";
-import { allowedMoves, OTHER_OFFER, TEST_ALLOCATION_PCT, type AllowedMove, type CandidateLine, type Hold, type MovesInput, type ScalingLine, type StopInput, type TestLine } from "./moves";
+import { allowedMoves, OTHER_OFFER, type AllowedMove, type CandidateLine, type Hold, type MovesInput, type ScalingLine, type StopInput, type TestLine } from "./moves";
 import { manilaDate } from "./clock";
 import { EVENT_ACTION_TYPE } from "@/domain/measurement";
 
@@ -111,7 +111,7 @@ const clean = (t: string) => t.replace(/\S*@\S*/g, "[removed]").replace(/\+?\d{2
 
 const daysInclusive = (from: string, to: string) => Math.round((Date.parse(`${to}T00:00:00Z`) - Date.parse(`${from}T00:00:00Z`)) / 86_400_000) + 1;
 
-interface AdsetRow { meta_id: string; campaign_meta_id: string | null; name: string; status: string | null; daily_budget_minor: bigint | null }
+interface AdsetRow { meta_id: string; campaign_meta_id: string | null; name: string; status: string | null; daily_budget_minor: bigint | null; management: string }
 interface ChangeRow { id: string; target_meta_id: string; action: string; executed_at: Date }
 
 /** The deterministic inputs for allowedMoves, plus what the bundle shows around them. */
@@ -157,7 +157,7 @@ async function collect(tx: Db, brandId: string, adAccountId: string, now: Date) 
     order by created_at, id`;
   const adsetIds = [...new Set(tests.map((t) => t.adset_meta_id).filter((x): x is string => !!x))];
   const adsets = new Map((await tx<AdsetRow[]>`
-    select meta_id, campaign_meta_id, name, status, daily_budget_minor from meta_objects
+    select meta_id, campaign_meta_id, name, status, daily_budget_minor, management from meta_objects
     where brand_id = ${brandId} and ad_account_meta_id = ${adAccountId} and level = 'adset' and meta_id = any(${adsetIds})`).map((r) => [r.meta_id, r]));
   // the last change on each ad set: the latest executed proposal that reached Meta by `now`
   const changes = new Map((await tx<ChangeRow[]>`
@@ -181,10 +181,22 @@ async function collect(tx: Db, brandId: string, adAccountId: string, now: Date) 
   const scaling: ScalingLine[] = [];
   const scalingIds = new Set<string>();
   const scalingTests = tests.filter((x) => x.state === "scaling" && x.adset_meta_id);
-  const campaignIds = [...new Set(scalingTests.map((t) => adsets.get(t.adset_meta_id!)?.campaign_meta_id ?? t.campaign_meta_id).filter((x): x is string => !!x))];
+  const campaignOf = (t: TestRow) => adsets.get(t.adset_meta_id ?? "")?.campaign_meta_id ?? t.campaign_meta_id;
+  const campaignIds = [...new Set(tests.filter((t) => t.adset_meta_id).map(campaignOf).filter((x): x is string => !!x))];
   const campaigns = new Map((await tx<AdsetRow[]>`
-    select meta_id, campaign_meta_id, name, status, daily_budget_minor from meta_objects
+    select meta_id, campaign_meta_id, name, status, daily_budget_minor, management from meta_objects
     where brand_id = ${brandId} and ad_account_meta_id = ${adAccountId} and level = 'campaign' and meta_id = any(${campaignIds})`).map((r) => [r.meta_id, r]));
+  /**
+   * Ads Pilot changes an ad set only when both its own mirror row and its campaign's are managed (the owner opted the
+   * campaign in). An ad set not in the mirror yet is judged by the rules that follow, as before.
+   */
+  const unmanaged = (t: TestRow) => {
+    const o = adsets.get(t.adset_meta_id ?? "");
+    if (!o) return false;
+    const c = campaigns.get(o.campaign_meta_id ?? t.campaign_meta_id ?? "");
+    return o.management !== "managed" || c?.management !== "managed";
+  };
+  const notManaged = (name: string) => `${name} or its campaign is not managed by Ads Pilot, so it is left alone.`;
   // managed scaling ad sets that are not lines still spend from the scaling envelope
   let otherScaling = 0n;
   let exposureUnknown = false;
@@ -213,6 +225,7 @@ async function collect(tx: Db, brandId: string, adAccountId: string, now: Date) 
       continue;
     }
     if (!o) { holds.push({ subject: name, reason: `${name} was not found in the last sync of this account; nothing changes until it is.` }); stillSpends(o, campaign); continue; }
+    if (unmanaged(t)) { holds.push({ subject: name, reason: notManaged(name) }); stillSpends(o, campaign); continue; }
     if (o.status !== "ACTIVE") { holds.push({ subject: name, reason: `${name} is ${String(o.status ?? "not active").toLowerCase()} on Meta, so it is left as it is.` }); continue; }
     if (o.daily_budget_minor === null) { holds.push({ subject: name, reason: `${name} has no ad set daily budget, so its budget is not managed here.` }); stillSpends(o, campaign); continue; }
     if ((t.offer_id ?? null) !== offerId) {
@@ -262,6 +275,8 @@ async function collect(tx: Db, brandId: string, adAccountId: string, now: Date) 
       maxSpend: formatMoney(BigInt(t.max_spend_minor), t.currency), maxDays: t.max_days, hypothesis: clip(clean(t.hypothesis), LESSON_MAX), verdict,
     });
     if (!open || (t.adset_meta_id && scalingIds.has(t.adset_meta_id))) continue;
+    // its budget still counts as committed (accountSlots sums the tests themselves); it is only left out of the moves
+    if (unmanaged(t)) { holds.push({ subject: name, reason: notManaged(name) }); continue; }
     testLines.push({
       testId: t.id, adsetMetaId: t.adset_meta_id, campaignMetaId: t.campaign_meta_id, name, state: t.state, startedAt: t.started_at ? new Date(t.started_at) : null,
       pausedAt: t.paused_at ? new Date(t.paused_at) : null, spendMinor: BigInt(t.spend_minor), dailyBudgetMinor: BigInt(t.daily_budget_minor), maxSpendMinor: BigInt(t.max_spend_minor),
@@ -293,18 +308,16 @@ async function collect(tx: Db, brandId: string, adAccountId: string, now: Date) 
   const testsStopped = s.discoveryStopped || (s.suppressTestsUntil !== null && s.suppressTestsUntil > now);
   if (testsStopped && candidates.length) holds.push({ subject: "Testing", reason: `New tests are stopped${s.discoveryStoppedReason || s.suppressReason ? ` (${s.discoveryStoppedReason ?? s.suppressReason})` : ""}, so no test is launched.` });
 
-  // this account's funded tests in its currency (slotView is brand-wide)
-  const [{ committed }] = await tx<{ committed: bigint }[]>`
-    select coalesce(sum(daily_budget_minor), 0)::bigint as committed from discovery_tests
-    where brand_id = ${brandId} and ad_account_meta_id = ${adAccountId} and currency = ${currency} and state = any(${FUNDED_STATES})`;
+  // this account's testing room: its funded tests in its currency only (slotView is brand-wide)
+  const slots = await accountSlots(tx, brandId, adAccountId, currency, auth ?? { daily_budget_minor: null, test_daily_minor: null });
   const stop = auth ? await stopInput(tx, auth, adAccountId, tz, maturedBy, s.goalEvent) : null;
   const input: MovesInput = {
     currency, authorized, dailyBudgetMinor: auth?.daily_budget_minor != null ? BigInt(auth.daily_budget_minor) : 0n, reserveMinor: big(auth?.reserve_minor), testDailyMinor: big(auth?.test_daily_minor),
-    thresholds: th, scaling, tests: testLines, candidates: testsStopped ? [] : candidates, committedTestMinor: BigInt(committed),
+    thresholds: th, scaling, tests: testLines, candidates: testsStopped ? [] : candidates, committedTestMinor: slots.committedMinor,
     otherScalingCommittedMinor: otherScaling, scalingExposureUnknown: exposureUnknown, scaleStepPct: s.scaleStepPct,
     scaleCooldownHours: s.scaleCooldownHours, allowReverse: s.allowReverse, minPurchases: s.minPurchases, now, stop,
   };
-  return { acct: { id: adAccountId, name: acct.name, currency, timezone: tz }, s, auth, th, offerId, input, holds, windows, shownTests, candidates, fmt };
+  return { acct: { id: adAccountId, name: acct.name, currency, timezone: tz }, s, auth, th, offerId, input, slots, holds, windows, shownTests, candidates, fmt };
 }
 
 /**
@@ -354,12 +367,10 @@ export async function decisionEvidence(tx: Db, brandId: string, adAccountId: str
   const { input, fmt, s } = c;
   const r = allowedMoves(input);
 
-  // the ledger uses the same numbers as the launch rule in allowedMoves
-  const allocation = (input.dailyBudgetMinor * TEST_ALLOCATION_PCT) / 100n;
-  const testDaily = input.testDailyMinor;
-  const free = allocation - input.committedTestMinor;
-  const open = testDaily && testDaily > 0n && free > 0n ? free / testDaily : 0n;
-  const unassigned = free > 0n ? free - open * (testDaily ?? 0n) : 0n;
+  // the ledger is the account's testing room, the same numbers as the launch rule in allowedMoves
+  const { allocationMinor: allocation, perTestMinor: testDaily, openSlots: open } = c.slots;
+  const free = allocation - c.slots.committedMinor;
+  const unassigned = free > 0n ? free - BigInt(open) * (testDaily ?? 0n) : 0n;
 
   const decisions = await recentDecisions(tx, brandId, 10);
   const tactics = await tx<{ topic: string; claim: string; updated_at: Date }[]>`
@@ -389,7 +400,7 @@ export async function decisionEvidence(tx: Db, brandId: string, adAccountId: str
     tests: c.shownTests,
     ledger: {
       allocationMinor: allocation.toString(), allocation: fmt(allocation), committedMinor: input.committedTestMinor.toString(), committed: fmt(input.committedTestMinor),
-      testDailyMinor: testDaily?.toString() ?? null, openSlots: Number(open), unassignedMinor: unassigned.toString(), unassigned: fmt(unassigned),
+      testDailyMinor: testDaily?.toString() ?? null, openSlots: open, unassignedMinor: unassigned.toString(), unassigned: fmt(unassigned),
     },
     candidates: c.candidates.map((x) => ({ assetId: x.assetId, postId: x.postId, name: x.name, rank: x.rank, why: x.why })),
     priorLessons,

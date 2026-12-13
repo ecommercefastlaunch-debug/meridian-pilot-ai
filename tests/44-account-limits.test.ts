@@ -3,9 +3,10 @@ import path from "node:path";
 import { beforeEach, describe, expect, it } from "vitest";
 import { db, sys } from "./helpers";
 import { at, baseAuthorization, cycleBrand, cycleSeed, secondAccount, setNow } from "./cycle-helpers";
-import { saveCycleAuthorization, type CycleAuthorizationInput } from "@/cycle/authorization";
+import { saveCycleAuthorization, type CycleAuthorization, type CycleAuthorizationInput } from "@/cycle/authorization";
 import { decisionEvidence } from "@/cycle/evidence";
 import { effectivePolicy } from "@/domain/policy";
+import { accountSlots } from "@/autopilot/discovery";
 
 /**
  * The per-test daily amount and the reserve belong to each account's standing authorization, not to the brand.
@@ -20,6 +21,7 @@ let acct: string;
 let B: string;
 let owner: { id: string; role: "owner" };
 let base: CycleAuthorizationInput;
+let seed: ReturnType<typeof cycleSeed>;
 
 beforeEach(async () => {
   const c = await cycleBrand();
@@ -27,7 +29,7 @@ beforeEach(async () => {
   B = await secondAccount(brand);
   base = baseAuthorization(acct);
   await setNow(NOW);
-  const seed = cycleSeed(brand, acct, c.ids, at(D, "11:30"));
+  seed = cycleSeed(brand, acct, c.ids, at(D, "11:30"));
   for (let k = 1; k <= 5; k++) await seed.candidate(`Hook ${k}`, 10 - k);
   await sys((tx) => saveCycleAuthorization(tx, brand, { ...base, adAccountId: B, testDailyMinor: PHP(500), reserveMinor: PHP(400) }, owner));
 });
@@ -79,6 +81,16 @@ describe("per-account test amount and reserve", () => {
     const [a] = await db()<{ t: string | null; r: string | null }[]>`
       select test_daily_minor::text t, reserve_minor::text r from cycle_authorizations where brand_id = ${brand} and ad_account_meta_id = ${acct} and revoked_at is null`;
     expect(a).toEqual({ t: "77700", r: "10000" });
+  });
+
+  it("one account's running tests never use another account's test room, in any currency", async () => {
+    await seed.discoveryTest({ adset: "as_b1", campaign: "c_b1", state: "testing", daily: PHP(900), startedAt: at("2026-12-10", "10:00"), key: "al:b1", account: B });
+    await seed.discoveryTest({ adset: "as_us1", campaign: "c_us1", state: "testing", daily: PHP(900), startedAt: at("2026-12-10", "10:00"), key: "al:usd", account: "act_demo_us" });
+    await db()`update discovery_tests set currency = 'USD' where idempotency_key = 'al:usd'`;
+    await seed.discoveryTest({ adset: "as_a_usd", campaign: "c_a_usd", state: "testing", daily: PHP(900), startedAt: at("2026-12-10", "10:00"), key: "al:a-usd" });
+    await db()`update discovery_tests set currency = 'USD' where idempotency_key = 'al:a-usd'`; // same account, other currency: not this ledger
+    const [a] = await db()<CycleAuthorization[]>`select * from cycle_authorizations where brand_id = ${brand} and ad_account_meta_id = ${acct} and revoked_at is null`;
+    expect(await sys((tx) => accountSlots(tx, brand, acct, "PHP", a))).toMatchObject({ allocationMinor: 100000n, committedMinor: 0n, perTestMinor: 30000n, openSlots: 3 });
   });
 
   it("rollback drops what 0014 added", async () => {

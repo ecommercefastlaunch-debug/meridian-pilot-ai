@@ -98,6 +98,12 @@ export async function preflight(db: Db, i: PreflightInput): Promise<string[]> {
   const t = i.target;
   if (t) {
     if (isAgent && t.management !== "managed") reasons.push("Object is monitor-only; opt it into management first");
+    if (isAgent && t.level !== "campaign") {
+      // an agent never writes below a campaign the owner has not handed to Ads Pilot, whatever the object's own flag says
+      const [c] = t.campaign_meta_id ? await db<{ management: string }[]>`
+        select management from meta_objects where brand_id = ${ctx.brandId} and level = 'campaign' and meta_id = ${t.campaign_meta_id}` : [];
+      if (c?.management !== "managed") reasons.push("Its campaign is monitor-only; opt the campaign into management first");
+    }
     if (isAgent && t.manual_override_until && t.manual_override_until > now) reasons.push("Manual override is active on this object");
     if ((i.action === "resume" || i.action === "activate") && t.pause_reason) {
       if (t.pause_reason === "rejected") reasons.push("Meta rejected this ad: correct it and request review instead of resuming");

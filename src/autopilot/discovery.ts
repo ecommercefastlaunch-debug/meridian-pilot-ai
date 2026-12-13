@@ -7,7 +7,8 @@ import { effectivePolicy, authorize } from "@/domain/policy";
 import { localDate, localTime, addDaysLocal } from "@/domain/slots";
 import { EVENT_ACTION_TYPE } from "@/domain/measurement";
 import { approvalSummary, approveDiscoveryBatch, approveStandingBatch, getFolderBatch, prepareItem, refreshReadiness, requireStandingOwner, saveFolderSettings, LaunchError, type StandingApproval } from "@/launch/batch";
-import { activeAuthorization, cycleState } from "@/cycle/authorization";
+import { activeAuthorization, cycleState, type CycleAuthorization } from "@/cycle/authorization";
+import { CONFIRM_TEST_AMOUNT, TEST_ALLOCATION_PCT } from "@/cycle/moves";
 import { postSource } from "@/reuse/post";
 import { currentEconomics, performance, thresholds, type Thresholds } from "./economics";
 import { getSettings, type AutopilotSettings } from "./settings";
@@ -57,6 +58,24 @@ export async function slotView(db: Db, s: AutopilotSettings): Promise<SlotView> 
   if (!s.testAllocationMinor || !per) constraint = "No testing budget agreed yet";
   else if (open === 0) constraint = `All ${c.funded} test slot(s) are funded: ${formatMoney(committed, s.currency)} of the ${formatMoney(allocation, s.currency)} testing budget is committed and ${formatMoney(free > 0n ? free : 0n, s.currency)} is less than one ${formatMoney(per, s.currency)} test`;
   return { currency: s.currency, allocationMinor: allocation, perTestMinor: per, committedMinor: committed, funded: c.funded, openSlots: open, unassignedMinor: unassigned > 0n ? unassigned : 0n, queued: c.queued, constraint };
+}
+
+/**
+ * One ad account's testing room under its standing authorization: 20% of the authorization's daily budget, less the
+ * daily budgets of this brand's funded tests in this account and this currency. Other accounts and other currencies
+ * never use this room. perTestMinor null: the test amount is not confirmed for this account (no slot).
+ */
+export async function accountSlots(tx: Db, brandId: string, adAccountId: string, currency: string, auth: Pick<CycleAuthorization, "daily_budget_minor" | "test_daily_minor">): Promise<{ allocationMinor: bigint; committedMinor: bigint; perTestMinor: bigint | null; openSlots: number }> {
+  const daily = auth.daily_budget_minor === null || auth.daily_budget_minor === undefined ? 0n : BigInt(auth.daily_budget_minor);
+  const allocation = (daily * TEST_ALLOCATION_PCT) / 100n;
+  const per = auth.test_daily_minor === null || auth.test_daily_minor === undefined ? null : BigInt(auth.test_daily_minor);
+  const [c] = await tx<{ committed: bigint }[]>`
+    select coalesce(sum(daily_budget_minor), 0)::bigint as committed from discovery_tests
+    where brand_id = ${brandId} and ad_account_meta_id = ${adAccountId} and currency = ${currency} and state = any(${FUNDED_STATES})`;
+  const committed = BigInt(c.committed);
+  const free = allocation - committed;
+  const open = per !== null && per > 0n && free > 0n ? Number(free / per) : 0;
+  return { allocationMinor: allocation, committedMinor: committed, perTestMinor: per, openSlots: open };
 }
 
 // ------------------------------------------------------------------------------- candidates
@@ -271,7 +290,8 @@ async function preconditions(tx: Db, s: AutopilotSettings, standing?: StandingAp
   } else if (s.status !== "running") throw new DiscoveryError(`Autopilot is ${s.status}. Start or resume it before tests can launch.`);
   if (s.discoveryStopped) throw new DiscoveryError(`New tests are stopped${s.discoveryStoppedReason ? ` (${s.discoveryStoppedReason})` : ""}. Say "start looking for new tests again" to turn them back on.`);
   if (s.suppressTestsUntil && s.suppressTestsUntil > now) throw new DiscoveryError(`Testing is paused until ${s.suppressTestsUntil.toISOString()}${s.suppressReason ? ` (${s.suppressReason})` : ""}.`);
-  if (!s.testDailyMinor || !s.testAllocationMinor || !s.testMaxSpendMinor) throw new DiscoveryError("No testing budget agreed yet. Tell Ads Pilot how much to spend per test and on testing in total.");
+  // a cycle test is funded by the account's standing authorization, never by the brand's testing budget
+  if (!standing && (!s.testDailyMinor || !s.testAllocationMinor || !s.testMaxSpendMinor)) throw new DiscoveryError("No testing budget agreed yet. Tell Ads Pilot how much to spend per test and on testing in total.");
   if (standing) {
     const a = await activeAuthorization(tx, s.brandId, standing.adAccountId, now);
     if (!a || a.id !== standing.authorizationId) throw new DiscoveryError("This account's standing authorization changed or ended");
@@ -284,12 +304,12 @@ async function preconditions(tx: Db, s: AutopilotSettings, standing?: StandingAp
     }
     const policy = await effectivePolicy(tx, s.brandId, standing.adAccountId);
     if (policy.mode === "observe") throw new DiscoveryError("The spending policy is in observe mode");
-    return { now, policy };
+    return { now, policy, auth: a };
   }
   const policy = await effectivePolicy(tx, s.brandId, s.accountIds[0]);
   const auth = authorize(policy, "launch_test", { kind: "agent", id: "autopilot" }, false);
   if (auth.decision !== "execute") throw new DiscoveryError(`The spending policy does not let Autopilot launch tests: ${auth.reason}`);
-  return { now, policy };
+  return { now, policy, auth: null };
 }
 
 export interface OneTestResult { test: TestRow; funded: boolean; constraint: string | null; duplicate: boolean }
@@ -314,8 +334,21 @@ export async function testCreative(tx: Db, brandId: string, req: {
   const s = await getSettings(tx, brandId);
   const [prior] = await tx<TestRow[]>`select * from discovery_tests where brand_id = ${brandId} and idempotency_key = ${req.key}`;
   if (prior) return { test: prior, funded: prior.state !== "queued", constraint: prior.state_reason, duplicate: true };
-  const { now, policy } = await preconditions(tx, s, req.standing);
-  if (req.dailyMinor > s.testDailyMinor!) throw new DiscoveryError(`That is more than your per-test cap of ${formatMoney(s.testDailyMinor, s.currency)} a day`);
+  const { now, policy, auth } = await preconditions(tx, s, req.standing);
+  // with a standing authorization the cap, the room and the currency are the account's (its authorization), never the brand settings'
+  let room: { allocationMinor: bigint; committedMinor: bigint; currency: string | null };
+  if (req.standing && auth) {
+    if (auth.test_daily_minor === null) throw new DiscoveryError(CONFIRM_TEST_AMOUNT);
+    const ctx = await accountContext(tx, brandId, req.standing.adAccountId);
+    if (!ctx?.currency || !ctx.timezone) throw new DiscoveryError("The ad account's currency or time zone is unknown: sync it first");
+    if (auth.currency && auth.currency !== ctx.currency) throw new DiscoveryError(`The standing authorization is in ${auth.currency}; this account reports in ${ctx.currency}`);
+    const cap = BigInt(auth.test_daily_minor);
+    if (req.dailyMinor > cap) throw new DiscoveryError(`That is more than this account's per-test amount of ${formatMoney(cap, ctx.currency)} a day`);
+    room = { ...(await accountSlots(tx, brandId, req.standing.adAccountId, ctx.currency, auth)), currency: ctx.currency };
+  } else {
+    if (req.dailyMinor > s.testDailyMinor!) throw new DiscoveryError(`That is more than your per-test cap of ${formatMoney(s.testDailyMinor, s.currency)} a day`);
+    room = { ...(await slotView(tx, s)), currency: s.currency };
+  }
   await refreshCandidates(tx, brandId, s);
   const [c] = await tx<Candidate[]>`select id, key, source, asset_id, video_id, post_id, offer_id, hook, rank::float as rank, reasons, status, blocked_reason
     from discovery_candidates where brand_id = ${brandId} and asset_id = ${req.assetId} order by (status = 'eligible') desc limit 1`;
@@ -323,11 +356,10 @@ export async function testCreative(tx: Db, brandId: string, req: {
   if (c.status === "testing") throw new DiscoveryError("This creative is already being tested");
   if (c.status === "blocked") throw new DiscoveryError(c.blocked_reason ?? "This creative is blocked from testing");
   if (c.status === "excluded") throw new DiscoveryError("You excluded this creative from testing");
-  const slots = await slotView(tx, s);
-  const fund = slots.allocationMinor - slots.committedMinor >= req.dailyMinor;
+  const fund = room.allocationMinor - room.committedMinor >= req.dailyMinor;
   if (req.standing && !fund) throw new DiscoveryError("Not enough room in today's budget");
   const t = await createTest(tx, s, c, { key: req.key, actor: req.actor, launch: fund, policyKey: policy.versionKey, now, dailyMinor: req.dailyMinor, startAt: req.startAt ?? null, standing: req.standing });
-  const constraint = fund ? null : `Queued: ${formatMoney(slots.committedMinor, s.currency)} of the ${formatMoney(slots.allocationMinor, s.currency)} testing budget is already committed, so it starts when a slot frees up`;
+  const constraint = fund ? null : `Queued: ${formatMoney(room.committedMinor, room.currency)} of the ${formatMoney(room.allocationMinor, room.currency)} testing budget is already committed, so it starts when a slot frees up`;
   await audit(tx, { brandId, actor: req.actor, action: "autopilot.creative_test", target: t.id, detail: { asset: req.assetId, funded: fund, daily: req.dailyMinor.toString(), key: req.key } });
   return { test: t, funded: fund, constraint, duplicate: false };
 }
@@ -341,7 +373,8 @@ async function createTest(tx: Db, s: AutopilotSettings, c: Candidate, o: { key: 
   const account = o.standing?.adAccountId ?? s.accountIds[0];
   const ctx = await accountContext(tx, s.brandId, account);
   if (!ctx?.currency || !ctx.timezone) throw new DiscoveryError("The ad account's currency or time zone is unknown: sync it first");
-  if (ctx.currency !== s.currency) throw new DiscoveryError(`The ad account reports in ${ctx.currency} but the testing budget is in ${s.currency}. Set a ${ctx.currency} amount.`);
+  // a cycle test's amount comes from the account's own authorization, so only the brand-settings path compares currencies
+  if (!o.standing && ctx.currency !== s.currency) throw new DiscoveryError(`The ad account reports in ${ctx.currency} but the testing budget is in ${s.currency}. Set a ${ctx.currency} amount.`);
   let pageId = offer.default_page_meta_id;
   let destination: string | null = offer.approved_urls[0] ?? null;
   let sourceRef = c.video_id ?? "";
@@ -361,10 +394,19 @@ async function createTest(tx: Db, s: AutopilotSettings, c: Candidate, o: { key: 
   const markets = s.markets.length ? s.markets : offer.markets;
   if (!markets.length) throw new DiscoveryError("No market chosen: add the countries Autopilot may target");
 
+  let daily = o.dailyMinor ?? s.testDailyMinor!;
+  let maxSpend = s.testMaxSpendMinor!;
+  if (o.standing) {
+    if (o.dailyMinor === undefined) throw new DiscoveryError(CONFIRM_TEST_AMOUNT);
+    daily = o.dailyMinor;
+    // the test's total: its days at its daily amount, lowered to the brand's max spend only when that is in this account's currency
+    maxSpend = daily * BigInt(s.testMaxDays);
+    if (s.currency === ctx.currency && s.testMaxSpendMinor && s.testMaxSpendMinor < maxSpend) maxSpend = s.testMaxSpendMinor;
+  }
   const [t] = await tx<TestRow[]>`
     insert into discovery_tests (brand_id, candidate_id, offer_id, ad_account_meta_id, currency, source, source_ref, hypothesis, slot_reason, daily_budget_minor, max_spend_minor, max_days,
       state, state_reason, idempotency_key, created_by)
-    values (${s.brandId}, ${c.id}, ${offer.id}, ${account}, ${ctx.currency}, ${c.source}, ${sourceRef}, ${hypothesis}, ${c.reasons.join("; ")}, ${o.dailyMinor ?? s.testDailyMinor!}, ${s.testMaxSpendMinor!}, ${s.testMaxDays},
+    values (${s.brandId}, ${c.id}, ${offer.id}, ${account}, ${ctx.currency}, ${c.source}, ${sourceRef}, ${hypothesis}, ${c.reasons.join("; ")}, ${daily}, ${maxSpend}, ${s.testMaxDays},
       ${o.launch ? "launching" : "queued"}, ${o.launch ? "Creating the campaign, ad set and ad (paused until scheduled)" : "Waiting for a free test slot"}, ${o.key}, ${o.actor})
     returning *`;
   await tx`update discovery_candidates set status = 'testing' where id = ${c.id}`;

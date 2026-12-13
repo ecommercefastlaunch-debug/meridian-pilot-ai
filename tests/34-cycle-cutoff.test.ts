@@ -1,6 +1,6 @@
 import { beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { db, drain, DemoAdapter, sys } from "./helpers";
-import { at, countingFactory, cycleBrand, cycleSeed, setNow, stampSync } from "./cycle-helpers";
+import { at, countingFactory, cycleBrand, cycleSeed, secondAccount, setNow, stampSync } from "./cycle-helpers";
 import { makeDemoVideo } from "@/demo/seed";
 import type { DemoIds } from "@/demo/seed";
 import { FixtureDriveClient } from "@/drive/fixture";
@@ -1008,6 +1008,60 @@ describe("fix wave (R31)", () => {
     // nothing about the batch moved
     const [same] = await db()<{ version: number; status: string; proposal_id: string }[]>`select version, status, proposal_id from schedule_batches where id = ${b.id}`;
     expect(same).toEqual({ version: b.version, status: b.status, proposal_id: b.proposal_id });
+  });
+});
+
+describe("account and scope (finish-core)", () => {
+  it("a cycle test launches in the account's currency even when the brand setting names another currency, and another account's tests do not block it", async () => {
+    const [grant] = await db()<{ brand_id: string; verification_status: string }[]>`select brand_id, verification_status from asset_grants where kind = 'ad_account' and meta_id = 'act_demo_ash'`;
+    const ash = await secondAccount(brand);
+    await db()`update autopilot_settings set currency = 'USD' where brand_id = ${brand}`;
+    await cycleSeed(brand, acct, ids, at(D, "11:30")).discoveryTest({ adset: "as_ash_1", campaign: "c_ash_1", state: "testing", daily: PHP(900), startedAt: at("2026-12-10", "10:00"), key: "co:ash", account: ash });
+    try {
+      const launch = await launchMove();
+      await published([moveOf("pause", TEST), launch]);
+      const c = countingFactory();
+      await cutoff(TEN, c.factory);
+      expect(byMove(await actionsNow(), launch)).toMatchObject({ execStatus: "executed", skipReason: null });
+      expect(c.writes.length).toBeGreaterThan(0);
+      const written = c.writes.map((w) => w.slice(w.indexOf(":") + 1));
+      const owners = new Map((await db()<{ meta_id: string; account_meta_id: string }[]>`select meta_id, account_meta_id from demo_meta_state where meta_id = any(${written})`).map((r) => [r.meta_id, r.account_meta_id]));
+      for (const id of written) expect(id === acct || owners.get(id) === acct, `${id} is an object of ${acct}`).toBe(true);
+    } finally {
+      await db()`delete from discovery_tests where brand_id = ${brand} and idempotency_key = 'co:ash'`;
+      await db()`update autopilot_settings set currency = 'PHP' where brand_id = ${brand}`;
+      await db()`update asset_grants set brand_id = ${grant.brand_id}, verification_status = ${grant.verification_status} where kind = 'ad_account' and meta_id = 'act_demo_ash'`;
+    }
+  });
+
+  it("an ad set whose campaign is monitor-only is not offered at noon and not written at 10 PM", async () => {
+    await published([moveOf("pause", LOSER), moveOf("budget_increase", READY)]); // the pause funds the increase
+    await db()`update meta_objects set management = 'monitor_only' where meta_id = 'demo_co_c_ready'`;
+    try {
+      const c = countingFactory();
+      await cutoff(TEN, c.factory);
+      expect(byMove(await actionsNow(), moveOf("budget_increase", READY)).skipReason).toContain("Its campaign is monitor-only; opt the campaign into management first");
+      expect(c.writes).toEqual(["setStatus:demo_co_lose"]); // only the pause
+      const ev = await sys((tx) => decisionEvidence(tx, brand, acct, NOON));
+      expect(ev.allowedMoves.some((m) => m.metaId === READY)).toBe(false);
+      expect(ev.holds.some((h) => h.reason.endsWith("is not managed by Ads Pilot, so it is left alone."))).toBe(true);
+    } finally {
+      await db()`update meta_objects set management = 'managed' where meta_id = 'demo_co_c_ready'`;
+    }
+  });
+
+  it("a revoked authorization means nothing is written", async () => {
+    await published([moveOf("pause", TEST), moveOf("pause", LOSER), moveOf("budget_increase", READY)]);
+    const [{ id }] = await db()<{ id: string }[]>`select id from cycle_authorizations where brand_id = ${brand} and revoked_at is null`;
+    await db()`update cycle_authorizations set revoked_at = ${at(D, "21:00")} where brand_id = ${brand} and revoked_at is null`;
+    try {
+      const c = countingFactory();
+      await cutoff(TEN, c.factory);
+      for (const a of await actionsNow()) expect(a).toMatchObject({ execStatus: "skipped", skipReason: "This account has no standing authorization" });
+      expect(c.writes).toEqual([]);
+    } finally {
+      await db()`update cycle_authorizations set revoked_at = null where id = ${id}`;
+    }
   });
 });
 

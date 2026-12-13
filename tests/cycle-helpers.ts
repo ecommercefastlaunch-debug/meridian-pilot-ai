@@ -90,9 +90,18 @@ export function cycleSeed(brand: string, acct: string, ids: DemoIds, fetchedAt: 
     await db()`insert into insights_daily (brand_id, ad_account_meta_id, level, object_meta_id, date, currency, spend_minor, impressions, link_clicks, actions, action_values, fetched_at)
       values (${brand}, ${acct}, 'adset', ${adset}, ${date}, 'PHP', ${spend}, 1000, 20, ${db().json({ purchase: purchases })}, ${db().json({ purchase: purchases * 60_000 })}, ${fetchedAt})`;
   };
-  const adset = async (metaId: string, campaign: string, name: string, budget: bigint | null) => {
-    await db()`insert into meta_objects (brand_id, ad_account_meta_id, level, meta_id, parent_meta_id, campaign_meta_id, name, status, effective_status, daily_budget_minor, is_budget_owner)
-      values (${brand}, ${acct}, 'adset', ${metaId}, ${campaign}, ${campaign}, ${name}, 'ACTIVE', 'ACTIVE', ${budget}, true)`;
+  /**
+   * A managed ad set and its managed campaign (inserted once), so the ad set is in Ads Pilot's scope.
+   * `campaign: false` leaves the campaign out of the mirror (a campaign that is not synced).
+   */
+  const adset = async (metaId: string, campaign: string, name: string, budget: bigint | null, o: { campaign?: boolean } = {}) => {
+    if (o.campaign !== false) {
+      await db()`insert into meta_objects (brand_id, ad_account_meta_id, level, meta_id, parent_meta_id, campaign_meta_id, name, status, effective_status, daily_budget_minor, is_budget_owner, management)
+        values (${brand}, ${acct}, 'campaign', ${campaign}, null, ${campaign}, ${`${name} campaign`}, 'ACTIVE', 'ACTIVE', null, false, 'managed')
+        on conflict do nothing`;
+    }
+    await db()`insert into meta_objects (brand_id, ad_account_meta_id, level, meta_id, parent_meta_id, campaign_meta_id, name, status, effective_status, daily_budget_minor, is_budget_owner, management)
+      values (${brand}, ${acct}, 'adset', ${metaId}, ${campaign}, ${campaign}, ${name}, 'ACTIVE', 'ACTIVE', ${budget}, true, 'managed')`;
   };
   const discoveryTest = async (o: { adset: string; campaign: string; state: string; daily: bigint; startedAt: Date; key: string; offer?: string; account?: string }) => {
     const [t] = await db()<{ id: string }[]>`
