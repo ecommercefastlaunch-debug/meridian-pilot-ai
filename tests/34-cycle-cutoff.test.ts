@@ -289,7 +289,7 @@ describe("the 10 PM cutoff", () => {
     expect((await actionsNow()).map((a) => a.execStatus)).toEqual(["executed", "executed"]);
   });
 
-  it("an overlapping call never skips an increase whose funding pause the other call is still sending", async () => {
+  it("a second 10 PM call that runs while the first is sending a funding pause sends nothing twice, and the increase still runs once after its pause", async () => {
     // the finished test is already off, so today's ledger has room for the 50% step on its own: the second call judges the
     // increase before the pause it depends on has run (its saving is not counted while the first call is sending it)
     await db()`update demo_meta_state set data = data || '{"status":"PAUSED"}'::jsonb where meta_id = ${TEST}`;
