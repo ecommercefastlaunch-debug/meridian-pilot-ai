@@ -3,6 +3,7 @@ import { parseDecimalToMinor, toBig } from "@/lib/money";
 import { MetaApiError, nextAfter } from "./errors";
 import { GraphClient, type GraphClientHooks } from "./graph-client";
 import type {
+  AccountActivity,
   AccountInfo,
   CreativeInfo,
   HistoryPage,
@@ -722,10 +723,53 @@ export class GraphAdapter implements MetaAdapter {
     return { url: img.url, quality: original ? "original" : "rendition", mime: "image/jpeg", width: img.width ?? null, height: img.height ?? null };
   }
 
+  // ----------------------------------------------------------------------------- account activity log (read only)
+
+  async listAccountActivity(adAccountId: string, cursor: string | null): Promise<Page<AccountActivity>> {
+    if (!/^act_\d+$/.test(adAccountId)) throw new MetaApiError("invalid", "Refused an ad account id that is not act_ followed by a numeric Graph id");
+    // the default window only: no time range and no limit are sent (Meta documents none for this edge)
+    const r = await this.client.get<Paged<Record<string, unknown>>>(activityPath(adAccountId, cursor));
+    // the end of the listing is never inferred: a next page without a cursor is a fault, not the last page
+    return { items: (r.data ?? []).map(toActivity), nextCursor: nextAfter(r.paging) };
+  }
+
   async getPreview(creativeId: string, adFormat: string) {
     const r = await this.client.get<{ data: Array<{ body: string }> }>(`${creativeId}/previews`, { ad_format: adFormat });
     return r.data[0] ? { html: r.data[0].body } : null;
   }
+}
+
+/**
+ * The account activity log's fields, and nothing else (names SEEN in Meta's Node.js Business SDK, AdActivity). Who made an
+ * edit (actor_id, actor_name) is never asked for; neither are object_name and application_name (untrusted names the
+ * design does not need).
+ */
+export const ACTIVITY_FIELDS = ["event_time", "event_type", "object_id", "object_type", "application_id", "extra_data"] as const;
+
+/**
+ * `act_x/activities` with the field list, and `after` only when a cursor is given (an UNVERIFIED parameter: Meta's docs say
+ * the edge has none). No since, until or limit.
+ */
+export function activityPath(adAccountId: string, cursor: string | null): string {
+  return `${adAccountId}/activities?fields=${ACTIVITY_FIELDS.join(",")}${cursor !== null ? `&after=${encodeURIComponent(cursor)}` : ""}`;
+}
+
+/** Text Meta sent as a string or a number, bounded; null for anything else. */
+const boundedText = (v: unknown, max: number): string | null =>
+  typeof v === "string" && v !== "" ? v.slice(0, max) : typeof v === "number" && Number.isFinite(v) ? String(v).slice(0, max) : null;
+
+function toActivity(a: Record<string, unknown>): AccountActivity {
+  const t = when(a.event_time);
+  const extra = typeof a.extra_data === "string" ? a.extra_data : a.extra_data !== undefined && a.extra_data !== null ? JSON.stringify(a.extra_data) : null;
+  return {
+    // an unparseable time is kept as Meta's own bounded text: the store dates it at the read, never drops it
+    eventTime: t ? t.toISOString() : String(a.event_time ?? "").slice(0, 40),
+    eventType: String(a.event_type ?? "").slice(0, 80),
+    objectId: boundedText(a.object_id, 64),
+    objectType: boundedText(a.object_type, 40),
+    applicationId: boundedText(a.application_id, 64),
+    extraData: extra === null ? null : extra.slice(0, 2000),
+  };
 }
 
 type AdAcct = { id: string; name: string; currency: string; timezone_name: string; account_status: number; disable_reason?: number; business?: { id: string }; user_tasks?: string[] };

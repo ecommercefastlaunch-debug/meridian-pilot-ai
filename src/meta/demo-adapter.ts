@@ -3,6 +3,7 @@ import { sql, type Db, type Tx } from "@/lib/db";
 import { MetaApiError, nextAfter } from "./errors";
 import type { GraphClientHooks } from "./graph-client";
 import type {
+  AccountActivity,
   CreativeInfo,
   HistoryPage,
   MediaImage,
@@ -80,7 +81,20 @@ export type DemoFault =
    * Meta's page says there is a next page (`paging.next`) but gives no cursor: the live adapter's PagingFault, made
    * through the same check. `at`: only the page asked for with this cursor (null: the first page; omitted: any page).
    */
-  | { type: "paging_fault"; edge: "published_posts" | "ig_media"; at?: string | null; times: number };
+  | { type: "paging_fault"; edge: "published_posts" | "ig_media"; at?: string | null; times: number }
+  /** The activity log read fails (a transient error) on any page after the first `afterPages` pages. */
+  | { type: "activity_partial"; afterPages: number; times: number }
+  /** Sticky until clearFaults: Meta refuses the activity log for every account as unsupported (an invalid request). */
+  | { type: "activity_unsupported" }
+  /** Sticky until clearFaults: Meta refuses the activity log for lack of permission (#200). */
+  | { type: "activity_permission" };
+
+/** Meta's names for an object level inside activity event types (SEEN in Meta's SDK enum). */
+const ACTIVITY_LEVEL: Partial<Record<string, string>> = { campaign: "campaign", adset: "ad_set", ad: "ad" };
+/** The page size of the simulated activity log. */
+const ACTIVITY_PAGE = 25;
+/** Meta's docs: the activity log returns one week's data by default. */
+const ACTIVITY_WINDOW_MS = 7 * 86_400_000;
 
 export interface AdProfile {
   cpmMinor: number; // cost per 1000 impressions in minor units
@@ -203,6 +217,50 @@ export class DemoAdapter implements MetaAdapter {
   static async clearFaults(db: Db) {
     await db`delete from demo_meta_state where kind = 'fault'`;
   }
+  // ------------------------------------------------------------------ activity journal (the simulated account activity log)
+  /** The simulated clock, for a static control that has no adapter instance. */
+  private static async simNow(db: Db): Promise<Date> {
+    const [row] = await db<{ offset_ms: bigint }[]>`select offset_ms from sim_clock where id = 1`.catch(() => []);
+    return new Date(Date.now() + Number(row?.offset_ms ?? 0));
+  }
+  /**
+   * Appends one entry to the account's activity journal, stamped `at` (the simulated clock). Rows are demo_meta_state rows of
+   * kind 'activity' whose id sorts by time. No actor is recorded: Meta's actor fields are never read.
+   */
+  private static async journal(db: Db, account: string, at: Date, e: { eventType: string; objectId: string; level: string; applicationId: string; oldValue?: unknown; newValue?: unknown }) {
+    const [row] = await db<{ n: number }[]>`
+      insert into demo_meta_state (account_meta_id, kind, meta_id, data) values ('_', 'counter', 'activity', '{"n":1}')
+      on conflict (account_meta_id, kind, meta_id) do update set data = jsonb_build_object('n', (demo_meta_state.data->>'n')::int + 1)
+      returning (data->>'n')::int as n`;
+    const extra = e.oldValue === undefined && e.newValue === undefined ? null : JSON.stringify({ old_value: e.oldValue ?? null, new_value: e.newValue ?? null });
+    const data = { event_time: at.toISOString(), event_type: e.eventType, object_id: e.objectId, object_type: e.level.toUpperCase(), application_id: e.applicationId, extra_data: extra };
+    await db`insert into demo_meta_state (account_meta_id, kind, meta_id, data) values (${account}, 'activity', ${`${data.event_time}|${String(row.n).padStart(8, "0")}`}, ${db.json(data as never)})`;
+  }
+  /** The entries an edit of `before` by `patch` makes in Meta's log: a budget, a run status, a schedule or a name change. */
+  private static async journalEdit(db: Db, before: Obj, patch: Record<string, unknown>, applicationId: string) {
+    const lvl = ACTIVITY_LEVEL[before.level];
+    if (!lvl) return;
+    const at = await DemoAdapter.simNow(db);
+    const changed = (k: string) => k in patch && String(patch[k] ?? "") !== String(before[k] ?? "");
+    const log = (eventType: string, k: string) => DemoAdapter.journal(db, before.account, at, { eventType, objectId: before.id, level: before.level, applicationId, oldValue: before[k] ?? null, newValue: patch[k] ?? null });
+    if (lvl !== "ad" && changed("daily_budget")) await log(`update_${lvl}_budget`, "daily_budget");
+    else if (lvl !== "ad" && changed("lifetime_budget")) await log(`update_${lvl}_budget`, "lifetime_budget");
+    if (changed("status")) await log(`update_${lvl}_run_status`, "status");
+    if (lvl !== "ad" && (changed("end_time") || changed("start_time"))) await log(lvl === "ad_set" ? "update_ad_set_duration" : "update_campaign_schedule", changed("end_time") ? "end_time" : "start_time");
+    if (changed("name")) await log(`update_${lvl}_name`, "name");
+  }
+  /** This app's id as the simulated log records it on our own writes. */
+  private static ownAppId(): string {
+    return process.env.META_APP_ID ?? "demo_app";
+  }
+  private async journalOwn(before: Obj, patch: Record<string, unknown>) {
+    await DemoAdapter.journalEdit(this.db(), before, patch, DemoAdapter.ownAppId());
+  }
+  private async journalCreate(account: string, id: string, level: "campaign" | "adset" | "ad") {
+    const eventType = level === "campaign" ? "create_campaign_group" : level === "adset" ? "create_ad_set" : "create_ad";
+    await DemoAdapter.journal(this.db(), account, await this.now(), { eventType, objectId: id, level, applicationId: DemoAdapter.ownAppId() });
+  }
+
   private async takeFault<T extends DemoFault["type"]>(type: T, match?: (f: Extract<DemoFault, { type: T }>) => boolean): Promise<Extract<DemoFault, { type: T }> | null> {
     const rows = await this.db()<{ meta_id: string; data: DemoFault }[]>`select meta_id, data from demo_meta_state where kind = 'fault' and data->>'type' = ${type}`;
     for (const r of rows) {
@@ -449,6 +507,7 @@ export class DemoAdapter implements MetaAdapter {
         daily_budget: spec.dailyBudgetMinor ? spec.dailyBudgetMinor.toString() : null,
         updated_time: new Date().toISOString(),
       });
+      await this.journalCreate(adAccountId, id, "campaign");
       return { id };
     });
   }
@@ -478,6 +537,7 @@ export class DemoAdapter implements MetaAdapter {
         end_time: spec.endTime ?? null,
         updated_time: new Date().toISOString(),
       });
+      await this.journalCreate(adAccountId, id, "adset");
       return { id };
     });
   }
@@ -555,6 +615,7 @@ export class DemoAdapter implements MetaAdapter {
         profile: defaultProfile(spec.clientRef),
         updated_time: new Date().toISOString(),
       });
+      await this.journalCreate(adAccountId, id, "ad");
       return { id };
     });
   }
@@ -570,6 +631,7 @@ export class DemoAdapter implements MetaAdapter {
     }
     if (await this.takeFault("write_timeout_after_apply", (f) => f.op === `setStatus:${status}`)) {
       await this.put({ ...o, status, updated_time: new Date().toISOString() });
+      await this.journalOwn(o, { status });
       throw new MetaApiError("ambiguous", `Network failure or timeout on POST ${metaId}: AbortError`);
     }
     const patch: Record<string, unknown> = { status, updated_time: new Date().toISOString() };
@@ -586,6 +648,7 @@ export class DemoAdapter implements MetaAdapter {
     }
     if (status === "PAUSED" && o.level === "ad") patch.paused_on = todayIn(DEMO_WORLD.accounts.find((a) => a.id === o.account)?.tz ?? "UTC", await this.now());
     await this.put({ ...o, ...patch });
+    await this.journalOwn(o, { status });
     void level;
   }
 
@@ -596,9 +659,11 @@ export class DemoAdapter implements MetaAdapter {
     if (!o.daily_budget) throw new MetaApiError("invalid", "This object does not own a daily budget", { code: 100 });
     if (await this.takeFault("write_timeout_after_apply", (f) => f.op === "setDailyBudget")) {
       await this.put({ ...o, daily_budget: dailyBudgetMinor.toString(), updated_time: new Date().toISOString() });
+      await this.journalOwn(o, { daily_budget: dailyBudgetMinor.toString() });
       throw new MetaApiError("ambiguous", `Network failure or timeout on POST ${metaId}: AbortError`);
     }
     await this.put({ ...o, daily_budget: dailyBudgetMinor.toString(), updated_time: new Date().toISOString() });
+    await this.journalOwn(o, { daily_budget: dailyBudgetMinor.toString() });
   }
 
   async setAdSetSchedule(adsetId: string, startTime: string | null, endTime: string | null) {
@@ -611,6 +676,7 @@ export class DemoAdapter implements MetaAdapter {
     const end = endTime ?? (o.end_time as string | null);
     if (start && end && Date.parse(end) <= Date.parse(start)) throw new MetaApiError("invalid", "End time must be after start time", { code: 100, subcode: 1487007 });
     await this.put({ ...o, start_time: start, end_time: end, updated_time: new Date().toISOString() });
+    await this.journalOwn(o, { start_time: start, end_time: end });
   }
 
   // ------------------------------------------------------------------ creative library (read only)
@@ -758,6 +824,34 @@ export class DemoAdapter implements MetaAdapter {
       else out[k] = BigInt(v);
     }
     return out;
+  }
+
+  // ------------------------------------------------------------------ account activity log (read only)
+  async listAccountActivity(adAccountId: string, cursor: string | null): Promise<Page<AccountActivity>> {
+    await this.gate("GET", `${adAccountId}/activities`, adAccountId);
+    if (await this.takeFault("activity_permission")) throw new MetaApiError("permission", "(#200) Requires ads_read permission to read the activity log (DEMO)", { code: 200 });
+    if (await this.takeFault("activity_unsupported")) throw new MetaApiError("invalid", "(#100) Tried accessing nonexisting field (activities) (DEMO)", { code: 100 });
+    const start = cursor ? Number(cursor) : 0;
+    if (!Number.isInteger(start) || start < 0) throw new MetaApiError("invalid", "(#100) Invalid parameter: after (DEMO)", { code: 100 });
+    const pageIndex = Math.floor(start / ACTIVITY_PAGE);
+    if (await this.takeFault("activity_partial", (f) => pageIndex >= f.afterPages)) {
+      throw new MetaApiError("transient", "An unexpected error has occurred. Please retry your request later. (DEMO)", { code: 2, isTransient: true });
+    }
+    const now = (await this.now()).getTime();
+    // Meta's default window (one week), newest first
+    const rows = (await this.db()<{ meta_id: string; data: Record<string, unknown> }[]>`
+      select meta_id, data from demo_meta_state where account_meta_id = ${adAccountId} and kind = 'activity'`)
+      .filter((r) => { const t = Date.parse(String(r.data.event_time)); return t >= now - ACTIVITY_WINDOW_MS && t <= now; })
+      .sort((a, b) => Date.parse(String(b.data.event_time)) - Date.parse(String(a.data.event_time)) || (a.meta_id < b.meta_id ? 1 : a.meta_id > b.meta_id ? -1 : 0));
+    const page = rows.slice(start, start + ACTIVITY_PAGE);
+    const text = (v: unknown) => (v === undefined || v === null ? null : String(v));
+    return {
+      items: page.map(({ data: d }) => ({
+        eventTime: new Date(String(d.event_time)).toISOString(), eventType: String(d.event_type ?? "").slice(0, 80), objectId: text(d.object_id), objectType: text(d.object_type),
+        applicationId: text(d.application_id), extraData: text(d.extra_data)?.slice(0, 2000) ?? null,
+      })),
+      nextCursor: start + ACTIVITY_PAGE < rows.length ? String(start + ACTIVITY_PAGE) : null,
+    };
   }
 
   private async audienceInfo(o: Obj): Promise<CustomAudienceInfo> {
@@ -1007,7 +1101,10 @@ export class DemoAdapter implements MetaAdapter {
     await db`update demo_meta_state set data = data || jsonb_build_object('activated_on', ${addDays(todayIn(tz), -days)}::text)
       where meta_id = ${adId} and kind = 'ad'`;
   }
+  /** A person's edit in Ads Manager: applied to the simulated object and logged in the account's activity journal (simulated clock). */
   static async humanEdit(db: Db, metaId: string, patch: Record<string, unknown>) {
+    const [before] = await db<{ data: Obj }[]>`select data from demo_meta_state where meta_id = ${metaId} and kind in ('campaign', 'adset', 'ad') limit 1`;
+    if (before) await DemoAdapter.journalEdit(db, before.data, patch, "other_app");
     await db`update demo_meta_state set data = data || ${db.json({ ...patch, updated_time: new Date().toISOString() } as never)} where meta_id = ${metaId} and kind <> 'fault'`;
   }
 

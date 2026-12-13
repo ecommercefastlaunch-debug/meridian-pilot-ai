@@ -134,6 +134,7 @@ Other limits, the same on both tiers:
 | Instagram media | `GET {ig-user}/media` and `GET {ig-media}` with the Page's token, `fields=` `IG_MEDIA_FIELDS` (images, videos/reels, carousels with `children{id,media_type}`, `boost_eligibility_info`), `limit=50`, `after` cursor | instagram_basic; the account linked to a Page the user has a role on | **UNVERIFIED:** the shape of `boost_eligibility_info` (assumed `{eligible_to_boost, boost_ineligible_reason}`) | As above; a deleted media is reported gone |
 | Organic numbers | `GET {post or ig-media}/insights?metric=…` (`FB_POST_METRICS`, `IG_MEDIA_METRICS` in `src/meta/types.ts`); views asked for videos only. Page posts: reach, views, engagements, clicks. Instagram: reach, views, engagements, saves, shares | read_insights (Page posts), instagram_manage_insights (Instagram) | Reach is the denominator. A figure Meta leaves out is null and named as unavailable, never zero. **Facebook saves and shares are always unavailable**: there is no saves metric, and shares are only a post field (`shares`) that this build does not read. **Engagements differ by platform**: Facebook is reactions only (`post_reactions_by_type_total`), Instagram is total interactions (likes, comments, saves, shares); compare them only within one platform. The simulated adapter reports exactly the same figures. **UNVERIFIED:** the metric names | A missing permission is an error stored with its name; posts still sync without numbers |
 | Id and host checks (organic reads) | Page, Instagram account, media and post ids must be numeric Graph ids (`123` or `123_456`) or the read is refused before any call. The Graph client refuses any absolute URL that is not https on `graph.facebook.com` (or the configured `META_GRAPH_BASE` host), because it attaches the token | | No caller passes an absolute URL today; paging uses the `after` cursor | |
+| Account activity log | `GET act_x/activities?fields=event_time,event_type,object_id,object_type,application_id,extra_data` (`ACTIVITY_FIELDS` / `activityPath` in `src/meta/graph-adapter.ts`); `after` only when Meta returned a cursor | **UNVERIFIED:** none is stated; `ads_read` is assumed | Meta's docs: one week's data by default and no parameters. Who made an edit is never asked for. See "Account activity log" below | Switched off for that account with a plain reason; edits are then checked by snapshots only, as before |
 | Batch reads | `POST /` with `batch=[…]`, max 50 | | Each item counts against limits; failed items return `null` | Sequential reads |
 
 ### Currency
@@ -149,6 +150,40 @@ A local envelope cannot guarantee a precise billing cutoff:
 - Insights lag by up to roughly 15 minutes for delivery data, and conversions arrive days later.
 
 The dashboard shows this caveat next to every envelope.
+
+## Account activity log
+
+Ads Pilot reads Meta's account activity log so that an edit made in Ads Manager and undone between two reads is still seen. It is a read only, behind the same adapter as every other call, with a simulated twin (`src/meta/demo-adapter.ts`); the code is `src/domain/activity.ts`. Nothing in the daily cycle acts on it yet.
+
+**The call.** `GET act_<id>/activities` with an explicit field list of six fields and nothing else: `event_time`, `event_type`, `object_id`, `object_type`, `application_id`, `extra_data`. No time range and no limit are sent. A cursor (`after`) is sent only when Meta's own page returned one. A page that says there is more (`paging.next`) without a cursor is a paging fault, never the end of the log.
+
+**Who made an edit is never read.** `actor_id` and `actor_name` are never requested, stored or logged; neither are `object_name` and `application_name` (untrusted names the design does not need). An entry is only "ours", "unmatched" (someone else, or unknown) or ignored, with its time, object, kind and old and new values (each at most 200 characters).
+
+**Whose change it was.** An entry is ours when one of Ads Pilot's own receipts matches it: the same object, the same kind of change (budget, status or schedule), the same new value when Meta reports one, logged from 2 minutes before to 10 minutes after the time the write was sent (the plan action's dispatch time when there is one, else the proposal's executed time). An object one of our own launches created is ours for 30 minutes after Meta's own created time (its "created" entry). `application_id` equal to this app's id is stored as a second signal only and never decides. Entries on campaigns Ads Pilot does not manage are counted and ignored: never stored, never acted on. There is no delete event for campaigns, ad sets or ads in Meta's list; deletion is still found by the structure sync.
+
+**What was SEEN** (Meta's Node.js Business SDK at commit 46fb58375a4cc0858ab435e6a7cf23f9d03e2985, and Meta's "Ad Account, Activities" reference page, read on 2026-12-13; names only, no code copied, see `THIRD_PARTY_NOTICES.md`):
+- The edge `act_<id>/activities` (the SDK's `AdAccount.getActivities`); it is read-only.
+- The field names above, among the 13 the SDK lists.
+- The event types Ads Pilot sorts into budget, status, schedule and created (`EVENT_KINDS` in `src/domain/activity.ts`). Anything else is "other": counted, never acted on.
+- That the docs say the edge "returns one week's data by default" and "doesn't have any parameters".
+
+**What is UNVERIFIED** (exercised only against the simulated twin; not verified live):
+- The `after` cursor, and any paging at all on this edge (`limit`, `before`, `since`, `until` and `time_range` are never sent).
+- The look-back: one week is what the docs say; the real maximum is unknown. More than 7 days between good reads is recorded as a gap.
+- Any rate limit of its own on this edge.
+- The permission needed (none is stated; `ads_read` is assumed).
+- What `application_id` means: that it names the app that made the write. It never decides alone.
+- The shape of `extra_data`. Ads Pilot reads `old_value` and `new_value` only when they are a string or a number at the top level of a JSON object; any other shape gives no old or new value, never an error. Also the units of a budget's value (assumed minor units, as Ads Pilot sends them): if Meta reports another unit, our own budget writes are seen as unmatched, which holds rather than lifts.
+- Which run-status entries mean paused and which mean resumed (the new status must come from `extra_data` or from our own snapshot).
+- The values of `object_type` (stored by no one; the object's level comes from Ads Pilot's own mirror).
+- That entries are listed newest first, and that an entry is never re-sent with different text.
+
+**Three coverage states** (`coverage` in `src/domain/activity.ts`), per account:
+- *Complete*: the log was read to the end with no error through the end of the period.
+- *Incomplete*: a read failed, was throttled or stopped part-way, or more than 7 days passed between good reads. The covered-until mark stays where it was, the span is kept as a gap and the Manila dates are named. A failed read is never read as "no edits".
+- *Not available*: Meta refused the call as unsupported, refused a parameter we sent (the cursor), or refused it for a permission; or the period starts before the first read. Connections then says "Activity log: off." with the plain reason ("Meta did not give this connection permission to read it." or "Meta does not offer it for this account."), never Meta's own error text, and edits are checked by snapshots only. A later good read turns it back on.
+
+**Check it once live, read-only, before the owner relies on it:** every UNVERIFIED item above, with one read of one owned ad account (no write), comparing an edit made by hand in Ads Manager with what the log returns.
 
 ## 7. Advertising Standards and special ad categories
 
@@ -201,6 +236,11 @@ The internal checklist (`src/domain/compliance.ts`) links each check to the rele
   - The insights metric names: Page posts `post_impressions_unique`, `post_video_views`, `post_reactions_by_type_total`, `post_clicks`; Instagram media `reach`, `views`, `total_interactions`, `saved`, `shares`. Also that they need `read_insights` and `instagram_manage_insights`: both names are kept in one place, `NUMBERS_PERMISSION` in `src/library/organic.ts`, and asked for by the OAuth scope set `organic` (`SCOPE_SETS.organic` in `src/server/meta-oauth.ts`).
   - That `published_posts` and `{ig-user}/media` list newest first. A regular refresh within 7 days of a complete pass stops only at a page whose every dated post is older than 90 days, so one pinned or back-dated post (or a different order) costs about one extra page read rather than hiding recent posts; the weekly complete pass reads every page whatever the order.
   - With `META_LOGIN_CONFIG_ID` set (Facebook Login for Business), the OAuth dialog sends the configuration and no `scope`: the owner must add `read_insights` and `instagram_manage_insights` to that Meta login configuration. The "Allow organic numbers" reconnect link cannot add them.
+- Account activity log (Part 3, not verified live; checked only against Meta's SDK and docs on 2026-12-13 and exercised only against the simulated twin). See "Account activity log" above. **Check it once live, read-only, before the owner relies on it:**
+  - The `after` cursor and paging on `act_x/activities` (the docs say the edge has no parameters).
+  - The time range and look-back: one week by default per the docs; whether `since`, `until` or `time_range` work (never sent).
+  - Any rate limit of the edge, and the permission it needs (`ads_read` assumed).
+  - That `application_id` names the app that made the write; the shape of `extra_data` and the units of budget values in it; which run-status entries mean paused or resumed.
 - Instagram post reuse (task J2, not verified live; exercised only against the simulated adapter). **Check it live with one owned account before an owner ticks "Instagram posts" for a real account:**
   - The creative body `{ object_id: <page>, instagram_user_id, source_instagram_media_id, call_to_action }` on `act_x/adcreatives`, and that reading the creative back returns `source_instagram_media_id`.
   - That the Instagram account must be the one linked to the Page named in `object_id` (the app refuses any other before sending).

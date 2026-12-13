@@ -78,6 +78,7 @@ const ADAPTER_METHODS: Record<Exclude<keyof MetaAdapter, "kind">, "read" | "writ
   listCustomAudiences: "read", getCustomAudience: "read", searchInterests: "read", validateInterests: "read", createLookalike: "write",
   createWebsiteAudience: "write", findAudienceByClientRef: "read", getTargetingSentence: "read", deliveryEstimate: "read", mediaSource: "read",
   listPublishedPosts: "read", listInstagramMedia: "read", getInstagramMedia: "read", getOrganicNumbers: "read",
+  listAccountActivity: "read",
 };
 const isRead = (prop: string) => (ADAPTER_METHODS as Record<string, string>)[prop] === "read";
 
