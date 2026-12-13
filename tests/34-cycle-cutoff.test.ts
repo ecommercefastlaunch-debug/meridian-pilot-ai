@@ -1828,6 +1828,105 @@ describe("test lifecycle (finish-core)", () => {
     }
   });
 
+  /** The objects tonight's launch created on Meta (campaign, ad sets, ads), from its stored steps. */
+  const createdBy = async (batchId: string) => {
+    const [b] = await db()<{ launch_id: string }[]>`select launch_id from schedule_batches where id = ${batchId}`;
+    return db()<{ step_key: string; meta_id: string }[]>`select step_key, meta_id from launch_steps where launch_id = ${b.launch_id} and meta_id is not null
+      and (step_key in ('campaign', 'adset') or step_key like 'adset:%' or step_key like 'ad:%')`;
+  };
+  const statusOnMeta = async (metaId: string) => (await db()<{ status: string }[]>`select data->>'status' as status from demo_meta_state where meta_id = ${metaId} and kind <> 'fault'`)[0]?.status;
+
+  it("Part 2 final I2: a stop pressed while tonight's launch is being created leaves it paused; the batch fails with the stop as its reason", async () => {
+    const launch = await launchMove();
+    await published([moveOf("pause", TEST), launch]);
+    const activated: string[] = [];
+    let stopped = false;
+    // the stop lands after the ads were created and read back paused, before anything is switched on
+    const h = hookFactory(async (prop, args) => {
+      if (prop === "getObject" && args[0] === "campaign" && !stopped) {
+        stopped = true;
+        await sys((tx) => stopAutomation(tx, brand, owner.id, "Owner pressed stop"));
+      }
+      if (prop === "setStatus" && args[2] === "ACTIVE") activated.push(String(args[1]));
+    });
+    try {
+      await cutoff(TEN, h.factory);
+      expect(stopped).toBe(true);
+      expect(activated).toEqual([]);
+      const a = byMove(await actionsNow(), launch);
+      expect(a.execStatus).toBe("failed");
+      expect(a.skipReason).toBe("Automation stopped: the launch was created paused on Meta and was not switched on, so nothing can spend.");
+      const t = await cycleTest();
+      expect(t.state).toBe("failed");
+      const made = await createdBy(t.batch_id);
+      expect(made.length).toBeGreaterThanOrEqual(3);
+      for (const m of made) expect(await statusOnMeta(m.meta_id)).toBe("PAUSED");
+      // nothing can spend, so its money is not held
+      const proposal = (a.receipt as { proposal_id: string }).proposal_id;
+      expect((await db()`select count(*)::int as n from budget_reservations where proposal_id = ${proposal} and status = 'held'`)[0].n).toBe(0);
+    } finally {
+      await sys((tx) => resumeAutomation(tx, brand, owner.id));
+    }
+  });
+
+  /** Tonight's launch is switched on, then Meta reads its ad set back with another end time; `pauseFails` makes pausing that ad set back fail. */
+  const readBackAfterSwitchOn = async (pauseFails: boolean) => {
+    const launch = await launchMove();
+    await published([moveOf("pause", TEST), launch]);
+    let activated = false;
+    let edited = false;
+    const h = hookFactory(async (prop, args) => {
+      if (prop === "setStatus" && args[2] === "ACTIVE") activated = true;
+      if (prop === "getObject" && args[0] === "adset" && activated && !edited) {
+        edited = true;
+        const id = String(args[1]);
+        const [row] = await db()<{ end: string }[]>`select data->>'end_time' as end from demo_meta_state where meta_id = ${id} and kind <> 'fault'`;
+        await DemoAdapter.humanEdit(db(), id, { end_time: new Date(Date.parse(row.end) + 3_600_000).toISOString() });
+        if (pauseFails) await DemoAdapter.injectFault(db(), `pause_fail:${id}`, { type: "pause_fail", metaId: id });
+      }
+    });
+    await cutoff(TEN, h.factory);
+    expect(edited).toBe(true);
+    const a = byMove(await actionsNow(), launch);
+    const t = await cycleTest();
+    const made = await createdBy(t.batch_id);
+    const adset = made.find((m) => m.step_key.startsWith("adset"))!.meta_id;
+    const [res] = await db()<{ status: string }[]>`select r.status from budget_reservations r join schedule_batches b on b.proposal_id = r.proposal_id where b.id = ${t.batch_id}`;
+    const [alert] = await db()<{ severity: string; body: string }[]>`select severity, body from alerts where brand_id = ${brand} and kind = 'launch_failed' and dedupe_key like ${`launch_failed:${t.batch_id}:%`} order by created_at desc limit 1`;
+    return { a, t, made, adset, reservation: res?.status, alert };
+  };
+
+  it("Part 2 final I3: a read-back mismatch after the switch-on pauses the ads, ad set and campaign again, and says so", async () => {
+    const { a, t, made, reservation, alert } = await readBackAfterSwitchOn(false);
+    try {
+      expect(a.execStatus).toBe("failed");
+      expect(a.skipReason).toMatch(/^Read-back after switching on did not match: the end time of ad set \S+ on Meta differs from the approved one\. Everything was paused again\.$/);
+      expect(t.state).toBe("failed");
+      expect(made.some((m) => m.step_key === "campaign")).toBe(true);
+      for (const m of made) expect(await statusOnMeta(m.meta_id)).toBe("PAUSED");
+      expect(reservation).toBe("released");
+      expect(alert.severity).toBe("warning");
+    } finally {
+      await DemoAdapter.clearFaults(db());
+    }
+  });
+
+  it("Part 2 final I3: a pause-back that fails keeps the money counted, names what may still be on, is critical, and leaves the test unknown", async () => {
+    const { a, t, adset, reservation, alert } = await readBackAfterSwitchOn(true);
+    try {
+      expect(a.execStatus).toBe("ambiguous");
+      expect(a.skipReason).toBe(`This test was switched on, did not read back as approved, and pausing it again failed for ad set ${adset}; it may be live and will not be sent again. Check it in Ads Manager.`);
+      expect(t.state).toBe("unknown");
+      expect(await statusOnMeta(adset)).toBe("ACTIVE");
+      expect(reservation).toBe("held");
+      expect(alert.severity).toBe("critical");
+      expect(alert.body).toContain(`Pausing it again failed for ad set ${adset}, which may still be on`);
+      expect(alert.body).not.toContain("Everything was paused again");
+    } finally {
+      await DemoAdapter.clearFaults(db());
+    }
+  });
+
   /**
    * Final wave C2: a test the cycle paused at its spend limit, a refresh (the schedule monitor sees its paused ad set), then
    * judged ready; the next night's plan holds one resume carrying the end date at the test budget. `run` continues into

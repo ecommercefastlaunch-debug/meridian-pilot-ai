@@ -17,6 +17,7 @@ import { applySnapshot } from "@/domain/objects";
 import { authorize, effectivePolicy } from "@/domain/policy";
 import { currentInputHash, hasValidApproval, type ProposalRow } from "@/domain/proposals";
 import { localDate } from "@/domain/slots";
+import { activeAuthorization, cycleState } from "@/cycle/authorization";
 
 /**
  * Launch from folder, step 5: publish one approved batch as ONE ad set with N ads.
@@ -42,14 +43,17 @@ export interface FolderPlan extends LaunchPlan {
   adsets: Array<{ key: string; name: string; targeting: Record<string, unknown> | null; daily_budget_minor: string | null; lifetime_budget_minor: string | null; audience_row_id: string | null }>;
 }
 
-/** `ambiguous`: the failure was a lost answer (MetaApiError class ambiguous), so the last write may have applied. */
-type Outcome = { status: string; detail: string; ambiguous?: boolean };
+/**
+ * `ambiguous`: the failure was a lost answer (MetaApiError class ambiguous), or pausing back a launch that was switched on
+ * failed, so something may be live. `stillOn` names the objects a failed pause-back may have left on.
+ */
+type Outcome = { status: string; detail: string; ambiguous?: boolean; stillOn?: string[] };
 
 /** Why a launch that is not the daily cycle's failed when Meta's answer to switching it on was lost. */
 export const LOST_SWITCH_ON = "Meta did not confirm the switch-on. It may be live: check it in Ads Manager.";
 
 interface BatchCtx {
-  batch: { id: string; brand_id: string; name: string | null; version: number; template_id: string; proposal_id: string; offer_id: string; purpose: string | null; requested_by: string | null };
+  batch: { id: string; brand_id: string; name: string | null; version: number; template_id: string; proposal_id: string; offer_id: string; purpose: string | null; requested_by: string | null; approved_by: string | null };
   t: { id: string; version: number; ad_account_meta_id: string; page_meta_id: string; ig_meta_id: string | null; dataset_meta_id: string | null; conversion_event: string; destination_url: string;
     objective: string; optimization_goal: string; custom_event_type: string; countries: string[]; age_min: number; age_max: number; placements: LaunchPlan["placements"]; naming_pattern: string;
     test_daily_budget_minor: bigint; lifetime_budget_minor: bigint | null; budget_basis: "daily" | "lifetime"; currency: string; timezone: string; start_at: Date; end_at: Date;
@@ -62,7 +66,28 @@ interface BatchCtx {
   audiences: Array<{ id: string; version: number; name: string; targeting: Record<string, unknown>; budget_minor: bigint | null }>;
 }
 
-export async function executeFolderBatch(batchId: string, version: number, factory: AdapterFactory = defaultFactory): Promise<Outcome> {
+/**
+ * Why a launch must not be switched on now, read immediately before the switch-on (after the creates): automation stopped
+ * for the brand, and for a batch the daily cycle prepared, the cycle paused or no longer live, or the account's standing
+ * authorization changed or ended (`authorizationId`: the one the cutoff used). Null when it may go ahead.
+ */
+export async function switchOnStop(brandId: string, account: string, cycle: { requestedBy: string | null; approvedBy: string | null; authorizationId?: string }): Promise<string | null> {
+  return withSystem(async (tx) => {
+    const [ctl] = await tx<{ automation_stopped: boolean }[]>`select automation_stopped from automation_controls where brand_id = ${brandId}`;
+    if (cycle.requestedBy !== "agent:cycle") return ctl?.automation_stopped ? "Automation is stopped for this brand" : null;
+    if (ctl?.automation_stopped) return "Automation stopped";
+    const now = await appNow(tx);
+    const state = await cycleState(tx, brandId, now);
+    if (!state.enabled) return "The daily cycle is paused";
+    if (!state.live) return "Automation stopped";
+    const auth = await activeAuthorization(tx, brandId, account, now);
+    if (!auth || (cycle.authorizationId ? auth.id !== cycle.authorizationId : auth.approved_by !== cycle.approvedBy)) return "This account's standing authorization changed or ended";
+    return null;
+  });
+}
+
+/** opts.authorizationId: the standing authorization the daily cycle's cutoff sends this batch under (read again before the switch-on). */
+export async function executeFolderBatch(batchId: string, version: number, factory: AdapterFactory = defaultFactory, opts: { authorizationId?: string } = {}): Promise<Outcome> {
   const prep = await withSystem(async (tx): Promise<{ done: Outcome } | BatchCtx> => {
     const [batch] = await tx<(BatchCtx["batch"] & { status: string; kind: string; template_version: number })[]>`select * from schedule_batches where id = ${batchId} for update`;
     if (!batch || !["folder", "reuse"].includes(batch.kind)) return { done: { status: "stale", detail: "Batch not found" } };
@@ -139,10 +164,12 @@ export async function executeFolderBatch(batchId: string, version: number, facto
   if ("done" in prep) return prep.done;
   const { batch, t, p, launchId, items } = prep;
   let switchingOn = false; // the creates are done and the launch has started switching things on
+  let created: SharedResult | undefined; // what createSharedLaunch made, for a pause-back after a failed switch-on
+  let adapter: MetaAdapter | undefined;
 
   try {
     // one cheap read first: an expired sign-in must show as such, not as a failed pre-launch check
-    const adapter = await factory(prep.connectionId, "write");
+    adapter = await factory(prep.connectionId, "write");
     await adapter.getAccount(t.ad_account_meta_id);
     const checked = await prepareLaunch(launchId, factory);
     if (checked.status !== "ready") {
@@ -150,6 +177,7 @@ export async function executeFolderBatch(batchId: string, version: number, facto
       return await failBatch(batch, p, items, `Pre-launch checks failed: ${why}`, false);
     }
     const res = await createSharedLaunch(launchId, adapter);
+    created = res;
     const okAds = Object.entries(res.ads).filter(([, r]) => r.ok);
     if (!okAds.length) return await failBatch(batch, p, items, `Meta accepted none of the ads: ${Object.values(res.ads).map((r) => r.error).filter(Boolean).join("; ") || res.problems.join("; ")}`, false, res, adapter);
 
@@ -159,6 +187,9 @@ export async function executeFolderBatch(batchId: string, version: number, facto
     // approved: nothing is switched on, and the batch fails saying which, never reported as scheduled (the drafts stay paused)
     if (activationEnabled() && problems.length) return await failBatch(batch, p, items, `${notSwitchedOn(problems, res)} Nothing was switched on.`, false, res, adapter);
     if (activationEnabled() && problems.length === 0) {
+      // a stop pressed while the launch was being created wins: everything stays paused and the batch fails saying why (I2)
+      const stop = await switchOnStop(batch.brand_id, t.ad_account_meta_id, { requestedBy: batch.requested_by, approvedBy: batch.approved_by, authorizationId: opts.authorizationId });
+      if (stop) return await failBatch(batch, p, items, `${stop}: the launch was created paused on Meta and was not switched on, so nothing can spend.`, false, res, adapter);
       switchingOn = true;
       // ads first, then the ad set and campaign we created. Meta holds delivery until the start time.
       for (const [, r] of okAds) await adapter.setStatus("ad", r.adId!, "ACTIVE");
@@ -179,10 +210,10 @@ export async function executeFolderBatch(batchId: string, version: number, facto
         await withSystem((tx) => applySnapshot(tx, batch.brand_id, snap, { kind: "own_write", proposalId: p.id }));
       }
       if (problems.length) {
-        // read-back mismatch: switch everything we turned on back off, keep the drafts for correction
-        for (const [, r] of okAds) await adapter.setStatus("ad", r.adId!, "PAUSED").catch(() => undefined);
-        if (!t.existing_adset_meta_id) for (const id of Object.values(res.adsets)) await adapter.setStatus("adset", id, "PAUSED").catch(() => undefined);
-        return await failBatch(batch, p, items, `Read-back after switching on did not match: ${problems.join(", ")}. Everything was paused again.`, false, res, adapter);
+        // read-back mismatch: switch everything we turned on back off (ads, ad sets, the campaign), keep the drafts for correction
+        const stillOn = await pauseBack(adapter, res, t.existing_adset_meta_id);
+        const said = `Read-back after switching on did not match: ${problems.join(", ")}.`;
+        return await pausedBackFail(batch, p, items, said, stillOn, launchId);
       }
       activated = true;
     }
@@ -231,6 +262,12 @@ export async function executeFolderBatch(batchId: string, version: number, facto
       return failBatch(batch, p, items, "Meta sign-in expired or was revoked, so nothing was sent. Reconnect Meta in Connections.", false);
     }
     const ambiguous = err instanceof MetaApiError && err.errorClass === "ambiguous";
+    if (switchingOn && !ambiguous && created && adapter) {
+      // Meta refused a step of the switch-on (or its read-back): what was already switched on is paused again, and only
+      // what Meta confirms paused is reported so
+      const stillOn = await pauseBack(adapter, created, t.existing_adset_meta_id);
+      return pausedBackFail(batch, p, items, `Switching on failed: ${(err as Error).message.slice(0, 300)}.`, stillOn, launchId);
+    }
     // a lost answer keeps the money counted only where something follows it up: a launch made by the daily cycle
     // (followUnknownLaunches / reconcileTests). Any other launch fails and releases it, saying what may have happened.
     const followed = ambiguous && batch.requested_by === "agent:cycle";
@@ -265,13 +302,46 @@ async function itemTo(tx: Db, itemId: string, brandId: string, to: string, reaso
 }
 
 /**
+ * Pauses back what a switch-on turned on: every ad, the ad sets it created and the campaign it created. Returns the ids
+ * whose pause call failed (they may still be on). Joining an existing ad set never changes that ad set.
+ */
+async function pauseBack(adapter: MetaAdapter, res: SharedResult, existingAdset: string | null): Promise<string[]> {
+  const failed: string[] = [];
+  const pause = async (level: "ad" | "adset" | "campaign", id: string) => {
+    try {
+      await adapter.setStatus(level, id, "PAUSED");
+    } catch {
+      failed.push(`${level === "adset" ? "ad set" : level} ${id}`);
+    }
+  };
+  for (const r of Object.values(res.ads)) if (r.ok && r.adId) await pause("ad", r.adId);
+  if (!existingAdset) for (const id of Object.values(res.adsets)) await pause("adset", id);
+  if (res.createdCampaign) await pause("campaign", res.campaignId);
+  return failed;
+}
+
+/**
+ * Fails a batch after a pause-back. Everything paused again: said so, and the money is released. A pause that failed: the
+ * objects that may still be on are named, the money stays counted, the alert is critical, and a batch the daily cycle sent
+ * returns the ambiguous outcome so its test becomes unknown and is followed.
+ */
+async function pausedBackFail(batch: BatchCtx["batch"], p: ProposalRow, items: BatchCtx["items"], said: string, stillOn: string[], launchId: string): Promise<Outcome> {
+  if (!stillOn.length) return failBatch(batch, p, items, `${said} Everything was paused again.`, false);
+  const message = `${said} Pausing it again failed for ${stillOn.join(", ")}, which may still be on: check Ads Manager now.`;
+  const followed = batch.requested_by === "agent:cycle";
+  const out = await failBatch(batch, p, items, message, false, undefined, undefined, followed ? { ambiguous: true, launchId } : undefined, stillOn);
+  return { ...out, stillOn };
+}
+
+/**
  * With `lost.ambiguous` the last write's answer was lost (it may have applied): once the launch created anything that can
  * spend, its reservation stays held, so that money stays counted until a later read-back settles it (the daily cycle's
  * followUnknownLaunches, or reconcileTests when nothing of it can spend).
  */
 async function failBatch(batch: BatchCtx["batch"], p: ProposalRow, items: BatchCtx["items"], message: string, pauseBack: boolean, res?: SharedResult, adapter?: MetaAdapter,
-  lost?: { ambiguous: true; launchId: string }): Promise<Outcome> {
-  let pausedBack = true;
+  lost?: { ambiguous: true; launchId: string }, stillOn: string[] = []): Promise<Outcome> {
+  // a failed pause-back (stillOn) keeps the money counted and is raised as critical
+  let pausedBack = !stillOn.length;
   if (pauseBack && res && adapter) {
     for (const r of Object.values(res.ads)) if (r.adId) await adapter.setStatus("ad", r.adId, "PAUSED").catch(() => (pausedBack = false));
   }

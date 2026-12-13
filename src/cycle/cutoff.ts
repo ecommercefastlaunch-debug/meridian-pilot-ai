@@ -55,7 +55,9 @@ export { expireStalePlans } from "./expire";
  * - It is the only sender (Ruling R17): no worker job is queued for what it approves, and whatever it prepared
  *   for an action that does not run (a proposal, a test and its batch) is withdrawn.
  * - The per-brand cycle lock is held only for short bookkeeping, never during a Meta call (stopAutomation takes
- *   its rows first and the cycle lock last). The stop state is read again right before every Meta call.
+ *   its rows first and the cycle lock last). The stop state is read again right before each action's first Meta write,
+ *   and for a launch once more right before its switch-on (switchOnStop): a stop that lands while a launch is being created
+ *   leaves it paused. A stop that lands between two writes of one change, or during the switch-on itself, does not undo them.
  */
 
 export const AUTOMATION_STOPPED = "Automation stopped";
@@ -616,9 +618,11 @@ async function runLaunch(c: RunCtx, a: PlanActionRow, markSent: () => void): Pro
   if (stop) return settle(a, { status: "cancelled", reason: stop, proposalId: b.proposal_id }); // settle withdraws the test
   markSent();
   /** Part of the test is already on Meta (it may even be active): never sent again, never withdrawn; the owner checks it (C1). */
-  const unconfirmed = async (made: { ids: string[]; unsure: string[] }, detail: string) => {
+  const unconfirmed = async (made: { ids: string[]; unsure: string[] }, detail: string, stillOn?: string[]) => {
     const named = [...made.ids, ...made.unsure.map((k) => `${k} (unknown)`)].join(", ");
-    const reason = `Meta stopped answering after part of this test was created (${named}); it will not be sent again. Check it in Ads Manager.`;
+    const reason = stillOn?.length
+      ? `This test was switched on, did not read back as approved, and pausing it again failed for ${stillOn.join(", ")}; it may be live and will not be sent again. Check it in Ads Manager.`
+      : `Meta stopped answering after part of this test was created (${named}); it will not be sent again. Check it in Ads Manager.`;
     await settleLaunch({ status: "ambiguous", reason, proposalId: b.proposal_id, receipt: await receipt("ambiguous", detail) });
     await withSystem((tx) => raiseAlert(tx, {
       brandId: c.brandId, severity: "warning", kind: "cycle_unconfirmed", title: UNCONFIRMED_TITLE,
@@ -628,7 +632,7 @@ async function runLaunch(c: RunCtx, a: PlanActionRow, markSent: () => void): Pro
   };
   let out;
   try {
-    out = await executeFolderBatch(b.id, b.version, c.factory);
+    out = await executeFolderBatch(b.id, b.version, c.factory, { authorizationId: c.auth.id });
   } catch (e) {
     if (e instanceof LaneDeferred || (e instanceof MetaApiError && (e.errorClass === "throttled" || e.errorClass === "transient"))) {
       const made = await withSystem((tx) => batchFootprint(tx, b.id));
@@ -647,7 +651,7 @@ async function runLaunch(c: RunCtx, a: PlanActionRow, markSent: () => void): Pro
   if (out.status === "failed" && out.ambiguous) {
     // the last write's answer was lost (a timeout or a 5xx on the switch-on): it may have applied, so the test may be live
     const made = await withSystem((tx) => batchFootprint(tx, b.id));
-    if (made.ids.length) return unconfirmed(made, out.detail);
+    if (made.ids.length) return unconfirmed(made, out.detail, out.stillOn);
   }
   if (out.status === "failed") return settleLaunch({ status: "failed", reason: out.detail, proposalId: b.proposal_id, receipt: await receipt(out.status, out.detail) });
   // held, stale or missed: nothing reached Meta; settle withdraws the test so nothing else sends it later
