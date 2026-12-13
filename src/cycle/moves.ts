@@ -489,7 +489,8 @@ export function allowedMoves(i: MovesInput): { moves: AllowedMove[]; holds: Hold
     // one unresolved increase per budget owner: nothing moves this budget until its review (it outlasts the cooldown)
     if (rec?.status === "unresolved") { hold(l.name, "evidence", measuring(l.name, rec.reviewDueAt, rec.timezone), lm); continue; }
     if (inCooldown(l) && l.lastChangeAt) {
-      deferredForCapacity++;
+      // waiting only if it can be raised once the cooldown ends: never raised, or its last increase passed
+      if (rec === null ? l.neverRaised : rec.status === "passed") deferredForCapacity++;
       hold(l.name, "capacity", `Its budget changed ${Math.floor(hoursBetween(l.lastChangeAt, i.now))} h ago; the next change waits for the ${i.scaleCooldownHours}-hour cooldown.`, lm);
       continue;
     }

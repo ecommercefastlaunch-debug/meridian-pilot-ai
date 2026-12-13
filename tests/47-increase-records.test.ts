@@ -177,7 +177,7 @@ describe("the increase record", () => {
 
   it("an intervening edit: a budget changed outside Ads Pilot holds the record and offers no reverse", async () => {
     await db()`update meta_objects set daily_budget_minor = 110000 where meta_id = 'as_inc'`;
-    expect((await sys((tx) => reviewIncreases(tx, brand, at("2026-12-12", "00:00"))))[0]).toMatchObject({ status: "held", reason: "Its budget was changed outside Ads Pilot after this increase, so it is not measured or reversed" });
+    expect((await sys((tx) => reviewIncreases(tx, brand, at("2026-12-12", "00:00"))))[0]).toMatchObject({ status: "held", reason: "Its budget was changed after this increase, so it is not measured or reversed" });
     const r = await moves(at("2026-12-12", "12:00"));
     expect(r.moves.some((m) => m.kind === "budget_decrease")).toBe(false);
   });

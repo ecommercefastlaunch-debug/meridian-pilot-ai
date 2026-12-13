@@ -1472,6 +1472,18 @@ describe("test lifecycle (finish-core)", () => {
     expect((await sys((tx) => reconcileTests(tx, brand, now))).changed).toEqual([]);
   });
 
+  it("a test left as a paused draft (an environment that does not activate ads) is stopped with that reason", async () => {
+    await launched();
+    const t = await cycleTest();
+    expect(t.state).toBe("scheduled");
+    // as the staging path leaves it: created paused on Meta, read back, never switched on
+    await db()`update schedule_items set status = 'paused_draft_verified' where id = ${t.schedule_item_id}`;
+    await db()`update meta_objects set status = 'PAUSED', effective_status = 'PAUSED' where meta_id = ${t.adset_meta_id}`;
+    await sys((tx) => reconcileTests(tx, brand, at(D, "22:20"), { testId: t.id }));
+    const [after] = await db()<{ state: string; state_reason: string }[]>`select state, state_reason from discovery_tests where id = ${t.id}`;
+    expect(after).toEqual({ state: "stopped", state_reason: "Created paused on Meta and never switched on: this environment does not activate ads" });
+  });
+
   it("a scheduled test paused before it delivers is stopped, frees its slot once, and is never offered a pause again", async () => {
     // the owner's ROAS stop is breached (managed ROAS about 1.0 since 12-01), so the plan offers a pause for every ad set
     // still spending, the scheduled test included (moves.ts)

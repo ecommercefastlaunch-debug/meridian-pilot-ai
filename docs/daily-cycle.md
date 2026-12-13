@@ -318,7 +318,8 @@ from Meta. The record keeps:
 
 - **The baseline, frozen at noon**: the last three full days before the change, counted in the account's
   time zone. A day counts only once its late purchases are in ("Wait for late purchases") and its numbers
-  were fetched after that. The change day itself is never used, because it mixes two budgets.
+  were fetched after that. With a 72-hour wait, a day counts from 12:00 AM three days later, that is 48 hours
+  after the day ended. The change day itself is never used, because it mixes two budgets.
 - **The review date**: the three days after the change day are compared with the baseline. The review is
   due at 12:00 AM once the last of those days has matured. With a 72-hour wait, a raise on the 7th is
   reviewed by the 12:00 AM refresh on the 13th. If the numbers for those days never arrive, the record
@@ -337,12 +338,13 @@ verdict:
   added profit. The next step can be offered once three new full days qualify.
 - **Hold**: the evidence is not clear enough, or the extra purchases cost too much. No further increase.
 - **No further increase**: the extra spend brought no extra purchases, so there is no extra cost per
-  purchase to report.
+  purchase to report. It is also the verdict for an increase that lost money when **Undo an increase that
+  lost money** is not ticked.
 - **Reverse**: it lost money, and you ticked **Undo an increase that lost money** in Limits.
 - **Profit unverified**: the offer's costs are not entered as real, so it cannot be judged.
 
-After a hold, a reversal, a "no further increase" or an expired record, that ad set is not raised again
-automatically. Only you, raising it by hand, move it on.
+After a hold, a reversal, a "no further increase" or an expired record, that ad set is never raised
+automatically again. A budget you change by hand is not measured.
 
 A reversal is offered only when the verdict was **Reverse** and the budget is still exactly what the
 increase set. It goes back to the amount Meta confirmed before the increase. If anyone changed the budget
@@ -361,15 +363,17 @@ shows each one as ended.
 | Block every change now | **Stop automation** in the menu (top right, with Settings and Sign out) | Queued changes are cancelled, tonight's pending actions are dropped, every write is refused until you lift it. Ads keep running as they are. |
 | Ads off on Meta | **Stop managed delivery** in Setup (type STOP) | Asks Meta to pause every managed campaign, and reads each one back. |
 | Duet off | Pause or delete the routines in Duet, or remove the connector | No calls, so nothing runs. The page shows the slots as missed. |
-| Nothing added on old numbers | Nothing to do: the 10 PM run does it | The last regular refresh is at 6 PM, which is too old by 10 PM (the limit is 3 hours). Once review closes, the run reads Meta itself first, read-only. If that read fails or takes too long, nothing that adds spend (increases, resumes, new tests) is sent that night. Pauses and lowered budgets still run. |
+| Nothing added on old numbers | Nothing to do: the 10 PM run does it | The last regular refresh is at 6 PM, which is too old by 10 PM (the limit is 3 hours). Once review closes, the run reads Meta itself first, read-only. If that read fails or takes too long, nothing that adds spend (increases, resumes, new tests) is sent by that run. Pauses and lowered budgets still run. A later run the same night, once its read succeeds, can still send what was held back. |
 
 ## 7. Rollback
 
 1. Turn the cycle off (**Pause the daily cycle**) and pause the Duet routines.
-2. Redeploy the previous build in Vercel (Deployments, the previous production deployment, Promote).
+2. Redeploy the previous build in Vercel (Deployments, the previous production deployment, Promote). Then
+   save each account's authorization again in Setup, so the previous build's limits are written fresh.
 3. Then, only if you also want the tables gone, run `migrations/rollback/0014_down.sql` first, then
    `migrations/rollback/0013_down.sql`, against the database. `0014_down.sql` removes the increase records,
-   the per-account test and reserve amounts, and the new test states (a scheduled or unknown test goes back
+   the per-account test and reserve amounts (a brand with one active authorization gets its amounts back in
+   its settings first), and the new test states (a scheduled or unknown test goes back
    to launching). `0013_down.sql` deletes the cycle's plans, runs, authorizations, research and guidance
    history. Neither restarts the old loop: old routines stay stopped and the brand policy stays in approval
    mode (brand-wide Autopilot can no longer be turned on).
@@ -391,7 +395,7 @@ Ads Pilot), with the simulated Meta adapter and the simulated clock. No real Met
 | An increase whose funding pause Meta asked to wait is never sent unfunded: it waits, runs after the pause, and is skipped (or expires) with the reason if the pause never runs. A finished plan with an unconfirmed change never says "nothing sent" | `tests/34-cycle-cutoff.test.ts`, `tests/35-cycle-learning.test.ts` | pass |
 | A chat budget change during the cutoff waits for the cycle lock (two real database connections), drops nothing already sent, and is made against the new budget | same file | pass |
 | The 6 PM refresh (and the housekeeping it queues) launches nothing | same file | pass |
-| Fourteen Manila days in a row (December 1 to 14, then the next 12 AM refresh) through the connector, every routine called twice, nobody reviewing, no test row seeded. The owner's limits for it, saved through the settings form's own path: a 50% increase per step and PHP 600 per test (a 50% step on PHP 600 adds enough spend over the 3 review days to be measured; see "How an increase is measured"). One trace: a Drive creative is launched (December 1, 10 PM; scheduled, its ids read back), delivers (testing from December 2), is judged ready to scale once 72 hours have passed (December 5), and is promoted at the first noon with three full matured days (December 7: PHP 600 to PHP 900 a day, its end date moved to the authorization's last day, baseline December 2 to 4 with about 20 purchases). It then sells less (under 3 purchases a day at PHP 900). The 12 AM refresh on December 13 reviews the raise: held, "No further increase", no extra cost per purchase. That night's learning labels it contradicted, and the next morning summary shows the same verdict. When it stops selling, the plan offers the loss pause (December 14), and after the 10 PM run the test is stopped. The trace starts from a Drive creative: a test from a Facebook or Instagram post comes with part 2 | same file | pass: 3 actions ran (the launch, the promotion, the pause), 12 Meta writes, all from 10 PM runs; 1 test created, by the cycle; no write outside managed campaigns; no increase offered or planned after the promotion; no token or secret in any of the connector's replies |
+| Fourteen Manila days in a row (December 1 to 14, then the next 12 AM refresh) through the connector, every routine called twice, nobody reviewing, no test row seeded. The owner's limits for it, saved through the settings form's own path: a 50% increase per step and PHP 600 per test (a 50% step on PHP 600 adds enough spend over the 3 review days to be measured; see "How an increase is measured"). One trace: a Drive creative is launched (December 1, 10 PM; scheduled, its ids read back), delivers (testing from December 2), is judged ready to scale once 72 hours have passed (December 5), and is promoted at the first noon with three full matured days (December 7: PHP 600 to PHP 900 a day, its end date moved to the authorization's last day, baseline December 2 to 4 with about 20 purchases). It then sells less (under 3 purchases a day at PHP 900). The 12 AM refresh on December 13 reviews the raise: held, "No further increase", no extra cost per purchase. That night's learning labels it contradicted, and the next morning summary shows the same verdict. When it stops selling, the plan offers the loss pause (December 14), and after the 10 PM run the test is stopped. Late purchases and partial delivery are not part of this trace: they are covered in `tests/47-increase-records.test.ts` and `tests/34-cycle-cutoff.test.ts`. The trace starts from a Drive creative: a test from a Facebook or Instagram post comes with part 2 | same file | pass: 3 actions ran (the launch, the promotion, the pause), 12 Meta writes, all from 10 PM runs; 1 test created, by the cycle; no write outside managed campaigns; no increase offered or planned after the promotion; no token or secret in any of the connector's replies |
 | Tests never reach Meta: outbound Meta traffic is blocked and a live adapter is refused | `tests/42-offline-guard.test.ts` | 2 cases, all pass |
 | One clock: syncs, the data age check, reservations and execution all read the same (simulated) time | `tests/43-time-source.test.ts` | 2 cases, all pass |
 | Each account has its own test amount and "keep unassigned" amount; an authorization without them offers no new test and no increase | `tests/44-account-limits.test.ts` | 7 cases, all pass |

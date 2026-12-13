@@ -130,5 +130,24 @@ describe("per-account test amount and reserve", () => {
     expect((await db().unsafe<{ n: number }[]>(ITEM))[0].n).toBe(1);
     expect((await db().unsafe<{ present: boolean }[]>(RECORDS))[0].present).toBe(true);
     expect((await db().unsafe<{ n: number }[]>(REVALIDATED))[0].n).toBe(1);
+
+    // the brand settings get back the test amount and reserve of the brand's single active authorization in their currency
+    const settings = (tx: typeof db extends () => infer T ? T : never) => tx<{ t: string | null; r: string }[]>`
+      select test_daily_minor::text t, reserve_minor::text r from autopilot_settings where brand_id = ${brand}`;
+    await db()`update autopilot_settings set test_daily_minor = 30000, reserve_minor = 10000 where brand_id = ${brand}`;
+    await db()`update cycle_authorizations set test_daily_minor = 55500, reserve_minor = 22200 where brand_id = ${brand} and ad_account_meta_id = ${acct} and revoked_at is null`;
+    const settingsAfterDown = async () => {
+      let out: Array<{ t: string | null; r: string }> = [];
+      await expect(db().begin(async (tx) => {
+        await tx.unsafe(down);
+        out = await settings(tx as never);
+        throw new Rollback();
+      })).rejects.toBeInstanceOf(Rollback);
+      return out;
+    };
+    // two active authorizations (accounts A and B): which one the brand meant is unknown, so the settings stay as they are
+    expect(await settingsAfterDown()).toEqual([{ t: "30000", r: "10000" }]);
+    await db()`update cycle_authorizations set revoked_at = now() where brand_id = ${brand} and ad_account_meta_id = ${B} and revoked_at is null`;
+    expect(await settingsAfterDown()).toEqual([{ t: "55500", r: "22200" }]);
   });
 });

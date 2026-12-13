@@ -546,6 +546,19 @@ describe("one verdict, ranked steps and explained room (task 11)", () => {
     expect(unused(allowedMoves(input({ scaling: [line()] })))).toBe("PHP 2,560.00 of the scaling budget is unused: every ad set that passed took its one step today; the next step waits for its review.");
   });
 
+  it("a line in its cooldown counts as waiting only if it could be raised afterwards (final wave, wording)", () => {
+    const unused = (r: ReturnType<typeof allowedMoves>) => r.holds.find((h) => h.subject === "Scaling budget")?.reason;
+    const held = { status: "held" as const, assessment: assess({ spend: 3000, purchases: 10 }, { spend: 4000, purchases: 11 }) };
+    // its last increase was held, or it was raised without a record: it is never raised again, so it is not waiting
+    for (const o of [{ record: held }, { record: null, neverRaised: false }]) {
+      expect(unused(allowedMoves(input({ scaling: [line({ lastChange: daysAgo(1), ...o })] })))).toBe("PHP 2,800.00 of the scaling budget is unused: no ad set passed the profit rule today.");
+    }
+    // never raised, or its last increase passed: it waits for the cooldown
+    for (const o of [{ record: null, neverRaised: true }, {}]) {
+      expect(unused(allowedMoves(input({ scaling: [line({ lastChange: daysAgo(1), ...o })] })))).toBe("PHP 2,800.00 of the scaling budget is unused: the rest is waiting for room or cooldown.");
+    }
+  });
+
   it("no unused-room hold when nothing is authorized or what some ad set spends is unknown", () => {
     for (const o of [{ authorized: [] as CycleAction[] }, { authorized: ["pause", "launch_test"] as CycleAction[] }, { exposureUnknown: true }]) {
       const r = allowedMoves(input({ scaling: [line()], ...o }));

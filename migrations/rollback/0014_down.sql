@@ -1,8 +1,14 @@
 -- Rollback of 0014: removes the per-account test amount and reserve from the standing authorizations, and the test
 -- lifecycle states and link (a scheduled or unknown test goes back to launching, as before 0014), the increase records and the
 -- plans' revalidation time.
--- The brand's autopilot_settings values were never changed by 0014, so nothing is restored there.
+-- Before the columns go, the brand settings get back the test amount and reserve of the brand's single active authorization
+-- in the settings' currency (the previous build reads them there); with several, or another currency, they stay as they are.
 begin;
+update autopilot_settings s
+  set test_daily_minor = coalesce(ca.test_daily_minor, s.test_daily_minor), reserve_minor = coalesce(ca.reserve_minor, s.reserve_minor)
+  from cycle_authorizations ca
+  where ca.brand_id = s.brand_id and ca.revoked_at is null and (ca.expires_at is null or ca.expires_at > now()) and ca.currency = s.currency
+    and (select count(*) from cycle_authorizations o where o.brand_id = s.brand_id and o.revoked_at is null and (o.expires_at is null or o.expires_at > now())) = 1;
 drop table if exists increase_records;
 alter table daily_plans drop column if exists revalidated_at;
 alter table cycle_authorizations drop column if exists test_daily_minor;

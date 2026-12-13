@@ -634,6 +634,7 @@ interface Rule { from: readonly string[]; apply(f: Facts): Promise<Change | null
 const GONE = ["failed", "cancelled", "missed"];
 const MAYBE_ON_META = "Part of this test may be on Meta; check it in Ads Manager";
 const PAUSED_EARLY = "Paused before it delivered";
+const PAUSED_DRAFT = "Created paused on Meta and never switched on: this environment does not activate ads";
 /**
  * An `unknown` launch is followed again (rules 1-3) only once its schedule item has the Meta ids a read-back verified and
  * no step's outcome is unknown: followUnknownLaunches sets them when a sync shows the whole launch live. A launch that
@@ -658,7 +659,7 @@ const RULES: Rule[] = [
     if (it && (it.delivered || ["delivering", "completed", ...GONE].includes(it.status))) return null;
     if (!f.t.adset_meta_id && !it?.adset_meta_id) return null; // nothing on Meta known to be paused
     if (it?.status !== "held" && (await f.adsetStatus()) !== "PAUSED") return null;
-    return { to: "stopped", reason: PAUSED_EARLY, ids: it?.adset_meta_id ? linkOf(it) : undefined, pausedAt: (await f.lastPauseAt()) ?? f.now, decided: true, candidate: { status: "tested", reason: null } };
+    return { to: "stopped", reason: it?.status === "paused_draft_verified" ? PAUSED_DRAFT : PAUSED_EARLY, ids: it?.adset_meta_id ? linkOf(it) : undefined, pausedAt: (await f.lastPauseAt()) ?? f.now, decided: true, candidate: { status: "tested", reason: null } };
   } },
   // 1. created on Meta and read back, start still ahead
   { from: ["launching", "unknown"], apply: async (f) => {

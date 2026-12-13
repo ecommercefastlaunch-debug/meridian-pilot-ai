@@ -68,7 +68,7 @@ export interface IncreaseRecord {
   createdAt: Date;
 }
 
-export const OUTSIDE_EDIT = "Its budget was changed outside Ads Pilot after this increase, so it is not measured or reversed";
+export const OUTSIDE_EDIT = "Its budget was changed after this increase, so it is not measured or reversed";
 export const NO_BASELINE_ADOPTED = "Adopted without a frozen baseline; not measured";
 export const EVENT_CHANGED = "The purchase event changed after this increase, so it is not measured";
 
