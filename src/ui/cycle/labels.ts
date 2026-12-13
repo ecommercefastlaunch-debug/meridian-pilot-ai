@@ -1,5 +1,4 @@
-import { formatMoney } from "@/lib/money";
-import { manilaAt, manilaDate, manilaStamp, MANILA } from "@/cycle/clock";
+import { manilaStamp, MANILA } from "@/cycle/clock";
 import { plannedSpend } from "@/cycle/calendar";
 import type { PlanActionRow, PlanRow } from "@/cycle/plans";
 import type { CutoffReport } from "@/cycle/cutoff";
@@ -9,25 +8,8 @@ import { finishedOutcome, NOT_CONFIRMED, NOTHING_SENT } from "@/cycle/outcome";
 
 type Tone = "ok" | "warn" | "stop" | "neutral";
 
-/** "10:00 PM", Manila. */
-export const clock = (d: Date) => new Intl.DateTimeFormat("en-US", { timeZone: MANILA, hour: "numeric", minute: "2-digit", hour12: true }).format(d);
-
-/** "Fri, Dec 12", Manila. */
-export const dayLabel = (date: string) => new Intl.DateTimeFormat("en-US", { timeZone: "UTC", weekday: "short", month: "short", day: "numeric" }).format(new Date(`${date}T00:00:00Z`));
-
-/** "6:00 PM" today, "yesterday 6:00 PM", or "Dec 10, 6:00 PM". */
-export function when(d: Date, today: string): string {
-  const day = manilaDate(d);
-  if (day === today) return clock(d);
-  const y = manilaDate(new Date(manilaAt(today, "12:00").getTime() - 86_400_000));
-  if (day === y) return `yesterday ${clock(d)}`;
-  return `${dayLabel(day).replace(/^\w+, /, "")}, ${clock(d)}`;
-}
-
-/** "PHP 5,000" for whole amounts, "PHP 5,000.50" otherwise. */
-export const amount = (minor: bigint | number | string, currency: string | null) => formatMoney(BigInt(minor), currency ?? "PHP").replace(/\.0+$/, "");
-
-export const perDay = (minor: bigint | number | string, currency: string | null) => `${amount(minor, currency)}/day`;
+export { amount, clock, dayLabel, perDay, shortDate, when } from "@/cycle/format";
+import { amount, clock, perDay } from "@/cycle/format";
 
 /** "+PHP 120/day", "−PHP 500/day", "No change". */
 export function effect(minor: bigint, currency: string | null): string {

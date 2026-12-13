@@ -7,12 +7,14 @@ import { assessIncrease, saveEconomics, thresholds, currentEconomics } from "@/a
 import { recordDecision } from "@/autopilot/decisions";
 import { saveSettings } from "@/autopilot/settings";
 import { importCrmEvents, type CrmBatch } from "@/domain/crm";
+import { afterEach } from "vitest";
 import { publishMorningSummary } from "@/cycle/summary";
 import { runDailyLearning } from "@/cycle/learning";
 import { OBSERVED_LABEL } from "@/cycle/records";
 import {
   EST_LABEL, EST_NOTE, LAST_CHANGE_US, LAST_CHANGE_YOU, MULTI_OFFER, NEEDS_ORDERS, PROFIT_UNVERIFIED, VERIFIED_LABEL,
   matchedLine, needsCosts, ownerNumbers, sourceLine, untiedLine, verifiedProfit,
+  NEEDS_ONE_TZ, currencyMismatch, needsCostEntries, needsRealCosts, needsSpend, partialLine, roasShown,
 } from "@/cycle/numbers";
 
 /**
@@ -105,47 +107,138 @@ describe("the estimate", () => {
 
 describe("verified net profit", () => {
   const batch = (events: CrmBatch["events"]): CrmBatch => ({ source: "shop", events });
+  /** Orders carry no offer: with a second offer on record there is no verified figure, so these cases set the Bundle aside. */
+  const shelve = (offer: string, on: boolean) => db()`update offers set archived_at = ${on ? new Date() : null} where id = ${offer}`;
+  /**
+   * Verified profit needs every window day's ad spend final (read after the day matured): these cases read on Dec 13, after a
+   * refresh at 7 AM that read the window again. Rows inserted by `insight` are stamped as read then.
+   */
+  const LATE = at("2026-12-13", "09:00");
+  const REREAD = at("2026-12-13", "07:00");
+  const vp = async (w: typeof W = W) => {
+    await db()`update insights_daily set fetched_at = ${REREAD} where brand_id = ${brand} and fetched_at = ${at("2026-12-10", "07:00")}`;
+    return sys((tx) => verifiedProfit(tx, brand, w, LATE));
+  };
+  beforeEach(async () => { await shelve(bundle, true); await stampSync(brand, acct, REREAD); });
+  afterEach(async () => { await shelve(bundle, false); await stampSync(brand, acct, at("2026-12-10", "07:00")); });
 
   it("verified net profit says what it needs", async () => {
     await insight(A, "2026-12-08", PHP(1000), 2);
     // no order records
-    let [v] = await sys((tx) => verifiedProfit(tx, brand, W, NINE));
+    let [v] = await vp();
     expect(v).toEqual({ currency: "PHP", minor: null, matched: null, needs: NEEDS_ORDERS });
     expect(NEEDS_ORDERS).toBe("Needs your order records");
 
     // order records, but the offer's fees and cost per sale are not entered
     await sys((tx) => importCrmEvents(tx, brand, batch([order("o-1", "purchase", 600, "demo_ad_1"), order("o-2", "purchase", 600, null)])));
-    // the account sells the Bundle only
+    // the account sells the Bundle only (the masterclass set aside)
+    await shelve(bundle, false);
+    await shelve(ids.offers.masterclass, true);
     await sys((tx) => saveSettings(tx, brand, { offerIds: [bundle] }, "test"));
     await db()`update discovery_tests set offer_id = ${bundle} where brand_id = ${brand} and idempotency_key = 'on:winner'`;
     try {
-      [v] = await sys((tx) => verifiedProfit(tx, brand, W, NINE));
-      expect(v).toMatchObject({ minor: null, needs: "Needs costs for Bundle", matched: { matched: 1, total: 2 } });
+      [v] = await vp();
+      // Setup says its costs are real; Settings has no fees or cost per sale for it: the line names Settings
+      expect(v).toMatchObject({ minor: null, needs: needsCostEntries("Bundle"), matched: { matched: 1, total: 2 } });
+      expect(needsCostEntries("Bundle")).toBe(`Needs costs for Bundle: enter its payment fees and cost per sale in Settings, "Costs and margin"`);
       expect(needsCosts("Bundle")).toBe("Needs costs for Bundle");
+      // Setup's box unticked: the line names Setup
+      await sys((tx) => saveEconomics(tx, brand, bundle, { currency: "PHP", revenueMinor: PHP(1000), costsKnown: false, targetCppMinor: PHP(400), source: "test" }, "test"));
+      [v] = await vp();
+      expect(v.needs).toBe(needsRealCosts("Bundle"));
+      expect(needsRealCosts("Bundle")).toBe(`Needs costs for Bundle: tick "These costs are real (any may be zero)" under "What an order is worth" in Autopilot's Setup`);
     } finally {
+      await sys((tx) => saveEconomics(tx, brand, bundle, { currency: "PHP", revenueMinor: PHP(1000), costsKnown: true, desiredContributionMinor: PHP(300), source: "test" }, "test"));
       await sys((tx) => saveSettings(tx, brand, { offerIds: [ids.offers.masterclass] }, "test"));
       await db()`update discovery_tests set offer_id = ${ids.offers.masterclass} where brand_id = ${brand} and idempotency_key = 'on:winner'`;
+      await shelve(ids.offers.masterclass, false);
+      await shelve(bundle, true);
     }
 
     // the costs entered: revenue PHP 1,200 - fees (3% + PHP 10 each) PHP 56 - cost per sale 2 x PHP 100 - spend PHP 1,000 = PHP -56
     await db()`insert into offer_costs (offer_id, brand_id, currency, payment_fee_bp, payment_fee_fixed_minor, variable_cost_minor) values (${ids.offers.masterclass}, ${brand}, 'PHP', 300, ${PHP(10)}, ${PHP(100)})`;
-    [v] = await sys((tx) => verifiedProfit(tx, brand, W, NINE));
+    [v] = await vp();
     expect(v).toEqual({ currency: "PHP", minor: -PHP(56), matched: { matched: 1, total: 2 }, needs: null });
     expect(matchedLine(31, 40)).toBe("31 of 40 orders matched to an ad");
     expect(VERIFIED_LABEL).toBe("Verified net profit");
 
     // payment tracking marked down: not shown
     await db()`update tracking_health set status = 'down', detail = 'Manually marked down: test' where brand_id = ${brand}`;
-    [v] = await sys((tx) => verifiedProfit(tx, brand, W, NINE));
+    [v] = await vp();
     expect(v.minor).toBeNull();
     expect(v.needs).toBeTruthy();
     await db()`update tracking_health set status = 'healthy', detail = 'test' where brand_id = ${brand}`;
 
     // an account with two offers: never shown, never split
+    await shelve(bundle, false);
     await bundleTest();
-    [v] = await sys((tx) => verifiedProfit(tx, brand, W, NINE));
+    [v] = await vp();
     expect(v).toMatchObject({ minor: null, needs: MULTI_OFFER });
     expect(MULTI_OFFER).toBe("Not shown for accounts with more than one offer");
+  });
+
+  it("a second offer on record, even one no ad sells, means no verified figure", async () => {
+    await insight(A, "2026-12-08", PHP(100), 1);
+    await db()`insert into offer_costs (offer_id, brand_id, currency, payment_fee_bp, payment_fee_fixed_minor, variable_cost_minor) values (${ids.offers.masterclass}, ${brand}, 'PHP', 0, 0, 0)`;
+    await sys((tx) => importCrmEvents(tx, brand, batch([order("o-1", "purchase", 600, "demo_ad_1")])));
+    expect((await vp())[0]).toMatchObject({ minor: PHP(500), needs: null });
+    // the Bundle is back on record: no ad set sells it, but an order cannot be told apart by offer
+    await shelve(bundle, false);
+    expect((await vp())[0]).toMatchObject({ minor: null, needs: MULTI_OFFER });
+  });
+
+  it("verified profit needs final ad spend for every day of the window", async () => {
+    await db()`insert into offer_costs (offer_id, brand_id, currency, payment_fee_bp, payment_fee_fixed_minor, variable_cost_minor) values (${ids.offers.masterclass}, ${brand}, 'PHP', 0, 0, 0)`;
+    await sys((tx) => importCrmEvents(tx, brand, batch([order("o-1", "purchase", 600, "demo_ad_1")])));
+    for (const d of ["2026-12-07", "2026-12-08", "2026-12-09"]) await insight(A, d, PHP(100), 1);
+    // every day final: the figure (PHP 600 - PHP 300)
+    expect((await vp())[0]).toMatchObject({ minor: PHP(300), needs: null });
+    // Dec 8's rows were read before the day was final, and no sync since says otherwise
+    await db()`update insights_daily set fetched_at = ${at("2026-12-08", "18:00")} where brand_id = ${brand} and date = '2026-12-08'`;
+    expect((await vp())[0]).toMatchObject({ minor: null, needs: "Needs complete ad spend for Dec 8" });
+    // a day with no rows at all, before any sync after it: not final either
+    await db()`delete from insights_daily where brand_id = ${brand}`;
+    await stampSync(brand, acct, at("2026-12-07", "07:00"));
+    try {
+      expect((await vp())[0]).toMatchObject({ minor: null, needs: "Needs complete ad spend for Dec 7, Dec 8, Dec 9" });
+      expect(needsSpend(["2026-12-03", "2026-12-04", "2026-12-05", "2026-12-09"])).toBe("Needs complete ad spend for Dec 3 to Dec 9");
+    } finally {
+      await stampSync(brand, acct, REREAD);
+    }
+    // a window that runs to today is never verified, and the plain figures say how much is final
+    for (const d of ["2026-12-09", "2026-12-10", "2026-12-11", "2026-12-12", "2026-12-13"]) await insight(A, d, PHP(100), 1);
+    await sys((tx) => importCrmEvents(tx, brand, batch([order("o-9", "purchase", 600, "demo_ad_1", "2026-12-09")])));
+    const T = { from: "2026-12-09", to: "2026-12-13" };
+    expect((await vp(T))[0]).toMatchObject({ minor: null, needs: "Needs complete ad spend for Dec 11, Dec 12, Dec 13" });
+    const n = await sys((tx) => ownerNumbers(tx, brand, acct, T, LATE));
+    expect(n).toMatchObject({ coveredDays: 2, totalDays: 5, partial: partialLine(2, 5) });
+    expect(partialLine(2, 5)).toBe("Complete for 2 of 5 days");
+    expect((await sys((tx) => ownerNumbers(tx, brand, acct, W, LATE))).partial).toBeNull();
+  });
+
+  it("orders are cut at the accounts' own midnights", async () => {
+    await db()`insert into offer_costs (offer_id, brand_id, currency, payment_fee_bp, payment_fee_fixed_minor, variable_cost_minor) values (${ids.offers.masterclass}, ${brand}, 'PHP', 0, 0, 0)`;
+    for (const d of ["2026-12-07", "2026-12-08", "2026-12-09"]) await insight(A, d, 0n, 0);
+    // Manila (UTC+8): 00:30 Dec 7 and 23:30 Dec 9 are in; 23:59 Dec 6 and 00:01 Dec 10 are out
+    const ev = (id: string, local: string) => ({ external_id: id, event_type: "purchase" as const, occurred_at: `${local}+08:00`, value: "100", currency: "PHP", ad_id: "demo_ad_1" });
+    await sys((tx) => importCrmEvents(tx, brand, batch([ev("in-1", "2026-12-07T00:30:00"), ev("in-2", "2026-12-09T23:30:00"), ev("out-1", "2026-12-06T23:59:00"), ev("out-2", "2026-12-10T00:01:00")])));
+    expect((await vp())[0]).toMatchObject({ minor: PHP(200), matched: { matched: 2, total: 2 }, needs: null });
+  });
+
+  it("accounts of one currency in different time zones: no verified figure", async () => {
+    const [g] = await db()<{ brand_id: string }[]>`select brand_id from asset_grants where kind = 'ad_account' and meta_id = 'act_demo_ash'`;
+    const ash = await secondAccount(brand);
+    const [m] = await db()<{ id: string; tz: string | null }[]>`select ma.id, ma.timezone_name as tz from asset_grants g join meta_assets ma on ma.id = g.asset_id where g.meta_id = ${ash}`;
+    await db()`update meta_assets set timezone_name = 'Asia/Tokyo' where id = ${m.id}`;
+    try {
+      await insight(A, "2026-12-08", PHP(100), 1);
+      await sys((tx) => importCrmEvents(tx, brand, batch([order("o-1", "purchase", 600, "demo_ad_1")])));
+      expect((await vp())[0]).toMatchObject({ minor: null, needs: NEEDS_ONE_TZ });
+      expect(NEEDS_ONE_TZ).toBe("Needs accounts in one time zone");
+    } finally {
+      await db()`update meta_assets set timezone_name = ${m.tz} where id = ${m.id}`;
+      await db()`update asset_grants set brand_id = ${g.brand_id} where kind = 'ad_account' and meta_id = ${ash}`;
+    }
   });
 
   it("a duplicate refunded order counts once", async () => {
@@ -153,10 +246,10 @@ describe("verified net profit", () => {
     await db()`insert into offer_costs (offer_id, brand_id, currency, payment_fee_bp, payment_fee_fixed_minor, variable_cost_minor) values (${ids.offers.masterclass}, ${brand}, 'PHP', 0, 0, 0)`;
     const b = batch([order("o-1", "purchase", 600, "demo_ad_1"), order("o-1", "refund", 600, "demo_ad_1", "2026-12-09"), order("o-2", "purchase", 600, "demo_ad_1")]);
     await sys((tx) => importCrmEvents(tx, brand, b));
-    const first = await sys((tx) => verifiedProfit(tx, brand, W, NINE));
+    const first = await vp();
     const again = await sys((tx) => importCrmEvents(tx, brand, b));
     expect(again).toMatchObject({ inserted: 0, duplicates: 3 });
-    const second = await sys((tx) => verifiedProfit(tx, brand, W, NINE));
+    const second = await vp();
     const [{ n }] = await db()<{ n: number }[]>`select count(*)::int as n from crm_events where brand_id = ${brand} and external_id = 'o-1'`;
     expect(n).toBe(2); // the purchase and its refund, not 4
     expect(second).toEqual(first);
@@ -172,7 +265,7 @@ describe("verified net profit", () => {
       await insight(A, "2026-12-08", PHP(1000), 2);
       await db()`insert into insights_daily (brand_id, ad_account_meta_id, level, object_meta_id, date, currency, spend_minor, impressions, link_clicks, actions, action_values, fetched_at)
         values (${brand}, ${us}, 'account', ${us}, '2026-12-08', 'USD', 5000, 1000, 20, ${db().json({ purchase: 2 })}, ${db().json({ purchase: 9800 })}, ${NINE})`;
-      const rows = await sys((tx) => verifiedProfit(tx, brand, W, NINE));
+      const rows = await vp();
       expect(rows.map((r) => r.currency)).toEqual(["PHP", "USD"]);
       const php = await sys((tx) => ownerNumbers(tx, brand, acct, W, NINE));
       const usd = await sys((tx) => ownerNumbers(tx, brand, us, W, NINE));
@@ -180,6 +273,17 @@ describe("verified net profit", () => {
       expect(usd).toMatchObject({ currency: "USD", spendMinor: 5000n, purchases: 2, roas: 1.96 });
       // the USD account has no offer in USD: its estimate is not made up
       expect(usd.est.kind).toBe("missing");
+      // an offer whose values are in PHP sold from the USD account: the reason says so (it is not missing costs)
+      await db()`update discovery_tests set ad_account_meta_id = ${us} where brand_id = ${brand} and idempotency_key = 'on:winner'`;
+      await db()`insert into insights_daily (brand_id, ad_account_meta_id, level, object_meta_id, date, currency, spend_minor, impressions, link_clicks, actions, action_values, fetched_at)
+        values (${brand}, ${us}, 'adset', ${A}, '2026-12-08', 'USD', 5000, 1000, 20, ${db().json({ purchase: 2 })}, ${db().json({ purchase: 9800 })}, ${NINE})`;
+      try {
+        const mixed = await sys((tx) => ownerNumbers(tx, brand, us, W, NINE));
+        expect(mixed.est).toEqual({ kind: "missing", text: currencyMismatch("PHP", "USD") });
+        expect(currencyMismatch("PHP", "USD")).toBe("This offer's values are in PHP; this account reports in USD, so profit is not shown");
+      } finally {
+        await db()`update discovery_tests set ad_account_meta_id = ${acct} where brand_id = ${brand} and idempotency_key = 'on:winner'`;
+      }
     } finally {
       await db()`update asset_grants set brand_id = ${g.brand_id} where kind = 'ad_account' and meta_id = ${us}`;
     }
@@ -279,7 +383,7 @@ describe("every surface reads the same figures", () => {
       const n = await sys((tx) => ownerNumbers(tx, brand, acct, { from: "2026-12-09", to: "2026-12-09" }, eight));
       const y = s.yesterday.find((r) => r.accountId === acct)!;
       expect(n.untiedPurchases).toBe(1);
-      expect(y).toMatchObject({ spendMinor: String(n.spendMinor), purchases: n.purchases, cppMinor: String(n.cppMinor), roas: n.roas,
+      expect(y).toMatchObject({ spendMinor: String(n.spendMinor), purchases: n.purchases, cppMinor: String(n.cppMinor), roas: roasShown(n.roas!),
         contributionMinor: n.est.kind === "estimate" && n.est.minor !== null ? String(n.est.minor) : null, untied: untiedLine(1), source: n.source });
       expect(y.contributionMinor).toBe(String(4n * PHP(600) - PHP(1433)));
       // every measured result says how it was measured

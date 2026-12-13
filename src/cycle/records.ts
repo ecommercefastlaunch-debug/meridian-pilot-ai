@@ -419,7 +419,8 @@ export async function writeDaySheet(tx: Db, brandId: string, date: string, now: 
       const cat = h.evidence?.category as HoldCategory | undefined;
       if (cat && cat in holdCounts) holdCounts[cat] += 1;
       if (h.budget_change_minor === null || BigInt(h.budget_change_minor) <= 0n) continue;
-      const target = typeof h.evidence?.target === "string" ? h.evidence.target : h.key;
+      // an older row has no `evidence.target`: its key without the ":2", ":3" suffix of a second hold on the same target
+      const target = typeof h.evidence?.target === "string" ? h.evidence.target : h.key.replace(/:\d+$/, "");
       const amount = BigInt(h.budget_change_minor);
       if ((heldByTarget.get(target) ?? 0n) < amount) heldByTarget.set(target, amount);
     }

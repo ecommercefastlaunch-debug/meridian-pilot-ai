@@ -89,12 +89,17 @@ export interface Reconciliation {
   tracking: string;
 }
 
-export async function reconcile(db: Db, brandId: string, offerId: string | null, since: string, until: string, maturityDays = 7): Promise<Reconciliation[]> {
+/**
+ * `orders`: the instants the order window starts and ends (end exclusive), for a caller comparing orders with account-local
+ * spend days (the numbers reader passes the ad accounts' own midnights). Without it the order days are cut at the dates as the
+ * database reads them, as before (the Costs and margin page).
+ */
+export async function reconcile(db: Db, brandId: string, offerId: string | null, since: string, until: string, maturityDays = 7, orders?: { from: Date; to: Date }): Promise<Reconciliation[]> {
   const spend = await db<{ currency: string; spend: bigint; value: bigint | null }[]>`select currency, coalesce(sum(spend_minor), 0)::bigint as spend,
       sum((action_values->>'purchase')::bigint)::bigint as value from insights_daily where brand_id = ${brandId} and level = 'account' and date between ${since} and ${until} group by currency`;
   const crm = await db<{ currency: string | null; event_type: string; n: number; value: bigint | null; matched: number }[]>`select currency, event_type, count(*)::int as n, sum(value_minor)::bigint as value,
       count(*) filter (where match_method = 'ad_id')::int as matched from crm_events where brand_id = ${brandId} and event_type in ('paid_enrollment','purchase','refund')
-      and occurred_at >= ${since}::date and occurred_at < (${until}::date + 1) group by currency, event_type`;
+      and ${orders ? db`occurred_at >= ${orders.from} and occurred_at < ${orders.to}` : db`occurred_at >= ${since}::date and occurred_at < (${until}::date + 1)`} group by currency, event_type`;
   const costs = offerId ? await db<{ currency: string; payment_fee_bp: number | null; payment_fee_fixed_minor: bigint | null; variable_cost_minor: bigint | null }[]>`select * from offer_costs where offer_id = ${offerId}` : [];
   const [th] = await db<{ status: string }[]>`select status from tracking_health where brand_id = ${brandId} and signal in ('crm:paid_enrollment','crm:purchase') order by checked_at desc limit 1`;
   const matureUntil = new Date(`${until}T00:00:00Z`);

@@ -118,7 +118,7 @@ export function reviewSchedule(tz: string, effectiveAt: Date, lagHours: number, 
   return { reviewFrom, reviewTo, reviewDueAt, horizonEndsAt: new Date(reviewDueAt.getTime() + horizonDays * DAY_MS) };
 }
 
-const daysOf = (from: string, to: string): string[] => {
+export const daysOf = (from: string, to: string): string[] => {
   const out: string[] = [];
   for (let d = from; d <= to; d = addDaysLocal(d, 1)) out.push(d);
   return out;
@@ -182,15 +182,23 @@ export async function dayCoverage(tx: Db, adAccountId: string, adsetMetaId: stri
     where ad_account_meta_id = ${adAccountId} and level = 'adset' and object_meta_id = ${adsetMetaId} and date between ${from}::date and ${to}::date
     group by date`).map((r) => [r.d, new Date(r.fetched)]));
   const [s] = await tx<{ at: Date | null }[]>`select max(last_success_at) as at from sync_state where ad_account_meta_id = ${adAccountId} and kind = 'insights'`;
-  const synced = s?.at ? new Date(s.at) : null;
-  const missing = days.filter((d) => {
+  const missing = uncoveredDays(tz, days, rows, s?.at ? new Date(s.at) : null, lagHours);
+  return { covered: missing.length === 0, missing };
+}
+
+/**
+ * The coverage rule itself (one copy, used by `dayCoverage` and the numbers reader): of `days`, those not known. A day is
+ * known when its rows' oldest fetch (`fetched`) is at or after the day matured, or it has no rows and the last successful
+ * insights sync (`synced`) finished at or after it matured and within the sync's refetch window.
+ */
+export function uncoveredDays(tz: string, days: string[], fetched: Map<string, Date>, synced: Date | null, lagHours: number): string[] {
+  return days.filter((d) => {
     const mature = matureAt(tz, d, lagHours);
-    const fetched = rows.get(d);
-    if (fetched) return fetched < mature;
+    const f = fetched.get(d);
+    if (f) return f < mature;
     const end = localMidnight(tz, addDaysLocal(d, 1));
     return !(synced && synced >= mature && synced.getTime() <= end.getTime() + REFETCH_DAYS * DAY_MS);
   });
-  return { covered: missing.length === 0, missing };
 }
 
 /**

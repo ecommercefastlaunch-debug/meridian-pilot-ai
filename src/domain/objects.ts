@@ -6,6 +6,9 @@ import type { MetaObjectSnapshot } from "@/meta/types";
 import { adsManagerUrl } from "@/meta/types";
 import { audit, raiseAlert } from "./audit";
 
+/** Days a managed object edited outside Ads Pilot is left alone (its `manual_override_until`, from the application clock). */
+export const OUTSIDE_EDIT_HOLD_DAYS = 7;
+
 /** Fields whose change means "someone edited this object". */
 export function stateHash(s: Pick<MetaObjectSnapshot, "status" | "dailyBudgetMinor" | "lifetimeBudgetMinor" | "bidStrategy" | "optimizationGoal" | "name">): string {
   return hashObject({
@@ -99,7 +102,7 @@ export async function applySnapshot(db: Db, brandId: string, s: MetaObjectSnapsh
       last_synced_at = ${now},
       creative_meta_id = coalesce(${s.creativeMetaId ?? null}, creative_meta_id), meta_created_time = coalesce(${s.createdTime ?? null}, meta_created_time),
       local_version = local_version + ${changed ? 1 : 0},
-      manual_override_until = case when ${external} and management = 'managed' then ${now}::timestamptz + interval '7 days' else manual_override_until end,
+      manual_override_until = case when ${external} and management = 'managed' then ${now}::timestamptz + make_interval(days => ${OUTSIDE_EDIT_HOLD_DAYS}::int) else manual_override_until end,
       manual_override_note = case when ${external} and management = 'managed' then 'Edited outside this app; automation respects the edit until released' else manual_override_note end
     where id = ${prev.id}`;
   if (statusChanged && s.level === "ad")

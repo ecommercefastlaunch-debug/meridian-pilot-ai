@@ -534,6 +534,11 @@ describe("days and readers", () => {
     // a larger one on the same target: the largest counts, once
     await db()`update autopilot_decisions set budget_change_minor = ${amount + PHP(50)} where brand_id = ${brand} and key = ${`${h.key}:2`}`;
     expect(await sheetHeld()).toBe(before + PHP(50));
+    // older rows carry no `evidence.target`: the key without its ":2" suffix names the target, so the pair still counts once
+    const { target: _t, ...old } = h.evidence;
+    await db()`update autopilot_decisions set evidence = ${db().json(old as never)} where brand_id = ${brand} and key in (${h.key}, ${`${h.key}:2`})`;
+    await db()`update autopilot_decisions set budget_change_minor = ${amount} where brand_id = ${brand} and key = ${`${h.key}:2`}`;
+    expect(await sheetHeld()).toBe(before);
   });
 
   it("an address glued to a name with a dot is removed; the name alone is kept", () => {

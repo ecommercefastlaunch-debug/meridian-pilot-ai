@@ -2,10 +2,13 @@ import type { Db } from "@/lib/db";
 import { untrustedText } from "@/lib/untrusted";
 import { EVENT_ACTION_TYPE } from "@/domain/measurement";
 import { reconcile } from "@/domain/creative";
+import { OUTSIDE_EDIT_HOLD_DAYS } from "@/domain/objects";
 import { CurrencyError, currentEconomics, thresholds, type Thresholds } from "@/autopilot/economics";
 import { getSettings } from "@/autopilot/settings";
-import { perDay, when } from "@/ui/cycle/labels";
+import { perDay, shortDate, when } from "./format";
 import { manilaDate } from "./clock";
+import { daysOf, localMidnight, uncoveredDays } from "./increases";
+import { localDate, addDaysLocal } from "@/domain/slots";
 import { readDaySheet, roomLeft } from "./records";
 
 /**
@@ -32,6 +35,25 @@ export const NEEDS_TRACKING = "Needs healthy payment tracking";
 /** Some order records carry no currency, so the total is not complete (chosen here). */
 export const ORDERS_NO_CURRENCY = "Some order records have no currency";
 export const needsCosts = (offer: string) => `Needs costs for ${untrustedText(offer, 60) || "this offer"}`;
+/** Setup's "costs are real" box is not ticked (or nothing is entered there): names that place, as the screen labels it. */
+export const needsRealCosts = (offer: string) => `${needsCosts(offer)}: tick "These costs are real (any may be zero)" under "What an order is worth" in Autopilot's Setup`;
+/** Settings' payment fees and cost per sale are not entered for the offer: names that page, as the menu labels it. */
+export const needsCostEntries = (offer: string) => `${needsCosts(offer)}: enter its payment fees and cost per sale in Settings, "Costs and margin"`;
+/** A window day whose ad spend is not final yet (or was never read): the dates, Manila style; a long list as "<first> to <last>". */
+export function needsSpend(days: string[]): string {
+  const d = [...new Set(days)].sort();
+  const dates = d.length > 3 ? `${shortDate(d[0])} to ${shortDate(d[d.length - 1])}` : d.map(shortDate).join(", ");
+  return `Needs complete ad spend for ${dates}`;
+}
+/** The accounts of one currency keep their days in different time zones, so orders cannot be cut to the same days. */
+export const NEEDS_ONE_TZ = "Needs accounts in one time zone";
+/** The offer's values are in another currency than the account's figures: no conversion is assumed. */
+export const currencyMismatch = (offerCurrency: string, accountCurrency: string) =>
+  `This offer's values are in ${offerCurrency}; this account reports in ${accountCurrency}, so profit is not shown`;
+/** Only part of the window's days have final figures: shown with the plain figures so a partial window is never read as a full one. */
+/** ROAS as screens and the summary print it: two decimals (the reader keeps the exact ratio). */
+export const roasShown = (roas: number) => Math.round(roas * 100) / 100;
+export const partialLine = (covered: number, total: number) => `Complete for ${covered} of ${total} days`;
 export const matchedLine = (m: number, t: number) => `${m} of ${t} orders matched to an ad`;
 export const MULTI_OFFER = "Not shown for accounts with more than one offer";
 export const untiedLine = (n: number) => `${n} purchases are not tied to an offer, so they are left out`;
@@ -54,6 +76,8 @@ export interface OwnerNumbers {
   accountId: string; currency: string; window: Window;
   /** Days of the window Meta reported; 0 means no figures (`noData` says why). */
   days: number; noData: string | null;
+  /** Days of the window whose figures are final by the coverage rule, of all its days; `partial` says so when fewer. */
+  coveredDays: number; totalDays: number; partial: string | null;
   spendMinor: bigint | null; purchases: number | null; valueMinor: bigint | null; cppMinor: bigint | null; roas: number | null;
   est: EstProfit; untiedPurchases: number; offers: number;
   lastChange: LastChange | null; roomLeftMinor: bigint | null;
@@ -64,13 +88,13 @@ export interface VerifiedProfit { currency: string; minor: bigint | null; matche
 
 // ------------------------------------------------------------------------------------------ accounts and offers
 
-interface Account { id: string; currency: string | null; connection: string; verification: string }
+interface Account { id: string; currency: string | null; tz: string | null; connection: string; verification: string }
 
 async function accountsOf(tx: Db, brandId: string, accountIds: string[] | null): Promise<Account[]> {
-  const rows = await tx<{ meta_id: string; currency: string | null; status: string; verification_status: string }[]>`
-    select g.meta_id, ma.currency, mc.status, g.verification_status from asset_grants g join meta_assets ma on ma.id = g.asset_id join meta_connections mc on mc.id = ma.connection_id
+  const rows = await tx<{ meta_id: string; currency: string | null; tz: string | null; status: string; verification_status: string }[]>`
+    select g.meta_id, ma.currency, ma.timezone_name as tz, mc.status, g.verification_status from asset_grants g join meta_assets ma on ma.id = g.asset_id join meta_connections mc on mc.id = ma.connection_id
     where g.brand_id = ${brandId} and g.kind = 'ad_account' ${accountIds ? tx`and g.meta_id = any(${accountIds})` : tx``} order by g.meta_id`;
-  return rows.map((r) => ({ id: r.meta_id, currency: r.currency, connection: r.status, verification: r.verification_status }));
+  return rows.map((r) => ({ id: r.meta_id, currency: r.currency, tz: r.tz, connection: r.status, verification: r.verification_status }));
 }
 
 /**
@@ -139,7 +163,25 @@ async function windowTotals(tx: Db, brandId: string, accountId: string, goalEven
   return { days: dates.length, spendMinor: spend, purchases, valueMinor: BigInt(Math.round(value)), adsets };
 }
 
-const round2 = (n: number) => Math.round(n * 100) / 100;
+/**
+ * The window days of one account whose figures are not final, by the project's coverage rule (`uncoveredDays`, the one
+ * `dayCoverage` uses) over the rows this reader sums (account and ad set rows): a day is final when its rows were fetched after it
+ * matured, or it has no rows and an insights sync finished after it matured. A day that is today or later in the account's time
+ * zone is never final. Without a time zone nothing is final.
+ */
+async function notFinal(tx: Db, brandId: string, a: Pick<Account, "id" | "tz">, w: Window, lagHours: number, now: Date): Promise<string[]> {
+  const days = daysOf(w.from, w.to);
+  if (!a.tz) return days;
+  const rows = new Map((await tx<{ d: string; fetched: Date }[]>`
+    select to_char(date, 'YYYY-MM-DD') as d, min(fetched_at) as fetched from insights_daily
+    where brand_id = ${brandId} and ad_account_meta_id = ${a.id} and level in ('account', 'adset') and date between ${w.from}::date and ${w.to}::date group by date`)
+    .map((r) => [r.d, new Date(r.fetched)]));
+  const [s] = await tx<{ at: Date | null }[]>`select max(last_success_at) as at from sync_state where brand_id = ${brandId} and ad_account_meta_id = ${a.id} and kind = 'insights'`;
+  const today = localDate(a.tz, now);
+  const missing = new Set(uncoveredDays(a.tz, days, rows, s?.at ? new Date(s.at) : null, lagHours));
+  for (const d of days) if (d >= today) missing.add(d);
+  return days.filter((d) => missing.has(d));
+}
 
 /** The estimate (D15, D16) and the purchases left out of it. */
 async function estimate(tx: Db, t: Totals, m: Awaited<ReturnType<typeof offerMap>>, currency: string): Promise<{ est: EstProfit; untied: number }> {
@@ -163,7 +205,13 @@ async function estimate(tx: Db, t: Totals, m: Awaited<ReturnType<typeof offerMap
   let targets = false;
   for (const [offer, n] of perOffer) {
     const th = await offerThresholdsOf(tx, offer, currency);
-    if (!th || th.basis === "missing") return { est: { kind: "missing", text: PROFIT_UNVERIFIED }, untied };
+    if (!th) {
+      // economics in another currency: say so (never "enter real costs", which would not help)
+      const econ = await currentEconomics(tx, offer);
+      if (econ && econ.currency !== currency) return { est: { kind: "missing", text: currencyMismatch(econ.currency, currency) }, untied };
+      return { est: { kind: "missing", text: PROFIT_UNVERIFIED }, untied };
+    }
+    if (th.basis === "missing") return { est: { kind: "missing", text: PROFIT_UNVERIFIED }, untied };
     if (th.basis === "targets" || th.contributionBeforeAdsMinor === null) { targets = true; continue; }
     contribution += BigInt(n) * th.contributionBeforeAdsMinor;
   }
@@ -185,9 +233,9 @@ async function lastChange(tx: Db, brandId: string, accountId: string, currency: 
     order by created_at desc, id desc limit 1`;
   // a snapshot that found an outside edit sets the 7-day hold from the application clock: the edit was seen 7 days before it ends
   const [theirs] = await tx<{ seen: Date; daily_budget_minor: bigint | null; status: string | null }[]>`
-    select manual_override_until - interval '7 days' as seen, daily_budget_minor, status from meta_objects
+    select manual_override_until - make_interval(days => ${OUTSIDE_EDIT_HOLD_DAYS}::int) as seen, daily_budget_minor, status from meta_objects
     where brand_id = ${brandId} and ad_account_meta_id = ${accountId} and management = 'managed' and manual_override_until is not null
-      and manual_override_until - interval '7 days' <= ${now}
+      and manual_override_until - make_interval(days => ${OUTSIDE_EDIT_HOLD_DAYS}::int) <= ${now}
     order by manual_override_until desc limit 1`;
   const a: LastChange | null = ours ? (() => {
     const budget = minorOf(ours.new_value?.dailyBudgetMinor);
@@ -232,14 +280,18 @@ export async function ownerNumbers(tx: Db, brandId: string, adAccountId: string,
   const m = await offerMap(tx, brandId, adAccountId);
   const has = t.days > 0 && currency !== "";
   const { est, untied } = has ? await estimate(tx, t, m, currency) : { est: { kind: "missing", text: NO_DATA } as EstProfit, untied: 0 };
+  const totalDays = daysOf(window.from, window.to).length;
+  const coveredDays = totalDays - (await notFinal(tx, brandId, acct, window, s.conversionLagHours, now)).length;
 
   const sheet = await readDaySheet(tx, brandId, manilaDate(now));
   const day = sheet?.accounts.find((a) => a.accountId === adAccountId) ?? null;
   return {
     accountId: adAccountId, currency, window, days: t.days, noData: has ? null : NO_DATA,
+    coveredDays, totalDays, partial: coveredDays < totalDays ? partialLine(coveredDays, totalDays) : null,
     spendMinor: has ? t.spendMinor : null, purchases: has ? t.purchases : null, valueMinor: has ? t.valueMinor : null,
     cppMinor: has && t.purchases > 0 ? t.spendMinor / BigInt(t.purchases) : null,
-    roas: has && t.spendMinor > 0n ? round2(Number(t.valueMinor) / Number(t.spendMinor)) : null,
+    // the exact ratio; screens and the summary round it when they print it
+    roas: has && t.spendMinor > 0n ? Number(t.valueMinor) / Number(t.spendMinor) : null,
     est, untiedPurchases: untied, offers: m.offers.length,
     lastChange: currency ? await lastChange(tx, brandId, adAccountId, currency, now) : null,
     roomLeftMinor: currency ? await roomLeft(tx, brandId, adAccountId, currency) : null,
@@ -251,37 +303,51 @@ export async function ownerNumbers(tx: Db, brandId: string, adAccountId: string,
 /**
  * Verified net profit, once per currency for the brand (never per account or campaign; unmatched orders are not spread over
  * campaigns): order revenue - refunds - payment fees - cost per sale - ad spend, from the signed order import (`reconcile`).
- * Shown only when the window has order records, payment tracking is healthy and the offer's costs are real; otherwise `needs`
- * names what is missing. An account with more than one offer (or a currency whose accounts sell different offers) is not shown.
+ * A figure exists only when every check passes; otherwise `needs` names, in order, the first thing missing:
+ *  - the brand has more than one offer (orders carry no offer, so they cannot be told apart), or an account sells several: MULTI_OFFER;
+ *  - no offer: NO_OFFER; the currency's accounts keep different time zones: NEEDS_ONE_TZ;
+ *  - no order records in the window: NEEDS_ORDERS;
+ *  - a window day whose ad spend is not final (coverage rule; today or later never is): `needsSpend(dates)`;
+ *  - Setup's "costs are real" not ticked: `needsRealCosts`; Settings' fees and cost per sale missing: `needsCostEntries`;
+ *  - payment tracking not healthy: NEEDS_TRACKING; order records without a currency: ORDERS_NO_CURRENCY.
+ * Orders are cut at the accounts' own midnights (the same days as the spend), as instants, never the database's time zone.
  */
-export async function verifiedProfit(tx: Db, brandId: string, window: Window, _now: Date): Promise<VerifiedProfit[]> {
+export async function verifiedProfit(tx: Db, brandId: string, window: Window, now: Date): Promise<VerifiedProfit[]> {
   const s = await getSettings(tx, brandId);
   const accounts = (await accountsOf(tx, brandId, null)).filter((a): a is Account & { currency: string } => !!a.currency);
   const currencies = [...new Set(accounts.map((a) => a.currency))].sort();
+  const [brandOffers] = await tx<{ n: number }[]>`select count(*)::int as n from offers where brand_id = ${brandId} and archived_at is null`;
   const out: VerifiedProfit[] = [];
   for (const currency of currencies) {
     const inCurrency = accounts.filter((a) => a.currency === currency);
-    let multi = false;
+    let multi = brandOffers.n > 1;
     const offers = new Set<string>();
     let spend = 0n;
+    const missingDays: string[] = [];
     for (const a of inCurrency) {
       const m = await offerMap(tx, brandId, a.id);
       if (m.offers.length > 1) multi = true;
       for (const o of m.offers) offers.add(o);
       const t = await windowTotals(tx, brandId, a.id, s.goalEvent, window);
       spend += t.spendMinor;
+      missingDays.push(...(await notFinal(tx, brandId, a, window, s.conversionLagHours, now)));
     }
     if (multi || offers.size > 1) { out.push({ currency, minor: null, matched: null, needs: MULTI_OFFER }); continue; }
     const offerId = [...offers][0] ?? null;
-    const r = (await reconcile(tx, brandId, offerId, window.from, window.to)).find((x) => x.currency === currency);
+    if (!offerId) { out.push({ currency, minor: null, matched: null, needs: NO_OFFER }); continue; }
+    const zones = new Set(inCurrency.map((a) => a.tz));
+    const tz = zones.size === 1 ? [...zones][0] : null;
+    if (!tz) { out.push({ currency, minor: null, matched: null, needs: NEEDS_ONE_TZ }); continue; }
+    const orders = { from: localMidnight(tz, window.from), to: localMidnight(tz, addDaysLocal(window.to, 1)) };
+    const r = (await reconcile(tx, brandId, offerId, window.from, window.to, 7, orders)).find((x) => x.currency === currency);
     const matched = r && r.crmSales > 0 ? { matched: r.matchedToAd, total: r.crmSales } : null;
     const need = async (): Promise<string | null> => {
-      if (!offerId) return NO_OFFER;
       if (!r || r.crmSales === 0) return NEEDS_ORDERS;
+      if (missingDays.length) return needsSpend(missingDays);
       const econ = await currentEconomics(tx, offerId);
       if (!econ?.costsKnown || r.feesMinor === null || r.variableCostMinor === null) {
         const [o] = await tx<{ name: string }[]>`select name from offers where id = ${offerId} and brand_id = ${brandId}`;
-        return needsCosts(o?.name ?? "this offer");
+        return !econ?.costsKnown ? needsRealCosts(o?.name ?? "this offer") : needsCostEntries(o?.name ?? "this offer");
       }
       if (r.tracking !== "healthy") return NEEDS_TRACKING;
       if (r.missing.length > 0) return ORDERS_NO_CURRENCY;

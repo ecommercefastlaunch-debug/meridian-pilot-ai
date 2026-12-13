@@ -6,13 +6,13 @@ import { addDaysLocal, localDate } from "@/domain/slots";
 import { performance, verdictWords, type BusinessVerdict, type Thresholds, type Window as EconWindow } from "@/autopilot/economics";
 import { queueNotion } from "@/autopilot/notion-outbox";
 import { getSettings } from "@/autopilot/settings";
-import { manilaAt, manilaDate, type Routine } from "./clock";
+import { manilaDate, type Routine } from "./clock";
 import { missedSlots } from "./runs";
 import { finishedOutcome } from "./outcome";
 import { recentIncreases, type IncreaseStatus } from "./increases";
 import { MEASURED } from "./moves";
-import { keys as recordKeys, noPlanReason, OBSERVED_LABEL, readDaySheet, recordNoPlanDay, safely, writeDaySheet } from "./records";
-import { ownerNumbers, untiedLine } from "./numbers";
+import { keys as recordKeys, NO_PLAN, noPlanReason, OBSERVED_LABEL, readDaySheet, recordNoPlanDay, safely, writeDaySheet } from "./records";
+import { ownerNumbers, roasShown, untiedLine } from "./numbers";
 
 /**
  * The 8 AM summary. It tells RD what happened since yesterday: whether the data is fresh, what each account
@@ -138,7 +138,7 @@ export async function publishMorningSummary(tx: Db, brandId: string, now: Date):
     const contributionMinor = n.est.kind === "estimate" && n.est.basis === "verified" ? n.est.minor : null;
     yesterday.push({
       accountId: a.id, name: a.name, currency: a.currency, date: day, spendMinor: n.spendMinor.toString(), spend: formatMoney(n.spendMinor, a.currency), purchases: n.purchases,
-      cppMinor: n.cppMinor?.toString() ?? null, cpp: f(n.cppMinor), revenueMinor: n.valueMinor.toString(), revenue: formatMoney(n.valueMinor, a.currency), roas: n.roas,
+      cppMinor: n.cppMinor?.toString() ?? null, cpp: f(n.cppMinor), revenueMinor: n.valueMinor.toString(), revenue: formatMoney(n.valueMinor, a.currency), roas: n.roas === null ? null : roasShown(n.roas),
       contributionMinor: contributionMinor?.toString() ?? null, contribution: f(contributionMinor), note: contributionMinor !== null ? CONTRIBUTION_NOTE : UNVERIFIED_NOTE,
       untied: n.untiedPurchases > 0 ? untiedLine(n.untiedPurchases) : null, source: n.source,
     });
@@ -166,7 +166,7 @@ export async function publishMorningSummary(tx: Db, brandId: string, now: Date):
     }
   }
   const [cs] = await tx<{ enabled: boolean; enabled_at: Date | null }[]>`select enabled, enabled_at from cycle_settings where brand_id = ${brandId}`;
-  if (cs?.enabled && cs.enabled_at && cs.enabled_at <= manilaAt(yesterdayManila, "12:00") && plans.length === 0) exceptions.unshift("No plan was made yesterday");
+  if (noPlanReason(cs, yesterdayManila) === NO_PLAN && plans.length === 0) exceptions.unshift("No plan was made yesterday");
   // a day on which the noon call never came gets one record per account and yesterday's day sheet (D3); records only
   // the reason follows when automation was switched on: before noon the call was due; later that day no plan was due
   const reason = noPlanReason(cs, yesterdayManila);
