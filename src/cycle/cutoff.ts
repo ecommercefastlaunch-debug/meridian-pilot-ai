@@ -12,7 +12,6 @@ import { effectivePolicy, type Action } from "@/domain/policy";
 import { ApprovalError, createProposal, decideProposal, getProposal, type ProposalRow } from "@/domain/proposals";
 import { localTime } from "@/domain/slots";
 import { candidateByKey, DiscoveryError, offeredCandidate, postFingerprint, reconcileTests, testCreative, versionComparable } from "@/autopilot/discovery";
-import { recordDecision, type DecisionInput } from "@/autopilot/decisions";
 import { getSettings } from "@/autopilot/settings";
 import { LaunchError, requireStandingOwner, type StandingApproval } from "@/launch/batch";
 import { executeFolderBatch, SIGN_IN_LOST_SWITCH_ON } from "@/launch/publish";
@@ -33,6 +32,7 @@ import { IG_NOT_CHECKED, igMediaReasons, instagramSource, said } from "@/reuse/i
 import { organicFingerprint } from "@/library/organic";
 import { POST_GONE, recheckPlans, revalidatePlans, SOURCE_CHANGED, sourceCheck } from "./revalidate";
 import { beginRun, finishRun, type Caller } from "./runs";
+import { recordNotRunRows, recordRan, safely, writeDaySheet } from "./records";
 import { calendarFrom, earliestStart, maxCommitment, MIN_START_LEAD_MINUTES, START_PASSED } from "./calendar";
 
 /** Meta could not be asked about the post (not a throttle): the owner reads this; Meta's own text stays in the receipt. */
@@ -264,6 +264,8 @@ async function settle(a: PlanActionRow, f: Finish): Promise<void> {
         invalid_reason = case when ${!!f.invalidate} then ${f.reason} else invalid_reason end
       where id = ${a.id} and exec_status = 'dispatched'
       returning ${tx.unsafe(REF_COLS)}`;
+    // what did not run (or failed) gets its record, in its own savepoint: a record that fails changes nothing here
+    if (row && (NOT_RUN.includes(f.status) || f.status === "failed")) await recordNotRunRows(tx, a.brandId, [row.id], await appNow(tx));
     if (row && NOT_RUN.includes(f.status)) await withdrawAction(tx, row, f.reason ?? f.status);
     // a launch that failed before anything reached Meta (an error of ours on a retry, say) is withdrawn the same way, so no
     // later sender can launch its prepared test without a live plan action. Anything on Meta, or unknown: Part 1's rule
@@ -288,6 +290,7 @@ async function nothingSent(tx: Db, a: ActionRef): Promise<boolean> {
 /** Records an action that was never claimed as not run (skipped, cancelled or expired), and withdraws what was prepared for it. */
 async function closeUnclaimed<R extends ActionRef>(tx: Db, rows: R[], reasonOf: (r: R) => string): Promise<void> {
   for (const r of rows) await withdrawAction(tx, r, reasonOf(r));
+  if (rows.length) await recordNotRunRows(tx, rows[0].brand_id, rows.map((r) => r.id), await appNow(tx));
 }
 
 /** The last moment an action may be claimed: its own expiry, or 23:59:59 Manila on the plan's cycle date. */
@@ -479,8 +482,9 @@ async function runChange(c: RunCtx, a: PlanActionRow, markSent: () => void): Pro
   const f = fromOutcome(outcome);
   await settle(a, { ...f, proposalId: p.id, receipt: receiptOf(c, a, after, outcome.status, outcome.detail) });
   if (f.status === "executed") {
-    await decide(c, a, p.id, null);
+    // the increase record first, so the change's own record links it
     await afterExecuted(c, a, p.id);
+    await decide(c, a, p.id, null);
   }
   // a test whose ad set this changed follows the verified receipt too (a pause moves it to awaiting attribution)
   if (a.level === "adset") await follow(c.brandId, c.now, { adsetMetaId: a.metaId }, f.status);
@@ -707,19 +711,13 @@ async function runLaunch(c: RunCtx, a: PlanActionRow, markSent: () => void): Pro
 /** After a budget change ran: its increase record, in its own transaction (record-after.ts). */
 const afterExecuted = (c: RunCtx, a: PlanActionRow, proposalId: string) => recordAfterExecuted(c.brandId, a, proposalId, c.now);
 
-const DECISION_KIND: Record<string, DecisionInput["kind"]> = { pause: "pause", resume: "resume", budget_decrease: "reduce", budget_increase: "increase", launch_test: "launch_test" };
-
-/** A promotion's increase is a "promote" decision; learning labels both kinds from the increase record its proposal made. */
-const decisionKind = (a: PlanActionRow): DecisionInput["kind"] =>
-  a.kind === "budget_increase" && (a.evidence ?? {}).rule === "promote" ? "promote" : DECISION_KIND[a.kind] ?? "no_action";
-
 /**
- * A decision per executed action, looked at again after the conversion lag; queued for Notion by recordDecision.
- * The change already ran: if the record cannot be saved the owner is told, and the action stays executed.
+ * A decision per executed action (records.ts recordRan, key cycle:<action id>), looked at again after the conversion lag and
+ * queued for Notion. The change already ran: if the record cannot be saved the owner is told, and the action stays executed.
  */
 async function decide(c: RunCtx, a: PlanActionRow, proposalId: string | null, testId: string | null) {
   try {
-    await recordCycleDecision(c, a, proposalId, testId);
+    await withSystem((tx) => recordRan(tx, c.brandId, a, proposalId, testId, c.now));
   } catch (e) {
     const msg = e instanceof Error ? e.message : String(e);
     await withSystem((tx) => raiseAlert(tx, {
@@ -728,18 +726,6 @@ async function decide(c: RunCtx, a: PlanActionRow, proposalId: string | null, te
       dedupeKey: `cycle_decision:${a.id}`, adAccountMetaId: c.plan.adAccountMetaId, link: "/autopilot", evidence: { planId: c.plan.id, actionId: a.id, proposalId, testId },
     })).catch(() => undefined);
   }
-}
-
-async function recordCycleDecision(c: RunCtx, a: PlanActionRow, proposalId: string | null, testId: string | null) {
-  await withSystem(async (tx) => {
-    const s = await getSettings(tx, c.brandId);
-    await recordDecision(tx, {
-      brandId: c.brandId, key: `cycle:${a.id}`, kind: decisionKind(a), adAccountId: c.plan.adAccountMetaId, campaignMetaId: a.campaignMetaId, adsetMetaId: a.adsetMetaId,
-      postId: a.postId, testId, rationale: a.reason ?? a.kind, evidence: { ...(a.evidence ?? {}), plan_id: c.plan.id, plan_version: c.plan.version, move_id: a.moveId },
-      oldValue: a.previous, newValue: a.proposed, budgetChangeMinor: a.spendImpactMinor, currency: c.plan.currency, ruleRef: `cycle:${a.moveId ?? a.kind}`,
-      policyVersion: c.plan.policyVersionId, source: "loop", status: "executed", proposalId, nextEvaluationAt: new Date(c.now.getTime() + s.conversionLagHours * 3_600_000), createdAt: c.now,
-    });
-  });
 }
 
 // ------------------------------------------------------------------------------------------ one plan
@@ -845,6 +831,11 @@ async function close(brandId: string, plan: PlanRow, caller: Caller): Promise<st
     const outcome = finishedOutcome(rows.filter((r) => r.n > 0).map((r) => r.exec_status));
     const [done] = await tx`update daily_plans set status = 'done' where id = ${plan.id} and status = 'executing' returning id`;
     if (done) {
+      // every action that ended without running has its record (each written where it ended; this catches any left), then the day sheet
+      const now = await appNow(tx);
+      const ended = await tx<{ id: string }[]>`select id from plan_actions where plan_id = ${plan.id} and exec_status in ('skipped', 'cancelled', 'expired', 'failed')`;
+      await recordNotRunRows(tx, brandId, ended.map((r) => r.id), now);
+      await safely(tx, brandId, `sheet:${plan.cycleDate}`, async (sp) => { await writeDaySheet(sp, brandId, plan.cycleDate, now); });
       await raiseAlert(tx, {
         brandId, severity: n("failed") || n("ambiguous") ? "warning" : "info", kind: "cycle_result", title: outcome.title, body: `${summary}.`,
         dedupeKey: `cycle_result:${plan.id}`, adAccountMetaId: plan.adAccountMetaId, link: "/autopilot", evidence: { planId: plan.id, version: plan.version, counts: Object.fromEntries(rows.map((r) => [r.exec_status, r.n])) },

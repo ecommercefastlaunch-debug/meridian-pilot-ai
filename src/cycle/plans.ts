@@ -12,6 +12,7 @@ import { decisionEvidence, type DecisionEvidence, type EvidenceMove } from "./ev
 import { calendarFrom, earliestStart, launchReason, maxCommitment, withCalendarSentence } from "./calendar";
 import { getSettings } from "@/autopilot/settings";
 import { expireStalePlans } from "./expire";
+import { recordNoon, safely, writeDaySheet } from "./records";
 import { cycleLock } from "./invalidate";
 import type { Caller } from "./runs";
 
@@ -266,6 +267,13 @@ export async function submitPlan(tx: Db, brandId: string, input: PlanSubmission,
 
   await audit(tx, { brandId, actor: `system:cycle:${caller}`, action: "cycle.plan_submitted", target: `plan:${plan.id}`, detail: {
     account: acct, cycleDate, status, actions: moves.length, rejected: rejected.length, projectedSpendMinor: projected.toString() } });
+  // the noon records (holds, omitted and refused moves) and the day sheet: records only, written after the plan is stored, never
+  // read to decide what runs; a failure raises an alert and the plan stands as stored (D3)
+  const [pv] = auth?.policy_version_id ? await tx<{ version: number }[]>`select version from policy_versions where id = ${auth.policy_version_id}` : [];
+  await recordNoon(tx, brandId, acct, cycleDate, ev, moves.map((k) => k.move.moveId), rejected.map((r) => ({ moveId: r.move_id, reason: r.reason })), {
+    planId: plan.id, planVersion: plan.version, ...(auth ? { authorizationId: auth.id } : {}), ...(pv ? { policyVersion: pv.version } : {}), skillVersion: ev.skill.version,
+  }, now);
+  await safely(tx, brandId, `sheet:${cycleDate}`, async (sp) => { await writeDaySheet(sp, brandId, cycleDate, now); });
   return { plan, rejected };
 }
 

@@ -12,6 +12,7 @@ import { missedSlots } from "./runs";
 import { finishedOutcome } from "./outcome";
 import { recentIncreases, type IncreaseStatus } from "./increases";
 import { MEASURED } from "./moves";
+import { keys as recordKeys, readDaySheet, recordNoPlanDay, safely, writeDaySheet } from "./records";
 
 /**
  * The 8 AM summary. It tells RD what happened since yesterday: whether the data is fresh, what each account
@@ -180,6 +181,14 @@ export async function publishMorningSummary(tx: Db, brandId: string, now: Date):
   }
   const [cs] = await tx<{ enabled: boolean; enabled_at: Date | null }[]>`select enabled, enabled_at from cycle_settings where brand_id = ${brandId}`;
   if (cs?.enabled && cs.enabled_at && cs.enabled_at <= manilaAt(yesterdayManila, "12:00") && plans.length === 0) exceptions.unshift("No plan was made yesterday");
+  // a day on which the noon call never came gets one record per account and yesterday's day sheet (D3); records only
+  if (cs?.enabled) {
+    const missing = s.accountIds.filter((acct) => !plans.some((p) => p.ad_account_meta_id === acct));
+    for (const acct of missing) await safely(tx, brandId, recordKeys.day(acct, yesterdayManila), (sp) => recordNoPlanDay(sp, brandId, acct, yesterdayManila, now));
+    if (missing.length || !(await readDaySheet(tx, brandId, yesterdayManila))) {
+      await safely(tx, brandId, `sheet:${yesterdayManila}`, async (sp) => { await writeDaySheet(sp, brandId, yesterdayManila, now); });
+    }
+  }
 
   // slots that closed with no run
   const missed = await missedSlots(tx, brandId, now);

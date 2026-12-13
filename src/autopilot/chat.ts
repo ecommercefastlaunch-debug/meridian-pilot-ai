@@ -998,7 +998,7 @@ export async function liveStates(tx: Db, brandId: string, actionIds: string[]): 
 }
 
 /** Verified records the reply refers to, read here from the database; the model never writes them. */
-async function buildCards(tx: Db, brandId: string, show: "candidates" | "activity" | "routines", sel: ChatContext): Promise<Cards> {
+export async function buildCards(tx: Db, brandId: string, show: "candidates" | "activity" | "routines", sel: ChatContext): Promise<Cards> {
   const base = `/b/${brandId}`;
   const s = await getSettings(tx, brandId);
   if (show === "candidates") {
@@ -1027,7 +1027,7 @@ async function buildCards(tx: Db, brandId: string, show: "candidates" | "activit
   const from = day.kind === "exact" ? day.utc : day.kind === "ambiguous" ? day.earlier : new Date(now.getTime() - 86_400_000);
   const decisions = await tx<{ id: string; created_at: Date; kind: string; rationale: string; status: string; campaign_meta_id: string | null; test_id: string | null }[]>`
     select id, created_at, kind, rationale, status, campaign_meta_id, test_id from autopilot_decisions
-    where brand_id = ${brandId} and created_at >= ${from} and status in ('executed', 'queued') and (${acct}::text is null or ad_account_meta_id is null or ad_account_meta_id = ${acct})
+    where brand_id = ${brandId} and created_at >= ${from} and status in ('executed', 'queued') and key not like 'cycle-%' and (${acct}::text is null or ad_account_meta_id is null or ad_account_meta_id = ${acct})
     order by created_at desc limit 15`;
   const proposals = await tx<{ id: string; executed_at: Date; action: string; target_meta_id: string | null; status: string }[]>`
     select p.id, p.executed_at, p.action, p.target_meta_id, p.status from proposals p where p.brand_id = ${brandId} and p.status = 'executed' and p.executed_at >= ${from}

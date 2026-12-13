@@ -13,6 +13,7 @@ import { batchFootprint } from "./expire";
 import { launchFootprint } from "@/launch/publish";
 import { toAction, type PlanActionRow } from "./plans";
 import { recordAfterExecuted } from "./record-after";
+import { recordNotRunRows, recordRan, safely } from "./records";
 
 /**
  * Settles writes whose outcome was unknown (decision 4) by reading Meta again later. It only reads (getObject,
@@ -89,7 +90,11 @@ export async function reconcileUnknownWrites(brandId: string, now: Date, factory
     if (!executed) continue;
     result.settled.push({ proposalId: p.id, outcome });
     // after the settlement committed: a settled increase is recorded like one the cutoff confirmed (never throws)
-    for (const a of executed) await recordAfterExecuted(brandId, a, p.id, now);
+    for (const a of executed) {
+      await recordAfterExecuted(brandId, a, p.id, now);
+      // its record again, now linking the increase record just written (same key: still one row)
+      if (a.kind === "budget_increase" || a.kind === "budget_decrease") await withSystem((tx) => safely(tx, brandId, `cycle:${a.id}`, (sp) => recordRan(sp, brandId, a, p.id, null, now)));
+    }
   }
 
   // ---------------------------------------------------------------- launch steps of cycle tests left without an answer
@@ -133,9 +138,10 @@ async function settleGone(tx: Db, p: ProposalRow, now: Date): Promise<boolean> {
   if (!row) return false;
   await settleReservation(tx, p.id, "released");
   const receipt = { proposal_id: p.id, outcome: "reconciled", settled: "failed", detail: GONE_FROM_META, meta_id: p.target_meta_id, at: now.toISOString() };
-  await tx`update plan_actions set exec_status = 'failed', skip_reason = ${GONE_FROM_META}, receipt = coalesce(receipt, '{}'::jsonb) || ${tx.json(jsonSafe(receipt) as never)}
-    where brand_id = ${p.brand_id} and proposal_id = ${p.id} and exec_status = 'ambiguous'`;
+  const failed = await tx<{ id: string }[]>`update plan_actions set exec_status = 'failed', skip_reason = ${GONE_FROM_META}, receipt = coalesce(receipt, '{}'::jsonb) || ${tx.json(jsonSafe(receipt) as never)}
+    where brand_id = ${p.brand_id} and proposal_id = ${p.id} and exec_status = 'ambiguous' returning id`;
   await resolveAlert(tx, p.brand_id, `ambiguous:${p.id}`);
+  await recordNotRunRows(tx, p.brand_id, failed.map((r) => r.id), now);
   return true;
 }
 
@@ -170,8 +176,13 @@ async function settleProposal(tx: Db, p: ProposalRow, snap: MetaObjectSnapshot, 
       receipt = coalesce(receipt, '{}'::jsonb) || ${tx.json(jsonSafe(receipt) as never)}
     where brand_id = ${p.brand_id} and proposal_id = ${p.id} and exec_status = 'ambiguous' returning *`;
   await resolveAlert(tx, p.brand_id, `ambiguous:${p.id}`);
+  // the record of each settled action (D8): a write the read-back found applied gets the same record as a normal run, under the
+  // same key (so never two); one found not applied is recorded as failed
+  const settled = actions.map(toAction);
+  if (outcome === "executed") for (const a of settled) await safely(tx, p.brand_id, `cycle:${a.id}`, (sp) => recordRan(sp, p.brand_id, a, p.id, null, now));
+  else await recordNotRunRows(tx, p.brand_id, settled.map((a) => a.id), now);
   // the executed plan actions: their increase records are written by the caller, after this commits
-  return outcome === "executed" ? actions.map(toAction) : [];
+  return outcome === "executed" ? settled : [];
 }
 
 /**
@@ -253,9 +264,11 @@ export async function followUnknownLaunches(brandId: string, now: Date): Promise
       }
       const receipt = { proposal_id: t.proposal_id, test_id: t.id, batch_id: t.batch_id, campaign: steps.get("campaign") ?? null, adset, ad: ads[0], outcome: "reconciled", settled: "executed",
         detail: "Read back later: the test is live on Meta", at: now.toISOString() };
-      const settled = await tx<{ id: string }[]>`update plan_actions set exec_status = 'executed', skip_reason = null, receipt = coalesce(receipt, '{}'::jsonb) || ${tx.json(jsonSafe(receipt) as never)}
-        where brand_id = ${brandId} and kind = 'launch_test' and idempotency_key = ${t.idempotency_key} and exec_status = 'ambiguous' returning id`;
+      const settled = await tx`update plan_actions set exec_status = 'executed', skip_reason = null, receipt = coalesce(receipt, '{}'::jsonb) || ${tx.json(jsonSafe(receipt) as never)}
+        where brand_id = ${brandId} and kind = 'launch_test' and idempotency_key = ${t.idempotency_key} and exec_status = 'ambiguous' returning *`;
       for (const a of settled) await resolveAlert(tx, brandId, `cycle_unconfirmed:${a.id}`);
+      // the same record as a launch the cutoff confirmed (D8), once by its key
+      for (const a of settled.map(toAction)) await safely(tx, brandId, `cycle:${a.id}`, (sp) => recordRan(sp, brandId, a, t.proposal_id, t.id, now));
       // the launch did happen: the batch's "Meta did not accept a launch batch" alert is no longer true
       await resolveAlert(tx, brandId, `launch_failed:${t.batch_id}:${t.batch_version}`);
       await audit(tx, { brandId, actor: "system:reconcile", action: "cycle.launch_read_back", target: `test:${t.id}`, detail: { batch: t.batch_id, adset, ads } });

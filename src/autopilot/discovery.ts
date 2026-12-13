@@ -23,6 +23,7 @@ import { getSettings, type AutopilotSettings } from "./settings";
 import { proposeChange } from "./act";
 import { recordDecision } from "./decisions";
 import { batchFootprint } from "@/cycle/expire";
+import { keys as recordKeys, recordTest, safely } from "@/cycle/records";
 import { MIN_START_LEAD_MINUTES, START_PASSED } from "@/cycle/calendar";
 import { manilaDate } from "@/cycle/clock";
 import { approvedAudiences, AUDIENCE_GONE, BROAD, broadTestOpen, otherAudienceUsed, secondAudienceAllowed, SECOND_AUDIENCE_OFF, taken, validRef, type AudienceOption } from "@/cycle/audiences";
@@ -1107,6 +1108,8 @@ interface Change {
   pausedAt?: Date | null;
   decided?: boolean;
   candidate?: { status: "blocked" | "tested"; reason: string | null };
+  /** The change is a verdict on synced results (rule 7): the test gets a "judged" record. */
+  judged?: boolean;
 }
 /** The verified facts about one test, read from this database only; each is read once, when a rule first asks. */
 interface Facts {
@@ -1209,7 +1212,7 @@ const RULES: Rule[] = [
   { from: ["testing", "awaiting_attribution"], apply: async (f) => {
     const v = await f.verdict();
     if (!v || v.pause !== false || v.state === f.t.state) return null;
-    return { to: v.state, reason: v.reason, decided: true, candidate: ["inconclusive", "stopped"].includes(v.state) ? { status: "tested", reason: null } : undefined };
+    return { to: v.state, reason: v.reason, decided: true, judged: true, candidate: ["inconclusive", "stopped"].includes(v.state) ? { status: "tested", reason: null } : undefined };
   } },
   // 8. its ad set is gone from Meta, or a scaling winner was switched off
   { from: ["scheduled", "testing", "ready_to_scale", "scaling"], apply: async (f) => {
@@ -1348,10 +1351,31 @@ async function followTest(tx: Db, first: FollowedTest, now: Date, ctx: () => Pro
         where id = ${t.candidate_id}`;
     } else if (!(OPEN_STATES as readonly string[]).includes(c.to)) await releaseAfterSecondAudience(tx, t);
     if (t.state === "unknown" && c.to === "failed") await closeFailedLaunch(tx, t);
+    await testRecords(tx, t, row, c, f, now, ctx);
     changed.push({ testId: t.id, from: t.state, to: c.to, reason: c.reason });
     t = row;
   }
   return changed;
+}
+
+/** Ad set statuses that cannot spend: a test whose ad set reads one of these was verified off on Meta. */
+const OFF_ON_META = ["PAUSED", "ARCHIVED", "DELETED"];
+
+/**
+ * The records of a test's change (cycle/records.ts): a verdict is "judged"; a test verified off on Meta whose creative is now
+ * marked tested is "retired" (never retried on its own, never deleted). Records only, each in its own savepoint: they never
+ * change the test or what runs.
+ */
+async function testRecords(tx: Db, before: FollowedTest, row: FollowedTest, c: Change, f: Facts, now: Date, ctx: () => Promise<{ s: AutopilotSettings; maxDataAge: number }>): Promise<void> {
+  const retired = c.candidate?.status === "tested" && before.audience_ref === "broad" && !!before.candidate_id && OFF_ON_META.includes((await f.adsetStatus()) ?? "");
+  if (!c.judged && !retired) return;
+  const write = (state: "judged" | "retired") => safely(tx, row.brand_id, recordKeys.test(row.id, state), async (sp) => {
+    const ev = await testEvidence(sp, row, (await ctx()).s.goalEvent);
+    const spent = BigInt(row.spend_minor) > ev.spendMinor ? BigInt(row.spend_minor) : ev.spendMinor;
+    await recordTest(sp, row.brand_id, row.id, state, { spendMinor: spent.toString(), purchases: ev.purchases }, now);
+  });
+  if (c.judged) await write("judged");
+  if (retired) await write("retired");
 }
 
 /** The audience of a second-audience test, as its batch's copied row names it (cleaned and bounded when copied). */

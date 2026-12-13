@@ -611,7 +611,7 @@ describe("a step too small to be measured (final wave I2)", () => {
   it("a 20% promotion of a PHP 300 test is held: PHP 180 over the 3 review days is less than the PHP 400 needed", () => {
     const r = allowedMoves(input({ tests: [test(ready)] }));
     expect(r.moves.filter((x) => x.kind === "budget_increase" || x.kind === "resume")).toEqual([]);
-    expect(r.holds.find((h) => h.subject === "Test 1")).toEqual({ subject: "Test 1", category: "capacity",
+    expect(r.holds.find((h) => h.subject === "Test 1")).toEqual({ subject: "Test 1", category: "capacity", metaId: "as_test", testId: "t1",
       reason: "A 20% step on PHP 300.00 adds PHP 180.00 over the 3 review days, less than the PHP 400.00 needed to judge it. Raise Increase per step and Largest single increase in Settings, Automation together, or use a larger test amount." });
     // the owner's 50% step can be measured (PHP 450), and is offered
     expect(allowedMoves(input({ step: 50, tests: [test(ready)] })).moves.map((x) => x.kind)).toEqual(["budget_increase"]);

@@ -254,3 +254,9 @@ export async function approvedAudience(brand: string, acct: string, o: {
     returning id`;
   return a.id;
 }
+
+/** Every autopilot_decisions row of the brand whose key starts with `prefix`, oldest first. */
+export async function records(brand: string, prefix: string): Promise<Array<{ key: string; kind: string; status: string; status_reason: string | null; evidence: Record<string, unknown> }>> {
+  return db()<Array<{ key: string; kind: string; status: string; status_reason: string | null; evidence: Record<string, unknown> }>>`
+    select key, kind, status, status_reason, evidence from autopilot_decisions where brand_id = ${brand} and starts_with(key, ${prefix}) order by created_at, key`;
+}
