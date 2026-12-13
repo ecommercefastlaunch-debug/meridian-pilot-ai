@@ -4,6 +4,7 @@ import type { MetaAdapter } from "@/meta/types";
 import type { AdapterFactory } from "@/domain/executor";
 import { saveEconomics } from "@/autopilot/economics";
 import { saveSettings } from "@/autopilot/settings";
+import { loadPolicyVersion, savePolicyVersion } from "@/domain/policy";
 import { CYCLE_ACTIONS, enableCycle, saveCycleAuthorization, type CycleAuthorizationInput } from "@/cycle/authorization";
 import { manilaAt } from "@/cycle/clock";
 import { advanceSimClock, resetSimClock } from "@/lib/clock";
@@ -61,6 +62,26 @@ export async function cycleBrand(): Promise<{ brand: string; owner: { id: string
   await sys((tx) => enableCycle(tx, brand, owner));
   await sys((tx) => saveCycleAuthorization(tx, brand, baseAuthorization(acct), owner));
   return { brand, owner, acct, ids };
+}
+
+/**
+ * The owner's "Increase per step" saved through their own settings path, and the brand's per-change cap ("Largest single
+ * increase") set to match. At the default 20% a PHP 300 test's step adds PHP 180 over the 3 review days, less than the
+ * PHP 400 max cost per purchase a review needs, so the planner holds every such step (final wave I2): files whose cases
+ * promote the PHP 300 ready test use a step that can be measured.
+ */
+export async function measurableStep(brand: string, owner: { id: string }, pct = 50): Promise<void> {
+  await sys(async (tx) => {
+    await saveSettings(tx, brand, { scaleStepPct: pct }, `user:${owner.id}`);
+    const cur = (await loadPolicyVersion(tx, brand, "brand"))!;
+    await savePolicyVersion(tx, brand, "brand", null, {
+      mode: cur.mode, autopilotActions: cur.autopilot_actions, currency: cur.currency, dailyEnvelopeMinor: cur.daily_envelope_minor, reserveMinor: cur.reserve_minor,
+      experimentAllocationMinor: cur.experiment_allocation_minor, outcomeMetric: cur.outcome_metric, targetCostMinor: cur.target_cost_minor, targetRoasBp: cur.target_roas_bp,
+      lifetimeEnvelopeMinor: cur.lifetime_envelope_minor, maxIncreaseMinor: cur.max_increase_minor, maxIncreasePctBp: pct * 100, cooldownHours: cur.cooldown_hours,
+      minSpendMinor: cur.min_spend_minor, minConversions: cur.min_conversions, attributionMaturityHours: cur.attribution_maturity_hours, maxDataAgeMinutes: cur.max_data_age_minutes,
+      allowedOfferIds: cur.allowed_offer_ids, allowedPageIds: cur.allowed_page_ids, allowedIgIds: cur.allowed_ig_ids, allowedDestinations: cur.allowed_destinations, expiresAt: cur.expires_at,
+    }, owner.id);
+  });
 }
 
 /** The standing authorization cycleBrand() saves: every action, PHP 5,000 a day, PHP 300 per test, PHP 100 kept unassigned, 30 days. */

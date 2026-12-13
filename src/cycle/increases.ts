@@ -4,7 +4,7 @@ import { raiseAlert } from "@/domain/audit";
 import { addDaysLocal, localDate, resolveLocal } from "@/domain/slots";
 import type { ProposalRow } from "@/domain/proposals";
 import { adsetWindow } from "@/autopilot/loop";
-import { assessIncrease, CurrencyError, currentEconomics, economicsVersion, thresholds, type AssessWindow, type FailedCheck, type IncreaseAssessment, type Thresholds } from "@/autopilot/economics";
+import { assessIncrease, BASELINE_DAYS, CurrencyError, currentEconomics, economicsVersion, thresholds, type AssessWindow, type FailedCheck, type IncreaseAssessment, type Thresholds } from "@/autopilot/economics";
 import { getSettings } from "@/autopilot/settings";
 import type { PlanActionRow } from "./plans";
 
@@ -25,7 +25,7 @@ import type { PlanActionRow } from "./plans";
  * Reads and writes this database only; it never calls Meta. Every time comes from an explicit `now` or the receipt.
  */
 
-export const BASELINE_DAYS = 3;
+export { BASELINE_DAYS } from "@/autopilot/economics";
 /** The insights sync refetches this many days, so a sync this long after a day still confirms it had no delivery. */
 const REFETCH_DAYS = 7;
 const DAY_MS = 86_400_000;

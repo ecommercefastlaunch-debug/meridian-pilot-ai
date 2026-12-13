@@ -1,7 +1,7 @@
 import { afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { resetEnvCache } from "@/lib/env";
 import { db, sys } from "./helpers";
-import { at, cycleBrand, cycleSeed, setNow } from "./cycle-helpers";
+import { at, cycleBrand, cycleSeed, setNow, measurableStep } from "./cycle-helpers";
 import { setAgentProvider, type AgentProvider } from "@/agents/llm";
 import { ask } from "@/autopilot/chat";
 import { resumeAutomation, stopAutomation } from "@/domain/emergency";
@@ -65,6 +65,7 @@ beforeAll(async () => {
   let o;
   ({ brand, acct, ids, owner: o } = await cycleBrand());
   owner = o;
+  await measurableStep(brand, owner); // a 50% step: the PHP 300 ready test's promotion can be measured (final wave I2)
   approver = { id: ids.users.approver, role: "approver" };
   operator = { id: ids.users.operator, role: "operator" };
   viewer = { id: ids.users.viewer, role: "viewer" };
@@ -361,7 +362,7 @@ describe("edits and cancel", () => {
 
   it("edits can only make a change smaller than the rules offered", async () => {
     const p = await publishedPlan();
-    const inc = byMove(p.actions, `budget_increase:${READY}`); // PHP 300 -> PHP 360 offered
+    const inc = byMove(p.actions, `budget_increase:${READY}`); // PHP 300 -> PHP 450 offered (a 50% step)
     const test = byMove(p.actions, `launch_test:${asset}`); // PHP 300 a day offered
     const pause = byMove(p.actions, `pause:${TEST}`);
     // a decrease offered from PHP 300 down to PHP 200 (simulated on the pause row: no reverse move in this data)
@@ -370,7 +371,7 @@ describe("edits and cancel", () => {
     const before = await actionsOf(p.id);
     const edit = (id: string, v: bigint) => sys((tx) => editAction(tx, brand, owner, id, { dailyBudgetMinor: v }, at(D, "20:30")));
     const SMALLER = "Edits can only make this change smaller";
-    await expect(edit(inc.id, PHP(400))).rejects.toThrow(SMALLER); // past the offered step
+    await expect(edit(inc.id, PHP(460))).rejects.toThrow(SMALLER); // past the offered step
     await expect(edit(inc.id, PHP(300))).rejects.toThrow(SMALLER); // no longer an increase
     await expect(edit(test.id, PHP(301))).rejects.toThrow(SMALLER); // a test above PHP 300
     await expect(edit(pause.id, PHP(150))).rejects.toThrow(SMALLER); // a decrease below what was offered
@@ -386,9 +387,9 @@ describe("edits and cancel", () => {
     // a promotion keeps the end date it was reviewed with
     expect(edited.proposed.endTime).toBe(inc.proposed!.endTime);
     expect(typeof edited.proposed.endTime).toBe("string");
-    // the bound stays the rules' offer, not the last edit: back up to PHP 360 is still allowed, PHP 361 is not
-    await expect(sys((tx) => editAction(tx, brand, owner, edited.id, { dailyBudgetMinor: PHP(361) }, at(D, "20:35")))).rejects.toThrow(SMALLER);
-    await sys((tx) => editAction(tx, brand, owner, edited.id, { dailyBudgetMinor: PHP(360) }, at(D, "20:36")));
+    // the bound stays the rules' offer, not the last edit: back up to PHP 450 is still allowed, PHP 451 is not
+    await expect(sys((tx) => editAction(tx, brand, owner, edited.id, { dailyBudgetMinor: PHP(451) }, at(D, "20:35")))).rejects.toThrow(SMALLER);
+    await sys((tx) => editAction(tx, brand, owner, edited.id, { dailyBudgetMinor: PHP(450) }, at(D, "20:36")));
   });
 
   it("only an owner or approver can approve an edited action; operators still approve the rest", async () => {

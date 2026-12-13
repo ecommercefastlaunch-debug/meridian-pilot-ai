@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { db, drain, sys } from "./helpers";
-import { at, cycleBrand, cycleSeed, setNow } from "./cycle-helpers";
+import { at, cycleBrand, cycleSeed, setNow, measurableStep } from "./cycle-helpers";
 import { ask, confirmAction, threadState, type ChatContext } from "@/autopilot/chat";
 import { CLAUDE_CLI_FLAGS, runClaudeCli, setClaudeCliExec, spawnExec, type CliExec } from "@/agents/runtime/claude-cli";
 import type { CutoffReport } from "@/cycle/cutoff";
@@ -83,6 +83,7 @@ beforeAll(async () => {
   let o;
   ({ brand, acct, ids, owner: o } = await cycleBrand());
   owner = o;
+  await measurableStep(brand, owner); // a 50% step: the PHP 300 ready test's promotion can be measured (final wave I2)
   approver = { id: ids.users.approver, role: "approver" };
   operator = { id: ids.users.operator, role: "operator" };
   await setNow(at(D, "12:00"));

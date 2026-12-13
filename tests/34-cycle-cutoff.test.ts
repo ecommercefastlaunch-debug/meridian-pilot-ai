@@ -1,6 +1,6 @@
 import { beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { db, drain, DemoAdapter, sys } from "./helpers";
-import { at, countingFactory, cycleBrand, cycleSeed, demoAdset, secondAccount, setNow, stampSync } from "./cycle-helpers";
+import { at, countingFactory, cycleBrand, cycleSeed, demoAdset, secondAccount, setNow, stampSync, measurableStep } from "./cycle-helpers";
 import { makeDemoVideo } from "@/demo/seed";
 import type { DemoIds } from "@/demo/seed";
 import { FixtureDriveClient } from "@/drive/fixture";
@@ -124,6 +124,7 @@ async function cutoff(now = TEN, factory?: AdapterFactory) {
 
 beforeAll(async () => {
   ({ brand, acct, ids, owner } = await cycleBrand());
+  await measurableStep(brand, owner); // a 50% step: the PHP 300 ready test's promotion can be measured (final wave I2)
 
   // two Drive creatives, imported and prepared (copy passes the claims check), so a test can really launch
   await sys(async (tx) => {
@@ -281,6 +282,10 @@ describe("the 10 PM cutoff", () => {
   });
 
   it("an overlapping call never skips an increase whose funding pause the other call is still sending", async () => {
+    // the finished test is already off, so today's ledger has room for the 50% step on its own: the second call judges the
+    // increase before the pause it depends on has run (its saving is not counted while the first call is sending it)
+    await db()`update demo_meta_state set data = data || '{"status":"PAUSED"}'::jsonb where meta_id = ${TEST}`;
+    await db()`update meta_objects set status = 'PAUSED', effective_status = 'PAUSED' where meta_id = ${TEST}`;
     await published([moveOf("pause", LOSER), moveOf("budget_increase", READY)]);
     await setNow(TEN);
     // while the first call is sending the funding pause, a second 10 PM call runs from start to finish
@@ -1847,7 +1852,7 @@ describe("promotion end date and unknown writes (task 8)", () => {
     const r = rows[0];
     expect(r).toMatchObject({ kind: "promotion", status: "unresolved", proposal_id: (a.receipt as { proposal_id: string }).proposal_id, plan_action_id: a.id, baseline_days: 3, account_timezone: "Asia/Manila" });
     expect(BigInt(r.previous_budget_minor)).toBe(30000n);
-    expect(BigInt(r.new_budget_minor)).toBe(36000n);
+    expect(BigInt(r.new_budget_minor)).toBe(45000n);
     expect(Math.abs(new Date(r.effective_at).getTime() - TEN.getTime())).toBeLessThan(5 * 60_000);
     expect(r.test_id).toBe((await readyTest()).id);
     await cutoff(at(D, "22:30"));
@@ -1869,7 +1874,7 @@ describe("promotion end date and unknown writes (task 8)", () => {
     expect(await mirrorBudget(READY)).toBe(String(a.proposed!.dailyBudgetMinor));
     const alert = await incompleteAlert(a.proposalId);
     expect(alert.title).toBe("Promotion of Cutoff ready test did not complete");
-    expect(alert.body).toMatch(/^The daily budget of Cutoff ready test went up to PHP 360\.00, but its end date did not move: it still has no end date, not .+\. The promotion did not complete, so it is not scaling\.$/);
+    expect(alert.body).toMatch(/^The daily budget of Cutoff ready test went up to PHP 450\.00, but its end date did not move: it still has no end date, not .+\. The promotion did not complete, so it is not scaling\.$/);
   });
 
   it("a promotion whose end date fails and whose read-back fails too stays unknown, its money held, until a later read settles it", async () => {

@@ -1,6 +1,6 @@
 import { beforeAll, describe, expect, it } from "vitest";
 import { db, sys } from "./helpers";
-import { at, cycleBrand, cycleSeed, setNow } from "./cycle-helpers";
+import { at, cycleBrand, cycleSeed, setNow, measurableStep } from "./cycle-helpers";
 import { decisionEvidence, movesInputFor } from "@/cycle/evidence";
 import { reviewIncreases } from "@/cycle/increases";
 import { envelopes } from "@/cycle/moves";
@@ -28,7 +28,9 @@ const adset = (...a: Parameters<typeof seed.adset>) => seed.adset(...a);
 const discoveryTest = (...a: Parameters<typeof seed.discoveryTest>) => seed.discoveryTest(...a);
 
 beforeAll(async () => {
-  ({ brand, acct, ids } = await cycleBrand());
+  let owner: { id: string };
+  ({ brand, acct, ids, owner } = await cycleBrand());
+  await measurableStep(brand, owner); // a 50% step: the PHP 300 and PHP 1,000 steps below can be measured (final wave I2)
   seed = cycleSeed(brand, acct, ids, at(D, "11:30")); // fresh: within the 180-minute data age limit at noon
   await setNow(NOW);
 

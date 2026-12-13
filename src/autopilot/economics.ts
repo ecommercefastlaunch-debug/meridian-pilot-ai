@@ -145,6 +145,8 @@ export function marginal(before: Window & { days: number }, after: Window & { da
 // ------------------------------------------------------------------------------- exact assessment
 
 export const ASSESSMENT_VERSION = 1;
+/** Days in an increase's frozen baseline and in its review window (the comparison is like for like). */
+export const BASELINE_DAYS = 3;
 
 export type BusinessVerdict = "increase_allowed" | "hold" | "reverse" | "no_further_increase" | "profit_unverified";
 export type FailedCheck = "currency" | "costs_unknown" | "window" | "immature" | "coverage" | "no_spend_delta" | "min_evidence" | "no_lift" | "marginal_cpp" | "contribution" | "pooled_cpp" | "roas_floor" | "min_purchases";

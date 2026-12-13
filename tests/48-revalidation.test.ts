@@ -1,6 +1,6 @@
 import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { db, sys } from "./helpers";
-import { at, countingFactory, cycleBrand, cycleSeed, demoAdset, setNow, stampSync } from "./cycle-helpers";
+import { at, countingFactory, cycleBrand, cycleSeed, demoAdset, setNow, stampSync, measurableStep } from "./cycle-helpers";
 import type { DemoIds } from "@/demo/seed";
 import type { Db } from "@/lib/db";
 import { assessIncrease, thresholds, type Economics } from "@/autopilot/economics";
@@ -97,6 +97,7 @@ const worsenReady = () => db()`update insights_daily set actions = '{"purchase":
 
 beforeAll(async () => {
   ({ brand, acct, ids, owner } = await cycleBrand());
+  await measurableStep(brand, owner); // a 50% step: the PHP 300 ready test's promotion can be measured (final wave I2)
   await setNow(NOON);
   for (const o of OBJECTS) await demoAdset(brand, acct, owner, o);
   seed = cycleSeed(brand, acct, ids, at(D, "11:30"));

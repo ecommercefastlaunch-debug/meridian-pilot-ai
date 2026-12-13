@@ -1,4 +1,4 @@
-import { performance, pooledChecks, type AssessWindow, type FailedCheck, type IncreaseAssessment, type Thresholds, type Window } from "@/autopilot/economics";
+import { BASELINE_DAYS, performance, pooledChecks, type AssessWindow, type FailedCheck, type IncreaseAssessment, type Thresholds, type Window } from "@/autopilot/economics";
 import type { TestEvidence, Verdict } from "@/autopilot/discovery";
 import type { IncreaseStatus } from "./increases";
 import { formatMoney } from "@/lib/money";
@@ -396,6 +396,16 @@ export function allowedMoves(i: MovesInput): { moves: AllowedMove[]; holds: Hold
       : th.basis !== "verified" || th.maxCppMinor === null || th.contributionBeforeAdsMinor === null ? profitUnverified(name, th) : null;
   const step = (budget: bigint) => (budget * BigInt(Math.floor(i.scaleStepPct))) / 100n;
   /**
+   * Why a step of `inc` on `budget` can never be measured, or null: its review needs at least one max cost per purchase of extra
+   * spend over the review days (assessIncrease), and a fixed past window does not grow by waiting. The owner's step is not changed.
+   */
+  const unmeasurable = (budget: bigint, inc: bigint, maxCpp: bigint): string | null => {
+    const extra = inc * BigInt(BASELINE_DAYS);
+    return extra < maxCpp
+      ? `A ${i.scaleStepPct}% step on ${fmt(budget)} adds ${fmt(extra)} over the ${BASELINE_DAYS} review days, less than the ${fmt(maxCpp)} needed to judge it. Raise Increase per step or the budget.`
+      : null;
+  };
+  /**
    * The one stored verdict on a scaling line's last increase, for its move or hold. Only a measured review (passed, held,
    * reversed) shows the assessment's verdict and figures; unresolved and expired records show none (an expired record's
    * assessment may rest on unconfirmed days).
@@ -506,6 +516,8 @@ export function allowedMoves(i: MovesInput): { moves: AllowedMove[]; holds: Hold
     if (failed.length) { hold(l.name, "economics", baselineHold(l, b, failed, th, i.minPurchases, fmt), { ...lm, failed: [...(lm.failed as FailedCheck[]), ...failed] }); continue; }
     const inc = step(l.dailyBudgetMinor);
     if (inc <= 0n) { hold(l.name, "capacity", `A ${i.scaleStepPct}% step on ${fmt(l.dailyBudgetMinor)} is too small to make.`, lm); continue; }
+    const small = unmeasurable(l.dailyBudgetMinor, inc, th.maxCppMinor!);
+    if (small) { hold(l.name, "capacity", small, lm); continue; }
     passedRule++;
     increases.push({ l, b, inc, lm });
   }
@@ -588,6 +600,8 @@ export function allowedMoves(i: MovesInput): { moves: AllowedMove[]; holds: Hold
     const raise = !paused && inc > 0n;
     const next = t.dailyBudgetMinor + inc;
     if (!raise && !paused) { hold(subject, "capacity", `A ${i.scaleStepPct}% step on ${fmt(t.dailyBudgetMinor)} is too small to make.`); pauseInstead(); continue; }
+    const small = raise ? unmeasurable(t.dailyBudgetMinor, inc, th.maxCppMinor!) : null;
+    if (small) { hold(subject, "capacity", small); pauseInstead(); continue; }
     // the increase is recorded with a frozen baseline, so a promotion that raises needs one
     if (raise && t.baseline === null) { hold(subject, "evidence", `${NEEDS_BASELINE} ${t.name} is ready to scale. ${waiting}`); pauseInstead(); continue; }
     const resumeReason = `Turn ${t.name} back on as a scaling ad set at ${fmt(t.dailyBudgetMinor)} a day: ${verdictText}`;

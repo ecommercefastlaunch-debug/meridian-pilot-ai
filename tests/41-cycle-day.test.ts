@@ -1,7 +1,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { db, drain, DemoAdapter, sys } from "./helpers";
-import { at, baseAuthorization, countingFactory, cycleBrand, cycleSeed, demoAdset, setNow } from "./cycle-helpers";
+import { at, baseAuthorization, countingFactory, cycleBrand, cycleSeed, demoAdset, measurableStep, setNow } from "./cycle-helpers";
 import type { AdapterFactory } from "@/domain/executor";
 import type { MetaAdapter } from "@/meta/types";
 import { makeDemoVideo, type DemoIds } from "@/demo/seed";
@@ -17,7 +17,7 @@ import { ask, confirmAction } from "@/autopilot/chat";
 import { setClaudeCliExec } from "@/agents/runtime/claude-cli";
 import { resetEnvCache } from "@/lib/env";
 import { addDaysLocal, localDate } from "@/domain/slots";
-import { loadPolicyVersion, savePolicyVersion } from "@/domain/policy";
+import { saveSettings } from "@/autopilot/settings";
 import { saveCycleAuthorization } from "@/cycle/authorization";
 
 /**
@@ -192,6 +192,7 @@ beforeAll(async () => {
   let o;
   ({ brand, acct, ids, owner: o } = await cycleBrand());
   owner = o;
+  await measurableStep(brand, owner); // a 50% step: the PHP 300 ready test's promotion can be measured (final wave I2)
 
   // two Drive creatives, imported and prepared (the copy passes the claims check), so a test can really launch
   await sys(async (tx) => {
@@ -538,17 +539,17 @@ describe("a Manila day", () => {
     const raised = BigInt(String((byMove(published.actions, RAISE_READY).proposed as { dailyBudgetMinor: string }).dailyBudgetMinor));
     expect(raised).toBeGreaterThan(PHP(300));
 
-    // RD asks the floating chat (answered by the Claude CLI on the Mac) to set the ready ad set to PHP 400 a day
+    // RD asks the floating chat (answered by the Claude CLI on the Mac) to set the ready ad set to PHP 500 a day
     process.env.CHAT_PROVIDER = "mac_cli";
     resetEnvCache();
     await db()`delete from worker_heartbeats`;
     await db()`insert into worker_heartbeats (worker_id, environment, host, pid, started_at, last_seen_at) values ('mac-day', 'demo', 'mac', 1, now(), now())`;
     setClaudeCliExec(async () => ({ code: 0, stdout: JSON.stringify({ type: "result", subtype: "success", is_error: false,
-      result: JSON.stringify({ reply: "Setting it to PHP 400 a day needs your Confirm.", question: null, actions: [{ type: "set_budget", level: "adset", metaId: READY, dailyBudget: "400" }] }) }) }));
+      result: JSON.stringify({ reply: "Setting it to PHP 500 a day needs your Confirm.", question: null, actions: [{ type: "set_budget", level: "adset", metaId: READY, dailyBudget: "500" }] }) }) }));
     let chatActionId: string;
     try {
       await setNow(at(D, "21:58"));
-      const t = await ask(brand, owner, { threadId: null, clientId: "day-chat-0001-xxxx", text: "Set the ready test to PHP 400 a day", context: { account: acct } });
+      const t = await ask(brand, owner, { threadId: null, clientId: "day-chat-0001-xxxx", text: "Set the ready test to PHP 500 a day", context: { account: acct } });
       await drain(undefined, 5, ["chat_turn"]);
       const [ca] = await db()<{ id: string; status: string }[]>`select id, status from chat_actions where message_id = ${t.messageId} and kind = 'set_budget'`;
       expect(ca.status).toBe("needs_confirmation");
@@ -608,14 +609,14 @@ describe("a Manila day", () => {
     expect(done.status).toBe("queued");
     const proposalId = (done.receipt as { proposal: string }).proposal;
     const [p] = await db()<{ params: { new_daily_budget_minor: string }; spend_at_risk_minor: bigint }[]>`select params, spend_at_risk_minor from proposals where id = ${proposalId}`;
-    expect(p.params.new_daily_budget_minor).toBe(PHP(400).toString());
-    expect(BigInt(p.spend_at_risk_minor)).toBe(PHP(400) - raised);
+    expect(p.params.new_daily_budget_minor).toBe(PHP(500).toString());
+    expect(BigInt(p.spend_at_risk_minor)).toBe(PHP(500) - raised);
     // it then runs through the same executor: its inputs still match, so it writes once, from the new budget
     await drain(undefined, 5, ["execute_proposal"]);
     const [after] = await db()<{ status: string }[]>`select status from proposals where id = ${proposalId}`;
     expect(after.status).toBe("executed");
     const [o] = await db()<{ daily_budget_minor: bigint }[]>`select daily_budget_minor from meta_objects where meta_id = ${READY}`;
-    expect(BigInt(o.daily_budget_minor)).toBe(PHP(400));
+    expect(BigInt(o.daily_budget_minor)).toBe(PHP(500));
     expect(m.writes).toEqual([`setStatus:${LOSER}`, `setDailyBudget:${READY}`, `setAdSetSchedule:${READY}`, `setDailyBudget:${READY}`]);
   });
 
@@ -700,20 +701,14 @@ describe("several Manila days", () => {
     responses.length = 0;
     const before = new Set((await db()<{ id: string }[]>`select id from discovery_tests where brand_id = ${brand}`).map((r) => r.id));
 
-    // the owner's limits for this run: a 100% step, the brand's per-change cap to match, a 72-hour lag, 3 purchases, no reverse
+    // the owner's limits for this run, saved through their own settings path: a 50% step, the brand's per-change cap to match,
+    // a 72-hour lag, 3 purchases, no reverse; and PHP 600 per test. A review needs PHP 400 of extra spend over its 3 days: a 50%
+    // step on PHP 600 adds PHP 900 a budget (about PHP 837 delivered, never under PHP 418 with the simulator's day-to-day
+    // noise), where one on PHP 300 adds PHP 450 (about PHP 418, and below PHP 400 on unlucky days)
     await setNow(at(PREV, "23:40"));
-    await db()`update autopilot_settings set scale_step_pct = 100, conversion_lag_hours = 72, min_purchases = 3, allow_reverse = false where brand_id = ${brand}`;
-    await sys(async (tx) => {
-      const cur = (await loadPolicyVersion(tx, brand, "brand"))!;
-      await savePolicyVersion(tx, brand, "brand", null, {
-        mode: "approval", autopilotActions: [], currency: cur.currency, dailyEnvelopeMinor: cur.daily_envelope_minor, reserveMinor: cur.reserve_minor,
-        experimentAllocationMinor: cur.experiment_allocation_minor, outcomeMetric: cur.outcome_metric, targetCostMinor: cur.target_cost_minor, targetRoasBp: cur.target_roas_bp,
-        lifetimeEnvelopeMinor: cur.lifetime_envelope_minor, maxIncreaseMinor: cur.max_increase_minor, maxIncreasePctBp: 10_000, cooldownHours: cur.cooldown_hours,
-        minSpendMinor: cur.min_spend_minor, minConversions: cur.min_conversions, attributionMaturityHours: cur.attribution_maturity_hours, maxDataAgeMinutes: cur.max_data_age_minutes,
-        allowedOfferIds: cur.allowed_offer_ids, allowedPageIds: cur.allowed_page_ids, allowedIgIds: cur.allowed_ig_ids, allowedDestinations: cur.allowed_destinations, expiresAt: cur.expires_at,
-      }, owner.id);
-      await saveCycleAuthorization(tx, brand, baseAuthorization(acct), owner);
-    });
+    await sys((tx) => saveSettings(tx, brand, { conversionLagHours: 72, minPurchases: 3, allowReverse: false }, `user:${owner.id}`));
+    await measurableStep(brand, owner, 50);
+    await sys((tx) => saveCycleAuthorization(tx, brand, { ...baseAuthorization(acct), testDailyMinor: PHP(600) }, owner));
     const [auth] = await db()<{ expires_at: Date }[]>`select expires_at from cycle_authorizations where brand_id = ${brand} and ad_account_meta_id = ${acct} and revoked_at is null`;
     // the file's seeded ad sets were switched off in Ads Manager: this run neither uses nor needs them
     for (const id of [TEST, LOSER, READY]) await DemoAdapter.humanEdit(db(), id, { status: "PAUSED" });
@@ -787,7 +782,7 @@ describe("several Manila days", () => {
     ad = receipt.ad;
     let t = await test();
     expect(t).toMatchObject({ state: "scheduled", adset_meta_id: adset, ad_meta_id: ad, created_by: "agent:cycle" });
-    // the creative sells: 3 purchases a day at PHP 300
+    // the creative sells: 6 purchases a day at PHP 600
     await DemoAdapter.setAdProfile(db(), ad, { cpmMinor: 10_000, ctrBp: 200, lpvRateBp: 10_000, purchaseRateBp: 650, purchaseValueMinor: 60_000 });
 
     // ---------------------------------------------------------------- day 2: delivery
@@ -822,7 +817,10 @@ describe("several Manila days", () => {
       expect(!!offered, `${day(n)}: an increase is offered exactly when it runs`).toBe(!!promoted);
     }
     expect(readyOn).toBeTruthy();
-    expect(offered!.metrics).toMatchObject({ rule: "promote", baseline: { days: 3, purchases: 9 } });
+    expect(offered!.metrics).toMatchObject({ rule: "promote", baseline: { days: 3 } });
+    // about 6 a day (the simulator's day-to-day noise moves the exact count)
+    const baselinePurchases = (offered!.metrics.baseline as { purchases: number }).purchases;
+    expect(baselinePurchases).toBeGreaterThanOrEqual(15);
     expect(offered!.proposed).toMatchObject({ endTime: auth.expires_at.toISOString() });
     // the baseline is the three days after the start day, and the promotion comes at the first noon after they matured (72 h)
     const startDay = localDate("Asia/Manila", t.started_at!);
@@ -836,11 +834,11 @@ describe("several Manila days", () => {
     const [after] = await db()<{ end_time: Date; daily_budget_minor: bigint }[]>`select end_time, daily_budget_minor from meta_objects where meta_id = ${adset}`;
     expect(after.end_time).toEqual(auth.expires_at);
     let [rec] = await records();
-    expect(rec).toMatchObject({ kind: "promotion", previous_budget_minor: PHP(300), new_budget_minor: PHP(600), status: "unresolved", baseline_purchases: 9 });
+    expect(rec).toMatchObject({ kind: "promotion", previous_budget_minor: PHP(600), new_budget_minor: PHP(900), status: "unresolved", baseline_purchases: baselinePurchases });
     expect(await records()).toHaveLength(1);
 
     // ---------------------------------------------------------------- the day after: the raise does not pay
-    // 2 purchases a day at PHP 600
+    // about 2.8 purchases a day at PHP 900, fewer than the 6 a day at PHP 600: no lift
     await DemoAdapter.setAdProfile(db(), ad, { purchaseRateBp: 200 });
     const dueAt = rec.review_due_at;
     let heldOn = "";
@@ -906,7 +904,7 @@ describe("several Manila days", () => {
         where o.brand_id = ${brand} and o.meta_id = ${id}`;
       expect(o?.management, `${w}: managed`).toBe("managed");
     }
-    // the one increase ran inside the standing authorization, at most the 100% step, with no record before it (nothing failed
+    // the one increase ran inside the standing authorization, at most the 50% step, with no record before it (nothing failed
     // or unmeasured yet); after its review held it, nothing raised this ad set again
     const [grant] = await db()<{ actions: string[]; created_at: Date; expires_at: Date }[]>`select actions, created_at, expires_at from cycle_authorizations
       where brand_id = ${brand} and ad_account_meta_id = ${acct} and revoked_at is null`;
@@ -916,7 +914,7 @@ describe("several Manila days", () => {
     const step = BigInt(String(promoted.proposed!.dailyBudgetMinor)) - BigInt(String(promoted.previous!.dailyBudgetMinor));
     expect(step).toBe(PHP(300));
     const recs = await records();
-    expect(recs.map((x) => [x.status, x.new_budget_minor])).toEqual([["held", PHP(600)]]);
+    expect(recs.map((x) => [x.status, x.new_budget_minor])).toEqual([["held", PHP(900)]]);
     const [raises] = await db()<{ n: number }[]>`select count(*)::int as n from proposals where brand_id = ${brand} and target_meta_id = ${adset} and action = 'change_budget' and status = 'executed'`;
     expect(raises.n).toBe(1);
     // nothing Duet received carried a token or secret: not its own bearer tokens, not a Meta token, not an app secret

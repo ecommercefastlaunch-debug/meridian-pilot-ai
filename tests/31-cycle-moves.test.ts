@@ -64,7 +64,7 @@ function reviewed(o: { before?: W; after?: W; matured?: boolean; revenue?: numbe
 function input(o: {
   currency?: string; revenue?: number; desired?: number; before?: W; after?: W; matured?: boolean; scaling?: ScalingLine[]; tests?: TestLine[]; candidates?: CandidateLine[];
   authorized?: CycleAction[]; dailyBudget?: number; reserve?: number | null; testDaily?: number | null; committed?: number; allowReverse?: boolean; minPurchases?: number;
-  otherScaling?: number; exposureUnknown?: boolean; cash?: MovesInput["cash"]; authorizationExpiresAt?: Date | null;
+  otherScaling?: number; exposureUnknown?: boolean; cash?: MovesInput["cash"]; authorizationExpiresAt?: Date | null; step?: number;
 } = {}): MovesInput {
   const currency = o.currency ?? "PHP";
   const revenue = o.revenue ?? 600;
@@ -73,7 +73,7 @@ function input(o: {
     testDailyMinor: o.testDaily === null ? null : m(o.testDaily ?? 300),
     scaling: o.scaling ?? (o.before || o.after || o.matured !== undefined
       ? [reviewed({ before: o.before, after: o.after, matured: o.matured, revenue, allowReverse: o.allowReverse, thresholds: th600(revenue, o.desired ?? 200, currency) })] : []),
-    tests: o.tests ?? [], candidates: o.candidates ?? [], committedTestMinor: m(o.committed ?? 0), otherScalingCommittedMinor: m(o.otherScaling ?? 0), scalingExposureUnknown: o.exposureUnknown ?? false, scaleStepPct: 20, scaleCooldownHours: 48,
+    tests: o.tests ?? [], candidates: o.candidates ?? [], committedTestMinor: m(o.committed ?? 0), otherScalingCommittedMinor: m(o.otherScaling ?? 0), scalingExposureUnknown: o.exposureUnknown ?? false, scaleStepPct: o.step ?? 20, scaleCooldownHours: 48,
     allowReverse: o.allowReverse ?? false, minPurchases: o.minPurchases ?? 3, now: NOW, cash: o.cash ?? null,
     authorizationExpiresAt: o.authorizationExpiresAt === undefined ? new Date("2027-01-12T15:59:59Z") : o.authorizationExpiresAt,
   };
@@ -244,7 +244,7 @@ describe("fix round 1: paused winners, purchase volume, over-committed scaling",
   });
 
   it("a running winner at its limit without room: the pause is offered and the hold says it waits, not that it is paused (I8)", () => {
-    const r = allowedMoves(input({ scaling: [full(4000)], tests: [pausedWinner({ state: "ready_to_scale", pausedAt: null, adsetStatus: "ACTIVE" })] }));
+    const r = allowedMoves(input({ step: 50, scaling: [full(4000)], tests: [pausedWinner({ state: "ready_to_scale", pausedAt: null, adsetStatus: "ACTIVE" })] }));
     expect(r.moves.filter((x) => x.metaId === "as_tw").map((x) => x.kind)).toEqual(["pause"]);
     const hold = r.holds.find((h) => h.subject === "Winner test");
     expect(hold?.reason).toMatch(/It reached its approved test limit, so it waits until there is room\.$/);
@@ -280,9 +280,9 @@ describe("task 7 fix round 1: scaling money outside the lines", () => {
 
   it("budgets of managed ad sets outside the lines count against the scaling envelope", () => {
     // envelope PHP 4,000: the line holds PHP 1,200, an excluded active ad set PHP 2,800, so nothing is free
-    const ok = allowedMoves(input({ before: { spend: 3000, purchases: 10 }, after: { spend: 4000, purchases: 15 }, tests: [winner] }));
+    const ok = allowedMoves(input({ step: 50, before: { spend: 3000, purchases: 10 }, after: { spend: 4000, purchases: 15 }, tests: [winner] }));
     expect(ok.moves.map((x) => x.moveId).sort()).toEqual(["budget_increase:as_ready", "budget_increase:as_win"]);
-    const r = allowedMoves(input({ before: { spend: 3000, purchases: 10 }, after: { spend: 4000, purchases: 15 }, tests: [winner], otherScaling: 2800 }));
+    const r = allowedMoves(input({ step: 50, before: { spend: 3000, purchases: 10 }, after: { spend: 4000, purchases: 15 }, tests: [winner], otherScaling: 2800 }));
     expect(r.moves.filter((x) => x.kind === "budget_increase" || x.kind === "resume")).toEqual([]);
     expect(r.holds.find((h) => h.subject === "Ad set as_win")?.reason).toMatch(/PHP 0\.00 free \(PHP 4,000\.00 of PHP 4,000\.00 committed\)/);
     expect(r.holds.find((h) => h.subject === "Ready test")?.reason).toMatch(/^Ready to scale, but/);
@@ -307,7 +307,8 @@ describe("task 7 fix round 2: ready tests of another offer", () => {
   });
 
   it("with its own saved economics it is judged on its own limit", () => {
-    const r = allowedMoves(input({ tests: [ready()] }));
+    // its PHP 800 limit needs a step that adds at least that over the 3 review days: 50% of PHP 600
+    const r = allowedMoves(input({ step: 50, tests: [ready({ dailyBudgetMinor: m(600) })] }));
     const inc = r.moves.find((x) => x.moveId === "budget_increase:as_shop");
     expect(inc?.metrics).toMatchObject({ rule: "promote", maxCppMinor: "80000" });
   });
@@ -399,7 +400,7 @@ describe("the cash ceiling", () => {
 describe("promotion end date (task 8)", () => {
   it("a promotion states the end date it sets", () => {
     const exp = new Date("2027-01-12T15:59:59Z");
-    const r = allowedMoves(input({ tests: [test({ state: "ready_to_scale", verdict: { state: "ready_to_scale", reason: "Ready to scale.", pause: false }, endTime: new Date("2026-12-17T02:00:00Z") })], authorizationExpiresAt: exp }));
+    const r = allowedMoves(input({ step: 50, tests: [test({ state: "ready_to_scale", verdict: { state: "ready_to_scale", reason: "Ready to scale.", pause: false }, endTime: new Date("2026-12-17T02:00:00Z") })], authorizationExpiresAt: exp }));
     const m = r.moves.find((x) => x.kind === "budget_increase")!;
     expect(m.previous.endTime).toBe("2026-12-17T02:00:00.000Z");
     expect(m.proposed.endTime).toBe(exp.toISOString());
@@ -474,11 +475,34 @@ describe("the increase record (task 10)", () => {
 
   it("a promotion that raises needs its baseline, and carries it", () => {
     const ready = { state: "ready_to_scale", verdict: { state: "ready_to_scale", reason: "Ready to scale.", pause: false } } as const;
-    const ok = allowedMoves(input({ tests: [test(ready)] })).moves.find((x) => x.kind === "budget_increase")!;
+    const ok = allowedMoves(input({ step: 50, tests: [test(ready)] })).moves.find((x) => x.kind === "budget_increase")!;
     expect(ok.metrics).toMatchObject({ rule: "promote", increaseKind: "promotion", baseline: { from: "2026-12-07", to: "2026-12-09", days: 3, spendMinor: "60000", purchases: 6 } });
-    const r = allowedMoves(input({ tests: [test({ ...ready, baseline: null })] }));
+    const r = allowedMoves(input({ step: 50, tests: [test({ ...ready, baseline: null })] }));
     expect(r.moves.filter((x) => x.kind === "budget_increase" || x.kind === "resume")).toEqual([]);
     expect(r.holds.find((h) => h.subject === "Test 1")?.reason).toMatch(/^Needs 3 full matured days at the current budget before an increase\./);
+  });
+});
+
+describe("a step too small to be measured (final wave I2)", () => {
+  const ready = { state: "ready_to_scale", verdict: { state: "ready_to_scale", reason: "Ready to scale.", pause: false } } as const;
+
+  it("a 20% promotion of a PHP 300 test is held: PHP 180 over the 3 review days is less than the PHP 400 needed", () => {
+    const r = allowedMoves(input({ tests: [test(ready)] }));
+    expect(r.moves.filter((x) => x.kind === "budget_increase" || x.kind === "resume")).toEqual([]);
+    expect(r.holds.find((h) => h.subject === "Test 1")).toEqual({ subject: "Test 1", category: "capacity",
+      reason: "A 20% step on PHP 300.00 adds PHP 180.00 over the 3 review days, less than the PHP 400.00 needed to judge it. Raise Increase per step or the budget." });
+    // the owner's 50% step can be measured (PHP 450), and is offered
+    expect(allowedMoves(input({ step: 50, tests: [test(ready)] })).moves.map((x) => x.kind)).toEqual(["budget_increase"]);
+  });
+
+  it("a scaling ad set whose step cannot be measured is held the same way; a paused winner's resume is not a step", () => {
+    const small = line({ budget: 600 });
+    const r = allowedMoves(input({ scaling: [small] }));
+    expect(r.moves).toEqual([]);
+    expect(r.holds.find((h) => h.subject === "Ad set as_win")).toMatchObject({ category: "capacity",
+      reason: "A 20% step on PHP 600.00 adds PHP 360.00 over the 3 review days, less than the PHP 400.00 needed to judge it. Raise Increase per step or the budget." });
+    const winner = test({ ...ready, adsetStatus: "PAUSED", pausedAt: daysAgo(1) });
+    expect(allowedMoves(input({ tests: [winner] })).moves.map((x) => x.kind)).toEqual(["resume"]);
   });
 });
 
