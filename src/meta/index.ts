@@ -6,6 +6,7 @@ import { MetaApiError } from "./errors";
 import { GraphAdapter } from "./graph-adapter";
 import type { GraphClientHooks } from "./graph-client";
 import { checkBudget, recordCall } from "./guard";
+import { checkPost, journaled, type WriteScope } from "./journal";
 import { checkLane, laneForAccount, laneForConnection, recordUsage, type PriorityClass } from "./lanes";
 import type { MetaAdapter } from "./types";
 
@@ -35,10 +36,23 @@ export async function adapterForConnection(connectionId: string, priority: Prior
   if (c.adapter === "demo" && appEnv === "production") {
     throw new MetaApiError("permission", "Demo connections never run in production");
   }
-  const hooks = laneHooks(c.id, priority, db);
-  if (c.adapter === "demo") return new DemoAdapter(hooks);
+  // every write call of the adapter is journaled here, for the live adapter and the simulated twin alike (src/meta/journal.ts);
+  // `sent` counts requests that passed our own limits and left, so a write stopped before sending is journaled as refused
+  // A POST outside a journaled write call is refused before it leaves (checkPost), except the listed reads over POST.
+  let sent = 0;
+  const scope: WriteScope = { depth: 0 };
+  const lane = laneHooks(c.id, priority, db);
+  const hooks: GraphClientHooks = {
+    ...lane,
+    beforeRequest: async (method, path) => {
+      checkPost(scope, method, path);
+      await lane.beforeRequest?.(method, path);
+      sent += 1;
+    },
+  };
+  if (c.adapter === "demo") return journaled(new DemoAdapter(hooks), () => sent, scope);
   if (!c.token_ciphertext || !c.token_key_version) throw new MetaApiError("auth", "Connection has no stored token");
-  return new GraphAdapter(decryptSecret(c.token_ciphertext, c.token_key_version), hooks);
+  return journaled(new GraphAdapter(decryptSecret(c.token_ciphertext, c.token_key_version), hooks), () => sent, scope);
 }
 
 function laneFromPath(connectionId: string, path: string): string {

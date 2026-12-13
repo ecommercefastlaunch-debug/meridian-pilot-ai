@@ -1,6 +1,6 @@
 import Link from "next/link";
 import { usageFor } from "@/meta/guard";
-import { sql } from "@/lib/db";
+import { sql, withBrandScope } from "@/lib/db";
 import { env } from "@/lib/env";
 import { createBrandAction, disconnectAction, logoutAction } from "@/app/actions";
 import { requireUser } from "@/server/session";
@@ -13,6 +13,8 @@ import { BrandAssetSetup } from "@/ui/brand-assets";
 import { GoogleDrivePanel, MacWorkerPanel, type GoogleConnRow } from "@/ui/google-mac-panels";
 import { googleSignInAvailable } from "@/server/google-oauth";
 import { workerStatus } from "@/ui/worker-status";
+import { activityLine, activityState } from "@/domain/activity";
+import { untrustedText } from "@/lib/untrusted";
 
 interface Conn {
   id: string; environment: string; adapter: string; meta_user_name: string | null; scopes: string[]; declined_scopes: string[]; token_type: string | null; access_tier: string | null;
@@ -30,6 +32,16 @@ export default async function Connections({ searchParams }: { searchParams: Prom
       (select count(*) from meta_assets a where a.connection_id = c.id and a.kind = 'ad_account')::bigint as ad_accounts
     from meta_connections c where c.tenant_id = ${user.tenantId} and c.status <> 'disconnected' order by c.created_at`;
   const usage = new Map(await Promise.all(conns.map(async (c) => [c.id, await usageFor(sql(), c.id)] as const)));
+  // each brand ad account of each connection, with one plain line about Meta's activity log (no ids, never Meta's own text)
+  const activityLines = brands.length ? await withBrandScope(brands.map((b) => b.id), async (tx) => {
+    const rows = await tx<{ connection_id: string; brand_id: string; meta_id: string; name: string }[]>`
+      select ma.connection_id, ag.brand_id, ag.meta_id, ma.name from asset_grants ag join meta_assets ma on ma.id = ag.asset_id
+      where ag.kind = 'ad_account' and ma.tenant_id = ${user.tenantId} and ag.brand_id = any(${brands.map((b) => b.id)}) order by ma.name`;
+    return Promise.all(rows.map(async (a) => {
+      const st = await activityState(tx, a.brand_id, a.meta_id);
+      return { connectionId: a.connection_id, key: `${a.brand_id}:${a.meta_id}`, name: untrustedText(a.name, 80) || "Ad account", line: activityLine(st) };
+    }));
+  }) : [];
   const appEnv = env().APP_ENV;
   const isOwner = user.isTenantAdmin || Object.values(user.roles).includes("owner");
   const writeScopes: readonly string[] = SCOPE_SETS.manage;
@@ -101,6 +113,9 @@ export default async function Connections({ searchParams }: { searchParams: Prom
                       </div>
                     );
                   })()}
+                  {activityLines.filter((a) => a.connectionId === c.id).map((a) => (
+                    <div key={a.key} className="sm:col-span-2"><dt className="inline text-ink-soft">{a.name}: </dt><dd className="inline">{a.line}</dd></div>
+                  ))}
                 </dl>
                 <div className="mt-3 flex flex-wrap gap-3 border-t border-rule pt-3">
                   {c.adapter === "graph" && isOwner && c.status !== "active" ? <a className="underline underline-offset-2" href="/api/meta/oauth/start">Reconnect</a> : null}
