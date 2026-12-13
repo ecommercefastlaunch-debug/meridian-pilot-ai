@@ -31,6 +31,7 @@ import { CUTOFF_SYNC_BUDGET_MS, ensureFresh, type Freshness } from "./freshness"
 import { recordAfterExecuted } from "./record-after";
 import { POST_GONE, recheckPlans, revalidatePlans, SOURCE_CHANGED, sourceCheck } from "./revalidate";
 import { beginRun, finishRun, type Caller } from "./runs";
+import { calendarFrom, earliestStart, maxCommitment, MIN_START_LEAD_MINUTES, START_PASSED } from "./calendar";
 
 export { expireStalePlans } from "./expire";
 
@@ -238,7 +239,24 @@ async function settle(a: PlanActionRow, f: Finish): Promise<void> {
       where id = ${a.id} and exec_status = 'dispatched'
       returning ${tx.unsafe(REF_COLS)}`;
     if (row && NOT_RUN.includes(f.status)) await withdrawAction(tx, row, f.reason ?? f.status);
+    // a launch that failed before anything reached Meta (an error of ours on a retry, say) is withdrawn the same way, so no
+    // later sender can launch its prepared test without a live plan action. Anything on Meta, or unknown: Part 1's rule
+    // (the money stays held and the test is followed)
+    else if (row && f.status === "failed" && row.kind === "launch_test" && (await nothingSent(tx, row))) await withdrawAction(tx, row, f.reason ?? f.status);
   });
+}
+
+/** A cycle test prepared for this action that is still waiting to be sent, with nothing of it on Meta (or no test at all). */
+async function nothingSent(tx: Db, a: ActionRef): Promise<boolean> {
+  if (!a.idempotency_key) return false;
+  const [t] = await tx<{ state: string; batch_id: string | null; batch_status: string | null }[]>`
+    select t.state, t.batch_id, b.status as batch_status from discovery_tests t left join schedule_batches b on b.id = t.batch_id
+    where t.brand_id = ${a.brand_id} and t.idempotency_key = ${a.idempotency_key} and t.created_by = 'agent:cycle'`;
+  if (!t || t.state !== "launching") return false;
+  if (!t.batch_id) return true;
+  if (!["awaiting_approval", "approved"].includes(t.batch_status ?? "")) return false;
+  const made = await batchFootprint(tx, t.batch_id);
+  return made.ids.length === 0 && made.unsure.length === 0;
 }
 
 /** Records an action that was never claimed as not run (skipped, cancelled or expired), and withdraws what was prepared for it. */
@@ -458,8 +476,27 @@ export async function resolveCandidateKey(tx: Db, a: Pick<PlanActionRow, "brandI
   return rows.length === 1 && offeredCandidate(rows[0]) ? rows[0].key : null;
 }
 
+/**
+ * The reviewed calendar a launch sends (decisions 10 and 11): its stored start and end and most it can spend. An action stored
+ * before calendars has its end derived from its start with today's authorization and settings; blocked, it is not sent.
+ */
+async function launchCalendar(c: RunCtx, a: PlanActionRow, start: Date, daily: bigint): Promise<{ endAt: Date; maxSpendMinor: bigint } | { blocked: string }> {
+  if (a.endAt && a.maxCommitmentMinor !== null) return { endAt: a.endAt, maxSpendMinor: a.maxCommitmentMinor };
+  const s = await withSystem((tx) => getSettings(tx, c.brandId));
+  const cap = s.currency === c.plan.currency ? s.testMaxSpendMinor : null;
+  if (a.endAt) return { endAt: a.endAt, maxSpendMinor: maxCommitment(daily, Math.ceil((a.endAt.getTime() - start.getTime()) / 86_400_000), cap) };
+  const cal = calendarFrom(start, { dailyMinor: daily, testMaxDays: s.testMaxDays, maxSpendCapMinor: cap, authorizationExpiresAt: c.auth.expires_at ?? null, conversionLagHours: s.conversionLagHours });
+  return "blocked" in cal ? cal : { endAt: cal.endAt, maxSpendMinor: cal.maxCommitmentMinor };
+}
+
 async function runLaunch(c: RunCtx, a: PlanActionRow, markSent: () => void): Promise<void> {
   const daily = minor((a.proposed ?? {}).dailyBudgetMinor) ?? a.spendImpactMinor;
+  // the reviewed start is never moved: one too close (or passed) is not sent, nothing is made, and the candidate stays
+  // offered for the next plan. A prepared test of an earlier, deferred attempt is withdrawn (settle).
+  const start = a.startAt ?? earliestStart(c.plan.cycleDate);
+  if (start.getTime() < c.now.getTime() + MIN_START_LEAD_MINUTES * 60_000) return settle(a, { status: "skipped", reason: START_PASSED });
+  const cal = await launchCalendar(c, a, start, daily);
+  if ("blocked" in cal) return settle(a, { status: "skipped", reason: cal.blocked });
   const key = await withSystem((tx) => resolveCandidateKey(tx, a));
   if (!key) return settle(a, { status: "skipped", reason: LEGACY_ACTION });
   const testKey = a.idempotencyKey ?? `plan:${a.id}:v${c.plan.version}`;
@@ -508,7 +545,9 @@ async function runLaunch(c: RunCtx, a: PlanActionRow, markSent: () => void): Pro
   const standing: StandingApproval = { authorizationId: c.auth.id, adAccountId: c.plan.adAccountMetaId, approvedBy: c.auth.approved_by!, note: c.note, ruleRef: `cycle:${a.id}` };
   let made;
   try {
-    made = await withSystem((tx) => testCreative(tx, c.brandId, { candidateKey: key, dailyMinor: daily, key: testKey, actor: "agent:cycle", startAt: a.startAt, standing, livePost }));
+    made = await withSystem((tx) => testCreative(tx, c.brandId, {
+      candidateKey: key, dailyMinor: daily, key: testKey, actor: "agent:cycle", startAt: start, endAt: cal.endAt, maxSpendMinor: cal.maxSpendMinor, hypothesis: a.hypothesis ?? undefined, standing, livePost,
+    }));
   } catch (e) {
     if (e instanceof DiscoveryError || e instanceof UserError) return settle(a, { status: "skipped", reason: e.message });
     throw e;
@@ -517,10 +556,10 @@ async function runLaunch(c: RunCtx, a: PlanActionRow, markSent: () => void): Pro
   const [b] = t.batch_id ? await withSystem((tx) => tx<{ id: string; version: number; status: string; proposal_id: string | null }[]>`select id, version, status, proposal_id from schedule_batches where id = ${t.batch_id}`) : [];
   if (!b) return settle(a, { status: "failed", reason: "The test has no launch batch" });
   const receipt = async (outcome: string, detail: string) => {
-    const [it] = await withSystem((tx) => tx<{ campaign_meta_id: string | null; adset_meta_id: string | null; ad_meta_id: string | null; status: string; slot_start: Date | null }[]>`
-      select campaign_meta_id, adset_meta_id, ad_meta_id, status, slot_start from schedule_items where batch_id = ${b.id} order by created_at limit 1`);
+    const [it] = await withSystem((tx) => tx<{ campaign_meta_id: string | null; adset_meta_id: string | null; ad_meta_id: string | null; status: string; slot_start: Date | null; slot_end: Date | null }[]>`
+      select campaign_meta_id, adset_meta_id, ad_meta_id, status, slot_start, slot_end from schedule_items where batch_id = ${b.id} order by created_at limit 1`);
     return { proposal_id: b.proposal_id, test_id: t.id, batch_id: b.id, campaign: it?.campaign_meta_id ?? null, adset: it?.adset_meta_id ?? null, ad: it?.ad_meta_id ?? null,
-      item_status: it?.status ?? null, start: it?.slot_start?.toISOString() ?? null, outcome, detail, at: c.now.toISOString() };
+      item_status: it?.status ?? null, start: it?.slot_start?.toISOString() ?? null, end: it?.slot_end?.toISOString() ?? null, outcome, detail, at: c.now.toISOString() };
   };
   /** Settles the launch; a verified result (executed, failed or ambiguous) moves the test on at once (reconcileTests). */
   const settleLaunch = async (f: Finish) => {

@@ -971,7 +971,7 @@ describe("one sender, one clock (review fix round 1)", () => {
     const candidateKey = await launchKey();
     await expect(sys(async (tx) => {
       await tx`update meta_objects set status = 'PAUSED' where meta_id = ${TEST}`; // room for one more test
-      const { test } = await testCreative(tx, brand, { candidateKey, dailyMinor: PHP(300), key: "direct:standing-checks", actor: "agent:cycle", standing });
+      const { test } = await testCreative(tx, brand, { candidateKey, dailyMinor: PHP(300), key: "direct:standing-checks", actor: "agent:cycle", standing, startAt: at(D, "22:30"), endAt: at("2026-12-17", "22:30") });
       // the batch goes back to waiting for approval, as before the cycle approved it
       const [b] = await tx<{ proposal_id: string }[]>`select proposal_id from schedule_batches where id = ${test.batch_id}`;
       await tx`update proposals set status = 'cancelled' where id = ${b.proposal_id}`;
@@ -1063,7 +1063,11 @@ describe("fix wave (R31)", () => {
 
   it("a launch deferred mid-dispatch survives an 18:00-slot refresh after 10 PM and the next cutoff call", async () => {
     const launch = await launchMove();
-    await published([moveOf("pause", TEST), launch]);
+    const p = await published([moveOf("pause", TEST), launch]);
+    // the owner starts it at 11:00 PM, so the 10:15 PM call is still more than 15 minutes before its start
+    const start = at(D, "23:00");
+    const v2 = await sys((tx) => editAction(tx, brand, owner, byMove(p.actions, launch).id, { startAt: start }, at(D, "20:30")));
+    await review(byMove((await plans()).find((x) => x.id === v2.id)!.actions, launch), "approve");
     const lane = countingFactory({ fail: { [acct]: () => new LaneDeferred(`meta:${acct}`, Date.now() + 60_000, "Meta asked us to wait") } });
     await cutoff(TEN, lane.factory);
     const a = byMove(await actionsNow(), launch);
@@ -1072,19 +1076,86 @@ describe("fix wave (R31)", () => {
       select c.status from discovery_tests t join discovery_candidates c on c.id = t.candidate_id where t.brand_id = ${brand} and t.idempotency_key = ${a.idempotencyKey}`;
     expect(own.status).toBe("testing");
     // its candidate is now "testing" through this action's own test; the late refresh (still the 18:00 slot) must leave the
-    // executing plan alone. Both calls stay before the test's scheduled start (10:30 PM), so the launch can still be sent.
+    // executing plan alone. Both calls stay more than 15 minutes before the test's reviewed start (11:00 PM), so it can still be sent.
     await setNow(at(D, "22:10"));
     const r = await refreshData(brand, at(D, "22:10"), { caller: "test", factory: countingFactory().factory });
     expect(r.flagged).toEqual([]);
     const mid = byMove(await actionsNow(), launch);
-    expect({ review: mid.reviewStatus, exec: mid.execStatus }).toEqual({ review: "pending", exec: "deferred" });
+    expect({ review: mid.reviewStatus, exec: mid.execStatus }).toEqual({ review: "approved", exec: "deferred" });
     const testState = async () => (await db()<{ state: string }[]>`select state from discovery_tests where brand_id = ${brand} and idempotency_key = ${a.idempotencyKey}`)[0].state;
     expect(await testState()).not.toBe("cancelled");
     // Meta answers again: the next call sends it
     await cutoff(at(D, "22:15"), countingFactory().factory);
     const done = byMove(await actionsNow(), launch);
-    expect({ review: done.reviewStatus, exec: done.execStatus }).toEqual({ review: "pending", exec: "executed" });
+    expect({ review: done.reviewStatus, exec: done.execStatus }).toEqual({ review: "approved", exec: "executed" });
     expect(await testState()).not.toBe("cancelled");
+    // the reviewed start was never re-dated by the retry; the ad set ends 5 days after it
+    const [adset] = await db()<{ s: string; e: string }[]>`select data->>'start_time' as s, data->>'end_time' as e from demo_meta_state where kind = 'adset' and meta_id = ${(done.receipt as { adset: string }).adset}`;
+    expect([new Date(adset.s), new Date(adset.e)]).toEqual([start, new Date(start.getTime() + 5 * 86_400_000)]);
+  });
+
+  it("a deferred launch whose reviewed start is under 15 minutes away at the retry is skipped, never re-dated, and its prepared test withdrawn", async () => {
+    const launch = await launchMove();
+    await published([moveOf("pause", TEST), launch]);
+    const lane = countingFactory({ fail: { [acct]: () => new LaneDeferred(`meta:${acct}`, Date.now() + 60_000, "Meta asked us to wait") } });
+    await cutoff(TEN, lane.factory);
+    const a = byMove(await actionsNow(), launch);
+    expect(a.execStatus).toBe("deferred");
+    // 10:20 PM: the reviewed 10:30 PM start is 10 minutes away
+    const c = countingFactory();
+    await cutoff(at(D, "22:20"), c.factory);
+    expect(byMove(await actionsNow(), launch)).toMatchObject({ execStatus: "skipped", skipReason: "Its start time passed before it could be sent", startAt: at(D, "22:30") });
+    expect(c.writes).toEqual([]);
+    const [t] = await db()<{ state: string; batch: string; cand: string }[]>`select t.state, b.status as batch, c.status as cand from discovery_tests t
+      join schedule_batches b on b.id = t.batch_id join discovery_candidates c on c.id = t.candidate_id where t.brand_id = ${brand} and t.idempotency_key = ${a.idempotencyKey}`;
+    expect(t).toEqual({ state: "cancelled", batch: "cancelled", cand: "eligible" }); // the next plan can offer it again
+  });
+
+  it("copy flagged for a person between a deferred attempt and its retry: nothing launches, the claims reason is given, the prepared test is withdrawn", async () => {
+    const launch = await launchMove();
+    const p = await published([moveOf("pause", TEST), launch]);
+    const v2 = await sys((tx) => editAction(tx, brand, owner, byMove(p.actions, launch).id, { startAt: at(D, "23:00") }, at(D, "20:30")));
+    await review(byMove((await plans()).find((x) => x.id === v2.id)!.actions, launch), "approve");
+    const lane = countingFactory({ fail: { [acct]: () => new LaneDeferred(`meta:${acct}`, Date.now() + 60_000, "Meta asked us to wait") } });
+    await cutoff(TEN, lane.factory); // the pre-dispatch re-check passed; the launch waits for Meta
+    const a = byMove(await actionsNow(), launch);
+    expect(a.execStatus).toBe("deferred");
+    // the planned candidate's own copy variant
+    const [own] = await db()<{ variant_id: string }[]>`select variant_id from discovery_candidates where brand_id = ${brand} and key = ${a.candidateKey}`;
+    await db()`update variants set internal_screening = 'needs_review' where id = ${own.variant_id}`;
+    try {
+      const c = countingFactory();
+      await cutoff(at(D, "22:15"), c.factory);
+      expect(byMove(await actionsNow(), launch)).toMatchObject({ execStatus: "skipped", skipReason: "The claims check asked a person to read this copy; the daily cycle does not approve it" });
+      expect(c.writes).toEqual([]);
+      const [t] = await db()<{ state: string; batch: string }[]>`select t.state, b.status as batch from discovery_tests t join schedule_batches b on b.id = t.batch_id
+        where t.brand_id = ${brand} and t.idempotency_key = ${a.idempotencyKey}`;
+      expect(t).toEqual({ state: "cancelled", batch: "cancelled" });
+    } finally {
+      await db()`update variants set internal_screening = 'passed' where id = ${own.variant_id}`;
+    }
+  });
+
+  it("an ad set whose end on Meta differs from the approved one is never switched on", async () => {
+    const launch = await launchMove();
+    await published([moveOf("pause", TEST), launch]);
+    const activated: string[] = [];
+    // Meta keeps a different end time than the one sent (an hour later)
+    const h = hookFactory((prop, args) => {
+      if (prop === "createAdSet") {
+        const spec = args[1] as { endTime?: string };
+        if (spec.endTime) spec.endTime = new Date(Date.parse(spec.endTime) + 3_600_000).toISOString();
+      }
+      if (prop === "setStatus" && args[2] === "ACTIVE") activated.push(String(args[1]));
+    });
+    await cutoff(TEN, h.factory);
+    const a = byMove(await actionsNow(), launch);
+    expect(activated).toEqual([]);
+    // the launch fails saying why; nothing can spend, so its money is not held
+    expect(a.execStatus).toBe("failed");
+    expect(a.skipReason).toMatch(/^Read-back before switching on did not match: the end time of ad set \S+ on Meta differs from the approved one\. Nothing was switched on\./);
+    const proposal = (a.receipt as { proposal_id: string }).proposal_id;
+    expect((await db()`select count(*)::int as n from budget_reservations where proposal_id = ${proposal} and status = 'held'`)[0].n).toBe(0);
   });
 
   it("C1: a wait before anything reached Meta is still only deferred", async () => {

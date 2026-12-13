@@ -155,6 +155,9 @@ export async function executeFolderBatch(batchId: string, version: number, facto
 
     let activated = false;
     const problems = [...res.problems];
+    // the paused read-back (budget, start, end, status, targeting) did not match what was approved: nothing is switched on,
+    // and the batch fails saying why, never reported as scheduled (the drafts stay paused on Meta for correction)
+    if (activationEnabled() && problems.length) return await failBatch(batch, p, items, `Read-back before switching on did not match: ${problems.join(", ")}. Nothing was switched on.`, false, res, adapter);
     if (activationEnabled() && problems.length === 0) {
       switchingOn = true;
       // ads first, then the ad set and campaign we created. Meta holds delivery until the start time.

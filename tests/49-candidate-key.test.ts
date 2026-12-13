@@ -258,7 +258,47 @@ describe("a changed or missing source removes the launch", () => {
       select t.state, b.status as batch, p.status as proposal, t.state = any(${["launching", "testing", "unknown", "queued"]}) as committed
       from discovery_tests t join schedule_batches b on b.id = t.batch_id join proposals p on p.id = b.proposal_id where t.id = ${t.id}`;
     expect(after).toEqual({ state: "cancelled", batch: "cancelled", proposal: "cancelled", committed: false }); // its money is no longer held
+    // nor is any reservation of its batch's proposal (the deferred attempt released it before anything reached Meta)
+    expect((await db()`select count(*)::int as n from budget_reservations r join schedule_batches b on b.proposal_id = r.proposal_id
+      where b.id = ${t.batch_id} and r.status = 'held'`)[0].n).toBe(0);
     expect(c.writes).toEqual([]);
+  });
+
+  it("a launch that fails on its retry with nothing on Meta has its prepared test withdrawn; with something on Meta it is kept and its money held", async () => {
+    const lane = () => countingFactory({ fail: { [acct]: () => new LaneDeferred(`meta:${acct}`, Date.now() + 60_000, "Meta asked us to wait") } });
+    // an error of ours (not Meta's answer) on the retry's post read: the action fails
+    const bug = () => countingFactory({ fail: { demo_page_rd: () => new Error("a bug of ours") } });
+    const testOf = async (key: string | null) => (await db()<{ id: string; state: string; batch_id: string; batch: string; proposal_id: string }[]>`
+      select t.id, t.state, t.batch_id, b.status as batch, b.proposal_id from discovery_tests t join schedule_batches b on b.id = t.batch_id where t.brand_id = ${brand} and t.idempotency_key = ${key}`)[0];
+
+    // nothing on Meta: the test, its batch and its approval are withdrawn like a skipped launch's, and no money is held
+    const DAY = "2026-12-26";
+    const a = await planned("demo_page_rd_916", DAY);
+    await cutoff(at(DAY, "22:00"), lane().factory);
+    expect((await actionOf(a.id)).execStatus).toBe("deferred");
+    const c = bug(); await cutoff(at(DAY, "22:05"), c.factory);
+    expect(await actionOf(a.id)).toMatchObject({ execStatus: "failed", skipReason: "a bug of ours" });
+    const t = await testOf(a.idempotencyKey);
+    expect({ state: t.state, batch: t.batch }).toEqual({ state: "cancelled", batch: "cancelled" });
+    expect((await db()`select status from proposals where id = ${t.proposal_id}`)[0].status).toBe("cancelled");
+    expect((await db()`select count(*)::int as n from budget_reservations where proposal_id = ${t.proposal_id} and status = 'held'`)[0].n).toBe(0);
+    expect(c.writes).toEqual([]);
+
+    // part of it on Meta (an earlier attempt's campaign, recorded with its money): Part 1's rule, it stays followed and held
+    const DAY2 = "2026-12-27";
+    const b = await planned("demo_page_rd_917", DAY2);
+    await cutoff(at(DAY2, "22:00"), lane().factory);
+    const u = await testOf(b.idempotencyKey);
+    const [launch] = await db()<{ launch_id: string; tenant_id: string }[]>`select b.launch_id, br.tenant_id from schedule_batches b join brands br on br.id = b.brand_id where b.id = ${u.batch_id}`;
+    await db()`insert into launch_steps (launch_id, brand_id, step_key, status, meta_id, client_ref) values (${launch.launch_id}, ${brand}, 'campaign', 'done', 'demo_c_partial', 'seed')`;
+    await db()`insert into budget_reservations (brand_id, tenant_id, proposal_id, ad_account_meta_id, currency, daily_delta_minor, account_date, status)
+      values (${brand}, ${launch.tenant_id}, ${u.proposal_id}, ${acct}, 'PHP', ${PHP(300)}, ${DAY2}, 'held')`;
+    await cutoff(at(DAY2, "22:05"), bug().factory);
+    expect((await actionOf(b.id)).execStatus).toBe("failed");
+    const kept = await testOf(b.idempotencyKey);
+    expect(kept.state).not.toBe("cancelled");
+    expect(kept.batch).not.toBe("cancelled");
+    expect((await db()`select count(*)::int as n from budget_reservations where proposal_id = ${u.proposal_id} and status = 'held'`)[0].n).toBe(1);
   });
 
   it("a queued post test whose post left its library row fails with the reason, not a crash", async () => {

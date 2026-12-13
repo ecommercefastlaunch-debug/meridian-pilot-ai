@@ -426,7 +426,7 @@ describe("a Manila day", () => {
     expect(m.writes).toEqual([]);
   });
 
-  it("the midnight boundary: a 23:50 cutoff runs on today's account day, a 00:10 refresh on tomorrow's", async () => {
+  it("the midnight boundary: a 23:50 cutoff runs on today's account day, a 00:10 refresh on tomorrow's; the late launch is skipped, not moved", async () => {
     const m = countMeta();
     let launch = "";
     await noonPlan((e) => [PAUSE_TEST, PAUSE_LOSER, RAISE_READY, (launch = launchMoveOf(e))]);
@@ -439,8 +439,8 @@ describe("a Manila day", () => {
     await routine("23:50", "run_cutoff");
     const [plan] = await plans();
     expect(plan.status).toBe("done");
-    expect(plan.actions.map((a) => a.execStatus)).toEqual(["executed", "executed", "executed", "executed"]);
-    expectOneWriteEach(m.writes, plan.actions);
+    expect(plan.actions.map((a) => a.execStatus)).toEqual(["executed", "executed", "executed", "skipped"]);
+    expectOneWriteEach(m.writes, plan.actions.filter((a) => a.execStatus === "executed"));
     // the increase the 23:50 cutoff ran: reserved on the account day the cutoff ran in, executed at the cycle's clock
     const increase = byMove(plan.actions, RAISE_READY);
     const [reservation] = await db()<{ account_date: string }[]>`select account_date::text from budget_reservations where proposal_id = ${increase.proposalId}`;
@@ -449,13 +449,9 @@ describe("a Manila day", () => {
     expect(Math.abs(proposal.executed_at.getTime() - at(D, "23:50").getTime())).toBeLessThan(5 * 60_000);
     const [cutRun] = await db()<{ slot: Date; status: string }[]>`select slot, status from cycle_runs where brand_id = ${brand} and routine = 'cutoff'`;
     expect(cutRun).toEqual({ slot: at(D, "22:00"), status: "done" });
-    // the test starts 30 minutes later, 00:20 Manila on the 2nd (still the 1st in UTC): its money is reserved on the
-    // account-local date, the 2nd
-    const r = byMove(plan.actions, launch).receipt as { start: string; proposal_id: string };
-    expect(new Date(r.start) >= at(NEXT, "00:20") && new Date(r.start) < at(NEXT, "00:22")).toBe(true);
-    expect(r.start.slice(0, 10)).toBe(D);
-    const [res] = await db()<{ account_date: string }[]>`select account_date::text from budget_reservations where proposal_id = ${r.proposal_id}`;
-    expect(res.account_date).toBe(NEXT);
+    // the test's reviewed start (10:30 PM) passed before it could be sent: it is skipped, never moved past midnight
+    expect(byMove(plan.actions, launch)).toMatchObject({ execStatus: "skipped", skipReason: "Its start time passed before it could be sent" });
+    expect(m.writes.some((w) => w.startsWith("createCampaign:"))).toBe(false);
 
     // 00:10: the refresh belongs to tomorrow's midnight slot and syncs tomorrow's account day; the learning call still
     // belongs to last night's 11 PM slot

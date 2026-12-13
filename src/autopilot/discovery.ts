@@ -19,6 +19,7 @@ import { getSettings, type AutopilotSettings } from "./settings";
 import { proposeChange } from "./act";
 import { recordDecision } from "./decisions";
 import { batchFootprint } from "@/cycle/expire";
+import { MIN_START_LEAD_MINUTES, START_PASSED } from "@/cycle/calendar";
 
 /**
  * Discovery tests: always looking for the next ad worth scaling.
@@ -411,8 +412,17 @@ export interface OneTestResult { test: TestRow; funded: boolean; constraint: str
 export async function testCreative(tx: Db, brandId: string, req: {
   /** The one candidate (discovery_candidates.key) the plan chose: never another candidate of the same asset. */
   candidateKey: string; dailyMinor: bigint; key: string; actor: string;
-  /** A future start chosen in the plan; the ad set's start_time on Meta. Null: 30 minutes from now. */
+  /**
+   * A future start chosen in the plan; the ad set's start_time on Meta. Null: 30 minutes from now (only without `standing`).
+   * Under `standing` both startAt and endAt are the reviewed calendar and are required: they are saved exactly, never moved.
+   */
   startAt?: Date | null;
+  /** The reviewed end (the ad set's end_time on Meta); the test's days are ceil((endAt - startAt) / 24 h). */
+  endAt?: Date | null;
+  /** The reviewed most the test can spend (the plan action's max_commitment_minor): the test's max_spend_minor. */
+  maxSpendMinor?: bigint;
+  /** The reviewed hypothesis (the plan action's text, stored on the test as it is). */
+  hypothesis?: string;
   /**
    * The daily cycle's standing authorization (Ruling R16). The test runs in that account, is approved in the same
    * transaction or not created at all (no queueing, no waiting), and is approved by the owner who gave the authorization.
@@ -451,7 +461,8 @@ export async function testCreative(tx: Db, brandId: string, req: {
   if (c.status === "excluded") throw new DiscoveryError("You excluded this creative from testing");
   const fund = room.allocationMinor - room.committedMinor >= req.dailyMinor;
   if (req.standing && !fund) throw new DiscoveryError("Not enough room in today's budget");
-  const t = await createTest(tx, s, c, { key: req.key, actor: req.actor, launch: fund, policyKey: policy.versionKey, now, dailyMinor: req.dailyMinor, startAt: req.startAt ?? null, standing: req.standing, livePost: req.livePost });
+  const t = await createTest(tx, s, c, { key: req.key, actor: req.actor, launch: fund, policyKey: policy.versionKey, now, dailyMinor: req.dailyMinor, startAt: req.startAt ?? null, endAt: req.endAt ?? null,
+    maxSpendMinor: req.maxSpendMinor, hypothesis: req.hypothesis, standing: req.standing, livePost: req.livePost });
   const constraint = fund ? null : `Queued: ${formatMoney(room.committedMinor, room.currency)} of the ${formatMoney(room.allocationMinor, room.currency)} testing budget is already committed, so it starts when a slot frees up`;
   await audit(tx, { brandId, actor: req.actor, action: "autopilot.creative_test", target: t.id, detail: { candidate: c.key, asset: c.asset_id, post: c.post_id, funded: fund, daily: req.dailyMinor.toString(), key: req.key } });
   return { test: t, funded: fund, constraint, duplicate: false };
@@ -475,9 +486,13 @@ export function hypothesisFor(c: { source: Candidate["source"]; sourceRef: strin
     : `Drive creative ${c.sourceRef} with the hook "${hook || "(no text)"}" can sell ${c.offerName} at or below the cost per purchase limit when run on its own to ${c.audienceName}.`;
 }
 
-interface LaunchOpts { startAt?: Date | null; standing?: StandingApproval; livePost?: PagePost | PostGone }
+interface LaunchOpts { startAt?: Date | null; endAt?: Date | null; standing?: StandingApproval; livePost?: PagePost | PostGone }
 
-async function createTest(tx: Db, s: AutopilotSettings, c: Candidate, o: { key: string; actor: string; launch: boolean; policyKey: string; now: Date; dailyMinor?: bigint } & LaunchOpts): Promise<TestRow> {
+const DAY_MS = 86_400_000;
+
+async function createTest(tx: Db, s: AutopilotSettings, c: Candidate, o: { key: string; actor: string; launch: boolean; policyKey: string; now: Date; dailyMinor?: bigint; maxSpendMinor?: bigint; hypothesis?: string } & LaunchOpts): Promise<TestRow> {
+  // a cycle test runs exactly the reviewed calendar: without one it is not created (the next plan offers it again)
+  if (o.standing && (!o.startAt || !o.endAt)) throw new DiscoveryError(START_PASSED);
   if (!c.offer_id) throw new DiscoveryError("No in-scope offer for this creative");
   const [offer] = await tx<{ id: string; name: string; approved_urls: string[]; markets: string[]; default_page_meta_id: string | null; default_ig_meta_id: string | null }[]>`
     select id, name, approved_urls, markets, default_page_meta_id, default_ig_meta_id from offers where id = ${c.offer_id}`;
@@ -496,7 +511,7 @@ async function createTest(tx: Db, s: AutopilotSettings, c: Candidate, o: { key: 
     destination = offer.approved_urls.find((u) => norm(u) === norm(src.ctaLink)) ?? null;
     sourceRef = src.postId;
   }
-  const hypothesis = hypothesisFor({ source: c.source, sourceRef: c.source === "post" ? sourceRef : c.video_id ?? c.asset_id ?? "", hook: c.hook, offerName: offer.name, audienceName: BROAD_AUDIENCE.name });
+  const hypothesis = (o.standing ? o.hypothesis : undefined) ?? hypothesisFor({ source: c.source, sourceRef: c.source === "post" ? sourceRef : c.video_id ?? c.asset_id ?? "", hook: c.hook, offerName: offer.name, audienceName: BROAD_AUDIENCE.name });
   if (!pageId) throw new DiscoveryError(`The offer "${offer.name}" has no default Facebook Page`);
   if (!destination) throw new DiscoveryError(`No approved landing page of "${offer.name}" matches this creative`);
   const markets = s.markets.length ? s.markets : offer.markets;
@@ -504,21 +519,27 @@ async function createTest(tx: Db, s: AutopilotSettings, c: Candidate, o: { key: 
 
   let daily = o.dailyMinor ?? s.testDailyMinor!;
   let maxSpend = s.testMaxSpendMinor!;
+  let maxDays = s.testMaxDays;
   if (o.standing) {
     if (o.dailyMinor === undefined) throw new DiscoveryError(CONFIRM_TEST_AMOUNT);
     daily = o.dailyMinor;
-    // the test's total: its days at its daily amount, lowered to the brand's max spend only when that is in this account's currency
-    maxSpend = daily * BigInt(s.testMaxDays);
-    if (s.currency === ctx.currency && s.testMaxSpendMinor && s.testMaxSpendMinor < maxSpend) maxSpend = s.testMaxSpendMinor;
+    // the reviewed calendar's days, and its reviewed most it can spend; never recomputed from today's settings
+    maxDays = Math.ceil((o.endAt!.getTime() - o.startAt!.getTime()) / DAY_MS);
+    if (o.maxSpendMinor !== undefined) maxSpend = o.maxSpendMinor;
+    else {
+      // the test's total: its days at its daily amount, lowered to the brand's max spend only when that is in this account's currency
+      maxSpend = daily * BigInt(maxDays);
+      if (s.currency === ctx.currency && s.testMaxSpendMinor && s.testMaxSpendMinor < maxSpend) maxSpend = s.testMaxSpendMinor;
+    }
   }
   const [t] = await tx<TestRow[]>`
     insert into discovery_tests (brand_id, candidate_id, offer_id, ad_account_meta_id, currency, source, source_ref, hypothesis, slot_reason, daily_budget_minor, max_spend_minor, max_days,
       state, state_reason, idempotency_key, created_by)
-    values (${s.brandId}, ${c.id}, ${offer.id}, ${account}, ${ctx.currency}, ${c.source}, ${sourceRef}, ${hypothesis}, ${c.reasons.join("; ")}, ${daily}, ${maxSpend}, ${s.testMaxDays},
+    values (${s.brandId}, ${c.id}, ${offer.id}, ${account}, ${ctx.currency}, ${c.source}, ${sourceRef}, ${hypothesis}, ${c.reasons.join("; ")}, ${daily}, ${maxSpend}, ${maxDays},
       ${o.launch ? "launching" : "queued"}, ${o.launch ? "Creating the campaign, ad set and ad (paused until scheduled)" : "Waiting for a free test slot"}, ${o.key}, ${o.actor})
     returning *`;
   await tx`update discovery_candidates set status = 'testing' where id = ${c.id}`;
-  if (o.launch) await launchTest(tx, s, t, { pageId, igId: offer.default_ig_meta_id, destination, markets, policyKey: o.policyKey, now: o.now, startAt: o.startAt, standing: o.standing, livePost: o.livePost });
+  if (o.launch) await launchTest(tx, s, t, { pageId, igId: offer.default_ig_meta_id, destination, markets, policyKey: o.policyKey, now: o.now, startAt: o.startAt, endAt: o.endAt, standing: o.standing, livePost: o.livePost });
   return (await tx<TestRow[]>`select * from discovery_tests where id = ${t.id}`)[0];
 }
 
@@ -562,7 +583,7 @@ async function launchTest(tx: Db, s: AutopilotSettings, t: TestRow, o: { pageId:
     const live = o.livePost;
     await recheckPosts(tx, s.brandId, batchId, { getPost: async () => live });
   }
-  const r = await tryApprove(tx, s, t.id, o.policyKey, { standing: o.standing, startAt: o.startAt });
+  const r = await tryApprove(tx, s, t.id, o.policyKey, { standing: o.standing, startAt: o.startAt, endAt: o.endAt });
   if (o.standing && r !== "approved") {
     // a cycle test is approved now or not at all: the caller's transaction rolls back and nothing is kept
     const [x] = await tx<{ state_reason: string | null }[]>`select state_reason from discovery_tests where id = ${t.id}`;
@@ -570,20 +591,37 @@ async function launchTest(tx: Db, s: AutopilotSettings, t: TestRow, o: { pageId:
   }
 }
 
-/** o.approvedBy: under a standing authorization, the owner who gave it saves the settings (never nobody). */
-async function saveTestSettings(tx: Db, s: AutopilotSettings, t: TestRow, batchId: string, o: { pageId: string; igId: string | null; destination: string; markets: string[]; now: Date; startAt?: Date | null; approvedBy?: string }) {
+/**
+ * o.approvedBy: under a standing authorization, the owner who gave it saves the settings (never nobody). Under `standing` the
+ * reviewed start and end are saved exactly (a start less than MIN_START_LEAD_MINUTES away is START_PASSED, never moved, and a
+ * calendar the account's clock cannot hold to the minute is refused); otherwise the start is 30 minutes from now or the
+ * planned start if later, and the test runs for its max days.
+ */
+async function saveTestSettings(tx: Db, s: AutopilotSettings, t: TestRow, batchId: string, o: { pageId: string; igId: string | null; destination: string; markets: string[]; now: Date; startAt?: Date | null; endAt?: Date | null; standing?: StandingApproval; approvedBy?: string }) {
   const ctx = await accountContext(tx, s.brandId, t.ad_account_meta_id);
   const tz = ctx!.timezone!;
-  // start 30 minutes from now (account-local), so Meta can review the ad, or at the planned start if that is later; run for the test's max days
-  const soonest = new Date(o.now.getTime() + 30 * 60_000);
-  const start = o.startAt && o.startAt > soonest ? o.startAt : soonest;
+  let start: Date;
+  let end: { date: string; time: string } | null = null;
+  if (o.standing) {
+    if (!o.startAt || !o.endAt || o.startAt.getTime() < o.now.getTime() + MIN_START_LEAD_MINUTES * 60_000) throw new DiscoveryError(START_PASSED);
+    start = o.startAt;
+    end = { date: localDate(tz, o.endAt), time: localTime(tz, o.endAt) };
+  } else {
+    const soonest = new Date(o.now.getTime() + 30 * 60_000);
+    start = o.startAt && o.startAt > soonest ? o.startAt : soonest;
+  }
   const startDate = localDate(tz, start);
   const startTime = localTime(tz, start);
-  await saveFolderSettings(tx, s.brandId, batchId, {
+  const { templateId } = await saveFolderSettings(tx, s.brandId, batchId, {
     adAccountId: t.ad_account_meta_id, pageId: o.pageId, igId: o.igId, destinationUrl: o.destination, countries: o.markets, ageMin: 18, ageMax: 65, placements: "advantage",
-    budgetBasis: "daily", budgetMinor: BigInt(t.daily_budget_minor), startDate, startTime, endDate: addDaysLocal(startDate, t.max_days), endTime: startTime,
+    budgetBasis: "daily", budgetMinor: BigInt(t.daily_budget_minor), startDate, startTime, endDate: end?.date ?? addDaysLocal(startDate, t.max_days), endTime: end?.time ?? startTime,
     campaignMode: "new", namingPattern: `{offer} · Discovery ${t.id.slice(0, 8)} · {date}`,
   }, o.approvedBy ?? (await ownerId(tx, s))!, { system: true });
+  if (o.standing) {
+    // the instants saved must be the reviewed ones exactly (the settings hold account-local minutes)
+    const [saved] = await tx<{ start_at: Date; end_at: Date }[]>`select start_at, end_at from launch_templates where id = ${templateId}`;
+    if (saved.start_at.getTime() !== o.startAt!.getTime() || saved.end_at.getTime() !== o.endAt!.getTime()) throw new DiscoveryError("The test's reviewed start or end cannot be set exactly in this account's time zone");
+  }
 }
 
 async function ownerId(tx: Db, s: AutopilotSettings): Promise<string | null> {
@@ -601,10 +639,12 @@ export async function tryApprove(tx: Db, s: AutopilotSettings, testId: string, p
   for (const it of items) await refreshReadiness(tx, it.id);
   const sum = await approvalSummary(tx, t.batch_id);
   if (sum.blockers.some((x) => x.startsWith("The start time is too close"))) {
+    // a cycle test never moves its reviewed start: it is not sent, and the next plan offers the creative again
+    if (opts.standing) throw new DiscoveryError(START_PASSED);
     // the row took longer to get ready than the start allowed: move the start, then try again next tick
     const [offer] = await tx<{ default_page_meta_id: string | null; default_ig_meta_id: string | null; markets: string[] }[]>`select default_page_meta_id, default_ig_meta_id, markets from offers where id = ${t.offer_id}`;
     const [tmpl] = await tx<{ page_meta_id: string; ig_meta_id: string | null; destination_url: string; countries: string[] }[]>`select page_meta_id, ig_meta_id, destination_url, countries from launch_templates where id = ${b.template_id}`;
-    await saveTestSettings(tx, s, t, t.batch_id, { pageId: tmpl?.page_meta_id ?? offer.default_page_meta_id!, igId: tmpl?.ig_meta_id ?? offer.default_ig_meta_id, destination: tmpl.destination_url, markets: tmpl.countries, now: await appNow(tx), startAt: opts.startAt, approvedBy: opts.standing?.approvedBy });
+    await saveTestSettings(tx, s, t, t.batch_id, { pageId: tmpl?.page_meta_id ?? offer.default_page_meta_id!, igId: tmpl?.ig_meta_id ?? offer.default_ig_meta_id, destination: tmpl.destination_url, markets: tmpl.countries, now: await appNow(tx), startAt: opts.startAt });
     return "waiting";
   }
   if (sum.blockers.length) {

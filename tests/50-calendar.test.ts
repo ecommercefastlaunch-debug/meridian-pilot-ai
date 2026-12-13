@@ -1,9 +1,16 @@
 import { beforeAll, describe, expect, it } from "vitest";
-import { db, sys } from "./helpers";
-import { at, cycleBrand, cycleSeed, launchMoveId, setNow, stampSync } from "./cycle-helpers";
+import { db, drain, sys } from "./helpers";
+import { makeDemoVideo } from "@/demo/seed";
+import { FixtureDriveClient } from "@/drive/fixture";
+import { createGoogleConnection } from "@/drive/inbox";
+import { createFolderBatch } from "@/launch/batch";
+import { syncLocalAssets } from "@/library/sync";
+import { refreshCandidates } from "@/autopilot/discovery";
+import { at, baseAuthorization, countingFactory, cycleBrand, cycleSeed, launchMoveId, setNow, stampSync } from "./cycle-helpers";
+import { saveCycleAuthorization } from "@/cycle/authorization";
 import type { DemoIds } from "@/demo/seed";
 import { decisionEvidence } from "@/cycle/evidence";
-import { currentPlans, editAction, publishPlans, submitPlan, toAction, type PlanActionRow } from "@/cycle/plans";
+import { currentPlans, editAction, publishPlans, reviewAction, submitPlan, toAction, type PlanActionRow } from "@/cycle/plans";
 import { revalidatePlans } from "@/cycle/revalidate";
 import { runCutoff } from "@/cycle/cutoff";
 import { getSettings } from "@/autopilot/settings";
@@ -41,6 +48,14 @@ beforeAll(async () => {
 async function plan(moveIds: string[], day = D) {
   // an earlier case's cycle test is over, so its budget leaves room for this day's test
   await db()`update discovery_tests set state = 'cancelled' where brand_id = ${brand} and state <> 'cancelled'`;
+  await db()`update budget_reservations set status = 'released' where brand_id = ${brand} and status in ('held', 'committed')`;
+  // and its ad set no longer spends
+  await db()`update meta_objects set status = 'PAUSED', effective_status = 'PAUSED' where brand_id = ${brand} and level = 'adset'
+    and meta_id in (select adset_meta_id from discovery_tests where brand_id = ${brand} and created_by = 'agent:cycle' and adset_meta_id is not null)`;
+  await db()`update schedule_items set status = 'completed' where brand_id = ${brand} and status in ('meta_scheduled', 'eligible', 'delivering')`;
+  // one plan per account and Manila day, one cutoff per slot: an earlier case's plan of this day and its run are removed
+  await db()`delete from daily_plans where brand_id = ${brand} and ad_account_meta_id = ${acct} and cycle_date = ${day}`;
+  await db()`delete from cycle_runs where brand_id = ${brand} and routine = 'cutoff'`;
   await setNow(at(day, "12:00"));
   const { rejected } = await sys((tx) => submitPlan(tx, brand, { account: acct, summary: "Calendar case", actions: moveIds.map((m) => ({ move_id: m })) }, at(day, "12:00"), "test"));
   expect(rejected).toEqual([]);
@@ -152,5 +167,125 @@ describe("the noon plan sets the calendar", () => {
     // nothing for another kind, or a launch stored before the calendar existed
     expect(calendarLine({ kind: "pause", startAt: null, endAt: null, proposed: {}, maxCommitmentMinor: null }, "PHP")).toBeNull();
     expect(calendarLine({ kind: "launch_test", startAt: null, endAt: null, proposed: { dailyBudgetMinor: "30000" }, maxCommitmentMinor: null }, "PHP")).toBeNull();
+  });
+});
+
+// ------------------------------------------------------------------ the cutoff sends the stored calendar (A5; decisions 10 and 11)
+
+describe("the cutoff sends the stored calendar and never moves a start", () => {
+  const NEXT = "2026-12-13";
+  const NEXT2 = "2026-12-14";
+  const IDENTITY = "inbox@demo-project.iam.gserviceaccount.com";
+
+  beforeAll(async () => {
+    // three Drive creatives, imported and prepared (the copy passes the claims check), so a test can really launch; the
+    // seeded rows above have no media file behind them and are no longer offered
+    await db()`update discovery_candidates set status = 'tested' where brand_id = ${brand} and source = 'drive' and video_id is null`;
+    await sys(async (tx) => {
+      await FixtureDriveClient.folder(tx, "fld_calendar", "Calendar creatives", null, [IDENTITY]);
+      await createGoogleConnection(tx, ids.tenantId, { kind: "fixture" }, ids.users.owner);
+    });
+    for (const [i, n] of ["a", "b", "c"].entries()) {
+      const clip = await makeDemoVideo(2 + i, n.toUpperCase());
+      await sys((tx) => FixtureDriveClient.putFile(tx, { fileId: `cal_file_${n}_0001`, parentId: "fld_calendar", name: `calendar-${n}.mp4`, bytes: clip, owner: IDENTITY, visibleTo: [IDENTITY] }));
+    }
+    await sys((tx) => createFolderBatch(tx, { brandId: brand, userId: ids.users.owner, offerId: ids.offers.masterclass, links: ["https://drive.google.com/drive/folders/fld_calendar"], paths: [], remember: false }));
+    await drain(undefined, 60, ["launch_scan", "launch_import", "launch_covers"]);
+    await db()`update variants set internal_screening = 'passed' where offer_id = ${ids.offers.masterclass} and internal_screening = 'needs_review'`;
+    await sys((tx) => syncLocalAssets(tx, brand));
+    await sys((tx) => refreshCandidates(tx, brand));
+    await db()`update discovery_candidates set status = 'tested' where brand_id = ${brand} and source = 'drive' and video_id is null`;
+  }, 180_000);
+
+  it("the ad set starts and ends when the plan said, and its money is reserved on that account day", async () => {
+    const a = await plannedLaunch(); // submit at noon, publish at 8 PM
+    await cutoff(at(D, "22:00"));
+    const done = await actionOf(a.id);
+    const r = done.receipt as { adset: string; proposal_id: string; test_id: string; start: string; end: string };
+    const [adset] = await db()`select data->>'start_time' as s, data->>'end_time' as e from demo_meta_state where kind = 'adset' and meta_id = ${r.adset}`;
+    expect([new Date(adset.s), new Date(adset.e)]).toEqual([at(D, "22:30"), at("2026-12-17", "22:30")]);
+    expect([r.start, r.end]).toEqual([at(D, "22:30").toISOString(), at("2026-12-17", "22:30").toISOString()]);
+    expect((await db()`select account_date::text as d from budget_reservations where proposal_id = ${r.proposal_id}`)[0].d).toBe(D);
+    // the test row holds the reviewed days, most it can spend and hypothesis, byte for byte
+    expect(await db()`select max_days, max_spend_minor::text as max_spend_minor, hypothesis from discovery_tests where id = ${r.test_id}`).toEqual([{ max_days: 5, max_spend_minor: "120000", hypothesis: done.hypothesis }]);
+  });
+
+  it("a test whose window would outlive the authorization ends on its last day", async () => {
+    const last = at("2026-12-16", "23:59");
+    await sys((tx) => saveCycleAuthorization(tx, brand, { ...baseAuthorization(acct), expiresAt: last }, owner));
+    try {
+      const a = await plannedLaunch();
+      expect(a).toMatchObject({ endAt: last, maxCommitmentMinor: PHP(1200) });
+      await cutoff(at(D, "22:00"));
+      const done = await actionOf(a.id);
+      expect(done.execStatus).toBe("executed");
+      const r = done.receipt as { adset: string; test_id: string; end: string };
+      const [row] = await db()`select end_at, max_commitment_minor::text as max_commitment_minor from plan_actions where id = ${a.id}`;
+      expect(row).toEqual({ end_at: last, max_commitment_minor: "120000" });
+      const [adset] = await db()`select data->>'end_time' as e from demo_meta_state where kind = 'adset' and meta_id = ${r.adset}`;
+      expect(new Date(adset.e)).toEqual(last);
+      expect(r.end).toBe(last.toISOString());
+      expect((await db()`select max_days from discovery_tests where id = ${r.test_id}`)[0].max_days).toBe(5);
+    } finally {
+      await sys((tx) => saveCycleAuthorization(tx, brand, baseAuthorization(acct), owner));
+    }
+  });
+
+  it("a test capped by the authorization's last day is created with the reviewed days and most it can spend, never today's settings", async () => {
+    // 3.9 days to the last day: 4 days; at PHP 200 a day the reviewed most is PHP 800 (the settings' 5 days would give PHP 1,000)
+    const last = at("2026-12-16", "20:00");
+    await sys((tx) => saveCycleAuthorization(tx, brand, { ...baseAuthorization(acct), expiresAt: last }, owner));
+    try {
+      const a = await plannedLaunch();
+      const v2 = await sys((tx) => editAction(tx, brand, owner, a.id, { dailyBudgetMinor: PHP(200) }, at(D, "20:30")));
+      const [b] = (await sys((tx) => currentPlans(tx, brand, D))).find((p) => p.id === v2.id)!.actions;
+      expect(b).toMatchObject({ endAt: last, maxCommitmentMinor: PHP(800) });
+      await sys((tx) => reviewAction(tx, brand, owner, b.id, "approve", "app", at(D, "21:00")));
+      await cutoff(at(D, "22:00"));
+      const done = await actionOf(b.id);
+      expect(done.execStatus).toBe("executed");
+      const r = done.receipt as { test_id: string };
+      expect(await db()`select max_days, max_spend_minor::text as max_spend_minor, daily_budget_minor::text as daily from discovery_tests where id = ${r.test_id}`)
+        .toEqual([{ max_days: 4, max_spend_minor: "80000", daily: "20000" }]);
+    } finally {
+      await sys((tx) => saveCycleAuthorization(tx, brand, baseAuthorization(acct), owner));
+    }
+  });
+
+  it("an action stored before calendars gets its end from its start and today's authorization; with no last day it is not sent", async () => {
+    // stored without an end or a most it can spend (and without a start: the earliest slot of its day)
+    const DAY = "2026-12-15";
+    const a = await plannedLaunch(DAY);
+    await db()`update plan_actions set start_at = null, end_at = null, max_commitment_minor = null where id = ${a.id}`;
+    await cutoff(at(DAY, "22:00"));
+    const done = await actionOf(a.id);
+    expect(done.execStatus).toBe("executed");
+    const r = done.receipt as { start: string; end: string; test_id: string };
+    expect([r.start, r.end]).toEqual([at(DAY, "22:30").toISOString(), at("2026-12-20", "22:30").toISOString()]);
+    expect(await db()`select max_days, max_spend_minor::text as max_spend_minor from discovery_tests where id = ${r.test_id}`).toEqual([{ max_days: 5, max_spend_minor: "120000" }]);
+
+    // stored before keys too (the re-check does not judge it), under an authorization without a last day: no window is invented
+    const DAY2 = "2026-12-16";
+    const b = await plannedLaunch(DAY2);
+    await db()`update plan_actions set start_at = null, end_at = null, max_commitment_minor = null, candidate_key = null, source_type = null, source_ref = null, asset_version = null,
+      move_id = 'launch_test:' || coalesce(asset_id::text, post_id) where id = ${b.id}`;
+    await db()`update cycle_authorizations set expires_at = null where brand_id = ${brand} and revoked_at is null`;
+    try {
+      const c = countingFactory(); await cutoff(at(DAY2, "22:00"), c.factory);
+      expect(await actionOf(b.id)).toMatchObject({ execStatus: "skipped", skipReason: "A new test needs the last day of your authorization, so it ends on time. Set one in Setup" });
+      expect(c.writes).toEqual([]);
+    } finally {
+      await sys((tx) => saveCycleAuthorization(tx, brand, baseAuthorization(acct), owner));
+    }
+  });
+
+  it("a start under 15 minutes away is never moved: the launch is skipped, nothing is created, and tomorrow's plan offers it again", async () => {
+    const a = await plannedLaunch(NEXT);
+    const c = countingFactory(); await cutoff(at(NEXT, "22:20"), c.factory);
+    expect(await actionOf(a.id)).toMatchObject({ execStatus: "skipped", skipReason: "Its start time passed before it could be sent", startAt: at(NEXT, "22:30") });
+    expect(c.writes).toEqual([]);
+    expect((await db()`select count(*)::int as n from discovery_tests where idempotency_key = ${a.idempotencyKey}`)[0].n).toBe(0);
+    const e = await sys((tx) => decisionEvidence(tx, brand, acct, at(NEXT2, "12:00")));
+    expect(e.allowedMoves.map((m) => m.moveId)).toContain(a.moveId);
   });
 });
