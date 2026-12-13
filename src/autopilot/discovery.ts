@@ -2,7 +2,8 @@ import type { Db, Tx } from "@/lib/db";
 import { log } from "@/lib/log";
 import { formatMoney } from "@/lib/money";
 import { appNow } from "@/lib/clock";
-import { audit } from "@/domain/audit";
+import { audit, resolveAlert } from "@/domain/audit";
+import { settleReservation } from "@/domain/budget";
 import { accountContext } from "@/domain/guards";
 import { effectivePolicy, authorize } from "@/domain/policy";
 import { localDate, localTime, addDaysLocal } from "@/domain/slots";
@@ -674,10 +675,10 @@ const RULES: Rule[] = [
     if (it?.status !== "completed" || !(await resolved(f, it))) return null;
     return { to: "awaiting_attribution", reason: `Its window ended${it.slot_end ? ` ${it.slot_end.toISOString()}` : ""}; late purchases are counted before it is judged`, ids: linkOf(it), startedAt: it.slot_start ?? f.t.started_at ?? f.now, pausedAt: it.slot_end ?? f.now };
   } },
-  // 4. the launch did not happen, and nothing of it may be left on Meta
+  // 4. the launch did not happen, and nothing of it may be left on Meta (a launch whose last answer was lost may be: 5)
   { from: ["launching", "scheduled"], apply: async (f) => {
     const it = await f.item();
-    if (!it || !GONE.includes(it.status) || (await f.unsure())) return null;
+    if (!it || !GONE.includes(it.status) || (await f.unsure()) || (await f.ambiguous())) return null;
     const reason = it.status_reason ?? `The launch ${it.status}`;
     return { to: "failed", reason, candidate: { status: "blocked", reason } };
   } },
@@ -832,10 +833,28 @@ async function followTest(tx: Db, first: FollowedTest, now: Date, ctx: () => Pro
       await tx`update discovery_candidates set status = ${c.candidate.status}, blocked_reason = case when ${c.candidate.status} = 'blocked' then ${c.candidate.reason} else blocked_reason end
         where id = ${t.candidate_id}`;
     }
+    if (t.state === "unknown" && c.to === "failed") await closeFailedLaunch(tx, t);
     changed.push({ testId: t.id, from: t.state, to: c.to, reason: c.reason });
     t = row;
   }
   return changed;
+}
+
+/**
+ * An `unknown` launch that turned out not to have happened (nothing of it can spend): its money is no longer counted
+ * (the held reservation is released), its batch and the approval that was still open are failed, and the "check it in
+ * Ads Manager" alert of its plan action is resolved. Database only; each update is guarded by the status it changes.
+ */
+async function closeFailedLaunch(tx: Db, t: FollowedTest): Promise<void> {
+  if (!t.batch_id) return;
+  const [b] = await tx<{ proposal_id: string | null }[]>`select proposal_id from schedule_batches where id = ${t.batch_id}`;
+  if (b?.proposal_id) {
+    await settleReservation(tx, b.proposal_id, "released");
+    await tx`update proposals set status = 'failed', status_reason = 'Nothing of this test can spend on Meta' where id = ${b.proposal_id} and status in ('approved', 'executing')`;
+  }
+  await tx`update schedule_batches set status = 'failed', updated_at = now() where id = ${t.batch_id} and status not in ('failed', 'cancelled')`;
+  const actions = await tx<{ id: string }[]>`select id from plan_actions where brand_id = ${t.brand_id} and kind = 'launch_test' and idempotency_key = ${t.idempotency_key}`;
+  for (const a of actions) await resolveAlert(tx, t.brand_id, `cycle_unconfirmed:${a.id}`);
 }
 
 /**

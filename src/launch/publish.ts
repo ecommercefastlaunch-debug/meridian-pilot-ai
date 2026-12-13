@@ -42,7 +42,8 @@ export interface FolderPlan extends LaunchPlan {
   adsets: Array<{ key: string; name: string; targeting: Record<string, unknown> | null; daily_budget_minor: string | null; lifetime_budget_minor: string | null; audience_row_id: string | null }>;
 }
 
-type Outcome = { status: string; detail: string };
+/** `ambiguous`: the failure was a lost answer (MetaApiError class ambiguous), so the last write may have applied. */
+type Outcome = { status: string; detail: string; ambiguous?: boolean };
 
 interface BatchCtx {
   batch: { id: string; brand_id: string; name: string | null; version: number; template_id: string; proposal_id: string; offer_id: string; purpose: string | null };
@@ -222,7 +223,8 @@ export async function executeFolderBatch(batchId: string, version: number, facto
       return failBatch(batch, p, items, "Meta sign-in expired or was revoked, so nothing was sent. Reconnect Meta in Connections.", false);
     }
     const ambiguous = err instanceof MetaApiError && err.errorClass === "ambiguous";
-    return failBatch(batch, p, items, `${(err as Error).message}${ambiguous ? ". The outcome of the last step is unknown: check Ads Manager before launching again." : ""}`, !ambiguous);
+    return failBatch(batch, p, items, `${(err as Error).message}${ambiguous ? ". The outcome of the last step is unknown: check Ads Manager before launching again." : ""}`, !ambiguous,
+      undefined, undefined, ambiguous ? { ambiguous: true, launchId } : undefined);
   }
 }
 
@@ -249,19 +251,26 @@ async function itemTo(tx: Db, itemId: string, brandId: string, to: string, reaso
   await tx`insert into schedule_events (item_id, brand_id, from_status, to_status, version, reason, evidence, actor) values (${itemId}, ${brandId}, ${it?.status ?? null}, ${to}, ${it?.version ?? 1}, ${reason.slice(0, 600)}, ${tx.json(jsonSafe(evidence) as never)}, 'system:launch')`;
 }
 
-async function failBatch(batch: BatchCtx["batch"], p: ProposalRow, items: BatchCtx["items"], message: string, pauseBack: boolean, res?: SharedResult, adapter?: MetaAdapter): Promise<Outcome> {
+/**
+ * With `lost.ambiguous` the last write's answer was lost (it may have applied): once the launch created anything that can
+ * spend, its reservation stays held, so that money stays counted until a later read-back settles it (the daily cycle's
+ * followUnknownLaunches, or reconcileTests when nothing of it can spend).
+ */
+async function failBatch(batch: BatchCtx["batch"], p: ProposalRow, items: BatchCtx["items"], message: string, pauseBack: boolean, res?: SharedResult, adapter?: MetaAdapter,
+  lost?: { ambiguous: true; launchId: string }): Promise<Outcome> {
   let pausedBack = true;
   if (pauseBack && res && adapter) {
     for (const r of Object.values(res.ads)) if (r.adId) await adapter.setStatus("ad", r.adId, "PAUSED").catch(() => (pausedBack = false));
   }
   await withSystem(async (tx) => {
-    await settleReservation(tx, p.id, pausedBack ? "released" : "committed");
+    const mayBeLive = !!lost && (await launchFootprint(tx, lost.launchId)).ids.length > 0;
+    if (!mayBeLive) await settleReservation(tx, p.id, pausedBack ? "released" : "committed");
     await tx`update proposals set status = 'failed', status_reason = ${message.slice(0, 500)} where id = ${p.id}`;
     for (const it of items) await itemTo(tx, it.id, batch.brand_id, "failed", `${message} The draft is kept; correct it and approve again.`);
     await tx`update schedule_batches set status = 'failed', updated_at = now() where id = ${batch.id}`;
     await raiseAlert(tx, { brandId: batch.brand_id, severity: pausedBack ? "warning" : "critical", kind: "launch_failed", title: "Meta did not accept a launch batch", body: message, dedupeKey: `launch_failed:${batch.id}:${batch.version}`, link: `/b/${batch.brand_id}/creatives/launch/${batch.id}` });
   });
-  return { status: "failed", detail: message };
+  return lost ? { status: "failed", detail: message, ambiguous: true } : { status: "failed", detail: message };
 }
 
 /** New daily spend this batch adds: one budget per new ad set (rows in the same ad set share it). */

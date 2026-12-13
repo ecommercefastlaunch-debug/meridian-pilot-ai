@@ -1577,6 +1577,96 @@ describe("test lifecycle (finish-core)", () => {
       await refreshData(brand, at(NEXT, "00:00"), { caller: "test", factory: c.factory });
       expect(await cycleTest()).toMatchObject({ state: "failed" });
       expect(c.writes).toEqual([]);
+      // I3: the launch it failed is closed: its money is no longer counted, its batch and approval are not left approved
+      const [after] = await db()<{ batch: string; proposal: string; reservation: string }[]>`
+        select b.status as batch, p.status as proposal, (select status from budget_reservations where proposal_id = p.id) as reservation
+        from schedule_batches b join proposals p on p.id = b.proposal_id where b.id = ${(await cycleTest()).batch_id}`;
+      expect(after.reservation).toBe("released");
+      expect(after.batch).not.toBe("approved");
+      expect(after.proposal).not.toMatch(/^(approved|executing)$/);
+    } finally {
+      await archive(created.map((s) => s.meta_id));
+    }
+  });
+
+  /**
+   * Final wave C1: real Meta classifies a lost answer on a POST (a timeout, a 5xx) as `ambiguous`, which the launch turns
+   * into a failed batch. With `applied` the campaign switch-on reaches Meta before its answer is lost (everything is live);
+   * without it the first switch-on is lost before it applies (everything stays paused).
+   */
+  const switchOnAmbiguous = async (applied: boolean) => {
+    const launch = await launchMove();
+    await published([moveOf("pause", TEST), launch]);
+    const writes: string[] = [];
+    const factory: AdapterFactory = async (connectionId, priority) => {
+      const inner = await adapterForConnection(connectionId, priority);
+      return new Proxy(inner, {
+        get(target, prop, receiver) {
+          const v = Reflect.get(target, prop, receiver);
+          if (typeof prop !== "string" || typeof v !== "function") return v;
+          return async (...args: unknown[]) => {
+            if (prop === "setStatus" && args[2] === "ACTIVE") {
+              writes.push(`setStatus:${String(args[0])}:${String(args[1])}`);
+              if (applied && args[0] === "campaign") {
+                await v.apply(target, args);
+                throw new MetaApiError("ambiguous", "Network failure or timeout on setStatus: AbortError");
+              }
+              if (!applied) throw new MetaApiError("ambiguous", "Network failure or timeout on setStatus: AbortError");
+            }
+            return v.apply(target, args);
+          };
+        },
+      }) as MetaAdapter;
+    };
+    await cutoff(TEN, factory);
+    const a = byMove(await actionsNow(), launch);
+    const t = await cycleTest();
+    const [b] = await db()<{ launch_id: string; proposal_id: string }[]>`select launch_id, proposal_id from schedule_batches where id = ${t.batch_id}`;
+    const created = (await db()<{ step_key: string; meta_id: string }[]>`select step_key, meta_id from launch_steps where launch_id = ${b.launch_id} and meta_id is not null
+      and (step_key in ('campaign', 'adset') or step_key like 'adset:%' or step_key like 'ad:%')`);
+    const reservation = async () => (await db()<{ status: string }[]>`select status from budget_reservations where proposal_id = ${b.proposal_id}`)[0]?.status;
+    return { a, t, b, created, reservation, writes };
+  };
+
+  it("C1: an ambiguous switch-on that did reach Meta: unconfirmed, money kept, and the next refresh follows the live test", async () => {
+    const { a, t, created, reservation, writes } = await switchOnAmbiguous(true);
+    try {
+      expect(writes.some((w) => w.startsWith("setStatus:campaign:"))).toBe(true);
+      expect(created.length).toBeGreaterThanOrEqual(3);
+      expect(a.execStatus).toBe("ambiguous");
+      expect(t.state).toBe("unknown");
+      expect(await reservation()).toBe("held");
+      const [alert] = await db()<{ kind: string; body: string }[]>`select kind, body from alerts where brand_id = ${brand} and dedupe_key = ${`cycle_unconfirmed:${a.id}`} and resolved_at is null`;
+      expect(alert?.kind).toBe("cycle_unconfirmed");
+      for (const s of created) expect(alert.body).toContain(s.meta_id);
+      // the next refresh sees it live and follows it again, with no write
+      const c = countingFactory();
+      await setNow(at(NEXT, "00:00"));
+      await refreshData(brand, at(NEXT, "00:00"), { caller: "test", factory: c.factory });
+      expect((await cycleTest()).state).toMatch(/^(scheduled|testing)$/);
+      expect(await reservation()).toBe("committed");
+      expect(byMove(await actionsNow(), a.moveId!).execStatus).toBe("executed");
+      expect(c.writes).toEqual([]);
+    } finally {
+      await archive(created.map((s) => s.meta_id));
+    }
+  });
+
+  it("C1: an ambiguous switch-on that never applied: unknown at first, then failed with its money released", async () => {
+    const { a, t, created, reservation } = await switchOnAmbiguous(false);
+    try {
+      expect(created.length).toBeGreaterThanOrEqual(3);
+      expect(a.execStatus).toBe("ambiguous");
+      expect(t.state).toBe("unknown");
+      expect(await reservation()).toBe("held");
+      const c = countingFactory();
+      await setNow(at(NEXT, "00:00"));
+      await refreshData(brand, at(NEXT, "00:00"), { caller: "test", factory: c.factory });
+      expect((await cycleTest()).state).toBe("failed");
+      expect(await reservation()).toBe("released");
+      const [n] = await db()<{ n: number }[]>`select count(*)::int as n from alerts where brand_id = ${brand} and dedupe_key = ${`cycle_unconfirmed:${a.id}`} and resolved_at is null`;
+      expect(n.n).toBe(0);
+      expect(c.writes).toEqual([]);
     } finally {
       await archive(created.map((s) => s.meta_id));
     }

@@ -469,24 +469,24 @@ async function runLaunch(c: RunCtx, a: PlanActionRow, markSent: () => void): Pro
   const stop = await stopReason(c.brandId, c.plan.adAccountMetaId, c.auth.id, c.now);
   if (stop) return settle(a, { status: "cancelled", reason: stop, proposalId: b.proposal_id }); // settle withdraws the test
   markSent();
+  /** Part of the test is already on Meta (it may even be active): never sent again, never withdrawn; the owner checks it (C1). */
+  const unconfirmed = async (made: { ids: string[]; unsure: string[] }, detail: string) => {
+    const named = [...made.ids, ...made.unsure.map((k) => `${k} (unknown)`)].join(", ");
+    const reason = `Meta stopped answering after part of this test was created (${named}); it will not be sent again. Check it in Ads Manager.`;
+    await settleLaunch({ status: "ambiguous", reason, proposalId: b.proposal_id, receipt: await receipt("ambiguous", detail) });
+    await withSystem((tx) => raiseAlert(tx, {
+      brandId: c.brandId, severity: "warning", kind: "cycle_unconfirmed", title: UNCONFIRMED_TITLE,
+      body: `Tonight's test launch was interrupted after Meta created ${named}. Ads Pilot will not send it again or remove it. Check it in Ads Manager.`,
+      dedupeKey: `cycle_unconfirmed:${a.id}`, adAccountMetaId: c.plan.adAccountMetaId, link: "/autopilot", evidence: { planId: c.plan.id, actionId: a.id, batchId: b.id, created: made.ids, unsure: made.unsure },
+    }));
+  };
   let out;
   try {
     out = await executeFolderBatch(b.id, b.version, c.factory);
   } catch (e) {
     if (e instanceof LaneDeferred || (e instanceof MetaApiError && (e.errorClass === "throttled" || e.errorClass === "transient"))) {
       const made = await withSystem((tx) => batchFootprint(tx, b.id));
-      if (made.ids.length || made.unsure.length) {
-        // part of the test is already on Meta (it may even be active): never sent again, never withdrawn; the owner checks it (C1)
-        const named = [...made.ids, ...made.unsure.map((k) => `${k} (unknown)`)].join(", ");
-        const reason = `Meta stopped answering after part of this test was created (${named}); it will not be sent again. Check it in Ads Manager.`;
-        await settleLaunch({ status: "ambiguous", reason, proposalId: b.proposal_id, receipt: await receipt("ambiguous", (e as Error).message) });
-        await withSystem((tx) => raiseAlert(tx, {
-          brandId: c.brandId, severity: "warning", kind: "cycle_unconfirmed", title: UNCONFIRMED_TITLE,
-          body: `Tonight's test launch was interrupted after Meta created ${named}. Ads Pilot will not send it again or remove it. Check it in Ads Manager.`,
-          dedupeKey: `cycle_unconfirmed:${a.id}`, adAccountMetaId: c.plan.adAccountMetaId, link: "/autopilot", evidence: { planId: c.plan.id, actionId: a.id, batchId: b.id, created: made.ids, unsure: made.unsure },
-        }));
-        return;
-      }
+      if (made.ids.length || made.unsure.length) return unconfirmed(made, (e as Error).message);
       // nothing reached Meta: executeFolderBatch put the batch back to approved. No job sends it: only a later cutoff
       // call, under the same key, before 11:59 PM; at expiry the test and its batch are withdrawn.
       return settle(a, { status: "deferred", reason: (e as Error).message, proposalId: b.proposal_id });
@@ -497,6 +497,11 @@ async function runLaunch(c: RunCtx, a: PlanActionRow, markSent: () => void): Pro
     await settleLaunch({ status: "executed", reason: out.status === "partially_failed" ? out.detail : null, proposalId: b.proposal_id, receipt: await receipt(out.status, out.detail) });
     await decide(c, a, b.proposal_id, t.id);
     return;
+  }
+  if (out.status === "failed" && out.ambiguous) {
+    // the last write's answer was lost (a timeout or a 5xx on the switch-on): it may have applied, so the test may be live
+    const made = await withSystem((tx) => batchFootprint(tx, b.id));
+    if (made.ids.length) return unconfirmed(made, out.detail);
   }
   if (out.status === "failed") return settleLaunch({ status: "failed", reason: out.detail, proposalId: b.proposal_id, receipt: await receipt(out.status, out.detail) });
   // held, stale or missed: nothing reached Meta; settle withdraws the test so nothing else sends it later
