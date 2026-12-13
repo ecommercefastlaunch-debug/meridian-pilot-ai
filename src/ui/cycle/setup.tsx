@@ -119,10 +119,15 @@ function Authorization({ c, a, isOwner, hidden }: { c: CycleView; a: CycleView["
                   <span className="mt-0.5 block text-xs text-ink-soft">Optional, like 1.5. On a breach tonight&rsquo;s plan offers only pauses.</span>
                 </label>
                 <label className="block text-sm" htmlFor={fid("cash")}>
-                  <span className="font-medium">Most it may spend in total until the last day, in {cur}</span>
+                  <span className="font-medium">Most it may spend in total from today until the last day, in {cur}</span>
                   <input id={fid("cash")} name="cashCeiling" inputMode="decimal" autoComplete="off" className={`${inputCls} mt-1`} />
                   <span className="mt-0.5 block text-xs text-ink-soft">Optional. Meta may spend up to 75% over a daily budget on one day, so nothing new is added unless that worst case still fits.</span>
                   <span className="mt-0.5 block text-xs text-ink-soft">Counts only what Ads Pilot manages. Other campaigns in this account are outside it.</span>
+                  <span className="mt-0.5 block text-xs text-ink-soft">
+                    {a.cashCeilingMinor !== null && a.cashSpentMinor !== null
+                      ? `Saving again starts a new total. Spent so far under the current authorization: ${money(a.cashSpentMinor, cur)} of ${money(a.cashCeilingMinor, cur)}. Leave empty for no total limit.`
+                      : "Leave empty for no total limit."}
+                  </span>
                 </label>
                 <label className="block text-sm" htmlFor={fid("until")}>
                   <span className="font-medium">Last day it lasts</span>

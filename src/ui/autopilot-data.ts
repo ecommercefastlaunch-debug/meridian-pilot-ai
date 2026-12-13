@@ -11,6 +11,7 @@ import { missedSlots, type MissedSlot } from "@/cycle/runs";
 import type { MorningSummary } from "@/cycle/summary";
 import { researchReport, type ResearchReport } from "@/research/daily";
 import { addDaysLocal } from "@/domain/slots";
+import { cashCeiling } from "@/domain/budget";
 
 export interface AutopilotTest {
   id: string;
@@ -128,8 +129,11 @@ export interface CycleView {
   enabled: boolean;
   live: boolean;
   status: { label: CycleStatusLabel; reason: string | null };
-  /** cashCeilingMinor: the authorization's total limit until its last day (its policy version's lifetime_envelope_minor); null: none. */
-  accounts: Array<{ id: string; name: string; currency: string | null; manila: boolean; authorization: CycleAuthorization | null; cashCeilingMinor: bigint | null }>;
+  /**
+   * cashCeilingMinor: the active authorization's total limit until its last day (the account policy version's lifetime_envelope_minor);
+   * cashSpentMinor: what cashCeiling counts as already spent under it. Both null when there is no active ceiling.
+   */
+  accounts: Array<{ id: string; name: string; currency: string | null; manila: boolean; authorization: CycleAuthorization | null; cashCeilingMinor: bigint | null; cashSpentMinor: bigint | null }>;
   offers: string[];
   approvedBudget: Array<{ currency: string; minor: bigint }>;
   lastDuetAt: Date | null;
@@ -155,14 +159,15 @@ export async function loadCycle(tx: Db, brandId: string, now: Date): Promise<Cyc
   const [ctl] = await tx<{ automation_stopped: boolean }[]>`select automation_stopped from automation_controls where brand_id = ${brandId}`;
   const facts = await tx<{ meta_id: string; name: string | null; currency: string | null }[]>`
     select g.meta_id, ma.name, ma.currency from asset_grants g join meta_assets ma on ma.id = g.asset_id where g.brand_id = ${brandId} and g.kind = 'ad_account'`;
-  const versionIds = state.accounts.map((a) => a.authorization?.policy_version_id).filter((x): x is string => !!x);
-  const ceilings = new Map((await tx<{ id: string; lifetime_envelope_minor: bigint | null }[]>`
-    select id, lifetime_envelope_minor from policy_versions where id = any(${versionIds})`).map((v) => [v.id, v.lifetime_envelope_minor]));
-  const accounts = state.accounts.map((a) => {
+  const accounts = [];
+  for (const a of state.accounts) {
     const f = facts.find((x) => x.meta_id === a.id);
-    const ceiling = a.authorization?.policy_version_id ? ceilings.get(a.authorization.policy_version_id) ?? null : null;
-    return { id: a.id, name: f?.name ?? a.id, currency: f?.currency ?? null, manila: a.manila, authorization: a.authorization, cashCeilingMinor: ceiling === null ? null : BigInt(ceiling) };
-  });
+    // the same figures reserveBudget enforces; only for an account with an active authorization that set a total
+    const cc = a.authorization ? await cashCeiling(tx, brandId, a.id, now) : null;
+    const active = cc !== null && cc.ceilingMinor !== null;
+    accounts.push({ id: a.id, name: f?.name ?? a.id, currency: f?.currency ?? null, manila: a.manila, authorization: a.authorization,
+      cashCeilingMinor: active ? cc.ceilingMinor : null, cashSpentMinor: active ? cc.spentMinor : null });
+  }
 
   let status: CycleView["status"];
   if (state.live) status = { label: "On", reason: null };

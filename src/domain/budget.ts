@@ -228,7 +228,10 @@ export function worstCaseLiability(i: { spentMinor: bigint; owners: LiabilityOwn
 export interface CashCeiling {
   /** The authorization's total limit (the account policy version's lifetime_envelope_minor); null: none was authorized. */
   ceilingMinor: bigint | null;
+  /** Worst-case liability; 0 when there is no ceiling (not measured). */
   liabilityMinor: bigint;
+  /** Spend already delivered in the period by this brand's managed budget owners in the account; 0 when there is no ceiling (not measured). */
+  spentMinor: bigint;
   /** ceiling - liability (negative when already over); null without a ceiling. */
   roomMinor: bigint | null;
   /** Account days from today through the authorization's last day; null when it has none. */
@@ -248,41 +251,49 @@ export interface CashCeiling {
 export async function cashCeiling(tx: Db, brandId: string, adAccountId: string, now: Date): Promise<CashCeiling> {
   const policy = await effectivePolicy(tx, brandId, adAccountId, null, now);
   const rawCeiling = policy.account?.lifetime_envelope_minor ?? null;
-  const ceilingMinor = rawCeiling === null ? null : BigInt(rawCeiling);
+  // no total limit was authorized: nothing to measure (reserveBudget calls this inside its lock for every reservation).
+  // liabilityMinor and spentMinor are 0 here because they were not computed, not because nothing was spent.
+  if (rawCeiling === null) return { ceilingMinor: null, liabilityMinor: 0n, spentMinor: 0n, roomMinor: null, daysToExpiry: null, blocked: null, tz: "UTC", expiresAt: policy.account?.expires_at ?? null };
+  const ceilingMinor = BigInt(rawCeiling);
   const auth = await activeAuthorization(tx, brandId, adAccountId, now);
   const [acct] = await tx<{ currency: string | null; timezone_name: string | null; tenant_id: string }[]>`
     select ma.currency, ma.timezone_name, b.tenant_id from asset_grants g join meta_assets ma on ma.id = g.asset_id join brands b on b.id = g.brand_id
     where g.brand_id = ${brandId} and g.kind = 'ad_account' and g.meta_id = ${adAccountId}`;
   const tz = acct?.timezone_name ?? null;
   const expiresAt = auth?.expires_at ?? policy.account?.expires_at ?? null;
-  const unknown = (why: string): CashCeiling => ({ ceilingMinor, liabilityMinor: 0n, roomMinor: ceilingMinor === null ? null : 0n, daysToExpiry: null, blocked: ceilingMinor === null ? null : `The cash ceiling cannot be guaranteed: ${why}`, tz: tz ?? "UTC", expiresAt });
+  const unknown = (why: string, spentMinor = 0n): CashCeiling => ({ ceilingMinor, liabilityMinor: spentMinor, spentMinor, roomMinor: 0n, daysToExpiry: null, blocked: `The cash ceiling cannot be guaranteed: ${why}`, tz: tz ?? "UTC", expiresAt });
   if (!acct || !tz || !acct.currency) return unknown("the ad account's currency and time zone are not known; sync it first");
 
+  // each saved authorization is a new period: the total counts from the day it was saved
   const periodStart = auth?.created_at ?? policy.account?.created_at ?? now;
   const from = localDate(tz, new Date(periodStart));
   const today = localDate(tz, now);
-  // each managed budget owner's own rows, one figure per day whatever the attribution setting
-  const [{ spent }] = await tx<{ spent: bigint }[]>`
+  // this brand's managed budget owners only, each at its own level, one figure per day whatever the attribution setting
+  const [{ spent: spentRaw }] = await tx<{ spent: bigint }[]>`
     select coalesce(sum(d.spend), 0)::bigint as spent from (
       select max(i.spend_minor) as spend from insights_daily i
-      where i.ad_account_meta_id = ${adAccountId} and i.date between ${from}::date and ${today}::date
+      where i.brand_id = ${brandId} and i.ad_account_meta_id = ${adAccountId} and i.date between ${from}::date and ${today}::date
         and (i.level, i.object_meta_id) in (
-          select o.level, o.meta_id from meta_objects o where o.ad_account_meta_id = ${adAccountId} and o.is_budget_owner and o.management = 'managed')
+          select o.level, o.meta_id from meta_objects o
+          where o.brand_id = ${brandId} and o.ad_account_meta_id = ${adAccountId} and o.is_budget_owner and o.management = 'managed')
       group by i.level, i.object_meta_id, i.date) d`;
+  const spentMinor = BigInt(spentRaw);
 
   const owners: LiabilityOwner[] = [];
-  for (const o of (await liveOwners(tx, acct.tenant_id, acct.currency, now)).filter((x) => x.ad_account_meta_id === adAccountId && x.management === "managed")) {
+  const mine = (await liveOwners(tx, acct.tenant_id, acct.currency, now)).filter((x) => x.brand_id === brandId && x.ad_account_meta_id === adAccountId && x.management === "managed");
+  for (const o of mine) {
     const daily = dailyExposure(o, now);
-    if (daily === null) return { ...unknown(`${o.meta_id} has a lifetime budget without a known end date or remaining amount`), liabilityMinor: BigInt(spent) };
+    if (daily === null) return unknown(`${o.meta_id} has a lifetime budget without a known end date or remaining amount`, spentMinor);
     owners.push({ metaId: o.meta_id, dailyBudgetMinor: daily, startTime: o.start_time, endTime: o.end_time });
   }
   const [{ held }] = await tx<{ held: bigint }[]>`
-    select coalesce(sum(daily_delta_minor), 0)::bigint as held from budget_reservations where ad_account_meta_id = ${adAccountId} and status = 'held'`;
+    select coalesce(sum(daily_delta_minor), 0)::bigint as held from budget_reservations
+    where brand_id = ${brandId} and ad_account_meta_id = ${adAccountId} and status = 'held'`;
 
   const daysToExpiry = remainingDays({ startTime: null, endTime: null }, now, expiresAt, tz);
-  const w = worstCaseLiability({ spentMinor: BigInt(spent), owners, heldDailyMinor: BigInt(held), now, expiresAt, tz });
-  if (!w.ok) return { ceilingMinor, liabilityMinor: BigInt(spent), roomMinor: ceilingMinor === null ? null : 0n, daysToExpiry, blocked: ceilingMinor === null ? null : w.reason, tz, expiresAt };
-  return { ceilingMinor, liabilityMinor: w.liabilityMinor, roomMinor: ceilingMinor === null ? null : ceilingMinor - w.liabilityMinor, daysToExpiry, blocked: null, tz, expiresAt };
+  const w = worstCaseLiability({ spentMinor, owners, heldDailyMinor: BigInt(held), now, expiresAt, tz });
+  if (!w.ok) return { ...unknown("", spentMinor), daysToExpiry, blocked: w.reason };
+  return { ceilingMinor, liabilityMinor: w.liabilityMinor, spentMinor, roomMinor: ceilingMinor - w.liabilityMinor, daysToExpiry, blocked: null, tz, expiresAt };
 }
 
 /** What a headroom check needs: a reservation request without the money, the proposal and the dates. */

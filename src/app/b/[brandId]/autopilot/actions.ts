@@ -220,7 +220,7 @@ export async function saveAuthorizationAction(fd: FormData) {
         reserveMinor: amountOf(fd, "reserve", currency, "Reserve", true)!,
         stopCppMinor: amountOf(fd, "stopCpp", currency, "Stop above cost per purchase", false), stopCppDays: daysNum, stopRoasBp: roasNum === null ? null : Math.round(roasNum * 10_000),
         // empty: no total limit was authorized (the daily limits still apply)
-        lifetimeEnvelopeMinor: amountOf(fd, "cashCeiling", currency, "Most it may spend in total until the last day", false),
+        lifetimeEnvelopeMinor: amountOf(fd, "cashCeiling", currency, "Most it may spend in total from today until the last day", false),
         expiresAt,
       }, who(u, brandId));
     });

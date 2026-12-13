@@ -5,6 +5,7 @@ import { cashCeiling, overdelivered, remainingDays, reserveBudget, testWindowDay
 import { effectivePolicy } from "@/domain/policy";
 import { movesInputFor } from "@/cycle/evidence";
 import { allowedMoves } from "@/cycle/moves";
+import { loadCycle } from "@/ui/autopilot-data";
 import type { DemoIds } from "@/demo/seed";
 
 /**
@@ -51,11 +52,55 @@ describe("cashCeiling (database)", () => {
     await seed.insight("cc_adset", "2026-12-11", 80_000n, 1);
   }, 120_000);
 
+  /** The active authorization's policy version, where the ceiling lives. */
+  const version = async () => (await db()<{ version: string }[]>`select policy_version_id as version from cycle_authorizations where brand_id = ${brand} and revoked_at is null`)[0].version;
+  const setCeiling = async (v: bigint | null) => { await db()`update policy_versions set lifetime_envelope_minor = ${v} where id = ${await version()}`; };
+
   it("delayed spend: spend reported later raises the liability by exactly that amount", async () => {
-    const before = await sys((tx) => cashCeiling(tx, brand, acct, now));
-    await db()`update insights_daily set spend_minor = spend_minor + 50000 where object_meta_id = 'cc_adset' and date = '2026-12-11'`;
-    const after = await sys((tx) => cashCeiling(tx, brand, acct, now));
-    expect(after.liabilityMinor - before.liabilityMinor).toBe(50_000n);
+    await setCeiling(100_000_000n); // liability is only measured when a ceiling is set
+    try {
+      const before = await sys((tx) => cashCeiling(tx, brand, acct, now));
+      await db()`update insights_daily set spend_minor = spend_minor + 50000 where object_meta_id = 'cc_adset' and date = '2026-12-11'`;
+      const after = await sys((tx) => cashCeiling(tx, brand, acct, now));
+      expect(after.liabilityMinor - before.liabilityMinor).toBe(50_000n);
+    } finally { await setCeiling(null); }
+  });
+
+  it("another brand's managed ad set, spend and held reservation on the same ad account do not change this brand's result", async () => {
+    await setCeiling(100_000_000n);
+    const other = ids.brands.shop;
+    try {
+      const before = await sys((tx) => cashCeiling(tx, brand, acct, now));
+      expect(before.spentMinor).toBeGreaterThan(0n);
+      await db()`insert into meta_objects (brand_id, ad_account_meta_id, level, meta_id, parent_meta_id, campaign_meta_id, name, status, effective_status, daily_budget_minor, is_budget_owner, management)
+        values (${other}, ${acct}, 'campaign', 'cc_other_c', null, 'cc_other_c', 'Other brand campaign', 'ACTIVE', 'ACTIVE', null, false, 'managed'),
+               (${other}, ${acct}, 'adset', 'cc_other', 'cc_other_c', 'cc_other_c', 'Other brand ad set', 'ACTIVE', 'ACTIVE', 700000, true, 'managed')`;
+      await db()`insert into insights_daily (brand_id, ad_account_meta_id, level, object_meta_id, date, currency, spend_minor, impressions, link_clicks, actions, action_values, fetched_at)
+        values (${other}, ${acct}, 'adset', 'cc_other', '2026-12-11', 'PHP', 900000, 1000, 20, '{}', '{}', ${now})`;
+      const [prop] = await db()<{ id: string }[]>`
+        insert into proposals (brand_id, action, target_level, target_meta_id, params, rationale, rule_ref, proposed_by, input_hash, idempotency_key, status)
+        values (${other}, 'change_budget', 'adset', 'cc_other', '{}', 'Other brand', 'test', 'test', 'h-cc', 'cc:other', 'executing') returning id`;
+      await db()`insert into budget_reservations (brand_id, tenant_id, proposal_id, ad_account_meta_id, budget_owner_meta_id, currency, daily_delta_minor, account_date)
+        values (${other}, ${ids.tenantId}, ${prop.id}, ${acct}, 'cc_other', 'PHP', 500000, '2026-12-12')`;
+      try {
+        expect(await sys((tx) => cashCeiling(tx, brand, acct, now))).toEqual(before);
+      } finally {
+        await db()`delete from proposals where id = ${prop.id}`;
+        await db()`delete from insights_daily where object_meta_id = 'cc_other'`;
+        await db()`delete from meta_objects where meta_id in ('cc_other', 'cc_other_c')`;
+      }
+    } finally { await setCeiling(null); }
+  });
+
+  it("the authorization form reads spent so far and the ceiling only when a ceiling is active", async () => {
+    const view = async () => (await sys((tx) => loadCycle(tx, brand, now))).accounts.find((a) => a.id === acct)!;
+    expect(await view()).toMatchObject({ cashCeilingMinor: null, cashSpentMinor: null });
+    await setCeiling(5_000_000n);
+    try {
+      const cc = await sys((tx) => cashCeiling(tx, brand, acct, now));
+      expect(cc.spentMinor).toBeGreaterThan(0n);
+      expect(await view()).toMatchObject({ cashCeilingMinor: 5_000_000n, cashSpentMinor: cc.spentMinor });
+    } finally { await setCeiling(null); }
   });
 
   it("a null ceiling is not a block", async () => {
@@ -67,13 +112,12 @@ describe("cashCeiling (database)", () => {
     const TEST_DAILY = 30_000n; // cycleBrand's PHP 300 per test, 5 days per test
     // the cycle test's schedule window: from its start to the same time 5 days later, so it touches 6 account days
     const window = { start: at("2026-12-12", "22:30"), end: at("2026-12-17", "22:30") };
+    await setCeiling(100_000_000n); // measured only under a ceiling; the liability does not depend on its amount
     const cc = await sys((tx) => cashCeiling(tx, brand, acct, now));
     const days = testWindowDays(5, cc.daysToExpiry!);
     expect(days).toBe(6);
     expect(remainingDays({ startTime: window.start, endTime: window.end }, TEN, cc.expiresAt, tz)).toBe(days);
     const need = overdelivered(TEST_DAILY, days);
-    const [{ version }] = await db()<{ version: string }[]>`select policy_version_id as version from cycle_authorizations where brand_id = ${brand} and revoked_at is null`;
-    const setCeiling = (v: bigint | null) => db()`update policy_versions set lifetime_envelope_minor = ${v} where id = ${version}`;
     const noon = async () => {
       const input = await sys((tx) => movesInputFor(tx, brand, acct, now));
       return allowedMoves({ ...input, committedTestMinor: 0n, candidates: [{ assetId: "cc_asset", postId: null, name: "Cash test", rank: 1, why: "Approved" }] });

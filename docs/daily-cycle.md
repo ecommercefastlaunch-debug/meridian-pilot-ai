@@ -182,9 +182,12 @@ On the brand's **Autopilot** page (owner only):
      of the managed spend, with the reason ("Stopped: cost per purchase above PHP 400.00 for 2 days"),
      and no budget increase, resume or new test until results recover or you change the authorization.
      Saving the authorization again restarts the ROAS count;
-   - optional **Most it may spend in total until the last day**: a hard cash ceiling. Nothing new that adds
-     spend is offered or sent unless the worst case (spend so far, plus 175% of each managed daily budget for
-     every day left) still fits. Counts only what Ads Pilot manages. Other campaigns in this account are outside it;
+   - optional **Most it may spend in total from today until the last day**: a hard cash ceiling. Nothing new
+     that adds spend is offered or sent unless the worst case (spend so far, plus 175% of each managed daily
+     budget for every day left) still fits. The total counts from the day the authorization is saved; saving
+     again starts a new total (the form shows what was spent under the current one, and is never prefilled,
+     so leaving the field empty saves no total limit). Counts only what Ads Pilot manages. Other campaigns in
+     this account are outside it;
    - **Last day it lasts**. The 10 PM run stops after it.
 
    Press **Save authorization**.
