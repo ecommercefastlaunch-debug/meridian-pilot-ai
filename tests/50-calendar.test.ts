@@ -7,7 +7,9 @@ import { FixtureDriveClient } from "@/drive/fixture";
 import { createGoogleConnection } from "@/drive/inbox";
 import { createFolderBatch } from "@/launch/batch";
 import { syncLocalAssets } from "@/library/sync";
-import { DiscoveryError, hypothesisFor, reconcileTests, refreshCandidates, testCreative } from "@/autopilot/discovery";
+import { advanceTests, DiscoveryError, hypothesisFor, OPEN_STATES, reconcileTests, refreshCandidates, testCreative, tryApprove } from "@/autopilot/discovery";
+import { withdrawAction } from "@/cycle/expire";
+import { appNow } from "@/lib/clock";
 import { calendarSentence, maxCommitment, calendarFrom } from "@/cycle/calendar";
 import { START_TOO_EARLY } from "@/cycle/plans";
 import { approvedAudience, at, baseAuthorization, countingFactory, cycleBrand, cycleSeed, setNow, stampSync } from "./cycle-helpers";
@@ -342,7 +344,7 @@ describe("revoked authority", () => {
     // the alert's words: the test by its creative's name, its start in Manila time and its amount, and the way to stop it
     expect(r.stillScheduled[0]).toMatchObject({ startAt: at(Y1, "23:30"), dailyMinor: PHP(300) });
     expect(r.stillScheduled[0].name).toBe(await tName());
-    expect(alerts[0].body).toBe(`You revoked the authorization for this account. 1 test(s) already on Meta will still start on their own: ${r.stillScheduled[0].name} (starts Dec 21, 11:30 PM, PHP 300.00 a day). Ads Pilot no longer changes this account. To stop them, use Stop managed delivery in Setup.`);
+    expect(alerts[0].body).toBe(`You revoked the authorization for this account. 1 test(s) already on Meta will still start on their own: ${r.stillScheduled[0].name} (starts Dec 21, 11:30 PM, PHP 300.00 a day). Ads Pilot no longer changes this account. To stop them, use Stop managed delivery in Setup. Ads already running keep spending, and Ads Pilot no longer pauses losing ad sets. To stop spend, use Stop managed delivery.`);
     expect(alerts[0].dedupe_key).toBe(`cycle_revoked:${r.authorizationId}`);
     expect((await db()`select count(*)::int as n from audit_log where brand_id = ${brand} and action = 'cycle.authorization_revoked'`)[0].n).toBe(1);
     const c = countingFactory(); await cutoff(at(Y1, "22:00"), c.factory);
@@ -410,11 +412,69 @@ describe("revoked authority", () => {
     expect(await active()).not.toBeNull();
     const r = await post(ids.users.owner, { adAccountId: acct, confirm: "END" });
     expect(r.error).toBeNull();
-    expect(r.msg).toMatch(/^Authorization ended\. Nothing new is scheduled or sent on this account; 1 test\(s\) already on Meta will still start on their own/);
+    expect(r.msg).toMatch(/^Authorization ended\. Nothing new is sent on this account; 1 test\(s\) already on Meta still start on their own \(see the alert\)\. /);
+    // ending it also ends automatic loss-stopping, and the whole message fits the page's notice (300 characters)
+    expect(r.msg).toMatch(/\. Ads already running keep spending, and Ads Pilot no longer pauses losing ad sets\. To stop spend, use Stop managed delivery\. To authorize again, use Authorize this account\.$/);
     expect(await active()).toBeNull();
     const alerts = (await alertsOf()).length;
     expect(await post(ids.users.owner, { adAccountId: acct, confirm: "END" })).toMatchObject({ error: null, msg: "This account has no active authorization, so nothing changed." });
     expect(await alertsOf()).toHaveLength(alerts);
+  });
+
+  it("every revoke raises the alert: a lost launch answer is listed as may be on Meta, a nameless test by its start, and nothing scheduled still warns", async () => {
+    const NOTE = "Ads already running keep spending, and Ads Pilot no longer pauses losing ad sets. To stop spend, use Stop managed delivery.";
+    const day = at("2026-12-23", "12:00");
+    const [t] = await db()<{ id: string; asset_id: string; adset: string; asset_name: string; adset_name: string }[]>`
+      select t.id, la.id as asset_id, o.meta_id as adset, la.name as asset_name, o.name as adset_name from discovery_tests t
+      join discovery_candidates c on c.id = t.candidate_id join library_assets la on la.id = c.asset_id
+      join meta_objects o on o.brand_id = t.brand_id and o.meta_id = t.adset_meta_id
+      where t.brand_id = ${brand} and t.state = 'scheduled'`;
+    const authorize = (o: Partial<ReturnType<typeof baseAuthorization>> = {}) => sys((tx) => saveCycleAuthorization(tx, brand, { ...baseAuthorization(acct), ...o }, owner));
+    try {
+      // T's launch answer was lost (unknown), and neither its creative nor its ad set has a name
+      await db()`update discovery_tests set state = 'unknown' where id = ${t.id}`;
+      await db()`update library_assets set name = ' ' where id = ${t.asset_id}`;
+      await db()`update meta_objects set name = ' ' where brand_id = ${brand} and meta_id = ${t.adset}`;
+      await authorize();
+      const r = await sys((tx) => revokeCycleAuthorization(tx, brand, acct, owner, day));
+      expect(r.stillScheduled).toEqual([expect.objectContaining({ testId: t.id, mayBeOnMeta: true, name: "a test starting Dec 23, 11:30 PM", audienceRef: "broad" })]);
+      expect((await alertsOf()).at(-1)).toEqual({ title: "Tests still scheduled on Meta", dedupe_key: `cycle_revoked:${r.authorizationId}`,
+        body: `You revoked the authorization for this account. 1 test(s) already on Meta will still start on their own: a test starting Dec 23, 11:30 PM (may be on Meta, starts Dec 23, 11:30 PM, PHP 300.00 a day). Ads Pilot no longer changes this account. To stop them, use Stop managed delivery in Setup. ${NOTE}` });
+    } finally {
+      await db()`update discovery_tests set state = 'scheduled' where id = ${t.id}`;
+      await db()`update library_assets set name = ${t.asset_name} where id = ${t.asset_id}`;
+      await db()`update meta_objects set name = ${t.adset_name} where brand_id = ${brand} and meta_id = ${t.adset}`;
+    }
+
+    // nothing scheduled: the owner is still told that running ads keep spending and nothing pauses them
+    await db()`update discovery_tests set state = 'stopped' where id = ${t.id}`;
+    try {
+      await authorize();
+      const r = await sys((tx) => revokeCycleAuthorization(tx, brand, acct, owner, day));
+      expect(r.stillScheduled).toEqual([]);
+      expect((await alertsOf()).at(-1)).toEqual({ title: "This account is no longer managed", dedupe_key: `cycle_revoked:${r.authorizationId}`,
+        body: `You ended the authorization for this account. ${NOTE}` });
+    } finally {
+      await db()`update discovery_tests set state = 'scheduled' where id = ${t.id}`;
+    }
+
+    // replacing: a test spending more a day than the new test amount, or a second audience's test the new one does not
+    // allow, is not covered; the same authorization again covers it
+    await authorize(); // nothing active: nothing replaced
+    const before = (await alertsOf()).length;
+    const lower = await authorize({ testDailyMinor: PHP(200) });
+    expect((await alertsOf()).map((a) => a.dedupe_key).slice(before)).toEqual([`cycle_revoked:${lower.id}`]);
+    await authorize();
+    expect(await alertsOf()).toHaveLength(before + 1);
+    await db()`update discovery_tests set audience_ref = 'interest:interest' where id = ${t.id}`;
+    try {
+      const noAudience = await authorize(); // baseAuthorization leaves the second audience off
+      expect((await alertsOf()).map((a) => a.dedupe_key).slice(before + 1)).toEqual([`cycle_revoked:${noAudience.id}`]);
+      await authorize({ actions: [...CYCLE_ACTIONS] });
+      expect(await alertsOf()).toHaveLength(before + 2);
+    } finally {
+      await db()`update discovery_tests set audience_ref = 'broad' where id = ${t.id}`;
+    }
   });
 });
 
@@ -619,6 +679,96 @@ describe("no duplicate launch, and one audience at a time", () => {
     await reconcile();
     expect(await test(second.id)).toEqual({ state: "stopped", state_reason: "The test to Interest: Personal finance: Its ad set was archived on Meta" });
     expect((await status()).status).toBe("tested");
+  });
+
+  it("every path that closes a second audience's test names its audience, and frees a creative left testing with nothing open", async () => {
+    const kid = await candidateId(K);
+    const [broad, second] = await db()<{ id: string; batch_id: string; adset_meta_id: string; idempotency_key: string; proposal_id: string | null; state: string }[]>`
+      select id, batch_id, adset_meta_id, idempotency_key, proposal_id, state from discovery_tests where candidate_id = ${kid} and state <> 'cancelled' order by created_at`;
+    const [batch] = await db()<{ status: string; launch_id: string | null; template_id: string }[]>`select status, launch_id, template_id from schedule_batches where id = ${second.batch_id}`;
+    const [tmpl] = await db()<{ start_at: Date }[]>`select start_at from launch_templates where id = ${batch.template_id}`;
+    const [item] = await db()<{ id: string; status: string; status_reason: string | null; variant_id: string }[]>`select id, status, status_reason, variant_id from schedule_items where batch_id = ${second.batch_id}`;
+    const [variant] = await db()<{ internal_screening: string }[]>`select internal_screening from variants where id = ${item.variant_id}`;
+    // every other open test of the brand is set aside, so advanceTests reads only these two
+    const parked = await db()<{ id: string; state: string }[]>`select id, state from discovery_tests where brand_id = ${brand} and state = any(${[...OPEN_STATES]}) and candidate_id is distinct from ${kid}`;
+    await db()`update discovery_tests set state = 'cancelled' where id = any(${parked.map((p) => p.id)})`;
+    const now = await sys((tx) => appNow(tx));
+    const test = async () => (await db()<{ state: string; state_reason: string }[]>`select state, state_reason from discovery_tests where id = ${second.id}`)[0];
+    const creative = async () => (await db()<{ status: string }[]>`select status from discovery_candidates where id = ${kid}`)[0].status;
+    const NAMED = "The test to Interest: Personal finance: ";
+    const evidence = async (spend: bigint, purchases: number) => {
+      await db()`delete from insights_daily where object_meta_id = ${second.adset_meta_id}`;
+      await db()`insert into insights_daily (brand_id, ad_account_meta_id, level, object_meta_id, date, currency, spend_minor, impressions, link_clicks, actions, action_values, fetched_at)
+        values (${brand}, ${acct}, 'adset', ${second.adset_meta_id}, '2026-11-01', 'PHP', ${spend}, 1000, 20, ${db().json({ purchase: purchases })}, ${db().json({ purchase: purchases * 60_000 })}, ${now})`;
+    };
+    const paths: Array<{ path: string; arrange: () => Promise<void>; act: () => Promise<unknown>; reason: RegExp }> = [
+      { path: "withdrawAction (a launch not run by the cutoff)",
+        arrange: async () => { await db()`update discovery_tests set state = 'launching' where id = ${second.id}`; await db()`update schedule_batches set status = 'approved', launch_id = null where id = ${second.batch_id}`; },
+        act: () => sys((tx) => withdrawAction(tx, { id: randomUUID(), brand_id: brand, kind: "launch_test", idempotency_key: second.idempotency_key, proposal_id: null }, "It was not run by 11:59 PM")),
+        reason: /^The test to Interest: Personal finance: It was not run by 11:59 PM$/ },
+      { path: "tryApprove's hard failure",
+        arrange: async () => {
+          await db()`update discovery_tests set state = 'launching' where id = ${second.id}`;
+          await db()`update schedule_batches set status = 'awaiting_approval' where id = ${second.batch_id}`;
+          await db()`update launch_templates set start_at = ${new Date(now.getTime() + 7 * 86_400_000)} where id = ${batch.template_id}`;
+          await db()`update schedule_items set status = 'draft', status_reason = 'The copy failed the claims check: edit it' where id = ${item.id}`;
+          await db()`update variants set internal_screening = 'failed' where id = ${item.variant_id}`;
+        },
+        act: () => sys(async (tx) => tryApprove(tx, await getSettings(tx, brand), second.id, "test")),
+        reason: /^The test to Interest: Personal finance: The copy failed the claims check: edit it$/ },
+      { path: "advanceTests under Stop all testing",
+        arrange: async () => {
+          await db()`update discovery_tests set state = 'launching', proposal_id = null where id = ${second.id}`;
+          await db()`update autopilot_settings set suppress_tests_until = ${new Date(now.getTime() + 86_400_000)}, suppress_reason = 'Stock check' where brand_id = ${brand}`;
+        },
+        act: () => sys((tx) => advanceTests(tx, brand)),
+        reason: /^The test to Interest: Personal finance: Testing stopped by the owner until .+ \(Stock check\)$/ },
+      { path: "advanceTests's verdict",
+        arrange: async () => {
+          await db()`update discovery_tests set state = 'awaiting_attribution', started_at = ${new Date(now.getTime() - 20 * 86_400_000)}, paused_at = ${new Date(now.getTime() - 10 * 86_400_000)} where id = ${second.id}`;
+          await evidence(PHP(900), 0);
+        },
+        act: () => sys((tx) => advanceTests(tx, brand)),
+        reason: /^The test to Interest: Personal finance: Did not earn its keep: / },
+    ];
+    const restore = async () => {
+      await db()`update schedule_batches set status = ${batch.status}, launch_id = ${batch.launch_id} where id = ${second.batch_id}`;
+      await db()`update launch_templates set start_at = ${tmpl.start_at} where id = ${batch.template_id}`;
+      await db()`update schedule_items set status = ${item.status}, status_reason = ${item.status_reason} where id = ${item.id}`;
+      await db()`update variants set internal_screening = ${variant.internal_screening} where id = ${item.variant_id}`;
+      await db()`update autopilot_settings set suppress_tests_until = null, suppress_reason = null where brand_id = ${brand}`;
+      await db()`update discovery_tests set state = ${second.state}, proposal_id = ${second.proposal_id} where id = ${second.id}`;
+      await db()`delete from insights_daily where object_meta_id = ${second.adset_meta_id}`;
+    };
+    try {
+      for (const p of paths) {
+        // the broad test was cancelled first (Stop all testing, a withdrawn launch) while this one still ran: the creative was left testing
+        await db()`update discovery_tests set state = 'cancelled' where id = ${broad.id}`;
+        await db()`update discovery_candidates set status = 'testing' where id = ${kid}`;
+        await p.arrange();
+        await p.act();
+        const t = await test();
+        expect([p.path, t.state_reason.startsWith(NAMED) && p.reason.test(t.state_reason)], t.state_reason).toEqual([p.path, true]);
+        expect([p.path, await creative()]).toEqual([p.path, "eligible"]);
+        await restore();
+      }
+
+      // a second audience's test judged a winner while the broad test was inconclusive: the creative keeps its broad test's
+      // outcome (tested); the second test is ready to scale on its own, named by its audience (promotion is keyed on the test)
+      await db()`update discovery_tests set state = 'inconclusive' where id = ${broad.id}`;
+      await db()`update discovery_candidates set status = 'tested' where id = ${kid}`;
+      await db()`update discovery_tests set state = 'testing', started_at = ${new Date(now.getTime() - 3 * 86_400_000)}, paused_at = null where id = ${second.id}`;
+      await evidence(PHP(200), 20);
+      await sys((tx) => advanceTests(tx, brand));
+      expect(await test()).toMatchObject({ state: "ready_to_scale", state_reason: expect.stringMatching(/^The test to Interest: Personal finance: Ready to scale: /) });
+      expect(await creative()).toBe("tested");
+      expect((await db()`select state from discovery_tests where id = ${broad.id}`)[0].state).toBe("inconclusive");
+    } finally {
+      await restore();
+      await db()`update discovery_tests set state = 'stopped' where id = ${broad.id}`;
+      await db()`update discovery_candidates set status = 'tested' where id = ${kid}`;
+      for (const p of parked) await db()`update discovery_tests set state = ${p.state} where id = ${p.id}`;
+    }
   });
 
   it("a veto of one audience blocks every launch of that creative for the rest of that day; the next day offers it again", async () => {

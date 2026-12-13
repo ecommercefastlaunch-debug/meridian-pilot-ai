@@ -726,9 +726,10 @@ export async function tryApprove(tx: Db, s: AutopilotSettings, testId: string, p
   if (sum.blockers.length) {
     const hard = items.find((i) => i.status === "draft" && /can't be used|failed the claims|not eligible|no longer/i.test(i.status_reason ?? ""));
     if (hard) {
-      await tx`update discovery_tests set state = 'failed', state_reason = ${hard.status_reason}, updated_at = now() where id = ${t.id}`;
+      await tx`update discovery_tests set state = 'failed', state_reason = ${await testReason(tx, t, hard.status_reason)}, updated_at = now() where id = ${t.id}`;
       // a second audience's failure is its own: the creative's status follows its broad test only
       if (t.audience_ref === "broad") await tx`update discovery_candidates set status = 'blocked', blocked_reason = ${hard.status_reason} where id = ${t.candidate_id}`;
+      else await releaseAfterSecondAudience(tx, t);
       return "failed";
     }
     await tx`update discovery_tests set state_reason = ${`Waiting: ${sum.blockers[0]}`}, updated_at = now() where id = ${t.id}`;
@@ -1061,7 +1062,7 @@ async function followTest(tx: Db, first: FollowedTest, now: Date, ctx: () => Pro
     // started after the last launch write ended, so a sync that listed the objects before their switch-on is no proof
     const stamp = c.to === "unknown" ? await appNow(tx) : now;
     // a second audience's test that closes says so, naming its audience (its copied row's cleaned name), not the creative
-    if (c.candidate && t.audience_ref !== "broad") c = { ...c, reason: `The test to ${await testAudienceName(tx, t)}: ${c.reason}` };
+    if (c.candidate && t.audience_ref !== "broad") c = { ...c, reason: await testReason(tx, t, c.reason) };
     const [row] = await tx<FollowedTest[]>`
       update discovery_tests set state = ${c.to}, state_reason = ${c.reason.slice(0, 500)},
         campaign_meta_id = coalesce(${c.ids?.campaign ?? null}, campaign_meta_id), adset_meta_id = coalesce(${c.ids?.adset ?? null}, adset_meta_id),
@@ -1076,7 +1077,7 @@ async function followTest(tx: Db, first: FollowedTest, now: Date, ctx: () => Pro
     if (c.candidate && t.candidate_id && t.audience_ref === "broad") {
       await tx`update discovery_candidates set status = ${c.candidate.status}, blocked_reason = case when ${c.candidate.status} = 'blocked' then ${c.candidate.reason} else blocked_reason end
         where id = ${t.candidate_id}`;
-    }
+    } else if (!(OPEN_STATES as readonly string[]).includes(c.to)) await releaseAfterSecondAudience(tx, t);
     if (t.state === "unknown" && c.to === "failed") await closeFailedLaunch(tx, t);
     changed.push({ testId: t.id, from: t.state, to: c.to, reason: c.reason });
     t = row;
@@ -1085,10 +1086,30 @@ async function followTest(tx: Db, first: FollowedTest, now: Date, ctx: () => Pro
 }
 
 /** The audience of a second-audience test, as its batch's copied row names it (cleaned and bounded when copied). */
-async function testAudienceName(tx: Db, t: FollowedTest): Promise<string> {
+async function testAudienceName(tx: Db, t: Pick<TestRow, "batch_id" | "brand_id">): Promise<string> {
   const [r] = t.batch_id ? await tx<{ name: string }[]>`select a.name from schedule_items i join launch_audiences a on a.id = i.audience_row_id
     where i.batch_id = ${t.batch_id} and a.brand_id = ${t.brand_id} order by i.created_at, i.id limit 1` : [];
   return r?.name ?? "its second audience";
+}
+
+/**
+ * The reason a test's own row stores when it closes or stops: a second audience's test names its audience ("The test to
+ * <audience>: <reason>"), on every path that writes one, so the owner never reads it as the creative's own result.
+ */
+export async function testReason<R extends string | null>(tx: Db, t: Pick<TestRow, "audience_ref" | "batch_id" | "brand_id">, reason: R): Promise<R> {
+  if (reason === null || t.audience_ref === "broad") return reason;
+  return `The test to ${await testAudienceName(tx, t)}: ${reason}`.slice(0, 500) as R;
+}
+
+/**
+ * A second audience's test closed. The creative's status follows its broad test only, but a broad test that was cancelled
+ * while this one still ran (Stop all testing, a withdrawn launch) left the creative `testing`: once no test of it is open,
+ * it is free to test again, as the broad close would have left it. Never touches a creative that is not `testing`.
+ */
+export async function releaseAfterSecondAudience(tx: Db, t: Pick<TestRow, "id" | "candidate_id" | "audience_ref">): Promise<void> {
+  if (!t.candidate_id || t.audience_ref === "broad") return;
+  await tx`update discovery_candidates set status = 'eligible' where id = ${t.candidate_id} and status = 'testing'
+    and not exists (select 1 from discovery_tests x where x.candidate_id = ${t.candidate_id} and x.id <> ${t.id} and x.state = any(${[...OPEN_STATES]}))`;
 }
 
 /**
@@ -1129,13 +1150,14 @@ export async function advanceTests(tx: Db, brandId: string): Promise<{ approved:
   for (const t of tests) {
     // "stop all testing until ...": tests in flight stop spending now; late purchases are still counted
     if (suppressed && (t.state === "testing" || (t.state === "launching" && !t.proposal_id))) {
-      const why = `Testing stopped by the owner until ${s.suppressTestsUntil!.toISOString()}${s.suppressReason ? ` (${s.suppressReason})` : ""}`;
+      const why = await testReason(tx, t, `Testing stopped by the owner until ${s.suppressTestsUntil!.toISOString()}${s.suppressReason ? ` (${s.suppressReason})` : ""}`);
       if (t.state === "launching") {
         await tx`update discovery_tests set state = 'cancelled', state_reason = ${why}, updated_at = now() where id = ${t.id}`;
         if (t.batch_id) await tx`update schedule_batches set status = 'cancelled', updated_at = now() where id = ${t.batch_id} and status = 'awaiting_approval'`;
         // the creative is free to test again only when this was its broad test and no other test of it still runs
         if (t.audience_ref === "broad") await tx`update discovery_candidates set status = 'eligible' where id = ${t.candidate_id} and status = 'testing'
           and not exists (select 1 from discovery_tests x where x.candidate_id = ${t.candidate_id} and x.id <> ${t.id} and x.state = any(${[...OPEN_STATES]}))`;
+        else await releaseAfterSecondAudience(tx, t);
       } else if (t.adset_meta_id) {
         await proposeChange(tx, { brandId, action: "pause", level: "adset", metaId: t.adset_meta_id, adAccountId: t.ad_account_meta_id, params: { test_id: t.id }, rationale: why, evidence: { test: t.id }, spendAtRiskMinor: 0n, currency: t.currency, ruleRef: "autopilot.tests_suppressed" });
         await tx`update discovery_tests set state = 'awaiting_attribution', state_reason = ${why}, paused_at = now(), next_review_at = ${new Date(now.getTime() + s.conversionLagHours * 3_600_000)}, updated_at = now() where id = ${t.id}`;
@@ -1151,7 +1173,8 @@ export async function advanceTests(tx: Db, brandId: string): Promise<{ approved:
         await tx`update discovery_tests set campaign_meta_id = ${it.campaign_meta_id}, adset_meta_id = ${it.adset_meta_id}, ad_meta_id = ${it.ad_meta_id}, state = 'testing',
           state_reason = ${`On Meta: campaign ${it.campaign_meta_id}, ad set ${it.adset_meta_id}, ad ${it.ad_meta_id}`}, started_at = ${it.slot_start ?? now}, next_review_at = ${new Date(now.getTime() + 3_600_000)}, updated_at = now() where id = ${t.id}`;
       } else if (it && ["failed", "cancelled", "missed"].includes(it.status)) {
-        await tx`update discovery_tests set state = 'failed', state_reason = ${it.status_reason}, updated_at = now() where id = ${t.id}`;
+        await tx`update discovery_tests set state = 'failed', state_reason = ${await testReason(tx, t, it.status_reason)}, updated_at = now() where id = ${t.id}`;
+        await releaseAfterSecondAudience(tx, t);
       }
       continue;
     }
@@ -1171,10 +1194,13 @@ export async function advanceTests(tx: Db, brandId: string): Promise<{ approved:
       await proposeChange(tx, { brandId, action: "pause", level: "adset", metaId: t.adset_meta_id, adAccountId: t.ad_account_meta_id, params: { test_id: t.id }, rationale: v.reason, evidence: { test: t.id, ...ev, spendMinor: ev.spendMinor.toString(), valueMinor: ev.valueMinor.toString() }, spendAtRiskMinor: 0n, currency: t.currency, ruleRef: "autopilot.test_limit" });
       paused++;
     }
-    await tx`update discovery_tests set state = ${v.state}, state_reason = ${v.reason}, paused_at = case when ${v.pause} then now() else paused_at end,
+    await tx`update discovery_tests set state = ${v.state}, state_reason = ${await testReason(tx, t, v.reason)}, paused_at = case when ${v.pause} then now() else paused_at end,
       decided_at = case when ${["ready_to_scale", "inconclusive", "stopped"].includes(v.state)} then now() else decided_at end,
       next_review_at = ${new Date(now.getTime() + (v.state === "awaiting_attribution" ? s.conversionLagHours : 6) * 3_600_000)}, updated_at = now() where id = ${t.id}`;
-    if (["inconclusive", "stopped"].includes(v.state) && t.audience_ref === "broad") await tx`update discovery_candidates set status = 'tested' where id = ${t.candidate_id}`;
+    if (["inconclusive", "stopped"].includes(v.state)) {
+      if (t.audience_ref === "broad") await tx`update discovery_candidates set status = 'tested' where id = ${t.candidate_id}`;
+      else await releaseAfterSecondAudience(tx, t);
+    }
     await recordDecision(tx, {
       brandId, key: `test:${t.id}:${v.state}`, kind: v.state === "stopped" ? "stop_test" : v.state === "ready_to_scale" ? "promote" : v.pause ? "pause" : "continue",
       adAccountId: t.ad_account_meta_id, campaignMetaId: t.campaign_meta_id, adsetMetaId: t.adset_meta_id, adMetaId: t.ad_meta_id, postId: t.source === "post" ? t.source_ref : null, testId: t.id,

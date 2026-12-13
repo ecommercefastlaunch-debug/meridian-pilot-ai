@@ -131,9 +131,11 @@ export interface CycleView {
   status: { label: CycleStatusLabel; reason: string | null };
   /**
    * cashCeilingMinor: the active authorization's total limit until its last day (the account policy version's lifetime_envelope_minor);
-   * cashSpentMinor: what cashCeiling counts as already spent under it. Both null when there is no active ceiling.
+   * cashSpentMinor: what cashCeiling counts as already spent under it. Both null when there is no ceiling to show.
+   * cashEnded: the figures are those of the account's latest authorization, which the owner ended (revoked) and none
+   * replaced: saving a new one starts a new total, and the form says so.
    */
-  accounts: Array<{ id: string; name: string; currency: string | null; manila: boolean; authorization: CycleAuthorization | null; cashCeilingMinor: bigint | null; cashSpentMinor: bigint | null }>;
+  accounts: Array<{ id: string; name: string; currency: string | null; manila: boolean; authorization: CycleAuthorization | null; cashCeilingMinor: bigint | null; cashSpentMinor: bigint | null; cashEnded: boolean }>;
   offers: string[];
   approvedBudget: Array<{ currency: string; minor: bigint }>;
   lastDuetAt: Date | null;
@@ -162,11 +164,15 @@ export async function loadCycle(tx: Db, brandId: string, now: Date): Promise<Cyc
   const accounts = [];
   for (const a of state.accounts) {
     const f = facts.find((x) => x.meta_id === a.id);
-    // the same figures reserveBudget enforces; only for an account with an active authorization that set a total
-    const cc = a.authorization ? await cashCeiling(tx, brandId, a.id, now) : null;
-    const active = cc !== null && cc.ceilingMinor !== null;
+    // the same figures reserveBudget enforces; for an account with an active authorization that set a total, or whose latest
+    // authorization the owner ended (its policy version still holds that total), so a new save's fresh total is no surprise
+    const [latest] = a.authorization ? [] : await tx<{ revoked_at: Date | null; created_at: Date }[]>`
+      select revoked_at, created_at from cycle_authorizations where brand_id = ${brandId} and ad_account_meta_id = ${a.id} order by created_at desc limit 1`;
+    const ended = !!latest?.revoked_at;
+    const cc = a.authorization || ended ? await cashCeiling(tx, brandId, a.id, now, ended ? new Date(latest.created_at) : undefined) : null;
+    const shown = cc !== null && cc.ceilingMinor !== null;
     accounts.push({ id: a.id, name: f?.name ?? a.id, currency: f?.currency ?? null, manila: a.manila, authorization: a.authorization,
-      cashCeilingMinor: active ? cc.ceilingMinor : null, cashSpentMinor: active ? cc.spentMinor : null });
+      cashCeilingMinor: shown ? cc.ceilingMinor : null, cashSpentMinor: shown ? cc.spentMinor : null, cashEnded: shown && ended });
   }
 
   let status: CycleView["status"];

@@ -8,6 +8,7 @@ import { effectivePolicy } from "@/domain/policy";
 import { movesInputFor } from "@/cycle/evidence";
 import { allowedMoves } from "@/cycle/moves";
 import { loadCycle } from "@/ui/autopilot-data";
+import { revokeCycleAuthorization } from "@/cycle/authorization";
 import type { DemoIds } from "@/demo/seed";
 
 /**
@@ -44,9 +45,10 @@ describe("cashCeiling (database)", () => {
   let brand: string;
   let acct: string;
   let ids: DemoIds;
+  let owner: { id: string; role: "owner" };
 
   beforeAll(async () => {
-    ({ brand, acct, ids } = await cycleBrand());
+    ({ brand, acct, ids, owner } = await cycleBrand());
     // the authorization began two days before `now`, so its period covers the insight below
     await db()`update cycle_authorizations set created_at = ${at("2026-12-10", "09:00")} where brand_id = ${brand} and ad_account_meta_id = ${acct}`;
     const seed = cycleSeed(brand, acct, ids, at("2026-12-12", "06:00"));
@@ -103,6 +105,21 @@ describe("cashCeiling (database)", () => {
       expect(cc.spentMinor).toBeGreaterThan(0n);
       expect(await view()).toMatchObject({ cashCeilingMinor: 5_000_000n, cashSpentMinor: cc.spentMinor });
     } finally { await setCeiling(null); }
+  });
+
+  it("after the owner ends the authorization, the form still shows spent so far, so a new save's fresh total is no surprise", async () => {
+    const view = async () => (await sys((tx) => loadCycle(tx, brand, now))).accounts.find((a) => a.id === acct)!;
+    const id = (await db()<{ id: string }[]>`select id from cycle_authorizations where brand_id = ${brand} and ad_account_meta_id = ${acct} and revoked_at is null`)[0].id;
+    await setCeiling(5_000_000n);
+    try {
+      expect(await view()).toMatchObject({ cashCeilingMinor: 5_000_000n, cashEnded: false });
+      const cc = await sys((tx) => cashCeiling(tx, brand, acct, now));
+      await sys((tx) => revokeCycleAuthorization(tx, brand, acct, owner, now));
+      expect(await view()).toMatchObject({ authorization: null, cashCeilingMinor: 5_000_000n, cashSpentMinor: cc.spentMinor, cashEnded: true });
+    } finally {
+      await db()`update cycle_authorizations set revoked_at = null where id = ${id}`;
+      await setCeiling(null);
+    }
   });
 
   it("a null ceiling is not a block", async () => {

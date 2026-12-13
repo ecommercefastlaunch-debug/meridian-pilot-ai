@@ -6,7 +6,7 @@ import { UserError } from "@/lib/errors";
 import { parseDecimalToMinor } from "@/lib/money";
 import type { Role, SessionUser } from "@/server/auth";
 import { field, runAction } from "@/server/action-runner";
-import { CYCLE_ACTIONS, enableCycle, pauseCycle, revokeCycleAuthorization, saveCycleAuthorization, type CycleAction } from "@/cycle/authorization";
+import { CYCLE_ACTIONS, enableCycle, pauseCycle, REVOKE_SPEND_NOTE, revokeCycleAuthorization, saveCycleAuthorization, type CycleAction } from "@/cycle/authorization";
 import { manilaAt, manilaDate, slotFor } from "@/cycle/clock";
 import { runApprovedNow } from "@/cycle/cutoff";
 import { cancelAction as cancelPlanAction, editAction, publishPlans, reviewAction, reviewAll } from "@/cycle/plans";
@@ -242,7 +242,8 @@ export async function revokeAuthorizationAction(fd: FormData) {
     const r = await withSystem(async (tx) => revokeCycleAuthorization(tx, brandId, adAccountId, who(u, brandId), await appNow(tx)));
     if (!r.authorizationId) return "This account has no active authorization, so nothing changed.";
     const n = r.stillScheduled.length;
-    return `Authorization ended. Nothing new is scheduled or sent on this account${n ? `; ${n} test(s) already on Meta will still start on their own (see the alert). To stop them, use Stop managed delivery` : ""}. To authorize again, use Authorize this account.`;
+    // the page's notice shows at most 300 characters: the spend note (which names Stop managed delivery) is kept whole
+    return `Authorization ended. Nothing new is sent on this account${n ? `; ${n} test(s) already on Meta still start on their own (see the alert)` : ""}. ${REVOKE_SPEND_NOTE} To authorize again, use Authorize this account.`;
   });
 }
 

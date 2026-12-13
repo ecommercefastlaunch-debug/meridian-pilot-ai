@@ -214,6 +214,9 @@ async function stopReason(brandId: string, account: string, authId: string, now:
     const state = await cycleState(tx, brandId, now);
     if (!state.enabled) return CYCLE_PAUSED;
     if (!state.live) return AUTOMATION_STOPPED;
+    // read in its own transaction, before the action's Meta write: a revoke that commits between this read and that write
+    // still lets that one launch be sent. Accepted as mid-dispatch (the action was already claimed); every later action reads
+    // the authorization again here and stops with AUTH_CHANGED.
     const auth = await activeAuthorization(tx, brandId, account, now);
     if (auth?.id !== authId) return AUTH_CHANGED;
     return null;

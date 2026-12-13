@@ -2,7 +2,7 @@ import type { Db } from "@/lib/db";
 import { jsonSafe } from "@/lib/json";
 import { audit, raiseAlert } from "@/domain/audit";
 import { launchFootprint } from "@/launch/publish";
-import { OPEN_STATES, reconcileTests } from "@/autopilot/discovery";
+import { OPEN_STATES, reconcileTests, releaseAfterSecondAudience, testReason } from "@/autopilot/discovery";
 import { manilaDate } from "./clock";
 
 /** Plans that could still have run. Done, expired and superseded plans are left as they are. */
@@ -36,8 +36,8 @@ export async function withdrawAction(tx: Db, a: ActionRef, reason: string): Prom
   const why = reason.slice(0, 500);
   if (a.kind === "launch_test") {
     if (!a.idempotency_key) return;
-    const [t] = await tx<{ id: string; batch_id: string | null; candidate_id: string | null; audience_ref: string; batch_status: string | null; batch_proposal: string | null }[]>`
-      select t.id, t.batch_id, t.candidate_id, t.audience_ref, b.status as batch_status, b.proposal_id as batch_proposal
+    const [t] = await tx<{ id: string; brand_id: string; batch_id: string | null; candidate_id: string | null; audience_ref: string; batch_status: string | null; batch_proposal: string | null }[]>`
+      select t.id, t.brand_id, t.batch_id, t.candidate_id, t.audience_ref, b.status as batch_status, b.proposal_id as batch_proposal
       from discovery_tests t left join schedule_batches b on b.id = t.batch_id
       where t.brand_id = ${a.brand_id} and t.idempotency_key = ${a.idempotency_key} and t.created_by = 'agent:cycle' and t.state in ('launching', 'unknown')
       for update of t`;
@@ -53,7 +53,7 @@ export async function withdrawAction(tx: Db, a: ActionRef, reason: string): Prom
       });
       return;
     }
-    await tx`update discovery_tests set state = 'cancelled', state_reason = ${why}, updated_at = now() where id = ${t.id}`;
+    await tx`update discovery_tests set state = 'cancelled', state_reason = ${await testReason(tx, t, why)}, updated_at = now() where id = ${t.id}`;
     if (t.batch_id) {
       await tx`update schedule_batches set status = 'cancelled', updated_at = now() where id = ${t.batch_id} and status in ('awaiting_approval', 'approved')`;
       await tx`update schedule_items set status = 'cancelled', status_reason = ${why}, updated_at = now() where batch_id = ${t.batch_id} and status in ('draft', 'review_pending', 'queued')`;
@@ -63,6 +63,7 @@ export async function withdrawAction(tx: Db, a: ActionRef, reason: string): Prom
     // a second audience's test never changes the creative's status, which follows its broad test only
     if (t.candidate_id && t.audience_ref === "broad") await tx`update discovery_candidates set status = 'eligible' where id = ${t.candidate_id} and status = 'testing'
       and not exists (select 1 from discovery_tests x where x.candidate_id = ${t.candidate_id} and x.id <> ${t.id} and x.state = any(${[...OPEN_STATES]}))`;
+    else await releaseAfterSecondAudience(tx, t);
     return;
   }
   await tx`update proposals set status = 'cancelled', status_reason = ${why}

@@ -10,6 +10,7 @@ import {
 } from "@/app/actions-autopilot";
 import { promoteSkillAction, revokeAuthorizationAction, saveAuthorizationAction } from "@/app/b/[brandId]/autopilot/actions";
 import { dayLabel, perDay } from "./labels";
+import { REVOKE_SPEND_NOTE } from "@/cycle/authorization";
 
 const ACTION_LABEL: Record<string, string> = {
   pause: "Pause ad sets that lose money", resume: "Resume paused winners", budget_decrease: "Lower budgets", budget_increase: "Raise budgets of winners",
@@ -69,7 +70,7 @@ function Authorization({ c, a, isOwner, hidden }: { c: CycleView; a: CycleView["
           <form action={revokeAuthorizationAction} className="mt-2 space-y-2">
             {hidden}
             <input type="hidden" name="adAccountId" value={a.id} />
-            <Field label="Type END to confirm" hint="Nothing new is scheduled or sent on this account from now on. Tests already on Meta still start on their own; to stop them, use Stop managed delivery. To authorize again, fill in the form below.">
+            <Field label="Type END to confirm" hint={`Nothing new is scheduled or sent on this account from now on. Tests already on Meta still start on their own; to stop them, use Stop managed delivery. ${REVOKE_SPEND_NOTE} To authorize again, fill in the form below.`}>
               <input name="confirm" autoComplete="off" className={inputCls} />
             </Field>
             <Button tone="quiet">End this authorization</Button>
@@ -143,7 +144,7 @@ function Authorization({ c, a, isOwner, hidden }: { c: CycleView; a: CycleView["
                   <span className="mt-0.5 block text-xs text-ink-soft">Counts only what Ads Pilot manages. Other campaigns in this account are outside it.</span>
                   <span className="mt-0.5 block text-xs text-ink-soft">
                     {a.cashCeilingMinor !== null && a.cashSpentMinor !== null
-                      ? `Saving again starts a new total. Spent so far under the current authorization: ${money(a.cashSpentMinor, cur)} of ${money(a.cashCeilingMinor, cur)}. Leave empty for no total limit.`
+                      ? `Saving again starts a new total. Spent so far under the ${a.cashEnded ? "authorization you ended" : "current authorization"}: ${money(a.cashSpentMinor, cur)} of ${money(a.cashCeilingMinor, cur)}. Leave empty for no total limit.`
                       : "Leave empty for no total limit."}
                   </span>
                 </label>

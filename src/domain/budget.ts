@@ -279,9 +279,10 @@ export interface CashCeiling {
 /**
  * The authorization's hard cash ceiling for one ad account at `now`. Counts only the account's managed budget owners (never
  * unmanaged campaigns): their spend since the authorization's first account-local day, and their worst case from today on.
- * Reads only the database; the caller decides.
+ * Reads only the database; the caller decides. `endedSince` (Setup's display after a revoke only) is the ended
+ * authorization's save time, used as the period's start when no authorization is active.
  */
-export async function cashCeiling(tx: Db, brandId: string, adAccountId: string, now: Date): Promise<CashCeiling> {
+export async function cashCeiling(tx: Db, brandId: string, adAccountId: string, now: Date, endedSince?: Date): Promise<CashCeiling> {
   const policy = await effectivePolicy(tx, brandId, adAccountId, null, now);
   const rawCeiling = policy.account?.lifetime_envelope_minor ?? null;
   // no total limit was authorized: nothing to measure (reserveBudget calls this inside its lock for every reservation).
@@ -297,8 +298,9 @@ export async function cashCeiling(tx: Db, brandId: string, adAccountId: string, 
   const unknown = (why: string, spentMinor = 0n): CashCeiling => ({ ceilingMinor, liabilityMinor: spentMinor, spentMinor, roomMinor: 0n, daysToExpiry: null, blocked: `The cash ceiling cannot be guaranteed: ${why}`, tz: tz ?? "UTC", expiresAt });
   if (!acct || !tz || !acct.currency) return unknown("the ad account's currency and time zone are not known; sync it first");
 
-  // each saved authorization is a new period: the total counts from the day it was saved
-  const periodStart = auth?.created_at ?? policy.account?.created_at ?? now;
+  // each saved authorization is a new period: the total counts from the day it was saved (`endedSince`: for display only, the
+  // save day of the authorization the owner ended, when none is active)
+  const periodStart = auth?.created_at ?? endedSince ?? policy.account?.created_at ?? now;
   const from = localDate(tz, new Date(periodStart));
   const today = localDate(tz, now);
   // this brand's managed budget owners only, each at its own level, one figure per day whatever the attribution setting
