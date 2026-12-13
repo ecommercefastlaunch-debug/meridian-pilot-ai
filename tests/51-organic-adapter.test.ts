@@ -176,6 +176,27 @@ describe("organic reads (live adapter, injected fetch)", () => {
       { source_id: "1000_1", published_at: null }, { source_id: "1000_2", published_at: new Date("2026-12-01T00:00:00Z") }]);
   });
 
+  it("a page that says there is a next page but gives no cursor is a paging fault, never the last page (both edges, both twins)", async () => {
+    const g = new GraphAdapter("TOKEN", undefined, async (u) => { const url = new URL(String(u));
+      if (url.pathname.endsWith("/published_posts") || url.pathname.endsWith("/media")) {
+        return new Response(JSON.stringify({ data: [{ id: "1000_1", timestamp: "2026-12-01T00:00:00+0000" }], paging: { next: "https://graph.facebook.com/v27.0/1000/published_posts?after=" } }));
+      }
+      return new Response(JSON.stringify({ access_token: "PAGE" }));
+    });
+    const fault = { errorClass: "invalid", name: "PagingFault", message: "Meta said the listing has a next page but gave no position to continue from" };
+    await expect(g.listPublishedPosts("1000", null)).rejects.toMatchObject(fault);
+    await expect(g.listInstagramMedia("1784", "1000", "AFTER1")).rejects.toMatchObject(fault);
+    // the simulated twin produces the same shape on the page it is told to
+    DemoAdapter.historyPageSize = 2;
+    await DemoAdapter.injectFault(db(), "nocur", { type: "paging_fault", edge: "published_posts", at: "2", times: 1 });
+    const p1 = await demo().listPublishedPosts("demo_page_rd", null);
+    expect(p1.nextCursor).toBe("2");
+    await expect(demo().listPublishedPosts("demo_page_rd", "2")).rejects.toMatchObject(fault);
+    expect((await demo().listPublishedPosts("demo_page_rd", "2")).items.length).toBeGreaterThan(0); // used up
+    await DemoAdapter.injectFault(db(), "nocur-ig", { type: "paging_fault", edge: "ig_media", times: 1 });
+    await expect(demo().listInstagramMedia("demo_ig_rd", "demo_page_rd", null)).rejects.toMatchObject(fault);
+  });
+
   it("insights map Meta's metric names and list what Meta left out", async () => {
     const seen: URL[] = [];
     const g = new GraphAdapter("TOKEN", undefined, async (u) => { const url = new URL(String(u)); seen.push(url);

@@ -1,6 +1,6 @@
 import { env } from "@/lib/env";
 import { parseDecimalToMinor, toBig } from "@/lib/money";
-import { MetaApiError } from "./errors";
+import { MetaApiError, nextAfter } from "./errors";
 import { GraphClient, type GraphClientHooks } from "./graph-client";
 import type {
   AccountInfo,
@@ -593,14 +593,16 @@ export class GraphAdapter implements MetaAdapter {
     requireMetaIds(pageId);
     const pc = await this.pageClient(pageId);
     const r = await pc.get<Paged<Record<string, unknown>>>(`${pageId}/published_posts`, { fields: PUBLISHED_POST_FIELDS, limit: 50, after: cursor ?? undefined });
-    return { items: r.data.map((p) => toPublishedPost(p, pageId)), nextCursor: r.paging?.next ? (r.paging.cursors?.after ?? null) : null, read: r.data.length };
+    // the end of the listing is never inferred: a next page without a cursor is a fault, not the last page
+    return { items: r.data.map((p) => toPublishedPost(p, pageId)), nextCursor: nextAfter(r.paging), read: r.data.length };
   }
 
   async listInstagramMedia(igUserId: string, pageId: string, cursor: string | null): Promise<HistoryPage<OrganicPost>> {
     requireMetaIds(igUserId, pageId);
     const pc = await this.pageClient(pageId);
     const r = await pc.get<Paged<Record<string, unknown>>>(`${igUserId}/media`, { fields: IG_MEDIA_FIELDS, limit: 50, after: cursor ?? undefined });
-    return { items: r.data.map((m) => toIgMedia(m, igUserId)), nextCursor: r.paging?.next ? (r.paging.cursors?.after ?? null) : null, read: r.data.length };
+    // the end of the listing is never inferred: a next page without a cursor is a fault, not the last page
+    return { items: r.data.map((m) => toIgMedia(m, igUserId)), nextCursor: nextAfter(r.paging), read: r.data.length };
   }
 
   async getInstagramMedia(igUserId: string, pageId: string, mediaId: string): Promise<OrganicPost | PostGone> {
