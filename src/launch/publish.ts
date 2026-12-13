@@ -290,6 +290,15 @@ export async function executeFolderBatch(batchId: string, version: number, facto
         await tx`update meta_connections set status = 'expired', status_detail = ${err.message.slice(0, 300)} where id = ${prep.connectionId}`;
         await raiseAlert(tx, { brandId: batch.brand_id, severity: "critical", kind: "reconnect", title: "Meta access expired or was revoked", body: "Writes are blocked until you reconnect in Connections.", dedupeKey: "reconnect", suggestedAction: "Open Connections and reconnect." });
       });
+      if (switchingOn && created) {
+        // the sign-in ended during the switch-on calls: part of the launch may already be on and nothing can be paused without
+        // a token, so this is treated like a lost answer (C1): the money stays counted, everything it may have switched on is
+        // named, and a daily-cycle batch gets the ambiguous outcome, so its test becomes unknown and is followed
+        const mayBeOn = switchedObjects(created, t.existing_adset_meta_id);
+        const message = `Meta sign-in expired or was revoked while the launch was being switched on, so it could not be paused again: ${mayBeOn.join(", ")} may be on. Reconnect Meta in Connections and check Ads Manager now.`;
+        const followed = batch.requested_by === "agent:cycle";
+        return failBatch(batch, p, items, message, false, undefined, undefined, followed ? { ambiguous: true, launchId } : undefined, mayBeOn);
+      }
       return failBatch(batch, p, items, "Meta sign-in expired or was revoked, so nothing was sent. Reconnect Meta in Connections.", false);
     }
     const ambiguous = err instanceof MetaApiError && err.errorClass === "ambiguous";
@@ -340,18 +349,27 @@ async function itemTo(tx: Db, itemId: string, brandId: string, to: string, reaso
  */
 async function pauseBack(adapter: MetaAdapter, res: SharedResult, existingAdset: string | null): Promise<string[]> {
   const failed: string[] = [];
-  const pause = async (level: "ad" | "adset" | "campaign", id: string) => {
+  for (const o of switchable(res, existingAdset)) {
     try {
-      await adapter.setStatus(level, id, "PAUSED");
+      await adapter.setStatus(o.level, o.id, "PAUSED");
     } catch {
-      failed.push(`${level === "adset" ? "ad set" : level} ${id}`);
+      failed.push(label(o));
     }
-  };
-  for (const r of Object.values(res.ads)) if (r.ok && r.adId) await pause("ad", r.adId);
-  if (!existingAdset) for (const id of Object.values(res.adsets)) await pause("adset", id);
-  if (res.createdCampaign) await pause("campaign", res.campaignId);
+  }
   return failed;
 }
+
+/** What a switch-on turns on, in order: every created ad, the ad sets it created and the campaign it created. */
+function switchable(res: SharedResult, existingAdset: string | null): Array<{ level: "ad" | "adset" | "campaign"; id: string }> {
+  const out: Array<{ level: "ad" | "adset" | "campaign"; id: string }> = [];
+  for (const r of Object.values(res.ads)) if (r.ok && r.adId) out.push({ level: "ad", id: r.adId });
+  if (!existingAdset) for (const id of Object.values(res.adsets)) out.push({ level: "adset", id });
+  if (res.createdCampaign) out.push({ level: "campaign", id: res.campaignId });
+  return out;
+}
+const label = (o: { level: "ad" | "adset" | "campaign"; id: string }) => `${o.level === "adset" ? "ad set" : o.level} ${o.id}`;
+/** Everything a switch-on may have turned on, named as a failed pause-back names it. */
+const switchedObjects = (res: SharedResult, existingAdset: string | null) => switchable(res, existingAdset).map(label);
 
 /**
  * Fails a batch after a pause-back. Everything paused again: said so, and the money is released. A pause that failed: the

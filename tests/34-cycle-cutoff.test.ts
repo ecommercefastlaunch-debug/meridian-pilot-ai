@@ -1992,6 +1992,37 @@ describe("test lifecycle (finish-core)", () => {
     }
   });
 
+  it("Part 2 last corrections C1: a sign-in that expires during the switch-on keeps the money counted, names what may be on, and leaves the test unknown", async () => {
+    const launch = await launchMove();
+    await published([moveOf("pause", TEST), launch]);
+    let switched = 0;
+    // the first switch-on reaches Meta; the sign-in is revoked before the second
+    const h = hookFactory(async (prop, args) => {
+      if (prop === "setStatus" && args[2] === "ACTIVE" && ++switched === 2) await DemoAdapter.injectFault(db(), "revoked_mid_switch_on", { type: "token_revoked" });
+    });
+    try {
+      await cutoff(TEN, h.factory);
+      expect(switched).toBe(2);
+      const a = byMove(await actionsNow(), launch);
+      const t = await cycleTest();
+      const made = await createdBy(t.batch_id);
+      expect(made.some((m) => m.step_key.startsWith("ad:"))).toBe(true);
+      expect(a.execStatus).toBe("ambiguous");
+      expect(a.skipReason).not.toContain("nothing was sent");
+      expect(t.state).toBe("unknown");
+      const [res] = await db()<{ status: string }[]>`select r.status from budget_reservations r join schedule_batches b on b.proposal_id = r.proposal_id where b.id = ${t.batch_id}`;
+      expect(res.status).toBe("held");
+      const [alert] = await db()<{ severity: string; body: string }[]>`select severity, body from alerts where brand_id = ${brand} and kind = 'launch_failed' and dedupe_key like ${`launch_failed:${t.batch_id}:%`} order by created_at desc limit 1`;
+      expect(alert.severity).toBe("critical");
+      expect(alert.body).not.toContain("nothing was sent");
+      expect(alert.body).toMatch(/^Meta sign-in expired or was revoked while the launch was being switched on, so it could not be paused again: .+ may be on\. Reconnect Meta in Connections and check Ads Manager now\.$/);
+      for (const m of made) expect(alert.body).toContain(m.meta_id);
+    } finally {
+      await DemoAdapter.clearFaults(db());
+      await db()`update meta_connections set status = 'active', status_detail = null where status = 'expired'`;
+    }
+  });
+
   /**
    * Final wave C2: a test the cycle paused at its spend limit, a refresh (the schedule monitor sees its paused ad set), then
    * judged ready; the next night's plan holds one resume carrying the end date at the test budget. `run` continues into

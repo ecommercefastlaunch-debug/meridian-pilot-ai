@@ -15,6 +15,9 @@ import { approvalSummary, approveFolderBatch, chooseCover, createFolderBatch, sa
 import { setDriveDesktopForTests } from "@/launch/sources";
 import { putObject } from "@/media/storage";
 import { syncInsights, syncStructure } from "@/domain/sync";
+import type { AdapterFactory } from "@/domain/executor";
+import { adapterForConnection } from "@/meta";
+import type { MetaAdapter } from "@/meta/types";
 
 /**
  * Launch from folder against the simulated Drive and simulated Meta (APP_ENV=demo). No money moves:
@@ -265,6 +268,44 @@ describe("recovery", () => {
     expect(rows[0].status_reason).toBe("Meta did not confirm the switch-on. It may be live: check it in Ads Manager. The draft is kept; correct it and approve again.");
     const res = await db()<{ status: string }[]>`select br.status from budget_reservations br join schedule_batches b on b.proposal_id = br.proposal_id where b.id = ${batchId}`;
     expect(res.map((r) => r.status)).toEqual(["released"]);
+  });
+
+  it("C1: a sign-in that expires during the switch-on is never 'nothing was sent': the money stays counted and the reason names what may be on", async () => {
+    const batchId = await newBatch(["https://drive.google.com/drive/folders/fld_launch"]);
+    await sys(async (tx) => saveFolderSettings(tx, ids.brands.masterclass, batchId, await settings(), operatorId));
+    const b = await batch(batchId);
+    await sys((tx) => approveFolderBatch(tx, ids.brands.masterclass, batchId, b.version, owner));
+    // the first switch-on reaches Meta; the sign-in is revoked before the second
+    let switched = 0;
+    const factory: AdapterFactory = async (connectionId, priority) => {
+      const inner = await adapterForConnection(connectionId, priority);
+      return new Proxy(inner, {
+        get(target, prop, receiver) {
+          const v = Reflect.get(target, prop, receiver);
+          if (prop !== "setStatus" || typeof v !== "function") return v;
+          return async (...args: unknown[]) => {
+            if (args[2] === "ACTIVE" && ++switched === 2) await DemoAdapter.injectFault(db(), "revoked_mid_switch_on", { type: "token_revoked" });
+            return v.apply(target, args);
+          };
+        },
+      }) as MetaAdapter;
+    };
+    try {
+      await drain(factory, 10, ["launch_batch_execute"]);
+      expect(switched).toBe(2);
+      expect((await batch(batchId)).status).toBe("failed");
+      const rows = (await items(batchId)).filter((x) => x.status !== "excluded");
+      expect(rows.every((r) => r.status === "failed")).toBe(true);
+      expect(rows[0].status_reason).not.toContain("nothing was sent");
+      expect(rows[0].status_reason).toMatch(/^Meta sign-in expired or was revoked while the launch was being switched on, so it could not be paused again: .+ may be on\. Reconnect Meta in Connections and check Ads Manager now\./);
+      const res = await db()<{ status: string }[]>`select br.status from budget_reservations br join schedule_batches b on b.proposal_id = br.proposal_id where b.id = ${batchId}`;
+      expect(res.map((r) => r.status)).toEqual(["committed"]);
+      const [alert] = await db()<{ severity: string }[]>`select severity from alerts where kind = 'launch_failed' and dedupe_key like ${`launch_failed:${batchId}:%`} order by created_at desc limit 1`;
+      expect(alert.severity).toBe("critical");
+    } finally {
+      await db()`delete from demo_meta_state where kind = 'fault' and data->>'type' = 'token_revoked'`;
+      await db()`update meta_connections set status = 'active', status_detail = null where status = 'expired'`;
+    }
   });
 
   it("expired Meta sign-in: nothing is created, the batch fails with a reason and keeps its drafts", async () => {
