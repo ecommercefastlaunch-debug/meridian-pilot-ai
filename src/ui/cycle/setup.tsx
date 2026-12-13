@@ -228,7 +228,7 @@ export function Setup({ c, v, ctx, offers, videos, tactics, hidden, canChangeGui
                 <Field label="Currency"><input name="currency" defaultValue={s.currency ?? ""} className={inputCls} /></Field>
                 <Field label="Markets" hint="Country codes"><input name="markets" defaultValue={s.markets.join(", ")} placeholder="PH" className={inputCls} /></Field>
                 <Field label="Most one test spends"><input name="testMaxSpend" inputMode="decimal" defaultValue={typed(s.testMaxSpendMinor, s.currency)} className={inputCls} /></Field>
-                <Field label="Days per test"><input name="testMaxDays" type="number" min={2} max={30} defaultValue={s.testMaxDays} className={inputCls} /></Field>
+                <Field label="Days per test"><input name="testMaxDays" type="number" min={3} max={30} defaultValue={s.testMaxDays} className={inputCls} /></Field>
                 <Field label="Purchases to scale"><input name="minPurchases" type="number" min={1} max={50} defaultValue={s.minPurchases} className={inputCls} /></Field>
                 <Field label="Wait for late purchases" hint="Hours"><input name="lagHours" type="number" min={0} max={168} defaultValue={s.conversionLagHours} className={inputCls} /></Field>
                 <Field label="Increase per step" hint="%"><input name="scaleStep" type="number" min={5} max={50} defaultValue={s.scaleStepPct} className={inputCls} /></Field>

@@ -10,7 +10,7 @@ import { syncLocalAssets } from "@/library/sync";
 import { advanceTests, DiscoveryError, hypothesisFor, OPEN_STATES, reconcileTests, refreshCandidates, testCreative, tryApprove } from "@/autopilot/discovery";
 import { withdrawAction } from "@/cycle/expire";
 import { appNow } from "@/lib/clock";
-import { calendarSentence, maxCommitment, calendarFrom } from "@/cycle/calendar";
+import { calendarSentence, maxCommitment, calendarFrom, DAYS_TOO_FEW } from "@/cycle/calendar";
 import { START_TOO_EARLY } from "@/cycle/plans";
 import { approvedAudience, at, baseAuthorization, countingFactory, cycleBrand, cycleSeed, setNow, stampSync } from "./cycle-helpers";
 import { approvedAudiences, AUDIENCE_GONE, SECOND_AUDIENCE_OFF } from "@/cycle/audiences";
@@ -25,9 +25,9 @@ vi.mock("next/cache", () => ({ revalidatePath: () => undefined }));
 import type { DemoIds } from "@/demo/seed";
 import { decisionEvidence } from "@/cycle/evidence";
 import { currentPlans, editAction, moveDisapprovedToday, publishPlans, reviewAction, submitPlan, toAction, type PlanActionRow } from "@/cycle/plans";
-import { revalidatePlans } from "@/cycle/revalidate";
+import { DAYS_CHANGED, MAX_LOWERED, revalidatePlans } from "@/cycle/revalidate";
 import { runCutoff } from "@/cycle/cutoff";
-import { getSettings } from "@/autopilot/settings";
+import { getSettings, saveSettings } from "@/autopilot/settings";
 import { calendarLine } from "@/ui/cycle/labels";
 import type { AdapterFactory } from "@/domain/executor";
 
@@ -551,6 +551,50 @@ describe("the reviewed card states one calendar", () => {
     const post = hypothesisFor({ source: "post", name: `Promo "x" https://evil.example/a @handle ${"y".repeat(200)}`, hook: "Hook", offerName: "Offer", audienceName: "a broad audience" });
     expect(post).toMatch(/^Existing post "Promo 'x' y+" \("Hook"\) can sell Offer/);
     expect(post.match(/"Promo[^"]*"/)![0].length).toBeLessThanOrEqual(82);
+  });
+
+  it("P2-R39: a stored Days per test under 3 holds every test with its own reason, never the last day's", async () => {
+    expect(calendarFrom(at(D, "22:30"), { dailyMinor: PHP(300), testMaxDays: 2, maxSpendCapMinor: null, authorizationExpiresAt: at("2027-01-30", "00:00"), conversionLagHours: 72 }))
+      .toEqual({ blocked: DAYS_TOO_FEW });
+    expect(DAYS_TOO_FEW).toBe("Days per test is under 3; set it in Limits");
+    await db()`update autopilot_settings set test_max_days = 2 where brand_id = ${brand}`;
+    try {
+      const e = await sys((tx) => decisionEvidence(tx, brand, acct, at("2027-01-05", "12:00")));
+      expect(e.allowedMoves.filter((m) => m.kind === "launch_test")).toEqual([]);
+      expect(e.holds).toContainEqual({ subject: "Testing", category: "authority", reason: DAYS_TOO_FEW });
+      expect(JSON.stringify(e.holds)).not.toContain("Too close to the last day");
+    } finally {
+      await db()`update autopilot_settings set test_max_days = 5 where brand_id = ${brand}`;
+    }
+  });
+
+  it("M1: Days per test changed after noon removes the planned launch saying so", async () => {
+    const day = "2027-01-06";
+    const a = await plannedLaunch(day);
+    await sys((tx) => saveSettings(tx, brand, { testMaxDays: 6 }, "test"));
+    try {
+      const r = await sys((tx) => revalidatePlans(tx, brand, at(day, "18:00")));
+      expect(r.removed).toEqual([{ actionId: a.id, reason: expect.stringContaining(DAYS_CHANGED) }]);
+      expect(DAYS_CHANGED).toBe("Days per test changed after the plan");
+    } finally {
+      await sys((tx) => saveSettings(tx, brand, { testMaxDays: 5 }, "test"));
+    }
+  });
+
+  it("M1: Most one test spends lowered below the stored pause point after noon removes the planned launch; raised, it is kept", async () => {
+    const day = "2027-01-07";
+    const a = await plannedLaunch(day);
+    expect(a.maxCommitmentMinor).toBe(PHP(1200));
+    await sys((tx) => saveSettings(tx, brand, { testMaxSpendMinor: PHP(1300) }, "test"));
+    try {
+      expect((await sys((tx) => revalidatePlans(tx, brand, at(day, "17:00")))).removed).toEqual([]);
+      await sys((tx) => saveSettings(tx, brand, { testMaxSpendMinor: PHP(900) }, "test"));
+      const r = await sys((tx) => revalidatePlans(tx, brand, at(day, "18:00")));
+      expect(r.removed).toEqual([{ actionId: a.id, reason: expect.stringContaining(MAX_LOWERED) }]);
+      expect(MAX_LOWERED).toBe("The most one test spends was lowered after the plan");
+    } finally {
+      await sys((tx) => saveSettings(tx, brand, { testMaxSpendMinor: PHP(1200) }, "test"));
+    }
   });
 
   it("an edited start is removed by the re-check when the authorization's last day moves closer", async () => {

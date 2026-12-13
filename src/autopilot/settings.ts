@@ -184,3 +184,9 @@ export async function resumeDiscovery(db: Db, brandId: string, actor: string): P
   await db`update autopilot_settings set discovery_stopped = false, discovery_stopped_reason = null, updated_at = now() where brand_id = ${brandId}`;
   await audit(db, { brandId, actor, action: "autopilot.discovery_resumed" });
 }
+
+/**
+ * What saving Limits does to tonight's plan: its amounts stay as made, except that a planned test is removed at the next
+ * re-check when "Days per test" changed or "Most one test spends" was lowered below its pause point (revalidate.ts).
+ */
+export const LIMITS_SAVED = "Limits saved. The next noon plan uses them. Tonight's plan keeps the amounts it was made with, except that a planned test is removed at the next re-check if you changed Days per test or lowered Most one test spends; disapprove anything else you no longer want.";

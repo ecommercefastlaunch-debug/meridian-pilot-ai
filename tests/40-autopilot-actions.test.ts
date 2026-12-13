@@ -156,6 +156,14 @@ describe("Autopilot page actions refuse on the server", () => {
     const [s] = await db()<{ test_max_spend_minor: bigint; test_max_days: number; min_purchases: number; conversion_lag_hours: number; scale_step_pct: number; scale_cooldown_hours: number; allow_reverse: boolean }[]>`
       select test_max_spend_minor, test_max_days, min_purchases, conversion_lag_hours, scale_step_pct, scale_cooldown_hours, allow_reverse from autopilot_settings where brand_id = ${brand}`;
     expect(s).toEqual({ test_max_spend_minor: 150000n, test_max_days: 6, min_purchases: 4, conversion_lag_hours: 48, scale_step_pct: 15, scale_cooldown_hours: 72, allow_reverse: true });
+    // P2-R39 and M1: the message says what saving does to tonight's plan
+    expect(r.msg).toBe("Limits saved. The next noon plan uses them. Tonight's plan keeps the amounts it was made with, except that a planned test is removed at the next re-check if you changed Days per test or lowered Most one test spends; disapprove anything else you no longer want.");
+    // the server refuses fewer than 3 days per test (the form's minimum too)
+    const two = await post(settingsActions.saveAutopilotSettingsAction, {
+      currency: "PHP", markets: "PH", accountIds: "act_demo_ph", creativeSources: "drive", testMaxSpend: "1500", testMaxDays: "2", minPurchases: "4", lagHours: "48", scaleStep: "15", cooldown: "72",
+    });
+    expect(two.error).toBe("Days per test must be a whole number from 3 to 30");
+    expect((await db()<{ d: number }[]>`select test_max_days as d from autopilot_settings where brand_id = ${brand}`)[0].d).toBe(6);
   });
 
   it("an owner of one brand in a multi-brand tenant cannot change the global media-buyer guidance", async () => {

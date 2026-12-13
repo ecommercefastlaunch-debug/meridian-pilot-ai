@@ -15,6 +15,8 @@ export const MIN_START_LEAD_MINUTES = 15;
 export const MIN_TEST_DAYS = 3;
 
 export const TOO_CLOSE = "Too close to the last day of your authorization to finish a test";
+/** A stored "Days per test" under MIN_TEST_DAYS (Setup's minimum is 3): no test can be offered, and this says why (P2-R39). */
+export const DAYS_TOO_FEW = "Days per test is under 3; set it in Limits";
 export const NO_LAST_DAY = "A new test needs the last day of your authorization, so it ends on time. Set one in Setup";
 export const START_PASSED = "Its start time passed before it could be sent";
 export const START_REASON = "Earliest slot: 30 minutes after tonight's 10:00 PM run. Results are daily, so there is no timing evidence yet.";
@@ -93,6 +95,7 @@ export function withCalendarSentence(reason: string | null, c: CalendarText, cur
  * account's currency (null otherwise; 0 is "not set").
  */
 export function calendarFrom(startAt: Date, i: { dailyMinor: bigint; testMaxDays: number; maxSpendCapMinor: bigint | null; authorizationExpiresAt: Date | null; conversionLagHours: number }): LaunchCalendar | { blocked: string } {
+  if (i.testMaxDays < MIN_TEST_DAYS) return { blocked: DAYS_TOO_FEW };
   if (i.authorizationExpiresAt === null) return { blocked: NO_LAST_DAY };
   const full = startAt.getTime() + i.testMaxDays * DAY;
   // an end capped by the last day is floored to the whole minute (still inside the authorization; Setup saves 23:59:59), so

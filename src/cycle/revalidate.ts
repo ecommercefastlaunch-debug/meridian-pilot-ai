@@ -250,7 +250,9 @@ async function judge(tx: Db, brandId: string, plan: PlanRow, all: PlanActionRow[
     if (legacy.has(a.id)) continue; // the cutoff's to resolve
     const why = gone.get(a.id);
     if (why) { out.push([a, why]); continue; } // its own candidate no longer qualifies
-    if (fits(a, r.moves)) continue;
+    const misfit = fits(a, r.moves, input.testMaxDays);
+    if (misfit === true) continue;
+    if (typeof misfit === "string") { out.push([a, misfit]); continue; }
     const name = a.kind === "launch_test" ? ((a.proposed ?? {}).name as string | undefined) ?? null : names.get(a.metaId ?? "") ?? null;
     out.push([a, holdFor(r.holds, name, a.kind === "launch_test")?.reason ?? DEFAULT_REASON]);
   }
@@ -300,19 +302,34 @@ async function launchVerdict(tx: Db, brandId: string, plan: PlanRow, a: PlanActi
   return (await sourceCheck(tx, brandId, c, a.assetVersion)) ?? audience;
 }
 
+/** A planned test removed because "Days per test" changed after noon (its re-derived end differs from the reviewed one). */
+export const DAYS_CHANGED = "Days per test changed after the plan";
+/** A planned test removed because "Most one test spends" was lowered below its stored pause point after noon. */
+export const MAX_LOWERED = "The most one test spends was lowered after the plan";
+
 /**
  * The action is still offered, at no more than its stored amount and with the same end date; a launch planned with a calendar
- * also keeps its reviewed start and end (the re-derived move starts at the stored start, so a changed authorization's last
- * day or test length shows as a different end). A launch stored before the calendar existed (no stored end) is judged as before.
+ * also keeps its reviewed start and end (the re-derived move starts at the stored start) and a pause point no higher than
+ * today's "Most one test spends" allows. A different end is put down to "Days per test" when today's end is set by it (whole
+ * days from the start) or is later than the reviewed one (the authorization's last day only ever caps an end); one capped
+ * closer by the last day is not. A launch stored before the calendar existed (no stored end) is judged as before. True when
+ * it fits, false when a hold (or the default) explains it, or the reason it was removed.
  */
-function fits(a: PlanActionRow, moves: AllowedMove[]): boolean {
+function fits(a: PlanActionRow, moves: AllowedMove[], testMaxDays: number): boolean | string {
   const m = moves.find((x) => x.moveId === a.moveId);
   if (!m) return false;
   const stored = minor((a.proposed ?? {}).dailyBudgetMinor);
   const now = minor(m.proposed.dailyBudgetMinor);
   if (stored !== null && (now === null || stored > now)) return false;
   if (a.kind === "launch_test" && a.endAt) {
-    if (a.startAt?.toISOString() !== m.proposed.startAt || a.endAt.toISOString() !== m.proposed.endAt) return false;
+    if (a.startAt?.toISOString() !== m.proposed.startAt) return false;
+    if (a.endAt.toISOString() !== m.proposed.endAt) {
+      const end = Date.parse(String(m.proposed.endAt));
+      const byDays = a.startAt !== null && end - a.startAt.getTime() === testMaxDays * 86_400_000;
+      return byDays || end > a.endAt.getTime() ? DAYS_CHANGED : false;
+    }
+    const pause = minor(m.proposed.maxCommitmentMinor);
+    if (a.maxCommitmentMinor !== null && pause !== null && pause < a.maxCommitmentMinor) return MAX_LOWERED;
   }
   return ((a.proposed ?? {}).endTime ?? null) === (m.proposed.endTime ?? null);
 }
