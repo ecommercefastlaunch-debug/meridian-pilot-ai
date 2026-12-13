@@ -13,9 +13,9 @@ import { approvalSummary, approveDiscoveryBatch, approveStandingBatch, getFolder
 import { activeAuthorization, cycleState, type CycleAuthorization } from "@/cycle/authorization";
 import { CONFIRM_TEST_AMOUNT, TEST_ALLOCATION_PCT } from "@/cycle/moves";
 import { postSource, recheckPosts } from "@/reuse/post";
-import type { OrganicFormat, PagePost, PostGone } from "@/meta/types";
+import { postMedia, type OrganicFormat, type OrganicPost, type PagePost, type PostGone } from "@/meta/types";
 import { ownAssetName } from "@/library/names";
-import { NO_NUMBERS, organicPoints, organicStanding, organicSummary, type OrganicSignal, type OrganicStanding } from "./organic-rank";
+import { ageBand, NO_NUMBERS, organicPoints, organicStanding, organicSummary, type OrganicSignal, type OrganicStanding } from "./organic-rank";
 import { currentEconomics, performance, thresholds, type Thresholds } from "./economics";
 import { getSettings, type AutopilotSettings } from "./settings";
 import { proposeChange } from "./act";
@@ -117,10 +117,43 @@ export interface Candidate {
   organic?: StoredOrganic | null;
 }
 
-/** discovery_candidates.organic: the post's own organic numbers (null: no organic record) and its standing among its peers. */
+/**
+ * discovery_candidates.organic: the post's own organic numbers (null: no organic record), its standing among its peers, and
+ * when it was published (ISO; null when unknown): the exploration route tries the newest first.
+ */
 export interface StoredOrganic {
   signal: { format: OrganicFormat; ageDays: number; reach: string | null; engagements: string | null; saves: string | null; shares: string | null; clicks: string | null } | null;
   standing: { route: "ranked"; score: number; peers: number; band: string; reach: string; clickRateBp: number | null; keepRateBp: number | null; engageRateBp: number | null } | { route: "explore"; reason: string };
+  publishedAt?: string | null;
+}
+
+const FORMATS: readonly OrganicFormat[] = ["image", "video", "carousel", "other"];
+const count = (v: unknown) => v === null || (typeof v === "string" && /^\d+$/.test(v));
+const whole = (v: unknown) => typeof v === "number" && Number.isInteger(v) && v >= 0;
+const bpOrNull = (v: unknown) => v === null || v === undefined || whole(v);
+
+/**
+ * The stored `organic` column read defensively: a value of any other shape (an older or hand-edited row, a non-numeric
+ * reach, an unknown format or route) is no standing at all (null), so the candidate is ranked with no organic line and
+ * nothing else in the plan depends on it.
+ */
+export function parseStoredOrganic(v: unknown): StoredOrganic | null {
+  if (!v || typeof v !== "object" || Array.isArray(v)) return null;
+  const o = v as Record<string, unknown>;
+  const st = o.standing as Record<string, unknown> | undefined;
+  if (!st || typeof st !== "object") return null;
+  if (st.route === "ranked") {
+    if (!whole(st.score) || (st.score as number) > 100 || !whole(st.peers) || typeof st.band !== "string" || typeof st.reach !== "string" || !/^\d+$/.test(st.reach)) return null;
+    if (!bpOrNull(st.clickRateBp) || !bpOrNull(st.keepRateBp) || !bpOrNull(st.engageRateBp)) return null;
+  } else if (st.route !== "explore" || typeof st.reason !== "string") return null;
+  const sg = o.signal as Record<string, unknown> | null | undefined;
+  if (sg !== null && sg !== undefined) {
+    if (typeof sg !== "object" || !FORMATS.includes(sg.format as OrganicFormat) || !whole(sg.ageDays)) return null;
+    if (!["reach", "engagements", "saves", "shares", "clicks"].every((k) => count(sg[k] ?? null))) return null;
+  }
+  if (st.route === "ranked" && !sg) return null;
+  const at = typeof o.publishedAt === "string" && !Number.isNaN(Date.parse(o.publishedAt)) ? o.publishedAt : null;
+  return { signal: (sg ?? null) as StoredOrganic["signal"], standing: st as StoredOrganic["standing"], publishedAt: at };
 }
 
 /** A post whose organic source lost its access (revoked, or a permission removed). */
@@ -132,18 +165,42 @@ const DAY = 86_400_000;
 const big = (v: unknown): bigint | null => (v === null || v === undefined ? null : BigInt(v as string));
 const str = (v: bigint | null): string | null => (v === null ? null : v.toString());
 
-/** The brand's Facebook organic records, by post id, each with its signal (Instagram media are not launch candidates here). */
-async function organicRecords(db: Db, brandId: string, now: Date) {
-  const rows = await db<{ id: string; source_id: string; format: OrganicFormat; at: Date; deleted_at: Date | null; access: string;
+/** The brand's organic records of one platform, each with its signal and publish time (Instagram media are compared only with Instagram media). */
+async function organicRecords(db: Db, brandId: string, now: Date, platform: "facebook" | "instagram" = "facebook") {
+  const rows = await db<{ id: string; source_id: string; format: OrganicFormat; at: Date; published_at: Date | null; deleted_at: Date | null; access: string;
     reach: bigint | null; engagements: bigint | null; saves: bigint | null; shares: bigint | null; clicks: bigint | null }[]>`
-    select p.id, p.source_id, p.format, coalesce(p.published_at, p.first_seen_at) as at, p.deleted_at, s.access,
+    select p.id, p.source_id, p.format, coalesce(p.published_at, p.first_seen_at) as at, p.published_at, p.deleted_at, s.access,
       n.reach, n.engagements, n.saves, n.shares, n.clicks
     from organic_posts p join organic_sources s on s.id = p.source_row_id left join organic_numbers n on n.post_id = p.id
-    where p.brand_id = ${brandId} and p.platform = 'facebook'`;
+    where p.brand_id = ${brandId} and p.platform = ${platform}`;
   return rows.map((r) => ({
-    id: r.id, postId: r.source_id, deleted: r.deleted_at !== null, access: r.access,
+    id: r.id, postId: r.source_id, deleted: r.deleted_at !== null, access: r.access, publishedAt: r.published_at ? new Date(r.published_at).toISOString() : null,
     signal: { format: r.format, ageDays: Math.max(0, Math.floor((now.getTime() - new Date(r.at).getTime()) / DAY)), reach: big(r.reach), engagements: big(r.engagements), saves: big(r.saves), shares: big(r.shares), clicks: big(r.clicks) } as OrganicSignal,
   }));
+}
+type OrganicRecord = Awaited<ReturnType<typeof organicRecords>>[number];
+
+/**
+ * Peers grouped once per refresh by format and age band (records not deleted): a post's standing reads only its own group,
+ * leaving itself out. organicStanding applies the same format, band and minimum-reach rules again.
+ */
+function peerGroups(records: OrganicRecord[]): (rec: OrganicRecord) => OrganicSignal[] {
+  const groups = new Map<string, OrganicRecord[]>();
+  for (const r of records) {
+    if (r.deleted) continue;
+    const k = `${r.signal.format}|${ageBand(r.signal.ageDays)}`;
+    groups.set(k, [...(groups.get(k) ?? []), r]);
+  }
+  return (rec) => (groups.get(`${rec.signal.format}|${ageBand(rec.signal.ageDays)}`) ?? []).filter((x) => x.id !== rec.id).map((x) => x.signal);
+}
+
+/** A record's organic column: its signal (bigints as strings), its standing and its publish time. */
+function storedOrganic(rec: OrganicRecord | null, standing: OrganicStanding, publishedAt: string | null): StoredOrganic {
+  return {
+    signal: rec ? { ...rec.signal, reach: str(rec.signal.reach), engagements: str(rec.signal.engagements), saves: str(rec.signal.saves), shares: str(rec.signal.shares), clicks: str(rec.signal.clicks) } : null,
+    standing: standing.route === "ranked" ? { ...standing, reach: standing.reach.toString() } : standing,
+    publishedAt,
+  };
 }
 
 const hookOf = (t: string | null | undefined) => (t ? t.replace(/\s+/g, " ").trim().slice(0, 80).toLowerCase() : null);
@@ -195,11 +252,13 @@ export async function refreshCandidates(db: Db, brandId: string, s?: AutopilotSe
     // its posts without numbers go to the exploration route.
     const records = await organicRecords(db, brandId, await appNow(db));
     const byPost = new Map(records.map((r) => [r.postId, r]));
+    const peersOf = peerGroups(records);
     // each Page's organic source: a post the organic listing has not stored (a dark or promotable-only post) follows its Page's access
     const pageAccess = new Map((await db<{ owner_meta_id: string; access: string }[]>`
       select owner_meta_id, access from organic_sources where brand_id = ${brandId} and platform = 'facebook'`).map((r) => [r.owner_meta_id, r.access]));
-    const posts = await db<{ asset_id: string; post_id: string; message: string | null; cta_link: string | null; page_id: string | null; purchases: number; spend: bigint | null }[]>`
+    const posts = await db<{ asset_id: string; post_id: string; message: string | null; cta_link: string | null; page_id: string | null; dark: boolean; created: Date | null; purchases: number; spend: bigint | null }[]>`
       select a.id as asset_id, k.meta_key as post_id, a.details->>'message' as message, a.details->>'cta_link' as cta_link, a.details->>'page_id' as page_id,
+        (a.details->>'is_published' = 'false' or a.details->>'dark' = 'true') as dark, a.meta_created_at as created,
         coalesce((select sum(coalesce((d.actions->>'purchase')::numeric, 0)) from library_ads la join library_creatives lc on lc.creative_meta_id = la.creative_meta_id
           join insights_daily d on d.level = 'ad' and d.object_meta_id = la.ad_meta_id
           where lc.brand_id = ${brandId} and (lc.effective_object_story_id = k.meta_key or lc.object_story_id = k.meta_key)), 0)::int as purchases,
@@ -229,14 +288,16 @@ export async function refreshCandidates(db: Db, brandId: string, s?: AutopilotSe
         if (n > 0) { rank -= 25; reasons.push("Same opening line as a higher-ranked creative"); }
       }
       // the organic sentence stays apart from the paid one above
+      // the exploration route is only for PUBLISHED organic content with no ranking yet: a dark or promotable-only post (made
+      // inside an ad, never on the Page) carries paid history and competes by rank alone, with no organic standing
       const rec = byPost.get(p.post_id) ?? null;
-      const standing: OrganicStanding = rec && !rec.deleted ? organicStanding(rec.signal, records.filter((x) => x.id !== rec.id && !x.deleted).map((x) => x.signal)) : { route: "explore", reason: NO_NUMBERS };
-      rank += organicPoints(standing);
-      reasons.push(organicSummary(rec?.signal.format ?? "other", standing));
-      const organic: StoredOrganic = {
-        signal: rec ? { ...rec.signal, reach: str(rec.signal.reach), engagements: str(rec.signal.engagements), saves: str(rec.signal.saves), shares: str(rec.signal.shares), clicks: str(rec.signal.clicks) } : null,
-        standing: standing.route === "ranked" ? { ...standing, reach: standing.reach.toString() } : standing,
-      };
+      let organic: StoredOrganic | null = null;
+      if (rec || !p.dark) {
+        const standing: OrganicStanding = rec && !rec.deleted ? organicStanding(rec.signal, peersOf(rec)) : { route: "explore", reason: NO_NUMBERS };
+        rank += organicPoints(standing);
+        reasons.push(organicSummary(rec?.signal.format ?? "other", standing));
+        organic = storedOrganic(rec, standing, rec?.publishedAt ?? (p.created ? new Date(p.created).toISOString() : null));
+      }
       const access = rec?.access ?? (p.page_id ? pageAccess.get(p.page_id) : undefined);
       const blocked = access === "revoked" || access === "missing_permission" ? ORGANIC_ACCESS_LOST
         : rec?.deleted ? ORGANIC_POST_DELETED
@@ -267,6 +328,13 @@ export async function rankedCandidates(db: Db, brandId: string, limit = 20): Pro
     from discovery_candidates where brand_id = ${brandId} and status in ('eligible', 'blocked') order by (status = 'eligible') desc, rank desc, updated_at desc limit ${limit}`;
 }
 
+/** Offered candidates on the exploration route (as stored), newest first: read apart so ranked posts never crowd them out. */
+export async function exploreCandidates(db: Db, brandId: string, limit = 200): Promise<Candidate[]> {
+  return db<Candidate[]>`select id, key, source, asset_id, video_id, variant_id, post_id, offer_id, hook, rank::float as rank, reasons, status, blocked_reason, organic
+    from discovery_candidates where brand_id = ${brandId} and status = 'eligible' and organic->'standing'->>'route' = 'explore'
+    order by organic->>'publishedAt' desc nulls last, key limit ${limit}`;
+}
+
 /** The candidate row with this exact key (discovery_candidates.key), or null. */
 export async function candidateByKey(tx: Db, brandId: string, key: string): Promise<Candidate | null> {
   const [c] = await tx<Candidate[]>`select id, key, source, asset_id, video_id, variant_id, post_id, offer_id, hook, rank::float as rank, reasons, status, blocked_reason, organic
@@ -288,8 +356,8 @@ export function postFingerprint(p: { ctaType: string | null; ctaLink: string | n
  * "other"; the button, its link and the text as stored. So an unchanged post fingerprints the same on both sides.
  */
 export function organicPostVersion(o: { format: OrganicFormat; media_ref: string | null; caption: string | null; cta_type: string | null; cta_link: string | null }): string {
-  const mediaType = o.format === "video" ? "video" : o.format === "image" || o.format === "carousel" ? "image" : "other";
-  return `post:${postFingerprint({ ctaType: o.cta_type, ctaLink: o.cta_link, mediaType, videoId: o.format === "video" ? o.media_ref : null, message: o.caption })}`;
+  const { mediaType, videoId } = postMedia(o.format, o.media_ref);
+  return `post:${postFingerprint({ ctaType: o.cta_type, ctaLink: o.cta_link, mediaType, videoId, message: o.caption })}`;
 }
 
 /** The prefix of a post's unversioned marker: its library row holds more than one post, so none has details of its own. */

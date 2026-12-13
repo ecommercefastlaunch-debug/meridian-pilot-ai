@@ -169,7 +169,7 @@ export async function loadCycle(tx: Db, brandId: string, now: Date): Promise<Cyc
     const [latest] = a.authorization ? [] : await tx<{ revoked_at: Date | null; created_at: Date }[]>`
       select revoked_at, created_at from cycle_authorizations where brand_id = ${brandId} and ad_account_meta_id = ${a.id} order by created_at desc limit 1`;
     const ended = !!latest?.revoked_at;
-    const cc = a.authorization || ended ? await cashCeiling(tx, brandId, a.id, now, ended ? new Date(latest.created_at) : undefined) : null;
+    const cc = a.authorization || ended ? await cashCeiling(tx, brandId, a.id, now, ended ? { since: new Date(latest.created_at), endedAt: new Date(latest.revoked_at!) } : undefined) : null;
     const shown = cc !== null && cc.ceilingMinor !== null;
     accounts.push({ id: a.id, name: f?.name ?? a.id, currency: f?.currency ?? null, manila: a.manila, authorization: a.authorization,
       cashCeilingMinor: shown ? cc.ceilingMinor : null, cashSpentMinor: shown ? cc.spentMinor : null, cashEnded: shown && ended });

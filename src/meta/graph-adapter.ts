@@ -28,7 +28,7 @@ import type {
   CustomAudienceInfo, DeliveryEstimate, InterestResult, LookalikeSpec, PostGone, WebsiteAudienceSpec,
   OrganicFormat, OrganicNumbers, OrganicPlatform, OrganicPost,
 } from "./types";
-import { askedFigures, FB_POST_METRICS, IG_MEDIA_METRICS, ORGANIC_FIGURES } from "./types";
+import { askedFigures, attachmentFormat, FB_POST_METRICS, IG_MEDIA_METRICS, ORGANIC_FIGURES, postMedia } from "./types";
 
 type Paged<T> = { data: T[]; paging?: { cursors?: { after?: string }; next?: string }; summary?: { total_count?: number } };
 const totalOf = (r: { summary?: { total_count?: number } }) => (typeof r.summary?.total_count === "number" ? r.summary.total_count : null);
@@ -540,7 +540,18 @@ export class GraphAdapter implements MetaAdapter {
   }
 
   async getPost(pageId: string, postId: string): Promise<PagePost | PostGone> {
-    const tok = await this.client.get<{ access_token?: string }>(pageId, { fields: "access_token" }).catch(() => ({ access_token: undefined }));
+    // only Meta's refusal of the Page (no role on it, or the Page is gone for this user) makes the post inaccessible; a throttle,
+    // an outage or an expired token stays the error it is, so the caller defers or reports it instead of calling the post gone.
+    // Meta's own words go in `detail` (bounded; GraphClient messages never carry a token), never in an owner-facing reason
+    let tok: { access_token?: string };
+    try {
+      tok = await this.client.get<{ access_token?: string }>(pageId, { fields: "access_token" });
+    } catch (err) {
+      if (err instanceof MetaApiError && (err.errorClass === "permission" || err.errorClass === "not_found")) {
+        return { missing: "inaccessible", detail: `No Page access: the connected Meta user needs a role on this Page (Meta: ${err.message.slice(0, 200)})` };
+      }
+      throw err;
+    }
     if (!tok.access_token) return { missing: "inaccessible", detail: "No Page access: the connected Meta user needs a role on this Page" };
     const pageClient = new GraphClient({ accessToken: tok.access_token, appSecret: env().META_APP_SECRET, hooks: this.hooks, fetchImpl: this.fetchImpl });
     try {
@@ -812,7 +823,7 @@ function igFormat(t: unknown): OrganicFormat {
 
 function toPublishedPost(p: Record<string, unknown>, pageId: string): OrganicPost {
   const att = ((p.attachments as { data?: Array<{ media_type?: string; target?: { id?: string } }> } | undefined)?.data ?? [])[0];
-  const format: OrganicFormat = att?.media_type === "video" ? "video" : att?.media_type === "photo" ? "image" : att?.media_type === "album" ? "carousel" : "other";
+  const format: OrganicFormat = attachmentFormat(att?.media_type);
   const cta = p.call_to_action as { type?: string; value?: { link?: string } } | undefined;
   const from = p.from as { id?: string; name?: string } | undefined;
   return {
@@ -841,7 +852,7 @@ function toIgMedia(m: Record<string, unknown>, igUserId: string): OrganicPost {
 
 function toPagePost(p: Record<string, unknown>, pageId: string): PagePost {
   const att = ((p.attachments as { data?: Array<{ media_type?: string; target?: { id?: string } }> } | undefined)?.data ?? [])[0];
-  const type = att?.media_type === "video" ? "video" : att?.media_type === "photo" || att?.media_type === "album" ? "image" : "other";
+  const { mediaType, videoId } = postMedia(attachmentFormat(att?.media_type), att?.target?.id ?? null);
   const cta = p.call_to_action as { type?: string; value?: { link?: string } } | undefined;
   const created = p.created_time;
   return {
@@ -850,8 +861,8 @@ function toPagePost(p: Record<string, unknown>, pageId: string): PagePost {
     message: (p.message as string | undefined) ?? null,
     createdTime: created ? new Date(typeof created === "number" ? created * 1000 : String(created)) : null,
     pictureUrl: (p.full_picture as string | undefined) ?? null,
-    mediaType: type,
-    videoId: type === "video" ? (att?.target?.id ?? null) : null,
+    mediaType,
+    videoId,
     permalink: (p.permalink_url as string | undefined) ?? null,
     isPublished: (p.is_published as boolean | undefined) ?? null,
     isHidden: (p.is_hidden as boolean | undefined) ?? null,

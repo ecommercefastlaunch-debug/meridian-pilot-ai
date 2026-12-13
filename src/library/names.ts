@@ -3,7 +3,9 @@
  * "Creative <id>", "Multi-asset ad <id>"; library/sync.ts). Stored names are never renamed; where a name is SHOWN to the
  * owner or the planner, such a fallback is treated as no name.
  */
-const FALLBACK = /^(Video|Image|Creative|Multi-asset ad) [A-Za-z0-9_:.-]+$/;
+// only the shapes those ids really have: a numeric Graph id (long), a 32-character image hash, or a simulated id with an
+// underscore ("lib_vid_1", "demo_page_rd_pub_1"). A short human name such as "Video 2" or "Image final" is a real name.
+const FALLBACK = /^(Video|Image|Creative|Multi-asset ad) (\d{6,}|[0-9a-f]{32}|[A-Za-z0-9]+(?:_[A-Za-z0-9]+)+)$/;
 
 /** The asset's own name, or null when it is empty or only a stored fallback carrying an id. */
 export function ownAssetName(name: string | null | undefined): string | null {

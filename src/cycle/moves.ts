@@ -203,10 +203,22 @@ export interface CandidateLine {
    */
   organic: { score: number | null; reach: string | null; summary: string } | null;
   /**
+   * When the post was published (ISO), for the exploration route's order: newest first, then key. Never the paid rank terms.
+   * Null or absent: unknown, tried last.
+   */
+  publishedAt?: string | null;
+  /**
    * Revalidation only: the start the stored action holds (an owner may have moved it), so the action is re-derived on its own
    * calendar. Never set from evidence: a noon move always starts at the earliest slot.
    */
   startAt?: Date;
+}
+
+/** Exploration-route order: published newest first (never the paid rank terms), then key; unknown publish times last. */
+export function exploreOrder(a: { publishedAt?: string | null; key: string }, b: { publishedAt?: string | null; key: string }): number {
+  const x = a.publishedAt ? Date.parse(a.publishedAt) : Number.NEGATIVE_INFINITY;
+  const y = b.publishedAt ? Date.parse(b.publishedAt) : Number.NEGATIVE_INFINITY;
+  return x !== y ? (y > x ? 1 : -1) : a.key.localeCompare(b.key);
 }
 
 /** A ranked candidate beyond today's open test slots: information for the owner and the planner, never a move. */
@@ -784,9 +796,9 @@ export function allowedMoves(i: MovesInput): { moves: AllowedMove[]; holds: Hold
     const open = free > 0n ? free / testDaily : 0n;
     const unassigned = free - open * testDaily > 0n ? free - open * testDaily : 0n;
     const ranked = [...i.candidates].filter((x) => x.assetId || x.postId).sort((a, b) => a.rank - b.rank);
-    // one slot in three is kept for the exploration route (new or unmeasured posts), each route by rank; a slot one route
-    // cannot fill goes to the other. The route decides who is tried, never how much: every test is at the test amount.
-    const explore = ranked.filter((x) => (x.route ?? "ranked") === "explore");
+    // one slot in three is kept for the exploration route (new or unmeasured published posts), ranked lines by rank and
+    // exploration lines newest first (exploreOrder); a slot one route cannot fill goes to the other. The route decides who is tried, never how much: every test is at the test amount.
+    const explore = ranked.filter((x) => (x.route ?? "ranked") === "explore").sort(exploreOrder);
     const byRank = ranked.filter((x) => (x.route ?? "ranked") !== "explore");
     const slots = Number(open);
     const rankedTake = Math.min(byRank.length, slots - Math.min(exploreSlots(slots), explore.length));

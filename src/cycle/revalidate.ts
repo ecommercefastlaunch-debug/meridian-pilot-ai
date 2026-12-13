@@ -8,7 +8,7 @@ import { CLAIMS_REVIEW_CYCLE } from "@/launch/batch";
 import { getSettings } from "@/autopilot/settings";
 import { activeAuthorization, NO_STANDING_AUTHORIZATION } from "./authorization";
 import { manilaDate, nextPlanLabel } from "./clock";
-import { movesInputFor } from "./evidence";
+import { movesInputFor, organicLine } from "./evidence";
 import { reviewIncreases } from "./increases";
 import { cycleLock } from "./invalidate";
 import { allowedMoves, type AllowedMove, type CandidateLine, type Hold, type MovesInput } from "./moves";
@@ -226,7 +226,7 @@ async function judge(tx: Db, brandId: string, plan: PlanRow, all: PlanActionRow[
       // the action's own audience (one stored before audiences is broad), so the re-derived move id is the stored one
       audienceRef: verdict.ref, audienceName: verdict.name, funnel: verdict.funnel,
       // the route it was planned on (an action stored before routes is ranked), so it is re-derived in the same slot share
-      route: routes.get(a.id) === "explore" ? "explore" : "ranked", organic: null,
+      route: routes.get(a.id) === "explore" ? "explore" : "ranked", organic: null, publishedAt: c ? organicLine(c).publishedAt : null,
       // re-derived on its own reviewed start (the noon slot, or the one an owner chose), so its end is judged like with like
       ...(a.startAt && a.endAt ? { startAt: a.startAt } : {}),
     });

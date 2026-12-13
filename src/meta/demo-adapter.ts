@@ -28,7 +28,7 @@ import type {
   CustomAudienceInfo, DeliveryEstimate, InterestResult, LookalikeSpec, PostGone, WebsiteAudienceSpec,
   OrganicFormat, OrganicNumbers, OrganicPlatform, OrganicPost,
 } from "./types";
-import { askedFigures, ORGANIC_FIGURES } from "./types";
+import { askedFigures, ORGANIC_FIGURES, postMedia } from "./types";
 
 /**
  * Deterministic Meta simulator. Every id starts with "demo_" and every name carries "(DEMO)" so
@@ -59,7 +59,8 @@ export const DEMO_WORLD = {
 };
 
 export type DemoFault =
-  | { type: "throttle"; account?: string; times: number; regainSeconds: number }
+  /** `path`: only the read of that object (for example a Page's token read before one post), as Meta throttles one call. */
+  | { type: "throttle"; account?: string; path?: string; times: number; regainSeconds: number }
   | { type: "write_timeout_after_apply"; op: string; times: number }
   | { type: "write_timeout_before_apply"; op: string; times: number }
   | { type: "token_revoked" }
@@ -106,7 +107,7 @@ const DEMO_INTERESTS: ReadonlyArray<InterestResult> = [
 function demoPost(p: Record<string, unknown> & { id: string }, pageId: string): PagePost {
   return {
     id: p.id, pageMetaId: pageId, message: (p.message as string) ?? null, createdTime: p.created_time ? new Date(String(p.created_time)) : null,
-    pictureUrl: `fixture://thumb/${p.id}`, mediaType: (p.media_type as "video" | "image" | "other") ?? "image", videoId: (p.video_id as string) ?? null, permalink: p.is_published === false ? null : `https://facebook.example/${p.id}`,
+    pictureUrl: `fixture://thumb/${p.id}`, ...postMedia(demoFormat(p.media_type), ((p.video_id ?? p.image_hash) as string | undefined) ?? null), permalink: p.is_published === false ? null : `https://facebook.example/${p.id}`,
     isPublished: (p.is_published as boolean | undefined) ?? true, isHidden: (p.is_hidden as boolean | undefined) ?? false, eligibleForPromotion: (p.eligible as boolean | undefined) ?? true,
     promotableId: p.id, ctaType: (p.cta_type as string) ?? null, ctaLink: (p.cta_link as string) ?? null,
   };
@@ -219,7 +220,7 @@ export class DemoAdapter implements MetaAdapter {
       await DemoAdapter.injectFault(this.db(), "token_revoked", { type: "token_revoked" });
       throw new MetaApiError("auth", "Error validating access token: The user has not authorized application.", { code: 190, subcode: 458 });
     }
-    const t = await this.takeFault("throttle", (f) => !f.account || f.account === account);
+    const t = await this.takeFault("throttle", (f) => (!f.account || f.account === account) && (!f.path || f.path === path));
     if (t) {
       await this.hooks?.afterResponse?.({ maxPct: 100, regainAfterMs: t.regainSeconds * 1000, accessTier: "development_access", byHeader: { "x-business-use-case-usage": { demo: [{ call_count: 100, estimated_time_to_regain_access: t.regainSeconds / 60 }] } } }, `demo-${Date.now()}`);
       throw new MetaApiError("throttled", "User request limit reached", { code: 80004, subcode: 2446079, retryAfterMs: t.regainSeconds * 1000 });
@@ -655,6 +656,8 @@ export class DemoAdapter implements MetaAdapter {
   }
 
   async getPost(pageId: string, postId: string): Promise<PagePost | PostGone> {
+    // the live read first asks for the Page's token: a throttle there stays a throttle (path = the Page)
+    await this.gate("GET", pageId);
     await this.gate("GET", postId);
     const p = await this.byId(postId);
     if (!p || p.level !== "post" || p.unavailable) return { missing: "deleted", detail: "Meta no longer returns this post (deleted, or removed by Meta) (DEMO)" };

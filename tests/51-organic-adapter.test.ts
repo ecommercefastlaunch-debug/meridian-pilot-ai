@@ -264,3 +264,24 @@ describe("organic reads (live adapter, injected fetch)", () => {
     expect(String(err.message)).not.toMatch(/TOKEN|PAGE/);
   });
 });
+
+describe("the live single-post read: the Page token read keeps its own failure", () => {
+  /** A live adapter whose Page token read answers `token`; the post read answers a video post. */
+  const withToken = (token: () => Response) => new GraphAdapter("TOKEN", undefined, async (u) => {
+    const url = new URL(String(u));
+    if (url.pathname === "/v27.0/1000") return token();
+    return new Response(JSON.stringify({ id: "1000_1", message: "Hi", attachments: { data: [{ media_type: "video", target: { id: "77" } }] } }));
+  });
+  const err = (status: number, code: number, message: string) => () => new Response(JSON.stringify({ error: { message, code } }), { status });
+
+  it("a throttle or an outage on the token read is that error, never a gone post; a refusal is inaccessible with Meta's words in detail only", async () => {
+    await expect(withToken(err(400, 4, "Application request limit reached")).getPost("1000", "1000_1")).rejects.toMatchObject({ errorClass: "throttled" });
+    await expect(withToken(err(500, 2, "Service temporarily unavailable")).getPost("1000", "1000_1")).rejects.toMatchObject({ errorClass: "transient" });
+    const refused = await withToken(err(403, 10, "(#10) The user has no role on this Page")).getPost("1000", "1000_1");
+    expect(refused).toEqual({ missing: "inaccessible", detail: "No Page access: the connected Meta user needs a role on this Page (Meta: (#10) The user has no role on this Page)" });
+    expect(JSON.stringify(refused)).not.toMatch(/TOKEN|PAGE_TOKEN/);
+    expect(await withToken(() => new Response(JSON.stringify({}))).getPost("1000", "1000_1")).toMatchObject({ missing: "inaccessible" });
+    // the token read answers: the post maps through the one shared mapping (a video with its video id)
+    expect(await withToken(() => new Response(JSON.stringify({ access_token: "PAGE_TOKEN" }))).getPost("1000", "1000_1")).toMatchObject({ mediaType: "video", videoId: "77" });
+  });
+});

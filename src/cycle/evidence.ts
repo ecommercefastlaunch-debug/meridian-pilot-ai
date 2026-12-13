@@ -5,13 +5,13 @@ import { effectivePolicy } from "@/domain/policy";
 import { cashCeiling } from "@/domain/budget";
 import { addDaysLocal, localDate } from "@/domain/slots";
 import { adsetWindow, type Window } from "@/autopilot/loop";
-import { accountSlots, candidateVersion, hypothesisFor, judge, offeredCandidate, OPEN_STATES, rankedCandidates, testEvidence, type Candidate, type TestEvidence, type TestRow, type Verdict } from "@/autopilot/discovery";
+import { accountSlots, candidateVersion, exploreCandidates, hypothesisFor, judge, offeredCandidate, OPEN_STATES, parseStoredOrganic, rankedCandidates, testEvidence, type Candidate, type TestEvidence, type TestRow, type Verdict } from "@/autopilot/discovery";
 import { CurrencyError, currentEconomics, thresholds, type Thresholds } from "@/autopilot/economics";
 import { recentDecisions } from "@/autopilot/decisions";
 import { getSettings, type AutopilotSettings } from "@/autopilot/settings";
 import { loadPromotedMediaBuyerSkill } from "@/audience/skill";
 import { activeAuthorization, type CycleAction, type CycleAuthorization } from "./authorization";
-import { allowedMoves, envelopes, type AllowedMove, type CandidateLine, type Hold, type MovesInput, type NextUp, type ScalingLine, type StopInput, type TestLine } from "./moves";
+import { allowedMoves, envelopes, exploreOrder, type AllowedMove, type CandidateLine, type Hold, type MovesInput, type NextUp, type ScalingLine, type StopInput, type TestLine } from "./moves";
 import { manilaDate } from "./clock";
 import { organicSummary, type OrganicStanding } from "@/autopilot/organic-rank";
 import { neutralAssetName, ownAssetName } from "@/library/names";
@@ -123,6 +123,10 @@ const DECIDED_SHOWN_DAYS = 7;
 
 const iso = (d: Date | null | undefined) => (d ? new Date(d).toISOString() : null);
 const big = (v: bigint | string | number | null | undefined) => (v === null || v === undefined ? null : BigInt(v));
+/** The planner's candidate lines: at most this many, of which up to EXPLORE_LINES are kept for the exploration route. */
+const EVIDENCE_LINES = 20;
+const EXPLORE_LINES = 7;
+
 const clip = (t: string, n: number) => (t.length <= n ? t : `${t.slice(0, n - 1)}…`);
 /** Free text (names, hooks, lessons) is copy, not customer data; still, drop anything shaped like a handle, address or phone number. */
 /** One untrusted part of a server sentence, cleaned and bounded on its own; null when nothing is left. */
@@ -134,14 +138,18 @@ interface ChangeRow { id: string; target_meta_id: string; action: string; execut
 
 /**
  * A candidate's slot route and the organic line the planner may read: its score, its reach (null when not fetched, never 0)
- * and one sentence built from numbers only. Drive creatives, and rows stored before organic standings, are ranked with none.
+ * and one sentence built from numbers only, plus its publish time (the exploration route tries the newest first). The stored
+ * value is parsed defensively (parseStoredOrganic): any other shape is ranked with none, as are Drive creatives, dark posts
+ * and rows stored before organic standings. A second-audience line (a candidate already testing) is always ranked: the
+ * exploration route is for content not yet tried.
  */
-function organicLine(c: Pick<Candidate, "source" | "organic">): Pick<CandidateLine, "route" | "organic"> {
-  const o = c.source === "post" ? c.organic ?? null : null;
-  if (!o) return { route: "ranked", organic: null };
+export function organicLine(c: Pick<Candidate, "source" | "organic" | "status">): Pick<CandidateLine, "route" | "organic" | "publishedAt"> {
+  const o = c.source === "drive" ? null : parseStoredOrganic(c.organic);
+  if (!o) return { route: "ranked", organic: null, publishedAt: null };
   const st = o.standing;
   const standing: OrganicStanding = st.route === "ranked" ? { ...st, reach: BigInt(st.reach) } : st;
-  return { route: st.route, organic: { score: st.route === "ranked" ? st.score : null, reach: o.signal?.reach ?? null, summary: organicSummary(o.signal?.format ?? "other", standing) } };
+  const route = c.status === "testing" ? "ranked" : st.route;
+  return { route, organic: { score: st.route === "ranked" ? st.score : null, reach: o.signal?.reach ?? null, summary: organicSummary(o.signal?.format ?? "other", standing) }, publishedAt: o.publishedAt ?? null };
 }
 
 /** The deterministic inputs for allowedMoves, plus what the bundle shows around them. */
@@ -363,18 +371,34 @@ async function collect(tx: Db, brandId: string, adAccountId: string, now: Date) 
   // only when the account's authorization includes "test_audience" (the owner's opt-in; off by default: broad only, as before)
   type Ranked = Candidate & { version: string; ref: string; audience: AudienceOption };
   const ranked: Ranked[] = [];
-  const offeredNow = (await rankedCandidates(tx, brandId, 200)).filter(offeredCandidate);
+  // the exploration route's own candidates are read apart (newest first), so a large Page's ranked posts never push them out
+  // of the 200 read
+  const offeredNow = [...new Map([...(await rankedCandidates(tx, brandId, 200)), ...(await exploreCandidates(tx, brandId, 200))].map((c) => [c.id, c])).values()].filter(offeredCandidate);
   const testingNow = !secondAudienceAllowed(auth) ? [] : await tx<Candidate[]>`select id, key, source, asset_id, video_id, variant_id, post_id, offer_id, hook, rank::float as rank, reasons, status, blocked_reason, organic
     from discovery_candidates c where brand_id = ${brandId} and status = 'testing'
       and exists (select 1 from discovery_tests t where t.candidate_id = c.id and t.ad_account_meta_id = ${adAccountId} and t.audience_ref = 'broad' and t.state = any(${[...OPEN_STATES]}))`;
-  for (const c of [...offeredNow, ...testingNow].sort((a, b) => b.rank - a.rank || a.key.localeCompare(b.key))) {
-    if (ranked.length >= 20) break;
-    const audience = c.status === "testing" ? await nextAudience(tx, brandId, adAccountId, c, OPEN_STATES, { today: manilaDate(now) }) : (await taken(tx, brandId, c, BROAD.ref, { today: manilaDate(now) })) ? null : BROAD;
-    if (!audience) continue;
-    const ref = c.source === "drive" ? c.video_id ?? c.asset_id : c.post_id;
-    const version = ref ? await candidateVersion(tx, brandId, c) : null;
-    if (ref && version) ranked.push({ ...c, version, ref, audience });
-  }
+  // the cut is made per slot route: up to EVIDENCE_LINES ranked-route lines by rank, and apart from them up to EXPLORE_LINES
+  // exploration-route lines, newest first. The list keeps the exploration lines and fills the rest of EVIDENCE_LINES with
+  // ranked lines (and more exploration lines when too few ranked ones exist), so popularity never pushes every new or
+  // low-reach post out of the evidence: the exploration slots can be filled whenever exploration candidates exist.
+  const byRank = (a: Candidate, b: Candidate) => b.rank - a.rank || a.key.localeCompare(b.key);
+  const all = [...offeredNow, ...testingNow].map((c) => ({ c, line: organicLine(c) }));
+  const lines = async (list: typeof all, max: number): Promise<Ranked[]> => {
+    const out: Ranked[] = [];
+    for (const { c } of list) {
+      if (out.length >= max) break;
+      const audience = c.status === "testing" ? await nextAudience(tx, brandId, adAccountId, c, OPEN_STATES, { today: manilaDate(now) }) : (await taken(tx, brandId, c, BROAD.ref, { today: manilaDate(now) })) ? null : BROAD;
+      if (!audience) continue;
+      const ref = c.source === "drive" ? c.video_id ?? c.asset_id : c.post_id;
+      const version = ref ? await candidateVersion(tx, brandId, c) : null;
+      if (ref && version) out.push({ ...c, version, ref, audience });
+    }
+    return out;
+  };
+  const rankedLines = await lines(all.filter((x) => x.line.route === "ranked").sort((a, b) => byRank(a.c, b.c)), EVIDENCE_LINES);
+  const exploreLines = await lines(all.filter((x) => x.line.route === "explore").sort((a, b) => exploreOrder({ publishedAt: a.line.publishedAt, key: a.c.key }, { publishedAt: b.line.publishedAt, key: b.c.key })), EVIDENCE_LINES);
+  const exploreTake = Math.min(exploreLines.length, Math.max(EXPLORE_LINES, EVIDENCE_LINES - rankedLines.length));
+  ranked.push(...[...exploreLines.slice(0, exploreTake), ...rankedLines.slice(0, EVIDENCE_LINES - exploreTake)].sort(byRank));
   // a stored fallback name carrying Meta's id ("Video <id>", library/sync.ts) is never shown: the hook, else a neutral name
   const assetRows = new Map((await tx<{ id: string; name: string | null; kind: string; at: Date | null }[]>`
     select id, name, kind, coalesce(meta_created_at, created_at) as at from library_assets where id = any(${ranked.map((c) => c.asset_id).filter((x): x is string => !!x)})`).map((r) => [r.id, r]));

@@ -383,6 +383,21 @@ export function askedFigures(platform: OrganicPlatform, format: OrganicFormat): 
   return ORGANIC_FIGURES.filter((k) => map[k] && (k !== "views" || format === "video"));
 }
 
+/** A Facebook post attachment's media_type ("video", "photo", "album", anything else) as an organic format. */
+export function attachmentFormat(mediaType: unknown): OrganicFormat {
+  return mediaType === "video" ? "video" : mediaType === "photo" ? "image" : mediaType === "album" ? "carousel" : "other";
+}
+
+/**
+ * The one mapping from a post's format and media to what a single-post read shows (PagePost): a video is "video" with its
+ * video id, a photo or an album is "image" with no video id, anything else "other". Both the live single-post read and a
+ * post's version from its organic record use it, so an unchanged post maps the same on both sides; both adapters use it.
+ */
+export function postMedia(format: OrganicFormat, mediaRef: string | null): { mediaType: "video" | "image" | "other"; videoId: string | null } {
+  if (format === "video") return { mediaType: "video", videoId: mediaRef };
+  return { mediaType: format === "image" || format === "carousel" ? "image" : "other", videoId: null };
+}
+
 export interface MetaAdapter {
   readonly kind: "demo" | "graph";
   debugToken(): Promise<TokenInfo>;

@@ -116,7 +116,13 @@ describe("cashCeiling (database)", () => {
       const cc = await sys((tx) => cashCeiling(tx, brand, acct, now));
       await sys((tx) => revokeCycleAuthorization(tx, brand, acct, owner, now));
       expect(await view()).toMatchObject({ authorization: null, cashCeilingMinor: 5_000_000n, cashSpentMinor: cc.spentMinor, cashEnded: true });
+      // spend after the day it ended is not "under" it: two days later the figure is the same
+      await db()`insert into insights_daily (brand_id, ad_account_meta_id, level, object_meta_id, date, currency, spend_minor, impressions, link_clicks, actions, action_values, fetched_at)
+        values (${brand}, ${acct}, 'adset', 'cc_adset', '2026-12-14', 'PHP', 70000, 1000, 20, '{}', '{}', ${now})`;
+      const later = new Date(now.getTime() + 2 * 86_400_000);
+      expect((await sys((tx) => loadCycle(tx, brand, later))).accounts.find((a) => a.id === acct)).toMatchObject({ cashSpentMinor: cc.spentMinor, cashEnded: true });
     } finally {
+      await db()`delete from insights_daily where object_meta_id = 'cc_adset' and date = '2026-12-14'`;
       await db()`update cycle_authorizations set revoked_at = null where id = ${id}`;
       await setCeiling(null);
     }

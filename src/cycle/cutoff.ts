@@ -538,7 +538,8 @@ async function runLaunch(c: RunCtx, a: PlanActionRow, markSent: () => void): Pro
       throw e; // not Meta's answer: a fault of ours, surfaced as one
     }
     if (!pre.sent) {
-      if ("missing" in livePost) return settle(a, { status: "skipped", reason: POST_GONE });
+      // Meta's own words (for example "no role on this Page") stay in the receipt, never in the reason the owner reads
+      if ("missing" in livePost) return settle(a, { status: "skipped", reason: POST_GONE, receipt: { outcome: "skipped", missing: livePost.missing, detail: livePost.detail.slice(0, 300), at: c.now.toISOString() } });
       // the post as Meta shows it now must be the post planned. A post with its own organic record was versioned from it with
       // the same mapping (organicPostVersion), alone on its library row or sharing it. An action stored before versions
       // existed, or planned on a post sharing its row with no organic record (SHARED_POST), has no version to compare:

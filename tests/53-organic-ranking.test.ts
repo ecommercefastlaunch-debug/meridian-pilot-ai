@@ -2,11 +2,12 @@ import { describe, expect, it } from "vitest";
 import { db, DemoAdapter, drain, sys } from "./helpers";
 import { grantScopes, ORGANIC_KINDS, secondPage } from "./organic-helpers";
 import { at, cycleBrand, setNow, stampSync } from "./cycle-helpers";
-import { exploreSlots, organicStanding, type OrganicSignal } from "@/autopilot/organic-rank";
-import { candidateVersion, organicPostVersion, rankedCandidates, refreshCandidates, SHARED_POST } from "@/autopilot/discovery";
+import { exploreSlots, organicStanding, organicSummary, type OrganicSignal } from "@/autopilot/organic-rank";
+import { candidateVersion, organicPostVersion, parseStoredOrganic, rankedCandidates, refreshCandidates, SHARED_POST, type StoredOrganic } from "@/autopilot/discovery";
 import { saveSettings } from "@/autopilot/settings";
 import { startLibrarySync } from "@/library/sync";
-import { decisionEvidence } from "@/cycle/evidence";
+import { decisionEvidence, organicLine } from "@/cycle/evidence";
+import { ownAssetName } from "@/library/names";
 import { manilaDate } from "@/cycle/clock";
 import { addDaysLocal } from "@/domain/slots";
 import { currentPlans, publishPlans, submitPlan, toAction, type PlanActionRow } from "@/cycle/plans";
@@ -33,6 +34,27 @@ describe("organic standing (pure)", () => {
     expect(organicStanding(sig(400, 399), peers)).toEqual({ route: "explore", reason: "Reach under 500" });
     expect(organicStanding({ ...sig(0, null), reach: null }, peers)).toEqual({ route: "explore", reason: "No organic numbers yet" });
     expect(organicStanding(sig(4200, 131, { format: "carousel" }), peers)).toEqual({ route: "explore", reason: "Fewer than 3 comparable posts" });
+  });
+
+  it("a stored standing of any other shape is no standing; an unknown format never prints 'undefined'", () => {
+    const good: StoredOrganic = { signal: { format: "video", ageDays: 3, reach: "4200", engagements: null, saves: null, shares: null, clicks: "131" }, standing: { route: "ranked", score: 80, peers: 3, band: "up to 7 days", reach: "4200", clickRateBp: 311, keepRateBp: null, engageRateBp: null }, publishedAt: null };
+    expect(parseStoredOrganic(good)).toEqual(good);
+    for (const bad of [null, "x", {}, { standing: null }, { ...good, standing: { ...good.standing, reach: "4e3" } }, { ...good, standing: { route: "sideways" } }, { ...good, signal: { ...good.signal, format: "hologram" } }, { ...good, signal: { ...good.signal!, reach: 12 } }, { ...good, signal: null }]) {
+      expect(parseStoredOrganic(bad)).toBeNull();
+    }
+    expect(organicSummary("hologram" as never, { route: "ranked", score: 50, peers: 3, band: "up to 7 days", reach: 900n, clickRateBp: null, keepRateBp: null, engageRateBp: null })).toBe("Organic: ahead of 50% of 3 posts from the last 7 days (reach 900)");
+  });
+
+  it("a second-audience line is always ranked: the exploration route is for content not yet tried", () => {
+    const explore: StoredOrganic = { signal: null, standing: { route: "explore", reason: "No organic numbers yet" }, publishedAt: "2026-12-01T00:00:00.000Z" };
+    expect(organicLine({ source: "post", status: "eligible", organic: explore }).route).toBe("explore");
+    expect(organicLine({ source: "post", status: "testing", organic: explore }).route).toBe("ranked");
+    expect(organicLine({ source: "drive", status: "eligible", organic: explore })).toEqual({ route: "ranked", organic: null, publishedAt: null });
+  });
+
+  it("only the library's own fallback shapes are hidden; a short human name is a name", () => {
+    expect(["Video 1234567890123", "Image 0123456789abcdef0123456789abcdef", "Creative lib_cr_ana_a", "Multi-asset ad 120200000001"].map(ownAssetName)).toEqual([null, null, null, null]);
+    expect(["Video 2", "Image final", "Creative 7"].map(ownAssetName)).toEqual(["Video 2", "Image final", "Creative 7"]);
   });
 
   it("exploration takes one slot in three and never more", () => {
@@ -113,9 +135,10 @@ describe("organic candidates in the daily cycle", () => {
     expect(noLink).toEqual({ status: "blocked", blocked_reason: "The post has no link button to send people to the offer" });
     // a missing figure is null, never 0
     expect(e.candidates.find((x) => x.key.startsWith("post:demo_page_rd_pub_3:"))!.organic).toEqual({ score: null, reach: null, summary: "Organic: no numbers yet, so it is tried on the exploration route" });
-    // three open slots: one is kept for the exploration route; the one ranked post takes one, and the slot no other ranked
-    // post can fill goes to the exploration route too (the new post, and the Page's dark post, never measured organically)
-    expect(e.allowedMoves.filter((m) => m.kind === "launch_test").map((m) => [m.proposed.sourceRef, m.metrics.route])).toEqual([["demo_page_rd_pub_1", "ranked"], ["demo_page_rd_dark_1", "explore"], ["demo_page_rd_pub_3", "explore"]]);
+    // three open slots: one is kept for the exploration route (the new published post); the Page's dark post was made inside
+    // an ad, never published, so it competes by rank on the ranked route with no organic standing
+    expect(e.allowedMoves.filter((m) => m.kind === "launch_test").map((m) => [m.proposed.sourceRef, m.metrics.route])).toEqual([["demo_page_rd_pub_1", "ranked"], ["demo_page_rd_dark_1", "ranked"], ["demo_page_rd_pub_3", "explore"]]);
+    expect(e.candidates.find((x) => x.key.startsWith("post:demo_page_rd_dark_1:"))).toMatchObject({ route: "ranked", organic: null });
     // Instagram media are not launch candidates in this task
     expect((await db()`select count(*)::int as n from discovery_candidates where brand_id = ${brand} and post_id like 'demo_ig_%'`)[0].n).toBe(0);
     // the planner never sees a Meta address (permalink or thumbnail), and no caption field beyond the name and hook it already had
@@ -238,5 +261,97 @@ describe("a post sharing its library row is versioned by its own organic record"
     await edit();
     await cutoff(day);
     expect(await actionOf(b.id)).toMatchObject({ execStatus: "skipped", skipReason: "The creative changed after the plan" });
+  });
+});
+
+// ------------------------------------------------------------------ the exploration route (J1 review)
+
+describe("the exploration route is for published content with no ranking yet", () => {
+  const launches = (e: Awaited<ReturnType<typeof evidence>>) => e.allowedMoves.filter((m) => m.kind === "launch_test").map((m) => [m.proposed.sourceRef, m.metrics.route]);
+
+  it("a stored organic value of the wrong shape ranks its candidate with none, and the rest of the noon bundle is still made", async () => {
+    await setup();
+    await db()`update discovery_candidates set organic = ${db().json({ signal: { format: "hologram", ageDays: 3, reach: "lots" }, standing: { route: "ranked", score: "x", reach: "12a" } } as never)} where brand_id = ${brand} and key = ${key("demo_page_rd_pub_1")}`;
+    await db()`update discovery_candidates set organic = ${db().json({ standing: null } as never)} where brand_id = ${brand} and key = ${key("demo_page_rd_pub_3")}`;
+    const e = await evidence();
+    expect(e.candidates.find((x) => x.key === key("demo_page_rd_pub_1"))).toMatchObject({ route: "ranked", organic: null });
+    expect(e.candidates.find((x) => x.key === key("demo_page_rd_pub_3"))).toMatchObject({ route: "ranked", organic: null });
+    expect(launches(e).map(([ref]) => ref).sort()).toEqual(["demo_page_rd_dark_1", "demo_page_rd_pub_1", "demo_page_rd_pub_3"]);
+  });
+
+  it("a dark post with purchases never takes the exploration slot from a new published post, and the newest published post is tried first", async () => {
+    await setup({ before: async () => {
+      // an older published post with a link and no numbers yet: explored too, but older than pub_3
+      const o = { id: "demo_page_rd_old_2", account: "demo_page_rd", level: "post", name: "Older post", message: "An older post with no numbers.", media_type: "image", created_time: new Date(Date.now() - 40 * DAY_MS).toISOString(), cta_type: "LEARN_MORE", cta_link: "https://rdmorales.example/masterclass" };
+      await db()`insert into demo_meta_state (account_meta_id, kind, meta_id, data) values ('demo_page_rd', 'post', ${o.id}, ${db().json(o as never)}) on conflict do nothing`;
+    } });
+    // the dark post's earlier ads sold (the paid terms give it the top rank); the older post outranks pub_3 on paid terms too
+    await db()`update discovery_candidates set rank = 999, reasons = ${db().json(["Earlier ads with this post: 12 purchase(s)"] as never)} where brand_id = ${brand} and key = ${key("demo_page_rd_dark_1")}`;
+    await db()`update discovery_candidates set rank = 500 where brand_id = ${brand} and key = ${key("demo_page_rd_old_2")}`;
+    const e = await evidence();
+    expect(e.candidates.find((x) => x.key === key("demo_page_rd_old_2"))).toMatchObject({ route: "explore" });
+    // three slots: two ranked (the dark post and pub_1), and the one exploration slot goes to the newest published post
+    expect(launches(e)).toEqual([["demo_page_rd_dark_1", "ranked"], ["demo_page_rd_pub_1", "ranked"], ["demo_page_rd_pub_3", "explore"]]);
+  });
+
+  it("25 ranked candidates and one exploration post ranked 26th, three open slots: the exploration post is offered (also past the 200 read)", async () => {
+    await setup();
+    await db()`update discovery_candidates set status = 'blocked', blocked_reason = 'Set aside for this case' where brand_id = ${brand} and key = ${key("demo_page_rd_dark_1")}`;
+    await db()`update discovery_candidates set rank = 0 where brand_id = ${brand} and key = ${key("demo_page_rd_pub_3")}`;
+    const clones = async (from: number, to: number) => db()`insert into discovery_candidates (brand_id, key, source, asset_id, post_id, offer_id, hook, rank, reasons, status, organic)
+      select brand_id, key || ':clone' || n, source, asset_id, post_id, offer_id, hook, 500 - n, reasons, 'eligible', organic from discovery_candidates, generate_series(${from}::int, ${to}::int) n
+      where brand_id = ${brand} and key = ${key("demo_page_rd_pub_1")}`;
+    await clones(1, 24); // with pub_1: 25 ranked candidates, all ranked above pub_3
+    const ranks = (await sys((tx) => rankedCandidates(tx, brand, 50))).filter((c) => c.status === "eligible").map((c) => c.key);
+    expect(ranks.indexOf(key("demo_page_rd_pub_3"))).toBe(25);
+    let e = await evidence();
+    expect(e.candidates.length).toBeLessThanOrEqual(20);
+    expect(launches(e).filter(([, r]) => r === "explore")).toEqual([["demo_page_rd_pub_3", "explore"]]);
+    expect(launches(e)).toHaveLength(3);
+    await clones(25, 230); // more ranked candidates than the 200 read
+    e = await evidence();
+    expect(e.candidates.length).toBeLessThanOrEqual(20);
+    expect(launches(e).filter(([, r]) => r === "explore")).toEqual([["demo_page_rd_pub_3", "explore"]]);
+  });
+
+  it("slots shrink between noon and 6 PM: the re-check uses the route stored on the plan action", async () => {
+    await setup();
+    await setNow(NOON);
+    const e = await evidence();
+    const moves = e.allowedMoves.filter((m) => m.kind === "launch_test");
+    const { rejected } = await sys((tx) => submitPlan(tx, brand, { account: acct, summary: "Explore case", actions: moves.map((m) => ({ move_id: m.moveId })) }, NOON, "test"));
+    expect(rejected).toEqual([]);
+    const [p] = await sys((tx) => currentPlans(tx, brand, TODAY));
+    const byRef = new Map(p.actions.filter((a) => a.kind === "launch_test").map((a) => [a.sourceRef, a]));
+    expect([...byRef.keys()].sort()).toEqual(["demo_page_rd_dark_1", "demo_page_rd_pub_1", "demo_page_rd_pub_3"]);
+    // the exploration launch comes first in the plan's order, so only its stored route keeps it out of a ranked slot
+    await db()`update plan_actions set priority = 1 where id = ${byRef.get("demo_page_rd_pub_3")!.id}`;
+    // another test takes one slot's room after noon: two slots are left, and two slots keep none for exploration
+    await db()`insert into discovery_tests (brand_id, offer_id, ad_account_meta_id, currency, source, source_ref, hypothesis, slot_reason, daily_budget_minor, max_spend_minor, max_days, state, started_at, idempotency_key, created_by)
+      values (${brand}, ${offer}, ${acct}, 'PHP', 'drive', 'video_other', 'Another test', 'test', 30000, 120000, 5, 'testing', ${NOON}, 'explore-shrink', 'test')`;
+    const recheck = () => { return setNow(at(TODAY, "18:00")).then(() => sys((tx) => revalidatePlans(tx, brand, at(TODAY, "18:00")))); };
+    let r = await recheck();
+    expect(r.removed.map((x) => x.actionId)).toEqual([byRef.get("demo_page_rd_pub_3")!.id]);
+    // the same plan with the exploration launch stored on the ranked route: it keeps its place first, and the last ranked one goes
+    await db()`update plan_actions set review_status = 'pending', invalid_reason = null, evidence = evidence || '{"route": "ranked"}'::jsonb where id = ${byRef.get("demo_page_rd_pub_3")!.id}`;
+    r = await recheck();
+    expect(r.removed).toHaveLength(1);
+    expect(r.removed[0].actionId).not.toBe(byRef.get("demo_page_rd_pub_3")!.id);
+  });
+
+  it("Meta throttles the Page token read at 10 PM: the post launch is deferred, never skipped as gone", async () => {
+    await setup();
+    const e = await evidence();
+    const m = e.allowedMoves.find((x) => x.proposed.sourceRef === "demo_page_rd_pub_1")!;
+    await sys((tx) => submitPlan(tx, brand, { account: acct, summary: "Throttle case", actions: [{ move_id: m.moveId }] }, NOON, "test"));
+    const [p] = await sys((tx) => currentPlans(tx, brand, TODAY));
+    const a = p.actions.find((x) => x.kind === "launch_test")!;
+    await sys((tx) => publishPlans(tx, brand, at(TODAY, "20:00"), "test"));
+    await stampSync(brand, acct, at(TODAY, "21:30"));
+    await setNow(at(TODAY, "22:00"));
+    await DemoAdapter.injectFault(db(), "page_token_busy", { type: "throttle", path: "demo_page_rd", times: 1, regainSeconds: 60 });
+    await runCutoff(brand, at(TODAY, "22:00"), { caller: "test" });
+    expect(toAction((await db()`select * from plan_actions where id = ${a.id}`)[0] as never)).toMatchObject({ execStatus: "deferred" });
+    expect((await db()`select count(*)::int as n from discovery_tests where brand_id = ${brand}`)[0].n).toBe(0);
   });
 });

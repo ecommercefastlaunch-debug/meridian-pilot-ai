@@ -279,10 +279,10 @@ export interface CashCeiling {
 /**
  * The authorization's hard cash ceiling for one ad account at `now`. Counts only the account's managed budget owners (never
  * unmanaged campaigns): their spend since the authorization's first account-local day, and their worst case from today on.
- * Reads only the database; the caller decides. `endedSince` (Setup's display after a revoke only) is the ended
- * authorization's save time, used as the period's start when no authorization is active.
+ * Reads only the database; the caller decides. `ended` (Setup's display after a revoke only) is the ended authorization's
+ * save time and end time: with no authorization active, the period runs from its save day through the day it ended.
  */
-export async function cashCeiling(tx: Db, brandId: string, adAccountId: string, now: Date, endedSince?: Date): Promise<CashCeiling> {
+export async function cashCeiling(tx: Db, brandId: string, adAccountId: string, now: Date, ended?: { since: Date; endedAt: Date }): Promise<CashCeiling> {
   const policy = await effectivePolicy(tx, brandId, adAccountId, null, now);
   const rawCeiling = policy.account?.lifetime_envelope_minor ?? null;
   // no total limit was authorized: nothing to measure (reserveBudget calls this inside its lock for every reservation).
@@ -298,11 +298,14 @@ export async function cashCeiling(tx: Db, brandId: string, adAccountId: string, 
   const unknown = (why: string, spentMinor = 0n): CashCeiling => ({ ceilingMinor, liabilityMinor: spentMinor, spentMinor, roomMinor: 0n, daysToExpiry: null, blocked: `The cash ceiling cannot be guaranteed: ${why}`, tz: tz ?? "UTC", expiresAt });
   if (!acct || !tz || !acct.currency) return unknown("the ad account's currency and time zone are not known; sync it first");
 
-  // each saved authorization is a new period: the total counts from the day it was saved (`endedSince`: for display only, the
+  // each saved authorization is a new period: the total counts from the day it was saved (`ended`: for display only, the
   // save day of the authorization the owner ended, when none is active)
-  const periodStart = auth?.created_at ?? endedSince ?? policy.account?.created_at ?? now;
+  // save day of the authorization the owner ended, when none is active; the figure then stops on the day it ended: spend
+  // after that day is not "under" it. Insights are daily, so the day it ended counts whole)
+  const endedOnly = !auth && ended ? ended : null;
+  const periodStart = auth?.created_at ?? endedOnly?.since ?? policy.account?.created_at ?? now;
   const from = localDate(tz, new Date(periodStart));
-  const today = localDate(tz, now);
+  const today = localDate(tz, endedOnly && endedOnly.endedAt < now ? endedOnly.endedAt : now);
   // this brand's managed budget owners only, each at its own level, one figure per day whatever the attribution setting
   const [{ spent: spentRaw }] = await tx<{ spent: bigint }[]>`
     select coalesce(sum(d.spend), 0)::bigint as spent from (

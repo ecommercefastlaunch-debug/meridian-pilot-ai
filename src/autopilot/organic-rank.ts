@@ -106,5 +106,5 @@ export function organicSummary(format: OrganicFormat, st: OrganicStanding): stri
   }
   const since = SINCE[st.band] ?? "older than 90 days";
   const figures = [`reach ${thousands(st.reach)}`, ...(st.clickRateBp !== null ? [`${pct(st.clickRateBp)} clicked`] : [])].join(", ");
-  return `Organic: ahead of ${st.score}% of ${st.peers} ${PLURAL[format]} ${since} (${figures})`;
+  return `Organic: ahead of ${st.score}% of ${st.peers} ${PLURAL[format] ?? "posts"} ${since} (${figures})`;
 }
