@@ -13,6 +13,7 @@ import type { AdapterFactory } from "@/domain/executor";
 import { LaneDeferred } from "@/meta/lanes";
 import { MetaApiError } from "@/meta/errors";
 import { advanceTests } from "@/autopilot/discovery";
+import { postSource } from "@/reuse/post";
 
 /**
  * One immutable candidate key (brief step 7; decisions 1 and 2): a launch move and its stored plan action carry the
@@ -403,6 +404,19 @@ describe("a changed or missing source removes the launch", () => {
 });
 
 // ------------------------------------------------------------------ posts sharing a library row (A3 review)
+
+describe("a library row read in a fixed order (M8)", () => {
+  it("a row with two stories, with no story asked for, always gives the same post (keys read in order)", async () => {
+    const [row] = await db()<{ id: string }[]>`insert into library_assets (brand_id, kind, source, name, ad_account_meta_id, page_meta_id, details)
+      values (${brand}, 'post', 'page_post', 'Order case', ${acct}, 'demo_page_rd', ${db().json({ page_id: "demo_page_rd", message: "Order case" })}) returning id`;
+    // inserted last-first, so a read without an order returns the later story first
+    for (const story of ["demo_page_rd_z_order", "demo_page_rd_a_order"]) {
+      await db()`insert into library_asset_keys (brand_id, ad_account_meta_id, key_kind, meta_key, asset_id) values (${brand}, 'demo_page_rd', 'story', ${story}, ${row.id})`;
+    }
+    const src = await sys((tx) => postSource(tx, brand, row.id));
+    expect(src?.postId).toBe("demo_page_rd_a_order");
+  });
+});
 
 describe("posts sharing a library row", () => {
   beforeEach(async () => {

@@ -123,6 +123,8 @@ export interface TestLine {
   campaignMetaId: string | null;
   /** Display name (hypothesis or creative name). */
   name: string;
+  /** A second audience's test: its approved audience's name (cleaned when copied), so a promotion says which test it is. Null or absent: broad. */
+  audienceName?: string | null;
   /** discovery_tests.state: launching, scheduled, unknown, testing, awaiting_attribution, ready_to_scale, scaling, ... */
   state: string;
   /** discovery_tests.started_at; null until delivery starts. */
@@ -726,8 +728,10 @@ export function allowedMoves(i: MovesInput): { moves: AllowedMove[]; holds: Hold
     if (small) { tooSmall++; hold(subject, "capacity", small); pauseInstead(); continue; }
     // the increase is recorded with a frozen baseline, so a promotion that raises needs one
     if (raise && t.baseline === null) { hold(subject, "evidence", `${NEEDS_BASELINE} ${t.name} is ready to scale. ${waiting}`); pauseInstead(); continue; }
-    const resumeReason = `Turn ${t.name} back on as a scaling ad set at ${fmt(t.dailyBudgetMinor)} a day: ${verdictText}`;
-    const raiseReason = `Promote ${t.name} to scaling and raise it from ${fmt(t.dailyBudgetMinor)} to ${fmt(next)} a day (${stepLabel(st)}): ${verdictText}`;
+    // a second audience's winner names its audience, so it is never read as the creative's broad test
+    const who = t.audienceName ? `${t.name} (its test to ${t.audienceName})` : t.name;
+    const resumeReason = `Turn ${who} back on as a scaling ad set at ${fmt(t.dailyBudgetMinor)} a day: ${verdictText}`;
+    const raiseReason = `Promote ${who} to scaling and raise it from ${fmt(t.dailyBudgetMinor)} to ${fmt(next)} a day (${stepLabel(st)}): ${verdictText}`;
     // authorization before money, so a refused move never reserves part of the envelope
     const refused: Array<[PlanActionKind, string]> = [];
     if (paused && !authorized.has("resume")) refused.push(["resume", resumeReason]);

@@ -53,9 +53,10 @@ export async function postSource(tx: Db, brandId: string, assetId: string, wante
   const [a] = await tx<{ id: string; kind: string; page_meta_id: string | null; details: Record<string, unknown>; thumbnail_url: string | null; thumbnail_key: string | null; name: string | null }[]>`
     select id, kind, page_meta_id, details, thumbnail_url, thumbnail_key, name from library_assets where id = ${assetId} and brand_id = ${brandId}`;
   if (!a) return null;
-  const keys = await tx<{ key_kind: string; key_value: string }[]>`select key_kind, meta_key as key_value from library_asset_keys where asset_id = ${assetId}`.catch(() => []);
+  const keys = await tx<{ key_kind: string; key_value: string }[]>`select key_kind, meta_key as key_value from library_asset_keys where asset_id = ${assetId} order by key_kind, meta_key`.catch(() => []);
   const creatives = await tx<{ creative_meta_id: string; ad_account_meta_id: string; effective_object_story_id: string | null; object_story_id: string | null }[]>`
-    select creative_meta_id, ad_account_meta_id, effective_object_story_id, object_story_id from library_creatives where asset_id = ${assetId} and brand_id = ${brandId}`.catch(() => []);
+    select creative_meta_id, ad_account_meta_id, effective_object_story_id, object_story_id from library_creatives where asset_id = ${assetId} and brand_id = ${brandId}
+    order by creative_meta_id, ad_account_meta_id`.catch(() => []);
   let postId: string | null;
   if (wanted) {
     const own = keys.some((k) => k.key_kind === "story" && k.key_value === wanted) || creatives.some((c) => c.effective_object_story_id === wanted || c.object_story_id === wanted);
@@ -67,7 +68,8 @@ export async function postSource(tx: Db, brandId: string, assetId: string, wante
   if (!postId) return null;
   // every creative in the brand that shows this post (an ad's creative can be reused in a new ad set)
   const same = await tx<{ creative_meta_id: string; ad_account_meta_id: string }[]>`
-    select distinct creative_meta_id, ad_account_meta_id from library_creatives where brand_id = ${brandId} and (effective_object_story_id = ${postId} or object_story_id = ${postId})`.catch(() => []);
+    select distinct creative_meta_id, ad_account_meta_id from library_creatives where brand_id = ${brandId} and (effective_object_story_id = ${postId} or object_story_id = ${postId})
+    order by creative_meta_id, ad_account_meta_id`.catch(() => []);
   const [{ n }] = await tx<{ n: number }[]>`select count(*)::int as n from library_ads la join library_creatives lc on lc.creative_meta_id = la.creative_meta_id
     where lc.brand_id = ${brandId} and (lc.effective_object_story_id = ${postId} or lc.object_story_id = ${postId})`.catch(() => [{ n: 0 }]);
   // the post's own library row (from promotable_posts) knows its Page, link button and dark/hidden state

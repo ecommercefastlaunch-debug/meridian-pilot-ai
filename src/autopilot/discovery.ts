@@ -1350,7 +1350,7 @@ async function followTest(tx: Db, first: FollowedTest, now: Date, ctx: () => Pro
 }
 
 /** The audience of a second-audience test, as its batch's copied row names it (cleaned and bounded when copied). */
-async function testAudienceName(tx: Db, t: Pick<TestRow, "batch_id" | "brand_id">): Promise<string> {
+export async function testAudienceName(tx: Db, t: Pick<TestRow, "batch_id" | "brand_id">): Promise<string> {
   const [r] = t.batch_id ? await tx<{ name: string }[]>`select a.name from schedule_items i join launch_audiences a on a.id = i.audience_row_id
     where i.batch_id = ${t.batch_id} and a.brand_id = ${t.brand_id} order by i.created_at, i.id limit 1` : [];
   return r?.name ?? "its second audience";

@@ -401,6 +401,14 @@ describe("task 7 fix round 1: scaling money outside the lines", () => {
     expect(r.holds.find((h) => h.subject === "Ready test")?.reason).toMatch(/^Ready to scale, but/);
   });
 
+  it("a second audience's winner is promoted naming its audience, so it is never read as the creative's broad test", () => {
+    const r = allowedMoves(input({ step: 50, before: { spend: 3000, purchases: 10 }, after: { spend: 4000, purchases: 15 }, tests: [{ ...winner, audienceName: "Interest: Personal finance" }] }));
+    const m = r.moves.find((x) => x.moveId === "budget_increase:as_ready")!;
+    expect(m.reason).toMatch(/^Promote Ready test \(its test to Interest: Personal finance\) to scaling and raise it from /);
+    const broad = allowedMoves(input({ step: 50, before: { spend: 3000, purchases: 10 }, after: { spend: 4000, purchases: 15 }, tests: [winner] }));
+    expect(broad.moves.find((x) => x.moveId === "budget_increase:as_ready")!.reason).toMatch(/^Promote Ready test to scaling/);
+  });
+
   it("unknown spending on a managed ad set holds every increase and promotion, but not protective pauses", () => {
     const loser = line({ id: "as_lose", budget: 500, recent: { spend: 3000, purchases: 0 } });
     const r = allowedMoves(input({ scaling: [loser, line()], tests: [winner], exposureUnknown: true }));

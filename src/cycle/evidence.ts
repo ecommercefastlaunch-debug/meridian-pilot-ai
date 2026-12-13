@@ -6,7 +6,7 @@ import { effectivePolicy } from "@/domain/policy";
 import { cashCeiling } from "@/domain/budget";
 import { addDaysLocal, localDate } from "@/domain/slots";
 import { adsetWindow, type Window } from "@/autopilot/loop";
-import { accountSlots, candidateVersion, exploreCandidates, hypothesisFor, judge, offeredCandidate, sourceOff, OPEN_STATES, parseStoredOrganic, rankedCandidates, testEvidence, type Candidate, type TestEvidence, type TestRow, type Verdict } from "@/autopilot/discovery";
+import { accountSlots, candidateVersion, exploreCandidates, hypothesisFor, judge, offeredCandidate, sourceOff, OPEN_STATES, parseStoredOrganic, rankedCandidates, testAudienceName, testEvidence, type Candidate, type TestEvidence, type TestRow, type Verdict } from "@/autopilot/discovery";
 import { CurrencyError, currentEconomics, thresholds, type Thresholds } from "@/autopilot/economics";
 import { recentDecisions } from "@/autopilot/decisions";
 import { getSettings, type AutopilotSettings } from "@/autopilot/settings";
@@ -355,7 +355,8 @@ async function collect(tx: Db, brandId: string, adAccountId: string, now: Date) 
       ? await baselineFor(t.adset_meta_id, testChange ? localDate(tz, testChange.executed_at) : localDate(tz, t.started_at))
       : null;
     testLines.push({
-      testId: t.id, adsetMetaId: t.adset_meta_id, campaignMetaId: t.campaign_meta_id, name, state: t.state, startedAt: t.started_at ? new Date(t.started_at) : null,
+      testId: t.id, adsetMetaId: t.adset_meta_id, campaignMetaId: t.campaign_meta_id, name, state: t.state,
+      audienceName: t.audience_ref && t.audience_ref !== "broad" ? untrustedText(await testAudienceName(tx, t), 60) || null : null, startedAt: t.started_at ? new Date(t.started_at) : null,
       pausedAt: t.paused_at ? new Date(t.paused_at) : null, spendMinor: BigInt(t.spend_minor), dailyBudgetMinor: BigInt(t.daily_budget_minor), maxSpendMinor: BigInt(t.max_spend_minor),
       maxDays: t.max_days, evidence: ev, verdict, thresholds: await thFor(t.offer_id ?? null),
       adsetStatus: mirror?.status ?? null, endTime: mirror?.end_time ? new Date(mirror.end_time) : null, baseline,
