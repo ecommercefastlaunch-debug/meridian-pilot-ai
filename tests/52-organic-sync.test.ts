@@ -161,46 +161,50 @@ describe("storing organic posts", () => {
     expect((await db().unsafe<{ n: number }[]>(PRESENT))[0].n).toBe(3);
   });
 
-  it("rollback of 0016 runs over existing Instagram rows and puts the narrow checks back (and what it does to history)", async () => {
+  it("rollback of 0016: with no Instagram history it removes the candidates and restores the narrow checks; with an Instagram test it refuses and changes nothing", async () => {
     const down = (await readFile(path.join(MIGRATIONS, "rollback", "0016_down.sql"), "utf8")).replace(/^\s*(begin|commit);\s*$/gim, "");
     const CHECKS = `select conname, pg_get_constraintdef(oid) as def from pg_constraint where conname in
       ('autopilot_settings_creative_sources_check', 'discovery_candidates_source_check', 'discovery_tests_source_check', 'schedule_items_media_source') order by conname`;
     const IG_COLUMN = `select count(*)::int as n from information_schema.columns where table_name = 'schedule_items' and column_name = 'source_ig_media_id'`;
     const wide = await db().unsafe<{ conname: string; def: string }[]>(CHECKS);
     expect(wide.map((c) => c.def.includes("instagram") || c.def.includes("source_ig_media_id"))).toEqual([true, true, true, true]);
+    // an owner switched Instagram on and the refresh stored one candidate (no test yet)
+    await db()`insert into autopilot_settings (brand_id, creative_sources) values (${brand}, '{drive,posts,instagram}')
+      on conflict (brand_id) do update set creative_sources = '{drive,posts,instagram}'`;
+    const [cand] = await db()<{ id: string }[]>`insert into discovery_candidates (brand_id, key, source, post_id, status)
+      values (${brand}, ${`instagram:demo_ig_rd_reel_1:${ids.offers.masterclass}`}, 'instagram', 'demo_ig_rd_reel_1', 'eligible') returning id`;
     class Rollback extends Error {}
     await expect(db().begin(async (tx) => {
-      // what an owner who switched Instagram on and launched one post would leave behind
-      await tx`insert into autopilot_settings (brand_id, creative_sources) values (${brand}, '{drive,posts,instagram}')
-        on conflict (brand_id) do update set creative_sources = '{drive,posts,instagram}'`;
-      const [cand] = await tx<{ id: string }[]>`insert into discovery_candidates (brand_id, key, source, post_id, status)
-        values (${brand}, ${`instagram:demo_ig_rd_reel_1:${ids.offers.masterclass}`}, 'instagram', 'demo_ig_rd_reel_1', 'testing') returning id`;
-      const [batch] = await tx<{ id: string }[]>`insert into schedule_batches (brand_id, source, requested_by, idempotency_key, kind, purpose)
-        values (${brand}, 'agent', 'test', 'rb16-batch', 'reuse', 'discovery') returning id`;
-      const [item] = await tx<{ id: string }[]>`insert into schedule_items (batch_id, brand_id, timezone, daily_budget_minor, currency, max_commitment_minor, source_ig_media_id, status)
-        values (${batch.id}, ${brand}, 'Asia/Manila', 50000, 'PHP', 350000, 'demo_ig_rd_reel_1', 'completed') returning id`;
-      await tx`insert into schedule_events (item_id, brand_id, to_status, version, reason, actor) values (${item.id}, ${brand}, 'completed', 1, 'test', 'test')`;
-      const [test] = await tx<{ id: string }[]>`insert into discovery_tests (brand_id, ad_account_meta_id, currency, source, source_ref, hypothesis, slot_reason,
-          daily_budget_minor, max_spend_minor, max_days, state, idempotency_key, created_by, candidate_id, schedule_item_id)
-        values (${brand}, 'act_rb16', 'PHP', 'instagram', 'demo_ig_rd_reel_1', 'h', 'slot', 50000, 350000, 7, 'inconclusive', 'rb16-test', 'test', ${cand.id}, ${item.id}) returning id`;
       await tx.unsafe(down);
-      // the narrow checks are back, the column is gone, and the settings no longer name Instagram
       const narrow = await tx.unsafe<{ conname: string; def: string }[]>(CHECKS);
       expect(narrow).toHaveLength(4);
       expect(narrow.some((c) => c.def.includes("instagram") || c.def.includes("source_ig_media_id"))).toBe(false);
       expect((await tx.unsafe<{ n: number }[]>(IG_COLUMN))[0].n).toBe(0);
       expect(await tx`select creative_sources from autopilot_settings where brand_id = ${brand}`).toEqual([{ creative_sources: ["drive", "posts"] }]);
-      // HISTORY: the rollback DELETES the Instagram test, its schedule item (and, by cascade, the item's events) and the candidate
-      expect(await tx`select count(*)::int as n from discovery_tests where id = ${test.id}`).toEqual([{ n: 0 }]);
-      expect(await tx`select count(*)::int as n from schedule_items where id = ${item.id}`).toEqual([{ n: 0 }]);
-      expect(await tx`select count(*)::int as n from schedule_events where item_id = ${item.id}`).toEqual([{ n: 0 }]);
       expect(await tx`select count(*)::int as n from discovery_candidates where id = ${cand.id}`).toEqual([{ n: 0 }]);
-      // a plan action keeps its Instagram source type (plan_actions.source_type has no check and the rollback does not touch it)
-      expect(await tx`select count(*)::int as n from pg_constraint where conrelid = 'plan_actions'::regclass and contype = 'c' and pg_get_constraintdef(oid) like '%source_type%'`).toEqual([{ n: 0 }]);
       throw new Rollback();
     })).rejects.toBeInstanceOf(Rollback);
     expect(await db().unsafe<{ conname: string; def: string }[]>(CHECKS)).toEqual(wide);
+
+    // one Instagram test (with its schedule item and its events): the rollback refuses with a plain message and changes nothing
+    const [batch] = await db()<{ id: string }[]>`insert into schedule_batches (brand_id, source, requested_by, idempotency_key, kind, purpose)
+      values (${brand}, 'agent', 'test', 'rb16-batch', 'reuse', 'discovery') returning id`;
+    const [item] = await db()<{ id: string }[]>`insert into schedule_items (batch_id, brand_id, timezone, daily_budget_minor, currency, max_commitment_minor, source_ig_media_id, status)
+      values (${batch.id}, ${brand}, 'Asia/Manila', 50000, 'PHP', 350000, 'demo_ig_rd_reel_1', 'completed') returning id`;
+    await db()`insert into schedule_events (item_id, brand_id, to_status, version, reason, actor) values (${item.id}, ${brand}, 'completed', 1, 'test', 'test')`;
+    const [test] = await db()<{ id: string }[]>`insert into discovery_tests (brand_id, ad_account_meta_id, currency, source, source_ref, hypothesis, slot_reason,
+        daily_budget_minor, max_spend_minor, max_days, state, idempotency_key, created_by, candidate_id, schedule_item_id, spend_minor)
+      values (${brand}, 'act_rb16', 'PHP', 'instagram', 'demo_ig_rd_reel_1', 'h', 'slot', 50000, 350000, 7, 'inconclusive', 'rb16-test', 'test', ${cand.id}, ${item.id}, 120000) returning id`;
+    await expect(db().begin((tx) => tx.unsafe(down))).rejects.toThrow("Instagram tests exist; this rollback would lose their history. Keep migration 0016.");
+    expect(await db().unsafe<{ conname: string; def: string }[]>(CHECKS)).toEqual(wide);
     expect((await db().unsafe<{ n: number }[]>(IG_COLUMN))[0].n).toBe(1);
+    expect(await db()`select
+        (select count(*)::int from discovery_tests where id = ${test.id} and spend_minor = 120000) as tests,
+        (select count(*)::int from schedule_items where id = ${item.id}) as items,
+        (select count(*)::int from schedule_events where item_id = ${item.id}) as events,
+        (select count(*)::int from discovery_candidates where id = ${cand.id}) as candidates,
+        (select count(*)::int from autopilot_settings where brand_id = ${brand} and 'instagram' = any(creative_sources)) as settings`)
+      .toEqual([{ tests: 1, items: 1, events: 1, candidates: 1, settings: 1 }]);
   });
 });
 

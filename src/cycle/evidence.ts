@@ -377,9 +377,10 @@ async function collect(tx: Db, brandId: string, adAccountId: string, now: Date) 
   const offeredNow = [...new Map([...(await rankedCandidates(tx, brandId, 200)), ...(await exploreCandidates(tx, brandId, 200))].map((c) => [c.id, c])).values()].filter(offeredCandidate)
     // Instagram is offered only while the owner has it switched on (a row stored while it was on is never offered after)
     .filter((c) => c.source !== "instagram" || igOn);
-  const testingNow = !secondAudienceAllowed(auth) ? [] : await tx<Candidate[]>`select id, key, source, asset_id, video_id, variant_id, post_id, offer_id, hook, rank::float as rank, reasons, status, blocked_reason, organic
+  const testingNow = (!secondAudienceAllowed(auth) ? [] : await tx<Candidate[]>`select id, key, source, asset_id, video_id, variant_id, post_id, offer_id, hook, rank::float as rank, reasons, status, blocked_reason, organic
     from discovery_candidates c where brand_id = ${brandId} and status = 'testing'
-      and exists (select 1 from discovery_tests t where t.candidate_id = c.id and t.ad_account_meta_id = ${adAccountId} and t.audience_ref = 'broad' and t.state = any(${[...OPEN_STATES]}))`;
+      and exists (select 1 from discovery_tests t where t.candidate_id = c.id and t.ad_account_meta_id = ${adAccountId} and t.audience_ref = 'broad' and t.state = any(${[...OPEN_STATES]}))`)
+    .filter((c) => c.source !== "instagram" || igOn);
   // the cut is made per slot route: up to EVIDENCE_LINES ranked-route lines by rank, and apart from them up to EXPLORE_LINES
   // exploration-route lines, newest first. The list keeps the exploration lines and fills the rest of EVIDENCE_LINES with
   // ranked lines (and more exploration lines when too few ranked ones exist), so popularity never pushes every new or

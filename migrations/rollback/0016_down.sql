@@ -1,10 +1,18 @@
 -- Rollback of 0016: removes the organic inventory (sources, posts and their numbers) and Instagram reuse. The library rows a
--- Facebook post created or refreshed stay: the promotable listing owns them too. Instagram candidates, tests and launch rows
--- are removed first, and 'instagram' is taken out of every brand's creative sources, so the narrow checks hold again.
+-- Facebook post created or refreshed stay: the promotable listing owns them too. History is preserved: if any test, schedule
+-- item or plan action references Instagram, the rollback stops and changes nothing (keep migration 0016). Otherwise only the
+-- Instagram candidates (none has a test) are removed and 'instagram' is taken out of every brand's creative sources, so the
+-- narrow checks hold again.
 begin;
-delete from schedule_items where source_ig_media_id is not null and video_id is null and source_post_id is null and source_creative_id is null;
-delete from discovery_tests where source = 'instagram';
-delete from discovery_candidates where source = 'instagram';
+do $$
+begin
+  if exists (select 1 from discovery_tests where source = 'instagram')
+    or exists (select 1 from schedule_items where source_ig_media_id is not null)
+    or exists (select 1 from plan_actions where source_type = 'instagram' or candidate_key like 'instagram:%') then
+    raise exception 'Instagram tests exist; this rollback would lose their history. Keep migration 0016.';
+  end if;
+end $$;
+delete from discovery_candidates c where c.source = 'instagram' and not exists (select 1 from discovery_tests t where t.candidate_id = c.id);
 update autopilot_settings set creative_sources = array_remove(creative_sources, 'instagram') where 'instagram' = any(creative_sources);
 alter table schedule_items drop constraint if exists schedule_items_media_source;
 alter table schedule_items add constraint schedule_items_media_source check (video_id is not null or source_post_id is not null or source_creative_id is not null);

@@ -13,7 +13,7 @@ import { approvalSummary, approveDiscoveryBatch, approveStandingBatch, getFolder
 import { activeAuthorization, cycleState, type CycleAuthorization } from "@/cycle/authorization";
 import { CONFIRM_TEST_AMOUNT, TEST_ALLOCATION_PCT } from "@/cycle/moves";
 import { postSource, recheckPosts } from "@/reuse/post";
-import { checkInstagramEligibility, IG_NO_OFFER, INSTAGRAM_OFF, instagramSource, recheckInstagram } from "@/reuse/instagram";
+import { checkInstagramEligibility, IG_NO_OFFER, IG_NO_RECORD, IG_NOT_GRANTED, INSTAGRAM_OFF, instagramSource, recheckInstagram } from "@/reuse/instagram";
 import { postMedia, type OrganicFormat, type OrganicPost, type PagePost, type PostGone } from "@/meta/types";
 import { ownAssetName } from "@/library/names";
 import { ageBand, NO_NUMBERS, organicPoints, organicStanding, organicSummary, type OrganicSignal, type OrganicStanding } from "./organic-rank";
@@ -259,9 +259,9 @@ export async function refreshCandidates(db: Db, brandId: string, s?: AutopilotSe
     // each Page's organic source: a post the organic listing has not stored (a dark or promotable-only post) follows its Page's access
     const pageAccess = new Map((await db<{ owner_meta_id: string; access: string }[]>`
       select owner_meta_id, access from organic_sources where brand_id = ${brandId} and platform = 'facebook'`).map((r) => [r.owner_meta_id, r.access]));
-    const posts = await db<{ asset_id: string; post_id: string; message: string | null; cta_link: string | null; page_id: string | null; dark: boolean; created: Date | null; purchases: number; spend: bigint | null }[]>`
+    const posts = await db<{ asset_id: string; post_id: string; message: string | null; cta_link: string | null; page_id: string | null; published: boolean; created: Date | null; purchases: number; spend: bigint | null }[]>`
       select a.id as asset_id, k.meta_key as post_id, a.details->>'message' as message, a.details->>'cta_link' as cta_link, a.details->>'page_id' as page_id,
-        (a.details->>'is_published' = 'false' or a.details->>'dark' = 'true') as dark, a.meta_created_at as created,
+        (a.details->>'is_published' = 'true' and coalesce(a.details->>'dark', '') <> 'true') as published, a.meta_created_at as created,
         coalesce((select sum(coalesce((d.actions->>'purchase')::numeric, 0)) from library_ads la join library_creatives lc on lc.creative_meta_id = la.creative_meta_id
           join insights_daily d on d.level = 'ad' and d.object_meta_id = la.ad_meta_id
           where lc.brand_id = ${brandId} and (lc.effective_object_story_id = k.meta_key or lc.object_story_id = k.meta_key)), 0)::int as purchases,
@@ -291,11 +291,12 @@ export async function refreshCandidates(db: Db, brandId: string, s?: AutopilotSe
         if (n > 0) { rank -= 25; reasons.push("Same opening line as a higher-ranked creative"); }
       }
       // the organic sentence stays apart from the paid one above
-      // the exploration route is only for PUBLISHED organic content with no ranking yet: a dark or promotable-only post (made
-      // inside an ad, never on the Page) carries paid history and competes by rank alone, with no organic standing
+      // the exploration route is only for content KNOWN to be published with no ranking yet: a dark or promotable-only post
+      // (made inside an ad, never on the Page), or one whose published state Meta did not say, carries no organic standing
+      // and competes by rank alone
       const rec = byPost.get(p.post_id) ?? null;
       let organic: StoredOrganic | null = null;
-      if (rec || !p.dark) {
+      if (rec || p.published) {
         const standing: OrganicStanding = rec && !rec.deleted ? organicStanding(rec.signal, peersOf(rec)) : { route: "explore", reason: NO_NUMBERS };
         rank += organicPoints(standing);
         reasons.push(organicSummary(rec?.signal.format ?? "other", standing));
@@ -339,8 +340,8 @@ export async function refreshCandidates(db: Db, brandId: string, s?: AutopilotSe
       const standing: OrganicStanding = rec && !rec.deleted ? organicStanding(rec.signal, peersOf(rec)) : { route: "explore", reason: NO_NUMBERS };
       rank += organicPoints(standing);
       reasons.push(organicSummary(rec?.signal.format ?? "other", standing));
-      let blocked: string | null = IG_NO_OFFER;
       const src = await instagramSource(db, brandId, m.source_id);
+      let blocked: string | null = !offer ? IG_NO_OFFER : !src ? IG_NO_RECORD : null;
       if (offer && src) {
         const e = await checkInstagramEligibility(db, brandId, src, { adAccountId: s.accountIds[0] ?? "", pageId: offer.default_page_meta_id ?? "", igId: offer.default_ig_meta_id, offerId: offer.id, destinationUrl: offer.approved_urls[0] ?? null }, null);
         blocked = e.reasons[0] ?? null;
@@ -348,6 +349,13 @@ export async function refreshCandidates(db: Db, brandId: string, s?: AutopilotSe
       rows.push({ key, source: "instagram", asset_id: null, video_id: null, variant_id: null, post_id: m.source_id, offer_id: offer?.id ?? null, hook, rank, reasons,
         status: blocked ? "blocked" : "eligible", blocked_reason: blocked, organic: storedOrganic(rec, standing, rec?.publishedAt ?? null) });
     }
+    // an eligible row this refresh no longer produced: its account is no longer granted to the brand, or no offer in scope
+    // uses that account any more (the key names the offer). It stays listed, set aside with the reason, and is not offered
+    const igKeys = rows.filter((r) => r.source === "instagram").map((r) => r.key);
+    await db`update discovery_candidates c set status = 'blocked', updated_at = now(), blocked_reason = case
+        when exists (select 1 from organic_posts p join asset_grants g on g.brand_id = p.brand_id and g.kind = 'ig_account' and g.meta_id = p.owner_meta_id
+          where p.brand_id = c.brand_id and p.platform = 'instagram' and p.source_id = c.post_id) then ${IG_NO_OFFER} else ${IG_NOT_GRANTED} end
+      where c.brand_id = ${brandId} and c.source = 'instagram' and c.status = 'eligible' and not (c.key = any(${igKeys}::text[]))`;
   } else {
     // switched off (or never on): rows stored while it was on stay listed, set aside with the reason, and are never offered
     await db`update discovery_candidates set status = 'blocked', blocked_reason = ${INSTAGRAM_OFF}, updated_at = now() where brand_id = ${brandId} and source = 'instagram' and status = 'eligible'`;

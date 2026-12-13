@@ -54,7 +54,8 @@ describe("organic standing (pure)", () => {
 
   it("only the library's own fallback shapes are hidden; a short human name is a name", () => {
     expect(["Video 1234567890123", "Image 0123456789abcdef0123456789abcdef", "Creative lib_cr_ana_a", "Multi-asset ad 120200000001"].map(ownAssetName)).toEqual([null, null, null, null]);
-    expect(["Video 2", "Image final", "Creative 7"].map(ownAssetName)).toEqual(["Video 2", "Image final", "Creative 7"]);
+    expect(["Video 2", "Image final", "Creative 7", "Video final_v2", "Image hero_shot_2"].map(ownAssetName)).toEqual(["Video 2", "Image final", "Creative 7", "Video final_v2", "Image hero_shot_2"]);
+    expect(["Video lib_vid_1", "Creative 1234_5678"].map(ownAssetName)).toEqual([null, null]);
   });
 
   it("exploration takes one slot in three and never more", () => {
@@ -292,6 +293,18 @@ describe("the exploration route is for published content with no ranking yet", (
     expect(e.candidates.find((x) => x.key === key("demo_page_rd_old_2"))).toMatchObject({ route: "explore" });
     // three slots: two ranked (the dark post and pub_1), and the one exploration slot goes to the newest published post
     expect(launches(e)).toEqual([["demo_page_rd_dark_1", "ranked"], ["demo_page_rd_pub_1", "ranked"], ["demo_page_rd_pub_3", "explore"]]);
+  });
+
+  it("a post whose published state Meta did not say, with no organic record, is ranked: exploration is only for content known to be published", async () => {
+    await setup();
+    // the dark post, as a listing that did not say whether it is published (no is_published, not marked dark)
+    await db()`update library_assets set details = details - 'is_published' - 'dark' where id = (select asset_id from library_asset_keys where meta_key = 'demo_page_rd_dark_1')`;
+    await sys((tx) => refreshCandidates(tx, brand));
+    const [row] = await db()`select organic from discovery_candidates where brand_id = ${brand} and key = ${key("demo_page_rd_dark_1")}`;
+    expect(row.organic).toBeNull();
+    const e = await evidence();
+    expect(e.candidates.find((x) => x.key === key("demo_page_rd_dark_1"))).toMatchObject({ route: "ranked", organic: null });
+    expect(launches(e)).toContainEqual(["demo_page_rd_dark_1", "ranked"]);
   });
 
   it("25 ranked candidates and one exploration post ranked 26th, three open slots: the exploration post is offered (also past the 200 read)", async () => {

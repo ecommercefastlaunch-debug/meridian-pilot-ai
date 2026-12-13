@@ -1,7 +1,7 @@
 import { beforeAll, describe, expect, it } from "vitest";
 import { db, DemoAdapter, drain, sys } from "./helpers";
 import { grantScopes, ORGANIC_KINDS } from "./organic-helpers";
-import { at, countingFactory, cycleBrand, setNow, stampSync } from "./cycle-helpers";
+import { approvedAudience, at, baseAuthorization, countingFactory, cycleBrand, setNow, stampSync } from "./cycle-helpers";
 import { refreshCandidates } from "@/autopilot/discovery";
 import { saveSettings } from "@/autopilot/settings";
 import { startLibrarySync } from "@/library/sync";
@@ -11,7 +11,14 @@ import { addDaysLocal } from "@/domain/slots";
 import { currentPlans, publishPlans, submitPlan, toAction, type PlanActionRow } from "@/cycle/plans";
 import { revalidatePlans } from "@/cycle/revalidate";
 import { runCutoff } from "@/cycle/cutoff";
-import { checkInstagramEligibility, instagramSource, INSTAGRAM_OFF } from "@/reuse/instagram";
+import { checkInstagramEligibility, IG_NO_OFFER, IG_NOT_CHECKED, IG_NOT_GRANTED, instagramSource, INSTAGRAM_OFF } from "@/reuse/instagram";
+import { CYCLE_ACTIONS, saveCycleAuthorization } from "@/cycle/authorization";
+import { ask } from "@/autopilot/chat";
+import { resetEnvCache } from "@/lib/env";
+import { MetaApiError } from "@/meta/errors";
+import { adapterForConnection } from "@/meta";
+import type { AdapterFactory } from "@/domain/executor";
+import type { MetaAdapter } from "@/meta/types";
 import type { DemoIds } from "@/demo/seed";
 import { GraphAdapter } from "@/meta/graph-adapter";
 
@@ -30,11 +37,18 @@ const NEXT2 = addDaysLocal(TODAY, 2);
 const NEXT3 = addDaysLocal(TODAY, 3);
 const NEXT4 = addDaysLocal(TODAY, 4);
 const NEXT5 = addDaysLocal(TODAY, 5);
+const NEXT6 = addDaysLocal(TODAY, 6);
+const NEXT7 = addDaysLocal(TODAY, 7);
+const NEXT8 = addDaysLocal(TODAY, 8);
+const NEXT9 = addDaysLocal(TODAY, 9);
+const INTEREST = { key: "interest", strategy: "interest", funnel: "prospecting", name: "Interest: Personal finance",
+  targeting: { geo_locations: { countries: ["PH"] }, flexible_spec: [{ interests: [{ id: "demo_int_personal_finance" }] }] } } as const;
 const SOURCES = ["drive", "posts", "instagram"];
 
 let brand: string;
 let acct: string;
 let ids: DemoIds;
+let owner: { id: string; role: "owner" };
 
 async function sync(when: Date) {
   await setNow(when);
@@ -44,7 +58,7 @@ async function sync(when: Date) {
 
 beforeAll(async () => {
   const c = await cycleBrand();
-  brand = c.brand; acct = c.acct; ids = c.ids;
+  brand = c.brand; acct = c.acct; ids = c.ids; owner = c.owner;
   await DemoAdapter.seedOrganicFixture(db());
   await db()`delete from demo_meta_state where kind = 'post' and meta_id in ('demo_page_rd_hidden_1', 'demo_page_rd_ineligible_1')`;
   await sys((tx) => saveSettings(tx, brand, { creativeSources: ["drive", "posts"] }, "test"));
@@ -52,6 +66,26 @@ beforeAll(async () => {
   await sync(NOON);
   await stampSync(brand, acct, new Date(NOON.getTime() - 30 * 60_000));
 }, 120_000);
+
+/** Wraps the real adapter: `before` runs ahead of every call (it may throw), and launch writes are recorded as "op:id". */
+function hookFactory(before: (prop: string, args: unknown[]) => void): { factory: AdapterFactory; writes: string[] } {
+  const writes: string[] = [];
+  const factory: AdapterFactory = async (connectionId, priority) => {
+    const inner = await adapterForConnection(connectionId, priority);
+    return new Proxy(inner, {
+      get(target, prop, receiver) {
+        const v = Reflect.get(target, prop, receiver);
+        if (typeof prop !== "string" || typeof v !== "function") return v;
+        return async (...args: unknown[]) => {
+          before(prop, args);
+          if (/^(create|upload)/.test(prop)) writes.push(`${prop}:${String(args.find((a) => typeof a === "string"))}`);
+          return v.apply(target, args);
+        };
+      },
+    }) as MetaAdapter;
+  };
+  return { factory, writes };
+}
 
 const key = (media: string) => `instagram:${media}:${ids.offers.masterclass}`;
 
@@ -141,9 +175,9 @@ describe("an Instagram post becomes an ad from its own media id", () => {
     const src = (await sys((tx) => instagramSource(tx, brand, "demo_ig_rd_reel_1")))!;
     const e = await sys((tx) => checkInstagramEligibility(tx, brand, { ...src, igUserId: "ig_other", igName: "@other" }, { adAccountId: acct, pageId: "demo_page_rd", igId: "demo_ig_rd", offerId: ids.offers.masterclass, destinationUrl: "https://rdmorales.example/masterclass" }, null));
     expect(e.reasons[0]).toBe("This Instagram post belongs to @other, which is not the Instagram account mapped to this brand");
-    // an Instagram account that is not the one linked to the Page the ad runs under is refused the same way
+    // the brand's own Instagram account, but not the one linked to the Page the ad runs under: its own sentence
     const page = await sys((tx) => checkInstagramEligibility(tx, brand, src, { adAccountId: acct, pageId: "demo_page_shop", igId: "demo_ig_rd", offerId: ids.offers.masterclass, destinationUrl: "https://rdmorales.example/masterclass" }, null));
-    expect(page.reasons[0]).toBe("This Instagram post belongs to @rdmorales.demo, which is not the Instagram account mapped to this brand");
+    expect(page.reasons[0]).toBe("This Instagram post belongs to @rdmorales.demo, which is not linked to the Page this ad runs under");
     // the failed image test is closed: plan it again, then lose access
     await db()`update discovery_candidates set status = 'eligible', blocked_reason = null where brand_id = ${brand} and key = ${key("demo_ig_rd_image_1")}`;
     await db()`update discovery_tests set state = 'cancelled' where brand_id = ${brand} and source_ref = 'demo_ig_rd_image_1'`;
@@ -187,6 +221,148 @@ describe("an Instagram post becomes an ad from its own media id", () => {
     // the next refresh keeps the rows visible, set aside with the reason
     await sys((tx) => refreshCandidates(tx, brand));
     expect((await db()`select distinct blocked_reason from discovery_candidates where brand_id = ${brand} and source = 'instagram' and status = 'blocked' and post_id <> 'demo_ig_rd_carousel_1'`).map((r) => r.blocked_reason)).toEqual([INSTAGRAM_OFF]);
+    // planned on another day while on, switched off after the 6 PM re-check: the 10 PM run skips it and writes nothing
+    await sys((tx) => saveSettings(tx, brand, { creativeSources: SOURCES }, "test"));
+    const q = await planned(key("demo_ig_rd_image_1"), NEXT6);
+    await setNow(at(NEXT6, "18:00"));
+    expect((await sys((tx) => revalidatePlans(tx, brand, at(NEXT6, "18:00")))).removed).toEqual([]);
+    await sys((tx) => saveSettings(tx, brand, { creativeSources: ["drive", "posts"] }, "test"));
+    const c = await cutoffOn(NEXT6);
+    expect(await actionOf(q.id)).toMatchObject({ execStatus: "skipped", skipReason: expect.stringContaining(INSTAGRAM_OFF) });
+    expect(c.writes).toEqual([]);
+    await sys((tx) => saveSettings(tx, brand, { creativeSources: SOURCES }, "test"));
+  });
+});
+
+describe("more Instagram cases (J2 review)", () => {
+  const reset = async (media: string) => {
+    await db()`delete from meta_calls`; // each case starts with Meta's hourly call budget unused
+    await db()`delete from lane_state`;
+    await db()`update discovery_tests set state = 'cancelled' where brand_id = ${brand} and source_ref = ${media} and state <> 'cancelled'`;
+    await db()`update discovery_candidates set status = 'eligible', blocked_reason = null where brand_id = ${brand} and key = ${key(media)}`;
+  };
+
+  it("an eligible row whose account is no longer granted, or whose offer no longer uses that account, is set aside at the next refresh", async () => {
+    await sys((tx) => refreshCandidates(tx, brand));
+    const eligible = async () => (await db()`select post_id from discovery_candidates where brand_id = ${brand} and source = 'instagram' and status = 'eligible' order by post_id`).map((r) => r.post_id);
+    const reasons = async () => (await db()`select distinct blocked_reason from discovery_candidates where brand_id = ${brand} and source = 'instagram' and post_id = 'demo_ig_rd_image_1'`).map((r) => r.blocked_reason);
+    expect(await eligible()).toContain("demo_ig_rd_image_1");
+    const [grant] = await db()<{ id: string }[]>`select id from asset_grants where brand_id = ${brand} and kind = 'ig_account' and meta_id = 'demo_ig_rd'`;
+    await db()`update asset_grants set brand_id = ${ids.brands.shop} where id = ${grant.id}`;
+    try {
+      await sys((tx) => refreshCandidates(tx, brand));
+      expect(await eligible()).toEqual([]);
+      expect(await reasons()).toEqual([IG_NOT_GRANTED]);
+    } finally {
+      await db()`update asset_grants set brand_id = ${brand} where id = ${grant.id}`;
+    }
+    await reset("demo_ig_rd_image_1");
+    const [o] = await db()<{ default_ig_meta_id: string }[]>`select default_ig_meta_id from offers where id = ${ids.offers.masterclass}`;
+    await db()`update offers set default_ig_meta_id = null where id = ${ids.offers.masterclass}`;
+    try {
+      await sys((tx) => refreshCandidates(tx, brand));
+      // the stored rows named the masterclass offer: no longer offered, set aside with the reason
+      expect((await db()`select status, blocked_reason from discovery_candidates where brand_id = ${brand} and key = ${key("demo_ig_rd_image_1")}`)[0]).toEqual({ status: "blocked", blocked_reason: IG_NO_OFFER });
+      expect(await eligible()).toEqual([]);
+    } finally {
+      await db()`update offers set default_ig_meta_id = ${o.default_ig_meta_id} where id = ${ids.offers.masterclass}`;
+    }
+    await sys((tx) => refreshCandidates(tx, brand));
+    expect(await eligible()).toContain("demo_ig_rd_image_1");
+  });
+
+  it("Meta refuses the 10 PM read (not a throttle): skipped with a fixed sentence, Meta's own text only in the receipt", async () => {
+    await reset("demo_ig_rd_image_1");
+    const p = await planned(key("demo_ig_rd_image_1"), NEXT7);
+    await sys((tx) => publishPlans(tx, brand, at(NEXT7, "20:00"), "test"));
+    await stampSync(brand, acct, at(NEXT7, "21:30"));
+    await setNow(at(NEXT7, "22:00"));
+    const counting = countingFactory({ fail: { demo_ig_rd: () => new MetaApiError("permission", "(#10) Raw Meta text https://graph.example/x access_token=abc", { code: 10 }) } });
+    await runCutoff(brand, at(NEXT7, "22:00"), { caller: "test", factory: counting.factory });
+    const a = await actionOf(p.id);
+    expect(a).toMatchObject({ execStatus: "skipped", skipReason: IG_NOT_CHECKED });
+    expect(a.receipt).toMatchObject({ outcome: "skipped", detail: expect.stringContaining("Raw Meta text") });
+    expect(counting.writes).toEqual([]);
+  });
+
+  it("a switch-on whose answer is lost: the Instagram test stays unknown with its money held", async () => {
+    await reset("demo_ig_rd_image_1");
+    const p = await planned(key("demo_ig_rd_image_1"), NEXT8);
+    await sys((tx) => publishPlans(tx, brand, at(NEXT8, "20:00"), "test"));
+    await stampSync(brand, acct, at(NEXT8, "21:30"));
+    await setNow(at(NEXT8, "22:00"));
+    let activated = false;
+    const h = hookFactory((prop, args) => {
+      if (prop === "setStatus" && args[2] === "ACTIVE") activated = true;
+      if (prop === "getObject" && args[0] === "adset" && activated) throw new MetaApiError("transient", "Meta is temporarily unavailable");
+    });
+    await runCutoff(brand, at(NEXT8, "22:00"), { caller: "test", factory: h.factory });
+    const a = await actionOf(p.id);
+    expect(a.execStatus).toBe("ambiguous");
+    const [t] = await db()<{ state: string; batch_id: string }[]>`select state, batch_id from discovery_tests where id = ${(a.receipt as { test_id: string }).test_id}`;
+    expect(t.state).toBe("unknown");
+    const [res] = await db()<{ status: string }[]>`select r.status from budget_reservations r join schedule_batches b on b.proposal_id = r.proposal_id where b.id = ${t.batch_id}`;
+    expect(res.status).toBe("held");
+    // nothing was re-sent: one creative from the media id, one campaign, ad set and ad
+    for (const op of ["createCampaign", "createAdSet", "createCreative", "createAd"]) expect(h.writes.filter((w) => w.startsWith(`${op}:`))).toHaveLength(1);
+    await db()`update discovery_tests set state = 'cancelled' where id = ${(a.receipt as { test_id: string }).test_id}`;
+  });
+
+  it("a second audience for a reel testing to broad: never offered while Instagram is off; with it on, one campaign, ad set and ad from the media id", async () => {
+    await db()`delete from meta_calls`;
+    await db()`delete from lane_state`;
+    // the reel's broad test (TODAY) is open; the owner allows second audiences and approved one
+    await db()`update discovery_tests set state = 'testing' where brand_id = ${brand} and source_ref = 'demo_ig_rd_reel_1' and audience_ref = 'broad' and state <> 'cancelled'`;
+    await db()`update discovery_candidates set status = 'testing' where brand_id = ${brand} and key = ${key("demo_ig_rd_reel_1")}`;
+    await sys((tx) => saveCycleAuthorization(tx, brand, { ...baseAuthorization(acct), actions: [...CYCLE_ACTIONS], expiresAt: at("2027-06-30", "00:00") }, owner));
+    await approvedAudience(brand, acct, INTEREST);
+    const day = NEXT9;
+    await setNow(at(day, "12:00"));
+    await sys((tx) => refreshCandidates(tx, brand));
+    await db()`update discovery_candidates set status = 'excluded' where brand_id = ${brand} and source <> 'instagram' and status = 'eligible'`;
+    await stampSync(brand, acct, at(day, "11:30"));
+    const second = (e: Awaited<ReturnType<typeof decisionEvidence>>) => e.allowedMoves.find((m) => m.candidateKey === key("demo_ig_rd_reel_1") && m.proposed.audienceRef === "interest:interest");
+    // switched off: no second-audience line for the Instagram candidate
+    await sys((tx) => saveSettings(tx, brand, { creativeSources: ["drive", "posts"] }, "test"));
+    expect(second(await sys((tx) => decisionEvidence(tx, brand, acct, at(day, "12:00"))))).toBeUndefined();
+    await sys((tx) => saveSettings(tx, brand, { creativeSources: SOURCES }, "test"));
+    const m = second(await sys((tx) => decisionEvidence(tx, brand, acct, at(day, "12:00"))));
+    expect(m, "the reel's second audience is offered").toBeTruthy();
+    const { rejected } = await sys((tx) => submitPlan(tx, brand, { account: acct, summary: "Second audience", actions: [{ move_id: m!.moveId }] }, at(day, "12:00"), "test"));
+    expect(rejected).toEqual([]);
+    const [p] = await sys((tx) => currentPlans(tx, brand, day));
+    const planned2 = p.actions.find((a) => a.moveId === m!.moveId)!;
+    const c = await cutoffOn(day);
+    const a = await actionOf(planned2.id);
+    expect(a, JSON.stringify([a.skipReason, a.receipt])).toMatchObject({ execStatus: "executed", audienceRef: "interest:interest" });
+    // identity and eligibility were read again; one campaign, one ad set, one ad, one creative from the media id; nothing uploaded
+    expect(c.reads.some((r) => r.startsWith("getInstagramMedia:"))).toBe(true);
+    for (const op of ["createCampaign", "createAdSet", "createCreative", "createAd"]) expect(c.writes.filter((w) => w.startsWith(`${op}:`))).toHaveLength(1);
+    expect(c.writes.some((w) => /^upload(Video|Image):/.test(w))).toBe(false);
+    const r = a.receipt as { ad: string; adset: string };
+    const [ad] = await db()`select data->>'creative_id' as creative from demo_meta_state where kind = 'ad' and meta_id = ${r.ad}`;
+    const [cr] = await db()`select data->'sent' as sent from demo_meta_state where kind = 'creative' and meta_id = ${ad.creative}`;
+    expect(cr.sent).toMatchObject({ objectStoryId: null, sourceInstagramMediaId: "demo_ig_rd_reel_1", instagramUserId: "demo_ig_rd", videoId: null, imageHash: null });
+    const [adset] = await db()`select data->'targeting'->'flexible_spec' as spec from demo_meta_state where kind = 'adset' and meta_id = ${r.adset}`;
+    expect(adset.spec).toEqual([{ interests: [{ id: "demo_int_personal_finance" }] }]);
+    await sys((tx) => saveCycleAuthorization(tx, brand, baseAuthorization(acct), owner));
+  });
+
+  it("the chat card never names a candidate by its key: an Instagram post with no caption is 'an Instagram post'", async () => {
+    await db()`update organic_posts set caption = null where brand_id = ${brand} and source_id = 'demo_ig_rd_image_1'`;
+    await reset("demo_ig_rd_image_1");
+    await db()`update discovery_candidates set status = 'excluded' where brand_id = ${brand} and source <> 'instagram'`;
+    // the chat's demo reading (as tests/26): the fixture reply asks the server for the verified candidate cards
+    const before = process.env.CHAT_PROVIDER;
+    process.env.CHAT_PROVIDER = "api"; resetEnvCache();
+    const t = await ask(brand, owner, { threadId: null, clientId: "ig-card-0001-xxxxxxxx", text: "Which creatives should I test next?", context: { account: acct } })
+      .finally(() => { if (before === undefined) delete process.env.CHAT_PROVIDER; else process.env.CHAT_PROVIDER = before; resetEnvCache(); });
+    expect(t.cards?.kind).toBe("candidates");
+    const items = t.cards!.kind === "candidates" ? t.cards!.items : [];
+    const img = items.find((i) => i.source === "Instagram post" && i.hook === null);
+    expect(img, JSON.stringify(items.map((i) => i.name))).toBeTruthy();
+    expect(img!.name).toMatch(/^an Instagram post( from .+)?$/);
+    for (const i of items) expect(i.name).not.toMatch(/^(instagram|post|drive):|demo_ig_|demo_page_/);
   });
 });
 

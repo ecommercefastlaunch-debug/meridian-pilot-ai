@@ -29,11 +29,14 @@ import { cycleLock } from "./invalidate";
 import { currentPlans, toAction, toPlan, type PlanActionRow, type PlanRow } from "./plans";
 import { CUTOFF_SYNC_BUDGET_MS, ensureFresh, type Freshness } from "./freshness";
 import { recordAfterExecuted } from "./record-after";
-import { IG_STORY, IG_UNCONFIRMED, instagramSource } from "@/reuse/instagram";
+import { IG_NOT_CHECKED, igMediaReasons, instagramSource, said } from "@/reuse/instagram";
 import { organicFingerprint } from "@/library/organic";
 import { POST_GONE, recheckPlans, revalidatePlans, SOURCE_CHANGED, sourceCheck } from "./revalidate";
 import { beginRun, finishRun, type Caller } from "./runs";
 import { calendarFrom, earliestStart, maxCommitment, MIN_START_LEAD_MINUTES, START_PASSED } from "./calendar";
+
+/** Meta could not be asked about the post (not a throttle): the owner reads this; Meta's own text stays in the receipt. */
+export const POST_NOT_CHECKED = "The post could not be checked with Meta. It will be tried again.";
 
 export { expireStalePlans } from "./expire";
 
@@ -536,7 +539,8 @@ async function runLaunch(c: RunCtx, a: PlanActionRow, markSent: () => void): Pro
       livePost = await adapter.getPost(src.pageId, src.postId);
     } catch (e) {
       if (e instanceof LaneDeferred || (e instanceof MetaApiError && (e.errorClass === "throttled" || e.errorClass === "transient"))) return settle(a, { status: "deferred", reason: (e as Error).message });
-      if (e instanceof MetaApiError) return settle(a, { status: "skipped", reason: `The post could not be checked with Meta: ${e.message}` });
+      // Meta's own words stay in the receipt's bounded detail, never in the reason the owner reads
+      if (e instanceof MetaApiError) return settle(a, { status: "skipped", reason: POST_NOT_CHECKED, receipt: { outcome: "skipped", detail: said(e.message), at: c.now.toISOString() } });
       throw e; // not Meta's answer: a fault of ours, surfaced as one
     }
     if (!pre.sent) {
@@ -567,16 +571,16 @@ async function runLaunch(c: RunCtx, a: PlanActionRow, markSent: () => void): Pro
       liveMedia = await adapter.getInstagramMedia(ig.media.igUserId, ig.media.pageId, ig.media.mediaId);
     } catch (e) {
       if (e instanceof LaneDeferred || (e instanceof MetaApiError && (e.errorClass === "throttled" || e.errorClass === "transient"))) return settle(a, { status: "deferred", reason: (e as Error).message });
-      if (e instanceof MetaApiError) return settle(a, { status: "skipped", reason: `The Instagram post could not be checked with Meta: ${e.message}` });
+      if (e instanceof MetaApiError) return settle(a, { status: "skipped", reason: IG_NOT_CHECKED, receipt: { outcome: "skipped", detail: said(e.message), at: c.now.toISOString() } });
       throw e;
     }
     if (!pre.sent) {
       if ("missing" in liveMedia) return settle(a, { status: "skipped", reason: POST_GONE, receipt: { outcome: "skipped", missing: liveMedia.missing, detail: liveMedia.detail.slice(0, 300), at: c.now.toISOString() } });
       const now = `instagram:${organicFingerprint(liveMedia)}`;
       if (versionComparable(a.assetVersion) && now !== a.assetVersion) return settle(a, { status: "skipped", reason: SOURCE_CHANGED });
-      if (liveMedia.format === "other" || liveMedia.productType?.toUpperCase() === "STORY") return settle(a, { status: "skipped", reason: IG_STORY });
-      if (liveMedia.eligibleForPromotion === false) return settle(a, { status: "skipped", reason: `Meta says this Instagram post can't be promoted: ${(liveMedia.ineligibleReason ?? "no reason given").replace(/\s+/g, " ").trim().slice(0, 200)}` });
-      if (liveMedia.eligibleForPromotion !== true) return settle(a, { status: "skipped", reason: IG_UNCONFIRMED });
+      // the same media checks as the noon check (igMediaReasons), the first that applies
+      const [no] = igMediaReasons({ format: liveMedia.format, productType: liveMedia.productType, eligible: liveMedia.eligibleForPromotion, ineligibleReason: liveMedia.ineligibleReason });
+      if (no) return settle(a, { status: "skipped", reason: no });
     }
   }
   const standing: StandingApproval = { authorizationId: c.auth.id, adAccountId: c.plan.adAccountMetaId, approvedBy: c.auth.approved_by!, note: c.note, ruleRef: `cycle:${a.id}` };

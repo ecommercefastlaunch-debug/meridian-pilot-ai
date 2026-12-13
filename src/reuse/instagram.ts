@@ -18,7 +18,13 @@ export const IG_UNCONFIRMED = "Meta has not confirmed this Instagram post can be
 export const IG_NO_LANDING = "The offer has no approved landing page for the ad's button";
 export const IG_NO_PIXEL = "The offer's pixel is not mapped to this brand";
 export const IG_NO_OFFER = "No offer in scope uses this Instagram account";
+export const IG_NOT_GRANTED = "This Instagram post's account is no longer granted to this brand";
+export const IG_NO_RECORD = "This Instagram post has no stored record with its account; the next refresh reads it again";
 export const igNotMapped = (who: string) => `This Instagram post belongs to ${who}, which is not the Instagram account mapped to this brand`;
+/** The account is the brand's, but not the one linked to the Page the ad runs under. */
+export const igNotLinked = (who: string) => `This Instagram post belongs to ${who}, which is not linked to the Page this ad runs under`;
+/** Meta could not be asked about the media (not a throttle): the owner reads this; Meta's own text stays in the receipt. */
+export const IG_NOT_CHECKED = "The Instagram post could not be checked with Meta. It will be tried again.";
 
 export interface InstagramSource {
   /** organic_posts.id */
@@ -53,8 +59,20 @@ export async function instagramSource(tx: Db, brandId: string, mediaId: string):
   };
 }
 
-/** Meta's own reason, as untrusted text: one line, bounded. */
-const said = (t: string | null) => (t ?? "").replace(/[\u0000-\u001f\u007f]/g, " ").replace(/\s+/g, " ").trim().slice(0, 200) || "no reason given";
+/** Meta's own text, as untrusted text: control characters removed, one line, bounded. */
+export const said = (t: string | null | undefined) => (t ?? "").replace(/[\u0000-\u001f\u007f]/g, " ").replace(/\s+/g, " ").trim().slice(0, 200) || "no reason given";
+
+/**
+ * What the media itself rules out, in order: a story or a format Meta names neither image, video nor carousel; Meta's own
+ * "can't be promoted" answer (with its reason, cleaned); no answer from Meta. Used at the noon check and the 10 PM read.
+ */
+export function igMediaReasons(m: { format: OrganicFormat; productType: string | null; eligible: boolean | null; ineligibleReason: string | null }): string[] {
+  const out: string[] = [];
+  if (m.format === "other" || m.productType?.toUpperCase() === "STORY") out.push(IG_STORY);
+  if (m.eligible === false) out.push(`Meta says this Instagram post can't be promoted: ${said(m.ineligibleReason)}`);
+  else if (m.eligible !== true) out.push(IG_UNCONFIRMED);
+  return out;
+}
 
 /**
  * Can this Instagram post run as an ad for this offer, Page and account? `live` is Meta's answer read just before (null:
@@ -72,18 +90,17 @@ export async function checkInstagramEligibility(
   const reasons: string[] = [];
   const notes: string[] = [];
   const granted = (await tx`select 1 from asset_grants where brand_id = ${brandId} and kind = 'ig_account' and meta_id = ${src.igUserId}`).length > 0;
-  if (!granted || !s.igId || s.igId !== src.igUserId || !src.pageId || src.pageId !== s.pageId) reasons.push(igNotMapped(src.igName ?? src.igUserId));
+  if (!granted || !s.igId || s.igId !== src.igUserId) reasons.push(igNotMapped(src.igName ?? src.igUserId));
+  else if (!src.pageId || src.pageId !== s.pageId) reasons.push(igNotLinked(src.igName ?? src.igUserId));
   if (src.access !== "ok") reasons.push(IG_ACCESS_LOST);
   const gone = src.deleted || (live !== null && "missing" in live);
   if (gone) reasons.push(IG_GONE);
   const now = live && !("missing" in live) ? live : null;
   const format = now?.format ?? src.format;
-  const productType = (now ? now.productType : src.productType)?.toUpperCase() ?? null;
   if (!gone) {
-    if (format === "other" || productType === "STORY") reasons.push(IG_STORY);
-    const eligible = now ? now.eligibleForPromotion : src.eligible;
-    if (eligible === false) reasons.push(`Meta says this Instagram post can't be promoted: ${said(now ? now.ineligibleReason : src.ineligibleReason)}`);
-    else if (eligible !== true) reasons.push(IG_UNCONFIRMED);
+    reasons.push(...igMediaReasons(now
+      ? { format, productType: now.productType, eligible: now.eligibleForPromotion, ineligibleReason: now.ineligibleReason }
+      : { format, productType: src.productType, eligible: src.eligible, ineligibleReason: src.ineligibleReason }));
   }
   const [offer] = await tx<{ approved_urls: string[]; dataset_meta_id: string | null }[]>`select approved_urls, dataset_meta_id from offers where id = ${s.offerId} and brand_id = ${brandId}`;
   const approved = (offer?.approved_urls ?? []).includes(s.destinationUrl ?? "");
