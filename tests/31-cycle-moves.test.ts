@@ -84,7 +84,7 @@ function input(o: {
 /** The hold that explains scaling room left over (shown whenever some of the scaling budget is unused). */
 const UNUSED = expect.objectContaining({ subject: "Scaling budget", category: "capacity" });
 
-const cands = (n: number): CandidateLine[] => Array.from({ length: n }, (_, k) => ({ assetId: `asset_${k + 1}`, postId: null, name: `Creative ${k + 1}`, rank: k + 1, why: "Approved Drive creative, not tested yet" }));
+const cands = (n: number): CandidateLine[] => Array.from({ length: n }, (_, k) => ({ key: `k${k + 1}`, sourceType: "drive", sourceRef: `v${k + 1}`, assetVersion: "asset:1", offerId: null, assetId: `asset_${k + 1}`, postId: null, name: `Creative ${k + 1}`, rank: k + 1, why: "Approved Drive creative, not tested yet" }));
 
 function test(o: Partial<TestLine> = {}): TestLine {
   return {
@@ -129,7 +129,7 @@ describe("allowed moves and the profit rule", () => {
     const launches = r.moves.filter((x) => x.kind === "launch_test");
     expect(launches).toHaveLength(3);
     expect(launches.map((x) => x.assetId)).toEqual(["asset_1", "asset_2", "asset_3"]);
-    expect(launches.map((x) => x.moveId)).toEqual(["launch_test:asset_1", "launch_test:asset_2", "launch_test:asset_3"]);
+    expect(launches.map((x) => x.moveId)).toEqual(["launch_test:k1", "launch_test:k2", "launch_test:k3"]);
     expect(launches.map((x) => x.priority)).toEqual([41, 42, 43]);
     expect(launches.every((x) => x.spendImpactMinor === m(300))).toBe(true);
     expect(BigInt(launches[0].metrics.unassignedMinor as string)).toBe(10000n);
@@ -335,11 +335,11 @@ describe("the standing authorization's stop conditions (I5)", () => {
     ...input({ before: { spend: 3000, purchases: 10 }, after: { spend: 4000, purchases: 20 }, tests: [test({ testId: "t_run", adsetMetaId: "as_run", name: "Running test" }), test({ testId: "t_off", adsetMetaId: "as_off", name: "Paused test", pausedAt: daysAgo(1), adsetStatus: "PAUSED" })], candidates: cands(2) }),
     stop,
   });
-  const kinds = (r: ReturnType<typeof allowedMoves>) => r.moves.map((x) => `${x.kind}:${x.metaId ?? x.assetId}`).sort();
+  const kinds = (r: ReturnType<typeof allowedMoves>) => r.moves.map((x) => x.moveId).sort();
 
   it("without a breach the account plans as usual", () => {
     const r = allowedMoves(world({ cppMinor: m(400), cppDays: 2, roasBp: null, days: [day("2026-12-08", 800, 4), day("2026-12-09", 900, 1)], window: null }));
-    expect(kinds(r)).toEqual(["budget_increase:as_win", "launch_test:asset_1", "launch_test:asset_2"]);
+    expect(kinds(r)).toEqual(["budget_increase:as_win", "launch_test:k1", "launch_test:k2"]);
   });
 
   it("cost per purchase above the stop for the set number of days: pauses only, and the reason says why", () => {

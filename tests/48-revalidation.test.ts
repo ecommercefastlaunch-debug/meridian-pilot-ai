@@ -1,6 +1,6 @@
 import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { db, sys } from "./helpers";
-import { at, countingFactory, cycleBrand, cycleSeed, demoAdset, setNow, stampSync, measurableStep } from "./cycle-helpers";
+import { at, countingFactory, cycleBrand, cycleSeed, demoAdset, launchMoveId, setNow, stampSync, measurableStep } from "./cycle-helpers";
 import type { DemoIds } from "@/demo/seed";
 import type { Db } from "@/lib/db";
 import { assessIncrease, thresholds, type Economics } from "@/autopilot/economics";
@@ -51,7 +51,7 @@ let owner: { id: string; role: "owner" };
 let seed: ReturnType<typeof cycleSeed>;
 let asset: string; // the ranked creative the plan tests
 
-const moves = () => [`pause:${TEST}`, `pause:${LOSER}`, `budget_increase:${READY}`, `launch_test:${asset}`];
+const moves = () => [`pause:${TEST}`, `pause:${LOSER}`, `budget_increase:${READY}`, launchMoveId(`cand:${asset}`)];
 /** What revalidation removed; it must have run. */
 const revalidate = async (now: Date) => {
   const r = await sys((tx) => revalidatePlans(tx, brand, now));
@@ -148,7 +148,7 @@ describe("revalidation", () => {
     expect(removed[0].reason).toMatch(/^No longer qualifies: .* The next plan is made at 12:00 PM on 2026-12-13\.$/);
     const rows = await db()<{ move_id: string; review_status: string; invalid_reason: string | null }[]>`select move_id, review_status, invalid_reason from plan_actions where plan_id = ${p.id} order by move_id`;
     expect(Object.fromEntries(rows.map((r) => [r.move_id, r.review_status]))).toEqual({
-      [`pause:${TEST}`]: "pending", [`pause:${LOSER}`]: "pending", [`budget_increase:${READY}`]: "invalidated", [`launch_test:${asset}`]: "pending",
+      [`pause:${TEST}`]: "pending", [`pause:${LOSER}`]: "pending", [`budget_increase:${READY}`]: "invalidated", [launchMoveId(`cand:${asset}`)]: "pending",
     });
     expect(rows.find((r) => r.move_id === `budget_increase:${READY}`)!.invalid_reason).toBe(removed[0].reason);
   });
@@ -164,20 +164,20 @@ describe("revalidation", () => {
 
   it("prior veto: a disapproved action stays disapproved and never runs", async () => {
     const p = await published();
-    const launch = byMove(p.actions, `launch_test:${asset}`);
+    const launch = byMove(p.actions, launchMoveId(`cand:${asset}`));
     await sys((tx) => reviewAction(tx, brand, owner, launch.id, "disapprove", "app", at(D, "21:00")));
     await revalidate(TEN);
     const [row] = await db()<{ review_status: string }[]>`select review_status from plan_actions where id = ${launch.id}`;
     expect(row.review_status).toBe("disapproved");
     await setNow(TEN);
     await runCutoff(brand, TEN, { caller: "test", factory: countingFactory().factory });
-    const after = byMove((await plans())[0].actions, `launch_test:${asset}`);
+    const after = byMove((await plans())[0].actions, launchMoveId(`cand:${asset}`));
     expect({ execStatus: after.execStatus, reason: after.skipReason, review: after.reviewStatus }).toEqual({ execStatus: "skipped", reason: "You disapproved this", review: "disapproved" });
   });
 
   it("a launch is not removed because another candidate now ranks higher", async () => {
     const p = await published();
-    const launch = byMove(p.actions, `launch_test:${asset}`);
+    const launch = byMove(p.actions, launchMoveId(`cand:${asset}`));
     const higher = [await seed.candidate("A newer hook", 50), await seed.candidate("An even newer hook", 60)];
     try {
       expect(await revalidate(at(D, "18:00"))).toEqual([]);
@@ -192,7 +192,7 @@ describe("revalidation", () => {
 
   it("a launch is judged over every candidate row of its creative, never on one row picked by time", async () => {
     const p = await published();
-    const launch = byMove(p.actions, `launch_test:${asset}`);
+    const launch = byMove(p.actions, launchMoveId(`cand:${asset}`));
     const [orig] = await db()<{ key: string; offer_id: string; ad_account_meta_id: string; updated_at: Date }[]>`
       select key, offer_id, ad_account_meta_id, updated_at from discovery_candidates where brand_id = ${brand} and asset_id = ${asset}`;
     /** Another row of the same creative (a second copy variant or offer), stamped at the same moment as the planned one. */

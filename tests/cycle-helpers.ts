@@ -16,6 +16,8 @@ import { syncStructure } from "@/domain/sync";
 import { optInManagement } from "@/domain/workflow";
 import { jsonSafe } from "@/lib/json";
 
+export { launchMoveId } from "@/cycle/moves";
+
 const PHP = (n: number) => BigInt(n * 100);
 const WRITE = /^(set|create|update|upload|delete|cancel|archive|remove|add)/;
 
@@ -146,12 +148,24 @@ export function cycleSeed(brand: string, acct: string, ids: DemoIds, fetchedAt: 
       values (${brand}, ${`cand:${a.id}`}, 'drive', ${a.id}, ${ids.offers.masterclass}, ${acct}, ${name}, ${rank}, ${db().json(["Strong hook"])}, 'eligible')`;
     return a.id;
   };
-  /** An existing Page post ranked for the next test (source 'post'): a library asset plus the candidate that points at both. Returns the library asset id. */
-  const postCandidate = async (name: string, rank: number, postId: string) => {
-    const [a] = await db()<{ id: string }[]>`insert into library_assets (brand_id, kind, source, name, ad_account_meta_id) values (${brand}, 'post', 'page_post', ${name}, ${acct}) returning id`;
+  /**
+   * An existing Page post ranked for the next test (source 'post'), as a sync leaves it: the library row with its Page and
+   * details, its story key, the candidate (key post:<post>:<offer>) and the post on the simulated Meta. `assetId` adds the
+   * post as a second story of an existing library row. Returns the library asset id.
+   */
+  const postCandidate = async (name: string, rank: number, postId: string, o: { assetId?: string; page?: string; ctaLink?: string; unavailable?: boolean } = {}) => {
+    const page = o.page ?? "demo_page_rd";
+    const details = { page_id: page, cta_type: "LEARN_MORE", cta_link: o.ctaLink ?? "https://rdmorales.example/masterclass", media_type: "video", message: name, is_published: true };
+    const assetId = o.assetId ?? (await db()<{ id: string }[]>`insert into library_assets (brand_id, kind, source, name, ad_account_meta_id, page_meta_id, details)
+      values (${brand}, 'post', 'page_post', ${name}, ${acct}, ${page}, ${db().json(details)}) returning id`)[0].id;
+    await db()`insert into library_asset_keys (brand_id, ad_account_meta_id, key_kind, meta_key, asset_id) values (${brand}, ${page}, 'story', ${postId}, ${assetId})
+      on conflict do nothing`;
     await db()`insert into discovery_candidates (brand_id, key, source, asset_id, post_id, offer_id, ad_account_meta_id, hook, rank, reasons, status)
-      values (${brand}, ${`post:${postId}`}, 'post', ${a.id}, ${postId}, ${ids.offers.masterclass}, ${acct}, ${name}, ${rank}, ${db().json(["Strong hook"])}, 'eligible')`;
-    return a.id;
+      values (${brand}, ${`post:${postId}:${ids.offers.masterclass}`}, 'post', ${assetId}, ${postId}, ${ids.offers.masterclass}, ${acct}, ${name}, ${rank}, ${db().json(["Strong hook"])}, 'eligible')`;
+    const post = { id: postId, account: page, level: "post", name, ...details, created_time: fetchedAt.toISOString(), ...(o.unavailable ? { unavailable: true } : {}) };
+    await db()`insert into demo_meta_state (account_meta_id, kind, meta_id, data) values (${page}, 'post', ${postId}, ${db().json(post as never)})
+      on conflict (account_meta_id, kind, meta_id) do update set data = excluded.data`;
+    return assetId;
   };
   /**
    * A confirmed increase on an ad set: an executed change_budget proposal (previous -> next, read back) and its increase

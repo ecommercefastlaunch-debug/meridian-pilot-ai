@@ -5,7 +5,7 @@ import { effectivePolicy } from "@/domain/policy";
 import { cashCeiling } from "@/domain/budget";
 import { addDaysLocal, localDate } from "@/domain/slots";
 import { adsetWindow, type Window } from "@/autopilot/loop";
-import { accountSlots, judge, offeredCandidate, OPEN_STATES, rankedCandidates, testEvidence, type TestEvidence, type TestRow, type Verdict } from "@/autopilot/discovery";
+import { accountSlots, candidateVersion, judge, offeredCandidate, OPEN_STATES, rankedCandidates, testEvidence, type Candidate, type TestEvidence, type TestRow, type Verdict } from "@/autopilot/discovery";
 import { CurrencyError, currentEconomics, thresholds, type Thresholds } from "@/autopilot/economics";
 import { recentDecisions } from "@/autopilot/decisions";
 import { getSettings, type AutopilotSettings } from "@/autopilot/settings";
@@ -93,7 +93,7 @@ export interface DecisionEvidence {
   tests: Array<{ id: string; name: string; state: string; adsetMetaId: string | null; startedAt: string | null; pausedAt: string | null; dailyBudgetMinor: string; dailyBudget: string;
     spendMinor: string; spend: string; purchases: number; maxSpend: string; maxDays: number; hypothesis: string; verdict: Verdict | null }>;
   ledger: { allocationMinor: string; allocation: string; committedMinor: string; committed: string; testDailyMinor: string | null; openSlots: number; unassignedMinor: string; unassigned: string };
-  candidates: Array<{ assetId: string | null; postId: string | null; name: string; rank: number; why: string }>;
+  candidates: Array<{ key: string; sourceType: "drive" | "post"; assetId: string | null; postId: string | null; name: string; rank: number; why: string }>;
   priorLessons: Array<{ kind: string; when: string; outcome: string; lesson: string }>;
   skill: { version: string; guidance: string };
   allowedMoves: EvidenceMove[];
@@ -326,11 +326,18 @@ async function collect(tx: Db, brandId: string, adAccountId: string, now: Date) 
   }
 
   // ---------------------------------------------------------------- candidates (best first; ties broken by key so the order never depends on the database)
-  const ranked = (await rankedCandidates(tx, brandId, 200)).filter(offeredCandidate)
-    .sort((a, b) => b.rank - a.rank || a.key.localeCompare(b.key)).slice(0, 20);
+  // only a candidate whose source is usable now has a version, and only such a candidate is offered (decision 2)
+  const ranked: Array<Candidate & { version: string; ref: string }> = [];
+  for (const c of (await rankedCandidates(tx, brandId, 200)).filter(offeredCandidate).sort((a, b) => b.rank - a.rank || a.key.localeCompare(b.key))) {
+    if (ranked.length >= 20) break;
+    const ref = c.source === "drive" ? c.video_id ?? c.asset_id : c.post_id;
+    const version = ref ? await candidateVersion(tx, brandId, c) : null;
+    if (ref && version) ranked.push({ ...c, version, ref });
+  }
   const assetNames = new Map((await tx<{ id: string; name: string }[]>`
     select id, name from library_assets where id = any(${ranked.map((c) => c.asset_id).filter((x): x is string => !!x)})`).map((r) => [r.id, r.name]));
   const candidates: CandidateLine[] = ranked.map((c, k) => ({
+    key: c.key, sourceType: c.source, sourceRef: c.ref, assetVersion: c.version, offerId: c.offer_id,
     assetId: c.source === "drive" ? c.asset_id : null, postId: c.source === "post" ? c.post_id : null,
     name: clip(clean((c.asset_id && assetNames.get(c.asset_id)) || c.hook || c.key), 120), rank: k + 1, why: clip(clean((c.reasons ?? []).join("; ")), LESSON_MAX),
   }));
@@ -478,7 +485,7 @@ export async function decisionEvidence(tx: Db, brandId: string, adAccountId: str
       allocationMinor: allocation.toString(), allocation: fmt(allocation), committedMinor: input.committedTestMinor.toString(), committed: fmt(input.committedTestMinor),
       testDailyMinor: testDaily?.toString() ?? null, openSlots: open, unassignedMinor: unassigned.toString(), unassigned: fmt(unassigned),
     },
-    candidates: c.candidates.map((x) => ({ assetId: x.assetId, postId: x.postId, name: x.name, rank: x.rank, why: x.why })),
+    candidates: c.candidates.map((x) => ({ key: x.key, sourceType: x.sourceType, assetId: x.assetId, postId: x.postId, name: x.name, rank: x.rank, why: x.why })),
     priorLessons,
     skill: { version: skill.version, guidance: clip(body, GUIDANCE_MAX) },
     allowedMoves: r.moves.map((m) => ({ ...m, spendImpactMinor: m.spendImpactMinor.toString(), spendImpact: fmt(m.spendImpactMinor) })),

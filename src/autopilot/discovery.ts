@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import type { Db, Tx } from "@/lib/db";
 import { log } from "@/lib/log";
 import { formatMoney } from "@/lib/money";
@@ -97,6 +98,8 @@ export interface Candidate {
   source: "drive" | "post";
   asset_id: string | null;
   video_id: string | null;
+  /** The copy variant a Drive candidate's key names; null for posts. */
+  variant_id: string | null;
   post_id: string | null;
   offer_id: string | null;
   hook: string | null;
@@ -144,7 +147,7 @@ export async function refreshCandidates(db: Db, brandId: string, s?: AutopilotSe
         hooks.set(hook, n + 1);
         if (n > 0) { rank -= 25; reasons.push("Same opening line as a higher-ranked creative"); } else { rank += 10; reasons.push("Distinct opening line"); }
       }
-      rows.push({ key, source: "drive", asset_id: d.asset_id, video_id: d.video_id, post_id: null, offer_id: d.offer_id, hook, rank, reasons, status: "eligible", blocked_reason: null });
+      rows.push({ key, source: "drive", asset_id: d.asset_id, video_id: d.video_id, variant_id: d.variant_id, post_id: null, offer_id: d.offer_id, hook, rank, reasons, status: "eligible", blocked_reason: null });
     }
   }
 
@@ -180,14 +183,16 @@ export async function refreshCandidates(db: Db, brandId: string, s?: AutopilotSe
         if (n > 0) { rank -= 25; reasons.push("Same opening line as a higher-ranked creative"); }
       }
       const blocked = !offer ? (p.cta_link ? `The post links to ${p.cta_link}, which is not an approved link of the offers in scope` : "The post has no link button to send people to the offer") : null;
-      rows.push({ key, source: "post", asset_id: p.asset_id, video_id: null, post_id: p.post_id, offer_id: offer?.id ?? null, hook, rank, reasons, status: blocked ? "blocked" : "eligible", blocked_reason: blocked });
+      rows.push({ key, source: "post", asset_id: p.asset_id, video_id: null, variant_id: null, post_id: p.post_id, offer_id: offer?.id ?? null, hook, rank, reasons, status: blocked ? "blocked" : "eligible", blocked_reason: blocked });
     }
   }
 
   for (const r of rows) {
-    await db`insert into discovery_candidates (brand_id, key, source, asset_id, video_id, post_id, offer_id, hook, rank, reasons, status, blocked_reason, updated_at)
-      values (${brandId}, ${r.key}, ${r.source}, ${r.asset_id}, ${r.video_id}, ${r.post_id}, ${r.offer_id}, ${r.hook}, ${r.rank}, ${db.json(r.reasons as never)}, ${r.status}, ${r.blocked_reason}, now())
+    await db`insert into discovery_candidates (brand_id, key, source, asset_id, video_id, variant_id, post_id, offer_id, hook, rank, reasons, status, blocked_reason, updated_at)
+      values (${brandId}, ${r.key}, ${r.source}, ${r.asset_id}, ${r.video_id}, ${r.variant_id}, ${r.post_id}, ${r.offer_id}, ${r.hook}, ${r.rank}, ${db.json(r.reasons as never)}, ${r.status}, ${r.blocked_reason}, now())
       on conflict (brand_id, key) do update set rank = excluded.rank, reasons = excluded.reasons, hook = excluded.hook, updated_at = now(),
+        -- the key names the variant, so this only fills a row stored before the column existed
+        variant_id = coalesce(discovery_candidates.variant_id, excluded.variant_id),
         -- a candidate already being tested, tested or excluded keeps that status
         status = case when discovery_candidates.status in ('testing', 'tested', 'excluded') then discovery_candidates.status else excluded.status end,
         blocked_reason = case when discovery_candidates.status in ('testing', 'tested', 'excluded') then discovery_candidates.blocked_reason else excluded.blocked_reason end`;
@@ -199,8 +204,55 @@ export async function refreshCandidates(db: Db, brandId: string, s?: AutopilotSe
 export const offeredCandidate = (c: Pick<Candidate, "status">): boolean => c.status === "eligible";
 
 export async function rankedCandidates(db: Db, brandId: string, limit = 20): Promise<Candidate[]> {
-  return db<Candidate[]>`select id, key, source, asset_id, video_id, post_id, offer_id, hook, rank::float as rank, reasons, status, blocked_reason
+  return db<Candidate[]>`select id, key, source, asset_id, video_id, variant_id, post_id, offer_id, hook, rank::float as rank, reasons, status, blocked_reason
     from discovery_candidates where brand_id = ${brandId} and status in ('eligible', 'blocked') order by (status = 'eligible') desc, rank desc, updated_at desc limit ${limit}`;
+}
+
+/** The candidate row with this exact key (discovery_candidates.key), or null. */
+export async function candidateByKey(tx: Db, brandId: string, key: string): Promise<Candidate | null> {
+  const [c] = await tx<Candidate[]>`select id, key, source, asset_id, video_id, variant_id, post_id, offer_id, hook, rank::float as rank, reasons, status, blocked_reason
+    from discovery_candidates where brand_id = ${brandId} and key = ${key}`;
+  return c ?? null;
+}
+
+/**
+ * A fingerprint of what a Page post shows and where it sends people: its button, link, media and text. Any change to
+ * one of them gives a different fingerprint, so an action planned on the post no longer matches it.
+ */
+export function postFingerprint(p: { ctaType: string | null; ctaLink: string | null; mediaType: string | null; videoId: string | null; message: string | null }): string {
+  return createHash("sha256").update(JSON.stringify([p.ctaType, norm(p.ctaLink), p.mediaType, p.videoId, (p.message ?? "").slice(0, 2000)])).digest("hex");
+}
+
+/**
+ * The version of the creative a candidate stands for, derived (no version is stored): for a Drive video its content hash
+ * plus the copy variant, for a Drive file without a video its library row's bytes (or id), for a Page post the
+ * fingerprint of the synced post. Null when the source is not usable now (the video is not ready, the variant was
+ * replaced or did not pass screening, the library row or the post is missing or unavailable): such a candidate is not offered.
+ */
+export async function candidateVersion(tx: Db, brandId: string, c: Pick<Candidate, "source" | "asset_id" | "video_id" | "variant_id" | "post_id">): Promise<string | null> {
+  if (c.source === "drive") {
+    if (c.video_id) {
+      if (!c.variant_id) return null;
+      const [v] = await tx<{ content_hash: string | null }[]>`
+        select v.content_hash from videos v join variants va on va.video_id = v.id
+        where v.id = ${c.video_id} and v.brand_id = ${brandId} and v.status = 'ready' and va.id = ${c.variant_id}
+          and va.superseded_by is null and va.internal_screening = 'passed'`;
+      return v?.content_hash ? `drive:${v.content_hash}:${c.variant_id}` : null;
+    }
+    if (!c.asset_id) return null;
+    const [a] = await tx<{ id: string; content_sha256: string | null }[]>`
+      select id, content_sha256 from library_assets where id = ${c.asset_id} and brand_id = ${brandId} and availability <> 'unavailable'`;
+    return a ? `asset:${a.content_sha256 ?? a.id}` : null;
+  }
+  if (!c.post_id) return null;
+  const [p] = await tx<{ details: Record<string, unknown>; availability: string }[]>`
+    select a.details, a.availability from library_asset_keys k join library_assets a on a.id = k.asset_id
+    where k.brand_id = ${brandId} and k.key_kind = 'story' and k.meta_key = ${c.post_id}
+    order by (a.merged_into is null) desc, a.created_at limit 1`;
+  if (!p || p.availability === "unavailable") return null;
+  const d = p.details ?? {};
+  const s = (v: unknown) => (typeof v === "string" ? v : null);
+  return `post:${postFingerprint({ ctaType: s(d.cta_type), ctaLink: s(d.cta_link), mediaType: s(d.media_type), videoId: s(d.page_video_id), message: s(d.message) })}`;
 }
 
 // ------------------------------------------------------------------------------- starting tests
@@ -367,7 +419,7 @@ export async function testCreative(tx: Db, brandId: string, req: {
     room = { ...(await slotView(tx, s)), currency: s.currency };
   }
   await refreshCandidates(tx, brandId, s);
-  const [c] = await tx<Candidate[]>`select id, key, source, asset_id, video_id, post_id, offer_id, hook, rank::float as rank, reasons, status, blocked_reason
+  const [c] = await tx<Candidate[]>`select id, key, source, asset_id, video_id, variant_id, post_id, offer_id, hook, rank::float as rank, reasons, status, blocked_reason
     from discovery_candidates where brand_id = ${brandId} and asset_id = ${req.assetId} order by (status = 'eligible') desc limit 1`;
   if (!c) throw new DiscoveryError("This creative is not ready to test: it needs an approved file or post and copy for an offer Autopilot may advertise");
   if (c.status === "testing") throw new DiscoveryError("This creative is already being tested");

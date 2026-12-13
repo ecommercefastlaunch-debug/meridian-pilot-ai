@@ -50,6 +50,8 @@ export interface AllowedMove {
   metaId: string | null;
   assetId: string | null;
   postId: string | null;
+  /** The exact candidate a launch_test move tests (discovery_candidates.key); null for every other kind. */
+  candidateKey: string | null;
   previous: Record<string, unknown>;
   proposed: Record<string, unknown>;
   spendImpactMinor: bigint;
@@ -142,8 +144,21 @@ export interface TestLine {
   baseline: BaselineWindow | null;
 }
 
+/** The move id of a launch of this exact candidate (its discovery_candidates key). */
+export function launchMoveId(key: string): string {
+  return `launch_test:${key}`;
+}
+
 /** A ranked candidate from the queue (approved Drive creative or reusable post). */
 export interface CandidateLine {
+  /** Its immutable candidate key (discovery_candidates.key): one per creative version and offer, the launch move's id. */
+  key: string;
+  sourceType: "drive" | "post";
+  /** The video id (Drive) or the Page post id (post). */
+  sourceRef: string;
+  /** The version of the creative it stands for (candidateVersion). */
+  assetVersion: string;
+  offerId: string | null;
   /** creative_assets id for Drive creatives; null for posts. */
   assetId: string | null;
   /** Page post id for reused posts; null for Drive creatives. */
@@ -296,14 +311,14 @@ export function allowedMoves(i: MovesInput): { moves: AllowedMove[]; holds: Hold
   const authorized = new Set<string>(i.authorized);
 
   /** Adds the move if its kind is authorized; otherwise records why it is held. */
-  const offer = (mv: Omit<AllowedMove, "moveId" | "priority"> & { priority?: number }, subject: string): AllowedMove | null => {
-    const moveId = `${mv.kind}:${mv.metaId ?? mv.assetId ?? mv.postId}`;
-    if (moves.some((x) => x.moveId === moveId)) return null; // one move per kind and object
+  const offer = (mv: Omit<AllowedMove, "moveId" | "priority" | "candidateKey"> & { priority?: number; candidateKey?: string | null }, subject: string): AllowedMove | null => {
+    const moveId = mv.kind === "launch_test" && mv.candidateKey ? launchMoveId(mv.candidateKey) : `${mv.kind}:${mv.metaId ?? mv.assetId ?? mv.postId}`;
+    if (moves.some((x) => x.moveId === moveId)) return null; // one move per kind and object (a launch: per candidate)
     if (!authorized.has(mv.kind)) {
       holds.push({ subject, category: "authority", reason: `Not in your standing authorization: ${KIND_WORDS[mv.kind]} is not allowed. ${mv.reason}`, ...(Object.keys(mv.metrics).length ? { metrics: mv.metrics } : {}) });
       return null;
     }
-    const move: AllowedMove = { ...mv, moveId, priority: mv.priority ?? PRIORITY[mv.kind] };
+    const move: AllowedMove = { ...mv, moveId, candidateKey: mv.kind === "launch_test" ? mv.candidateKey ?? null : null, priority: mv.priority ?? PRIORITY[mv.kind] };
     moves.push(move);
     return move;
   };
@@ -727,8 +742,10 @@ export function allowedMoves(i: MovesInput): { moves: AllowedMove[]; holds: Hold
       const overCash = authorized.has("launch_test") ? cashProblem(testDaily, testDays) : null;
       if (overCash) { hold(cd.name, cashCategory, `${overCash}. Test ${cd.name} at ${fmt(testDaily)} a day waits.`); continue; }
       const launched = offer({
-        kind: "launch_test", level: null, metaId: null, assetId: cd.assetId, postId: cd.postId,
-        previous: {}, proposed: { dailyBudgetMinor: testDaily.toString(), assetId: cd.assetId, postId: cd.postId, name: cd.name }, spendImpactMinor: testDaily, fundedBy: [],
+        kind: "launch_test", level: null, metaId: null, assetId: cd.assetId, postId: cd.postId, candidateKey: cd.key,
+        previous: {},
+        proposed: { dailyBudgetMinor: testDaily.toString(), assetId: cd.assetId, postId: cd.postId, name: cd.name, candidateKey: cd.key, sourceType: cd.sourceType, sourceRef: cd.sourceRef, assetVersion: cd.assetVersion, offerId: cd.offerId },
+        spendImpactMinor: testDaily, fundedBy: [],
         priority: PRIORITY.launch_test + cd.rank,
         reason: `Test ${cd.name} at ${fmt(testDaily)} a day (rank ${cd.rank}): ${cd.why}`,
         metrics: { rule: "test_slots", rank: cd.rank, ...ledger },
@@ -743,7 +760,7 @@ export function allowedMoves(i: MovesInput): { moves: AllowedMove[]; holds: Hold
   return { moves, holds };
 }
 
-function testPause(t: TestLine, atLimit: boolean, spent: bigint, hours: number, fmt: (v: bigint) => string): Omit<AllowedMove, "moveId" | "priority"> {
+function testPause(t: TestLine, atLimit: boolean, spent: bigint, hours: number, fmt: (v: bigint) => string): Omit<AllowedMove, "moveId" | "priority" | "candidateKey"> {
   const days = Math.floor((hours / 24) * 10) / 10;
   const figures = `${fmt(spent)} of ${fmt(t.maxSpendMinor)} spent over ${days} of ${t.maxDays} day(s), ${t.evidence.purchases} purchase(s)`;
   return {

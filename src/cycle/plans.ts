@@ -32,7 +32,7 @@ import type { Caller } from "./runs";
 export const PlanSubmission = z.object({
   account: z.string(),
   summary: z.string().min(1).max(400),
-  actions: z.array(z.object({ move_id: z.string().max(120), note: z.string().max(300).optional() })).max(12),
+  actions: z.array(z.object({ move_id: z.string().max(240), note: z.string().max(300).optional() })).max(12),
 });
 export type PlanSubmission = z.infer<typeof PlanSubmission>;
 
@@ -73,6 +73,11 @@ export interface PlanActionRow {
   adsetMetaId: string | null;
   assetId: string | null;
   postId: string | null;
+  /** A launch's exact candidate (discovery_candidates.key), its source type and id, and the creative version it was planned on. Null on other kinds and on launches stored before 0015. */
+  candidateKey: string | null;
+  sourceType: string | null;
+  sourceRef: string | null;
+  assetVersion: string | null;
   previous: Record<string, unknown> | null;
   proposed: Record<string, unknown> | null;
   startAt: Date | null;
@@ -127,7 +132,8 @@ export function toPlan(r: any): PlanRow {
 export function toAction(r: any): PlanActionRow {
   return {
     id: r.id, planId: r.plan_id, brandId: r.brand_id, adAccountMetaId: r.ad_account_meta_id, moveId: r.move_id, kind: r.kind, level: r.level, metaId: r.meta_id,
-    campaignMetaId: r.campaign_meta_id, adsetMetaId: r.adset_meta_id, assetId: r.asset_id, postId: r.post_id, previous: r.previous, proposed: r.proposed, startAt: r.start_at,
+    campaignMetaId: r.campaign_meta_id, adsetMetaId: r.adset_meta_id, assetId: r.asset_id, postId: r.post_id,
+    candidateKey: r.candidate_key ?? null, sourceType: r.source_type ?? null, sourceRef: r.source_ref ?? null, assetVersion: r.asset_version ?? null, previous: r.previous, proposed: r.proposed, startAt: r.start_at,
     spendImpactMinor: BigInt(r.spend_impact_minor), fundedBy: [...(r.funded_by ?? [])], priority: r.priority, reason: r.reason, evidence: r.evidence, preconditions: r.preconditions,
     provenance: r.provenance, requestedAt: r.requested_at, expiresAt: r.expires_at, reviewStatus: r.review_status, invalidReason: r.invalid_reason, materialEdit: r.material_edit,
     carriedFrom: r.carried_from, execStatus: r.exec_status, skipReason: r.skip_reason, proposalId: r.proposal_id, idempotencyKey: r.idempotency_key, receipt: r.receipt, createdAt: r.created_at,
@@ -187,7 +193,7 @@ export async function submitPlan(tx: Db, brandId: string, input: PlanSubmission,
     const move = allowed.get(a.move_id);
     if (!move) { rejected.push({ move_id: a.move_id, reason: NOT_ALLOWED }); continue; }
     if (kept.has(a.move_id)) { rejected.push({ move_id: a.move_id, reason: "Listed twice" }); continue; }
-    const object = move.metaId ?? move.assetId ?? move.postId;
+    const object = move.metaId ?? move.candidateKey;
     if (object && (await disapprovedToday(tx, brandId, acct, object, move.kind, cycleDate))) { rejected.push({ move_id: a.move_id, reason: DISAPPROVED_TODAY }); continue; }
     kept.set(a.move_id, { move, note: a.note ?? null });
   }
@@ -227,16 +233,20 @@ export async function submitPlan(tx: Db, brandId: string, input: PlanSubmission,
       : {};
     const provenance = {
       moveId: move.moveId, reason: move.reason, metrics: move.metrics, moveProposed: move.proposed, skillVersion: ev.skill.version, evidenceWindows: windowsFor(ev, move.metaId),
-      ...(move.kind === "launch_test" ? { candidate: { assetId: move.assetId, postId: move.postId } } : {}),
+      ...(move.kind === "launch_test" ? { candidate: { key: move.candidateKey, assetId: move.assetId, postId: move.postId } } : {}),
       submittedBy: caller, note,
     };
     const level = move.level ?? null;
     const campaign = o?.campaign_meta_id ?? (level === "campaign" ? move.metaId : null);
     const adset = level === "adset" ? move.metaId : level === "ad" ? o?.parent_meta_id ?? null : null;
+    const src = move.kind === "launch_test" ? move.proposed : {};
+    const text = (v: unknown) => (typeof v === "string" ? v : null);
     await tx`
-      insert into plan_actions (id, plan_id, brand_id, ad_account_meta_id, move_id, kind, level, meta_id, campaign_meta_id, adset_meta_id, asset_id, post_id, previous, proposed,
+      insert into plan_actions (id, plan_id, brand_id, ad_account_meta_id, move_id, kind, level, meta_id, campaign_meta_id, adset_meta_id, asset_id, post_id,
+        candidate_key, source_type, source_ref, asset_version, previous, proposed,
         spend_impact_minor, funded_by, priority, reason, evidence, preconditions, provenance, requested_at, expires_at, idempotency_key)
       values (${id}, ${plan.id}, ${brandId}, ${acct}, ${move.moveId}, ${move.kind}, ${level}, ${move.metaId}, ${campaign}, ${adset}, ${move.assetId}, ${move.postId},
+        ${move.candidateKey}, ${text(src.sourceType)}, ${text(src.sourceRef)}, ${text(src.assetVersion)},
         ${tx.json(move.previous as never)}, ${tx.json(move.proposed as never)}, ${BigInt(move.spendImpactMinor)}, ${move.fundedBy.map((f) => ids.get(f)!)}, ${move.priority}, ${move.reason},
         ${tx.json(move.metrics as never)}, ${tx.json(preconditions as never)}, ${tx.json(provenance as never)}, ${times.requestedAt}, ${times.expiresAt}, ${`plan:${id}:v1`})`;
   }
@@ -448,11 +458,12 @@ export async function editAction(tx: Db, brandId: string, user: User, actionId: 
     const id = ids.get(a.id)!;
     const edited = a.id === action.id;
     await tx`
-      insert into plan_actions (id, plan_id, brand_id, ad_account_meta_id, move_id, kind, level, meta_id, campaign_meta_id, adset_meta_id, asset_id, post_id, previous, proposed,
+      insert into plan_actions (id, plan_id, brand_id, ad_account_meta_id, move_id, kind, level, meta_id, campaign_meta_id, adset_meta_id, asset_id, post_id,
+        candidate_key, source_type, source_ref, asset_version, previous, proposed,
         start_at, spend_impact_minor, funded_by, priority, reason, evidence, preconditions, provenance, requested_at, expires_at, review_status, invalid_reason, material_edit,
         carried_from, exec_status, skip_reason, idempotency_key)
       values (${id}, ${next.id}, ${brandId}, ${a.adAccountMetaId}, ${a.moveId}, ${a.kind}, ${a.level}, ${a.metaId}, ${a.campaignMetaId}, ${a.adsetMetaId}, ${a.assetId}, ${a.postId},
-        ${jsonb(tx, a.previous)}, ${jsonb(tx, edited ? proposed : a.proposed)}, ${edited ? startAt : a.startAt}, ${edited ? spendImpact : a.spendImpactMinor},
+        ${a.candidateKey}, ${a.sourceType}, ${a.sourceRef}, ${a.assetVersion}, ${jsonb(tx, a.previous)}, ${jsonb(tx, edited ? proposed : a.proposed)}, ${edited ? startAt : a.startAt}, ${edited ? spendImpact : a.spendImpactMinor},
         ${a.fundedBy.map((f) => ids.get(f) ?? f)}, ${a.priority}, ${a.reason}, ${jsonb(tx, a.evidence)}, ${jsonb(tx, a.preconditions)}, ${jsonb(tx, a.provenance)},
         ${a.requestedAt}, ${a.expiresAt}, ${edited ? "pending" : a.reviewStatus}, ${a.invalidReason}, ${edited ? true : a.materialEdit},
         ${a.id}, ${a.execStatus}, ${a.skipReason}, ${`plan:${id}:v${version}`})`;
@@ -503,7 +514,7 @@ const KIND_GROUP: Record<string, string[]> = {
 };
 
 /**
- * True when RD's latest choice on this object (an ad set or campaign id, or a creative's asset or post id) for
+ * True when RD's latest choice on this object (an ad set or campaign id, a candidate key, or a creative's asset or post id) for
  * this kind of change is a disapproval (R13). The current version of today's plan for the account decides: if
  * it holds an action on the object and kind, only its review status counts (a reversal or an edit clears the
  * block). Only when the current version has no such action does a disapproval in any version today count.
@@ -520,7 +531,7 @@ export async function disapprovedToday(tx: Db, brandId: string, account: string,
     select (a.plan_id = (select id from cur)) as current, a.review_status
     from plan_actions a join daily_plans p on p.id = a.plan_id
     where p.brand_id = ${brandId} and p.ad_account_meta_id = ${account} and p.cycle_date = ${cycleDate}
-      and a.kind = any(${kinds}) and (a.meta_id = ${objectId} or a.asset_id::text = ${objectId} or a.post_id = ${objectId})`;
+      and a.kind = any(${kinds}) and (a.meta_id = ${objectId} or a.asset_id::text = ${objectId} or a.post_id = ${objectId} or a.candidate_key = ${objectId})`;
   const current = rows.filter((r) => r.current);
   if (current.length) return current.some((r) => r.review_status === "disapproved");
   return rows.some((r) => r.review_status === "disapproved");

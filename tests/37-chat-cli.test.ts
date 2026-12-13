@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { db, drain, sys } from "./helpers";
-import { at, cycleBrand, cycleSeed, setNow, measurableStep } from "./cycle-helpers";
+import { at, cycleBrand, cycleSeed, launchMoveId, setNow, measurableStep } from "./cycle-helpers";
 import { ask, confirmAction, threadState, type ChatContext } from "@/autopilot/chat";
 import { CLAUDE_CLI_FLAGS, runClaudeCli, setClaudeCliExec, spawnExec, type CliExec } from "@/agents/runtime/claude-cli";
 import type { CutoffReport } from "@/cycle/cutoff";
@@ -68,7 +68,7 @@ async function turn(text: string, user: U = owner, context: ChatContext = { acco
 const sub = (moveIds: string[]) => ({ account: acct, summary: "Pause what lost money, scale the winner, test one creative.", actions: moveIds.map((m) => ({ move_id: m })) });
 async function publishedPlan() {
   await setNow(at(D, "12:00"));
-  await sys((tx) => submitPlan(tx, brand, sub([`pause:${TEST}`, `pause:${LOSER}`, `budget_increase:${READY}`, `launch_test:${asset}`]), at(D, "12:00"), "test"));
+  await sys((tx) => submitPlan(tx, brand, sub([`pause:${TEST}`, `pause:${LOSER}`, `budget_increase:${READY}`, launchMoveId(`cand:${asset}`)]), at(D, "12:00"), "test"));
   await sys((tx) => publishPlans(tx, brand, at(D, "20:00"), "test"));
   await setNow(at(D, "20:30"));
   const [p] = await sys((tx) => currentPlans(tx, brand, D));
@@ -219,7 +219,7 @@ describe("chat through the Claude CLI on the Mac", () => {
 
   it("'disapprove the PHP 300 test' disapproves that action via chat", async () => {
     const p = await publishedPlan();
-    const test = byMove(p.actions, `launch_test:${asset}`);
+    const test = byMove(p.actions, launchMoveId(`cand:${asset}`));
     reply({ reply: "Disapproving the PHP 300 test of Morning routine hook. It won't run at 10 PM.", question: null, actions: [{ type: "disapprove_action", actionId: test.id }] });
     const { actions } = await turn("disapprove the PHP 300 test");
     expect(actions).toMatchObject([{ kind: "disapprove_action", status: "done", ad_account_meta_id: acct }]);
@@ -546,7 +546,7 @@ describe("plan review by chat", () => {
   // I2: chat never starts a test, so the refusal is "tests start from tonight's plan" whatever was disapproved
   it("test_creative for a creative disapproved today is refused", async () => {
     const p = await publishedPlan();
-    await sys((tx) => reviewAction(tx, brand, owner, byMove(p.actions, `launch_test:${asset}`).id, "disapprove", "app", at(D, "20:31")));
+    await sys((tx) => reviewAction(tx, brand, owner, byMove(p.actions, launchMoveId(`cand:${asset}`)).id, "disapprove", "app", at(D, "20:31")));
     reply({ reply: "Testing it at PHP 300 a day.", question: null, actions: [{ type: "test_creative", assetId: asset, dailyBudget: "300" }] });
     const tests = await count(`select count(*)::int as n from discovery_tests where brand_id = '${brand}'`);
     const { actions } = await turn("test this creative at 300 a day", owner, { account: acct, assetId: asset });

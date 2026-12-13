@@ -1,7 +1,7 @@
 import { afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { resetEnvCache } from "@/lib/env";
 import { db, sys } from "./helpers";
-import { at, cycleBrand, cycleSeed, setNow, measurableStep } from "./cycle-helpers";
+import { at, cycleBrand, cycleSeed, launchMoveId, setNow, measurableStep } from "./cycle-helpers";
 import { setAgentProvider, type AgentProvider } from "@/agents/llm";
 import { ask } from "@/autopilot/chat";
 import { resumeAutomation, stopAutomation } from "@/domain/emergency";
@@ -52,7 +52,7 @@ const events = (planId: string) => db()<{ action_id: string | null; choice: stri
 
 /** Submitted at noon with every allowed move, then published at 8 PM. */
 async function publishedPlan(moveIds?: string[]) {
-  const all = moveIds ?? [`pause:${TEST}`, `pause:${LOSER}`, `budget_increase:${READY}`, `launch_test:${asset}`];
+  const all = moveIds ?? [`pause:${TEST}`, `pause:${LOSER}`, `budget_increase:${READY}`, launchMoveId(`cand:${asset}`)];
   const { plan } = await submit(all);
   await publish();
   const [current] = await sys((tx) => currentPlans(tx, brand, D));
@@ -106,9 +106,9 @@ afterEach(() => setAgentProvider(null));
 
 describe("submitting the noon plan", () => {
   it("offers the moves these cases rely on", async () => {
-    const { plan } = await submit([`pause:${TEST}`, `pause:${LOSER}`, `budget_increase:${READY}`, `launch_test:${asset}`]);
+    const { plan } = await submit([`pause:${TEST}`, `pause:${LOSER}`, `budget_increase:${READY}`, launchMoveId(`cand:${asset}`)]);
     const rows = (await sys((tx) => currentPlans(tx, brand, D)))[0].actions;
-    expect(rows.map((r) => r.moveId).sort()).toEqual([`budget_increase:${READY}`, `launch_test:${asset}`, `pause:${LOSER}`, `pause:${TEST}`].sort());
+    expect(rows.map((r) => r.moveId).sort()).toEqual([`budget_increase:${READY}`, launchMoveId(`cand:${asset}`), `pause:${LOSER}`, `pause:${TEST}`].sort());
     expect(plan.status).toBe("draft");
     expect(plan.version).toBe(1);
   });
@@ -193,15 +193,15 @@ describe("the standing authorization's stop conditions (I5)", () => {
     const ev = await sys((tx) => decisionEvidence(tx, brand, acct, NOON));
     expect(ev.allowedMoves.map((m) => m.moveId).sort()).toEqual([`pause:${LOSER}`, `pause:${READY}`, `pause:${TEST}`].sort());
     expect(ev.holds).toContainEqual(expect.objectContaining({ subject: "Stopped", reason: "Stopped: cost per purchase above PHP 400.00 for 2 days. No budget increase, resume or new test is offered for this account until results recover or you change the authorization." }));
-    const { rejected } = await submit([`pause:${TEST}`, `budget_increase:${READY}`, `launch_test:${asset}`]);
-    expect(rejected.map((r) => r.move_id).sort()).toEqual([`budget_increase:${READY}`, `launch_test:${asset}`].sort());
+    const { rejected } = await submit([`pause:${TEST}`, `budget_increase:${READY}`, launchMoveId(`cand:${asset}`)]);
+    expect(rejected.map((r) => r.move_id).sort()).toEqual([`budget_increase:${READY}`, launchMoveId(`cand:${asset}`)].sort());
   });
 
   it("a stop the results stay inside changes nothing", async () => {
     const before = await moveIds();
     await setStop(PHP(800), 2, null);
     expect(await moveIds()).toEqual(before);
-    expect(before).toContain(`launch_test:${asset}`);
+    expect(before).toContain(launchMoveId(`cand:${asset}`));
   });
 
   it("ROAS below the stop since the authorization started: only pauses", async () => {
@@ -217,7 +217,7 @@ describe("the standing authorization's stop conditions (I5)", () => {
 describe("publishing at 8 PM", () => {
   it("publishes today's draft, raises the alert and writes the evening summary", async () => {
     await expect(publish(at(D, "19:59"))).rejects.toThrow("The evening publish opens at 8:00 PM Manila time.");
-    const { plan } = await submit([`pause:${TEST}`, `launch_test:${asset}`]);
+    const { plan } = await submit([`pause:${TEST}`, launchMoveId(`cand:${asset}`)]);
     const out = await publish();
     expect(out.map((p) => p.id)).toEqual([plan.id]);
     expect(out[0]).toMatchObject({ status: "published", publishedAt: EIGHT, reviewClosesAt: at(D, "22:00") });
@@ -308,7 +308,7 @@ describe("review", () => {
 describe("edits and cancel", () => {
   it("a new start can't be later than the standing authorization lasts (M7)", async () => {
     const p = await publishedPlan();
-    const B = byMove(p.actions, `launch_test:${asset}`);
+    const B = byMove(p.actions, launchMoveId(`cand:${asset}`));
     const [auth] = await db()<{ expires_at: Date }[]>`select expires_at from cycle_authorizations where brand_id = ${brand} and ad_account_meta_id = ${acct} and revoked_at is null order by created_at desc limit 1`;
     const after = new Date(auth.expires_at.getTime() + 60_000);
     await expect(sys((tx) => editAction(tx, brand, owner, B.id, { startAt: after }, at(D, "20:30")))).rejects.toThrow(/after your standing authorization ends/);
@@ -321,7 +321,7 @@ describe("edits and cancel", () => {
   it("a material edit needs explicit approval and keeps other choices", async () => {
     const p = await publishedPlan();
     const A = byMove(p.actions, `pause:${TEST}`);
-    const B = byMove(p.actions, `launch_test:${asset}`);
+    const B = byMove(p.actions, launchMoveId(`cand:${asset}`));
     const inc = byMove(p.actions, `budget_increase:${READY}`);
     const lose = byMove(p.actions, `pause:${LOSER}`);
     await sys((tx) => reviewAction(tx, brand, owner, A.id, "approve", "app", at(D, "20:10")));
@@ -354,7 +354,7 @@ describe("edits and cancel", () => {
 
   it("edits are refused above the standing authorization, and for operators", async () => {
     const p = await publishedPlan();
-    const B = byMove(p.actions, `launch_test:${asset}`);
+    const B = byMove(p.actions, launchMoveId(`cand:${asset}`));
     await expect(sys((tx) => editAction(tx, brand, owner, B.id, { dailyBudgetMinor: PHP(5001) }, at(D, "20:30")))).rejects.toThrow("Above your standing authorization (PHP 5,000/day)");
     await expect(sys((tx) => editAction(tx, brand, operator, B.id, { dailyBudgetMinor: PHP(200) }, at(D, "20:30")))).rejects.toThrow("Only the owner or an approver can edit a plan");
     expect((await db()<{ n: number }[]>`select count(*)::int as n from daily_plans where brand_id = ${brand}`)[0].n).toBe(1);
@@ -363,7 +363,7 @@ describe("edits and cancel", () => {
   it("edits can only make a change smaller than the rules offered", async () => {
     const p = await publishedPlan();
     const inc = byMove(p.actions, `budget_increase:${READY}`); // PHP 300 -> PHP 450 offered (a 50% step)
-    const test = byMove(p.actions, `launch_test:${asset}`); // PHP 300 a day offered
+    const test = byMove(p.actions, launchMoveId(`cand:${asset}`)); // PHP 300 a day offered
     const pause = byMove(p.actions, `pause:${TEST}`);
     // a decrease offered from PHP 300 down to PHP 200 (simulated on the pause row: no reverse move in this data)
     await db()`update plan_actions set kind = 'budget_decrease', previous = ${db().json({ dailyBudgetMinor: String(PHP(300)) })}, proposed = ${db().json({ dailyBudgetMinor: String(PHP(200)) })},
@@ -394,7 +394,7 @@ describe("edits and cancel", () => {
 
   it("only an owner or approver can approve an edited action; operators still approve the rest", async () => {
     const p = await publishedPlan();
-    const v2 = await sys((tx) => editAction(tx, brand, owner, byMove(p.actions, `launch_test:${asset}`).id, { dailyBudgetMinor: PHP(250) }, at(D, "20:30")));
+    const v2 = await sys((tx) => editAction(tx, brand, owner, byMove(p.actions, launchMoveId(`cand:${asset}`)).id, { dailyBudgetMinor: PHP(250) }, at(D, "20:30")));
     const rows = await actionsOf(v2.id);
     const edited = rows.find((r) => r.material_edit)!;
     const plain = rows.find((r) => r.move_id === `pause:${TEST}`)!;
@@ -413,7 +413,7 @@ describe("edits and cancel", () => {
 
   it("cancel stops an action that has not been dispatched", async () => {
     const p = await publishedPlan();
-    const a = byMove(p.actions, `launch_test:${asset}`);
+    const a = byMove(p.actions, launchMoveId(`cand:${asset}`));
     await expect(sys((tx) => cancelAction(tx, brand, approver, a.id, at(D, "20:30")))).rejects.toThrow("Only the owner or an operator can cancel an action");
     expect((await sys((tx) => cancelAction(tx, brand, operator, a.id, at(D, "22:30")))).execStatus).toBe("cancelled");
     await expect(sys((tx) => cancelAction(tx, brand, owner, a.id, at(D, "22:31")))).rejects.toThrow("This action can no longer be cancelled");
@@ -438,7 +438,7 @@ describe("manual changes and disapprovals win", () => {
 
   it("a disapproved item cannot come back the same day", async () => {
     const p = await publishedPlan();
-    await sys((tx) => reviewAction(tx, brand, owner, byMove(p.actions, `launch_test:${asset}`).id, "disapprove", "app", at(D, "20:30")));
+    await sys((tx) => reviewAction(tx, brand, owner, byMove(p.actions, launchMoveId(`cand:${asset}`)).id, "disapprove", "app", at(D, "20:30")));
     await sys((tx) => reviewAction(tx, brand, owner, byMove(p.actions, `budget_increase:${READY}`).id, "disapprove", "app", at(D, "20:31")));
     // chat test_creative (Task 12) asks this for the creative it would test
     expect(await sys((tx) => disapprovedToday(tx, brand, acct, asset, "launch_test", D))).toBe(true);
@@ -455,24 +455,24 @@ describe("manual changes and disapprovals win", () => {
     // the disapproved test carried into version 2 still blocks
     expect(await sys((tx) => disapprovedToday(tx, brand, acct, asset, "launch_test", D))).toBe(true);
     // a reversal in the current version clears it
-    const testV2 = (await actionsOf(v2.id)).find((r) => r.move_id === `launch_test:${asset}`)!;
+    const testV2 = (await actionsOf(v2.id)).find((r) => r.move_id === launchMoveId(`cand:${asset}`))!;
     await sys((tx) => reviewAction(tx, brand, owner, testV2.id, "approve", "app", at(D, "20:50")));
     expect(await sys((tx) => disapprovedToday(tx, brand, acct, asset, "launch_test", D))).toBe(false);
   });
 
   it("a disapproval in an earlier version still counts when the current version has no action on that object", async () => {
     const p = await publishedPlan();
-    await sys((tx) => reviewAction(tx, brand, owner, byMove(p.actions, `launch_test:${asset}`).id, "disapprove", "app", at(D, "20:30")));
+    await sys((tx) => reviewAction(tx, brand, owner, byMove(p.actions, launchMoveId(`cand:${asset}`)).id, "disapprove", "app", at(D, "20:30")));
     const v2 = await sys((tx) => editAction(tx, brand, owner, byMove(p.actions, `budget_increase:${READY}`).id, { dailyBudgetMinor: PHP(330) }, at(D, "20:45")));
     // the current version no longer holds the test (removed directly; only the plan versions matter here)
-    await db()`delete from plan_actions where plan_id = ${v2.id} and move_id = ${`launch_test:${asset}`}`;
+    await db()`delete from plan_actions where plan_id = ${v2.id} and move_id = ${launchMoveId(`cand:${asset}`)}`;
     expect(await sys((tx) => disapprovedToday(tx, brand, acct, asset, "launch_test", D))).toBe(true);
   });
 
   it("an invalidation after an edit lands on the current version", async () => {
     const p = await publishedPlan();
     await sys((tx) => reviewAction(tx, brand, owner, byMove(p.actions, `pause:${TEST}`).id, "approve", "app", at(D, "20:10")));
-    const v2 = await sys((tx) => editAction(tx, brand, owner, byMove(p.actions, `launch_test:${asset}`).id, { dailyBudgetMinor: PHP(250) }, at(D, "20:30")));
+    const v2 = await sys((tx) => editAction(tx, brand, owner, byMove(p.actions, launchMoveId(`cand:${asset}`)).id, { dailyBudgetMinor: PHP(250) }, at(D, "20:30")));
     expect(await sys((tx) => invalidateFor(tx, brand, TEST, "You changed this manually"))).toBe(1);
     expect((await actionsOf(v2.id)).find((r) => r.move_id === `pause:${TEST}`)).toMatchObject({ review_status: "invalidated", invalid_reason: "You changed this manually" });
     expect((await actionsOf(p.id)).find((r) => r.move_id === `pause:${TEST}`)!.review_status).toBe("approved"); // the superseded version is left as it was
@@ -510,7 +510,7 @@ describe("manual changes and disapprovals win", () => {
   it("emergency stop invalidates every pending action", async () => {
     const p = await publishedPlan();
     const done = byMove(p.actions, `pause:${TEST}`);
-    const off = byMove(p.actions, `launch_test:${asset}`);
+    const off = byMove(p.actions, launchMoveId(`cand:${asset}`));
     await sys((tx) => reviewAction(tx, brand, owner, byMove(p.actions, `pause:${LOSER}`).id, "approve", "app", at(D, "20:10")));
     await sys((tx) => reviewAction(tx, brand, owner, off.id, "disapprove", "app", at(D, "20:11")));
     await db()`update plan_actions set exec_status = 'executed' where id = ${done.id}`;

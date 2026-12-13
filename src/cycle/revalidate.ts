@@ -180,7 +180,14 @@ async function judge(tx: Db, brandId: string, plan: PlanRow, all: PlanActionRow[
     if (!c) { ineligible.add(a.id); continue; }
     const shown = (a.proposed ?? {}).name;
     const name = typeof shown === "string" ? shown : c.key;
-    candidates.push({ assetId, postId: assetId ? null : postId, name, rank: candidates.length + 1, why: a.reason ?? "" });
+    // the action's own candidate key, source and version, so the re-derived move id is the stored one. An action stored
+    // before 0015 has none: its old id (launch_test:<asset or post>) is re-derived from the asset or post, as before.
+    const legacyRef = (assetId ?? postId)!;
+    candidates.push({
+      key: a.candidateKey ?? legacyRef, sourceType: a.sourceType === "post" || (!a.sourceType && !assetId) ? "post" : "drive", sourceRef: a.sourceRef ?? legacyRef,
+      assetVersion: a.assetVersion ?? "", offerId: ((a.proposed ?? {}).offerId as string | null | undefined) ?? null,
+      assetId, postId: assetId ? null : postId, name, rank: candidates.length + 1, why: a.reason ?? "",
+    });
   }
 
   // what the plan itself holds is not committed yet: its deferred tests and its held reservations are given back

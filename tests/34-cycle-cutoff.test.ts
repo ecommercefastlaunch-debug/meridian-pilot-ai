@@ -1,6 +1,6 @@
 import { beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { db, drain, DemoAdapter, sys } from "./helpers";
-import { at, countingFactory, cycleBrand, cycleSeed, demoAdset, secondAccount, setNow, stampSync, measurableStep } from "./cycle-helpers";
+import { at, countingFactory, cycleBrand, cycleSeed, demoAdset, launchMoveId, secondAccount, setNow, stampSync, measurableStep } from "./cycle-helpers";
 import { makeDemoVideo } from "@/demo/seed";
 import type { DemoIds } from "@/demo/seed";
 import { FixtureDriveClient } from "@/drive/fixture";
@@ -1125,9 +1125,10 @@ describe("account and scope (finish-core)", () => {
 describe("audit reproductions (finish-core step 1)", () => {
   describe("a launch from an existing Page post", () => {
     const POST = "demo_page_rd_555";
-    const LAUNCH_POST = `launch_test:${POST}`;
+    let LAUNCH_POST: string; // set once the brand exists
     let postAsset: string;
     beforeEach(async () => {
+      LAUNCH_POST = launchMoveId(`post:${POST}:${ids.offers.masterclass}`);
       postAsset = await cycleSeed(brand, acct, ids, at(D, "11:30")).postCandidate("Post only", 99, POST);
       // the finished test is already off (the next case's resetMeta turns it back on), so the account has room for a new test without a pause in the plan
       await db()`update demo_meta_state set data = data || '{"status":"PAUSED"}'::jsonb where meta_id = ${TEST}`;

@@ -23,6 +23,8 @@ import { activeAuthorization, enableCycle, saveCycleAuthorization } from "@/cycl
 import { manilaAt, manilaDate } from "@/cycle/clock";
 import { publishMorningSummary } from "@/cycle/summary";
 import { promotedSkill, seedSkillFromRepo } from "@/skills/versions";
+import { candidateVersion, refreshCandidates, type Candidate } from "@/autopilot/discovery";
+import { launchMoveId } from "@/cycle/moves";
 
 const ACCOUNT = "act_demo_ph";
 const args = process.argv.slice(2);
@@ -133,7 +135,18 @@ async function seedPlan(tx: Tx, B: string, date: string, authId: string, policyV
   const main = objects.get("lib_adset_main");
   const legacy = objects.get("demo_adset_legacy");
   if (!main || !legacy) throw new Error("The demo library objects are missing: run scripts/demo-library.ts first");
-  const [asset] = await tx<{ id: string; name: string }[]>`select id, name from library_assets where brand_id = ${B} and name = 'Testimonial-Ana.mp4' limit 1`;
+  const [ana] = await tx<{ id: string; name: string }[]>`select id, name from library_assets where brand_id = ${B} and name = 'Testimonial-Ana.mp4' limit 1`;
+  // the launch tests one exact Drive candidate: Testimonial-Ana's when it has one, else the best-ranked offered Drive candidate
+  await refreshCandidates(tx, B);
+  let cand: { c: Candidate; version: string } | null = null;
+  for (const c of await tx<Candidate[]>`select id, key, source, asset_id, video_id, variant_id, post_id, offer_id, hook, rank::float as rank, reasons, status, blocked_reason
+    from discovery_candidates where brand_id = ${B} and source = 'drive' and status = 'eligible' order by (asset_id = ${ana?.id ?? null}) desc nulls last, rank desc, key`) {
+    const version = await candidateVersion(tx, B, c);
+    if (version) { cand = { c, version }; break; }
+  }
+  const [asset] = cand?.c.asset_id ? await tx<{ id: string; name: string }[]>`select id, name from library_assets where id = ${cand.c.asset_id}` : ana ? [ana] : [];
+  // with no usable Drive candidate in this demo database the action is stored as one made before candidate keys (launch_test:<asset>)
+  const launchKey = cand ? { key: cand.c.key, sourceType: "drive", sourceRef: cand.c.video_id ?? cand.c.asset_id, version: cand.version, offerId: cand.c.offer_id } : null;
   const skill = await promotedSkill(tx);
   const mainBudget = main.daily_budget_minor ?? 60_000n;
   const raised = (mainBudget * 120n) / 100n;
@@ -160,8 +173,10 @@ async function seedPlan(tx: Tx, B: string, date: string, authId: string, policyV
     },
     {
       id: ids.test, kind: "launch_test", level: null, metaId: null, campaign: null, adset: null, assetId: asset?.id ?? null,
-      previous: {}, proposed: { dailyBudgetMinor: "30000", assetId: asset?.id ?? null, postId: null, name: asset?.name ?? "Testimonial-Ana.mp4" }, impact: 30_000n, priority: 4,
-      reason: "Test Testimonial-Ana.mp4 at PHP 300 a day: one PHP 300 slot is free in the PHP 1,000 testing budget.",
+      previous: {}, impact: 30_000n, priority: 4,
+      proposed: { dailyBudgetMinor: "30000", assetId: asset?.id ?? null, postId: null, name: asset?.name ?? "Testimonial-Ana.mp4",
+        ...(launchKey ? { candidateKey: launchKey.key, sourceType: launchKey.sourceType, sourceRef: launchKey.sourceRef, assetVersion: launchKey.version, offerId: launchKey.offerId } : {}) },
+      reason: `Test ${asset?.name ?? "Testimonial-Ana.mp4"} at PHP 300 a day: one PHP 300 slot is free in the PHP 1,000 testing budget.`,
       evidence: { rule: "test_slots", rank: 1, allocationMinor: "100000", committedMinor: "60000" },
       preconditions: {},
     },
@@ -181,12 +196,15 @@ async function seedPlan(tx: Tx, B: string, date: string, authId: string, policyV
       ? { proposal_id: null, outcome: "executed", meta_id: a.metaId, level: a.level, at: at("22:01").toISOString(),
           detail: a.kind === "pause" ? "Paused on Meta and read back (simulated)" : `Daily budget set and read back from Meta (simulated)` }
       : null;
-    const provenance = { moveId: `${a.kind}:${a.metaId ?? a.assetId}`, reason: a.reason, metrics: a.evidence, moveProposed: a.proposed, skillVersion: skill.versionLabel, submittedBy: "duet", note: null,
-      ...(a.kind === "launch_test" ? { candidate: { assetId: a.assetId, postId: null } } : {}) };
+    const key = a.kind === "launch_test" ? launchKey : null;
+    const provenance = { moveId: key ? launchMoveId(key.key) : `${a.kind}:${a.metaId ?? a.assetId}`, reason: a.reason, metrics: a.evidence, moveProposed: a.proposed, skillVersion: skill.versionLabel, submittedBy: "duet", note: null,
+      ...(a.kind === "launch_test" ? { candidate: { key: key?.key ?? null, assetId: a.assetId, postId: null } } : {}) };
     await tx`
-      insert into plan_actions (id, plan_id, brand_id, ad_account_meta_id, move_id, kind, level, meta_id, campaign_meta_id, adset_meta_id, asset_id, previous, proposed,
+      insert into plan_actions (id, plan_id, brand_id, ad_account_meta_id, move_id, kind, level, meta_id, campaign_meta_id, adset_meta_id, asset_id,
+        candidate_key, source_type, source_ref, asset_version, previous, proposed,
         spend_impact_minor, priority, reason, evidence, preconditions, provenance, requested_at, expires_at, review_status, exec_status, skip_reason, receipt, idempotency_key)
       values (${a.id}, ${plan.id}, ${B}, ${ACCOUNT}, ${provenance.moveId}, ${a.kind}, ${a.level}, ${a.metaId}, ${a.campaign}, ${a.adset}, ${a.assetId},
+        ${key?.key ?? null}, ${key?.sourceType ?? null}, ${key?.sourceRef ?? null}, ${key?.version ?? null},
         ${tx.json(a.previous as never)}, ${tx.json(a.proposed as never)}, ${a.impact}, ${a.priority}, ${a.reason}, ${tx.json(a.evidence as never)}, ${tx.json(a.preconditions as never)},
         ${tx.json(provenance as never)}, ${at("22:00")}, ${new Date(manilaAt(addDaysLocal(date, 1), "00:00").getTime() - 1000)},
         ${nothingSent ? "disapproved" : afterCutoff && a.kind === "budget_increase" ? "approved" : "pending"},
