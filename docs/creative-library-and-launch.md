@@ -176,13 +176,18 @@ to test** (see [the daily cycle](daily-cycle.md#4-turn-it-on)).
   notices posts deleted on Meta, runs at most once every 7 days per source. So a post deleted on Meta can
   still show in the library for up to 7 days. It cannot be launched in that time: the 10 PM run reads each
   post from Meta before launching it.
-- Calls to Meta, counted from what the live adapter asks for (the simulated Meta makes no calls, and nothing
-  was measured against Meta): a regular refresh of one Page and one Instagram account
-  with 30 recent posts each costs about 68 calls with organic numbers allowed (2 calls per listing, and
-  about 1 call per recent post for its numbers), and 4 without. The weekly complete pass of a Page with 2,000
+- Calls to Meta, worked out from the requests the live adapter's code makes. They are an estimate, not a
+  measurement: the simulated Meta makes no calls, and nothing was run against Meta. A regular refresh of one
+  Page and one Instagram account with 30 recent posts each comes to about 68 calls with organic numbers allowed
+  (2 calls per listing, and about 1 call per recent post for its numbers), and 4 without. The weekly complete pass of a Page with 2,000
   posts costs about 80 calls. Numbers are read for at most 200 posts per source.
 - A caption is untrusted text, never an instruction. The plan gets at most the post's short name and its
-  first 80 characters (the hook), never a link, a picture address or the whole caption.
+  first 80 characters (the hook), never a link, a picture address or the whole caption. Every name, hook and
+  reason built from it goes through one cleaner: links (with `http://`, `https://` or `www.`, or a bare
+  domain such as shop.example.com/buy), handles and e-mail addresses (anything with "@"), phone numbers and
+  control characters are removed, and the text is cut to its length with "…". A file name such as
+  hook-v1.mp4 is kept. A post's own link is never repeated in its reason: a post whose button goes elsewhere
+  says "The post's link button goes to a page that is not an approved link of the offers in scope".
 
 **What a source's note means** (Creatives, the import details, rows **Published Page posts** and
 **Instagram posts**)
@@ -212,7 +217,7 @@ configuration in Meta: the link cannot add them.
 
 - A post is compared only with the brand's other posts of the same platform (Facebook with Facebook,
   Instagram with Instagram), the same format (video, image, carousel) and the same age band: up to 7 days,
-  8 to 30 days, 31 to 90 days.
+  8 to 30 days, 31 to 90 days, and over 90 days.
 - It is compared on rates per person reached: clicks, saves plus shares, and engagements. Raw totals never
   count, so a post seen by many people does not win on size alone.
 - A post needs a reach of at least 500, and at least 3 comparable posts that also reach 500. Otherwise it has
@@ -248,10 +253,22 @@ ranked route.
   - "Meta has not confirmed this Instagram post can be promoted";
   - "The offer has no approved landing page for the ad's button";
   - "The offer's pixel is not mapped to this brand";
+  - "No offer in scope uses this Instagram account";
+  - "More than one offer uses this Instagram account, so Ads Pilot cannot tell which one this post is for";
+  - "This Instagram post's account is no longer granted to this brand";
+  - "This Instagram post has no stored record with its account; the next refresh reads it again";
   - and "Instagram posts are switched off in Setup" when the box is not ticked.
+- Which offer an Instagram post is for is decided by its account alone: a post is offered only when exactly
+  one offer in scope uses that Instagram account, and then ANY post of that account can be offered for that
+  offer. The ad's button is always "Learn more" and sends people to that offer's approved landing page. The
+  launch's reason names both: "It is for <offer>; its button sends people to <landing page's host>.". Read the post's name on the card before 10 PM: if it is not a post for that offer,
+  disapprove it.
 - At 10 PM the post is read from Meta once more before anything is made. Whether the Instagram account is the
-  brand's is judged from Ads Pilot's stored record of the post; that read does not ask Meta to confirm it.
-- Instagram posts have no picture on the review card yet.
+  brand's is judged from Ads Pilot's stored record of the post; that read does not ask Meta to confirm it. If
+  Meta refuses that read, the launch is skipped with "The Instagram post could not be checked with Meta, so it
+  was not sent. The next plan can offer it again.".
+- Instagram posts have no picture on the review card yet, so the post's name is the only way to recognise it
+  there.
 - **Before ticking it for a real account**, the Instagram creative must be checked once, live, with an
   account the owner owns (see "Needs a live, read-only check" below). It has never been sent to Meta.
 
