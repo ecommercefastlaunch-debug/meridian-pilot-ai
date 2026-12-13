@@ -1,3 +1,4 @@
+import { log } from "@/lib/log";
 import { withSystem, type Db } from "@/lib/db";
 import { appNow } from "@/lib/clock";
 import { UserError } from "@/lib/errors";
@@ -353,7 +354,7 @@ async function follow(brandId: string, now: Date, which: { testId?: string; key?
       select id from discovery_tests where brand_id = ${brandId}
         and ${which.key ? tx`idempotency_key = ${which.key} and created_by = 'agent:cycle'` : tx`adset_meta_id = ${which.adsetMetaId ?? ""}`}`).map((r) => r.id);
     for (const testId of ids) await reconcileTests(tx, brandId, now, { testId });
-  }).catch(() => undefined);
+  }).catch((e) => log.warn("cutoff: test not followed after its receipt; the next refresh reconciles it", { brandId, ...which, error: e instanceof Error ? e.message : String(e) }));
 }
 
 /** Live check of the object before anything is proposed: it must still exist and match what we know. */

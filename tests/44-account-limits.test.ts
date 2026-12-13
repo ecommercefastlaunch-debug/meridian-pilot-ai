@@ -6,7 +6,10 @@ import { at, baseAuthorization, cycleBrand, cycleSeed, secondAccount, setNow } f
 import { saveCycleAuthorization, type CycleAuthorization, type CycleAuthorizationInput } from "@/cycle/authorization";
 import { decisionEvidence } from "@/cycle/evidence";
 import { effectivePolicy } from "@/domain/policy";
-import { accountSlots } from "@/autopilot/discovery";
+import { accountSlots, testCreative } from "@/autopilot/discovery";
+import { CONFIRM_TEST_AMOUNT } from "@/cycle/moves";
+import { createProposal, decideProposal } from "@/domain/proposals";
+import { executeProposal } from "@/domain/executor";
 
 /**
  * The per-test daily amount and the reserve belong to each account's standing authorization, not to the brand.
@@ -105,6 +108,48 @@ describe("per-account test amount and reserve", () => {
     expect(await sys((tx) => accountSlots(tx, brand, acct, "PHP", a, NOW))).toMatchObject({ committedMinor: PHP(300), openSlots: 2 });
     // before its end it still holds its slot
     expect(await sys((tx) => accountSlots(tx, brand, acct, "PHP", a, at("2026-12-10", "09:00")))).toMatchObject({ committedMinor: PHP(600), openSlots: 1 });
+  });
+
+  describe("the standing path's own guards (final wave, hardening)", () => {
+    /** A cycle launch on the standing path, as the cutoff makes it: the account's authorization, never the brand settings. */
+    const standingLaunch = async (dailyMinor: bigint, key: string) => {
+      const asset = await seed.candidate(`Guarded ${key}`, 99);
+      const [auth] = await db()<{ id: string; approved_by: string }[]>`select id, approved_by from cycle_authorizations where brand_id = ${brand} and ad_account_meta_id = ${acct} and revoked_at is null`;
+      return sys((tx) => testCreative(tx, brand, { assetId: asset, dailyMinor, key, actor: "agent:cycle",
+        standing: { authorizationId: auth.id, adAccountId: acct, approvedBy: auth.approved_by, note: "n", ruleRef: "cycle:guard" } }));
+    };
+    const testsMade = async (key: string) => (await db()<{ n: number }[]>`select count(*)::int as n from discovery_tests where idempotency_key = ${key}`)[0].n;
+    const setAuth = (patch: { test_daily_minor?: bigint | null; currency?: string | null }) => db()`update cycle_authorizations set ${db()(patch as never)}
+      where brand_id = ${brand} and ad_account_meta_id = ${acct} and revoked_at is null`;
+
+    it("no confirmed test amount: refused, whatever the brand settings say", async () => {
+      await setAuth({ test_daily_minor: null });
+      await expect(standingLaunch(PHP(300), "g:null-amount")).rejects.toThrow(CONFIRM_TEST_AMOUNT);
+      expect(await testsMade("g:null-amount")).toBe(0);
+    });
+
+    it("more than the account's per-test amount: refused", async () => {
+      await expect(standingLaunch(PHP(300.01), "g:over")).rejects.toThrow("That is more than this account's per-test amount of PHP 300.00 a day");
+      expect(await testsMade("g:over")).toBe(0);
+    });
+
+    it("an authorization in another currency than the account, or in none: refused", async () => {
+      await setAuth({ currency: "USD" });
+      await expect(standingLaunch(PHP(300), "g:usd")).rejects.toThrow("The standing authorization is in USD; this account reports in PHP");
+      await setAuth({ currency: null });
+      await expect(standingLaunch(PHP(300), "g:none")).rejects.toThrow("The standing authorization has no currency: save it again in Setup");
+      expect(await testsMade("g:usd") + await testsMade("g:none")).toBe(0);
+    });
+
+    it("an ad set whose campaign is not in the mirror: the executor's preflight blocks the agent", async () => {
+      await seed.adset("as_orphan", "c_orphan", "Orphan ad set", PHP(300), { campaign: false });
+      const { proposal } = await sys((tx) => createProposal(tx, { brandId: brand, action: "pause", targetMetaId: "as_orphan", adAccountId: acct, params: {}, rationale: "cycle",
+        evidence: {}, dataWindow: {}, spendAtRiskMinor: 0n, currency: "PHP", ruleRef: "t", proposedBy: "agent:cycle" }));
+      await sys((tx) => decideProposal(tx, proposal.id, owner, "approve", proposal.input_hash, "standing authorization"));
+      const r = await executeProposal(proposal.id, { kind: "agent", id: "cycle" });
+      expect(r.status).toBe("blocked");
+      expect((r as { reasons: string[] }).reasons).toContain("Its campaign is monitor-only; opt the campaign into management first");
+    });
   });
 
   it("rollback drops what 0014 added", async () => {

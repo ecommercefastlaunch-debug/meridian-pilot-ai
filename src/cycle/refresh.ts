@@ -86,7 +86,10 @@ export async function refreshData(brandId: string, now: Date, opts: { caller: Ca
     await followUnknownLaunches(brandId, now).catch((e) => log.warn("refresh: unknown launches not followed", { brandId, error: e instanceof Error ? e.message : String(e) }));
     await monitorSchedules(brandId, factory).catch(() => undefined);
     // the tests follow what the monitor and the receipts verified, before candidates are ranked again (decision 3)
-    const { errors } = await withSystem((tx) => reconcileTests(tx, brandId, now));
+    const { errors } = await withSystem((tx) => reconcileTests(tx, brandId, now)).catch((e) => {
+      log.warn("refresh: tests not reconciled", { brandId, error: e instanceof Error ? e.message : String(e) });
+      return { errors: [e] };
+    });
     if (errors.length) report.testErrors = errors.length;
     // increases whose review days have matured are judged against their frozen baselines (decision 5)
     await withSystem((tx) => reviewIncreases(tx, brandId, now)).catch((e) => log.warn("refresh: increases not reviewed", { brandId, error: e instanceof Error ? e.message : String(e) }));

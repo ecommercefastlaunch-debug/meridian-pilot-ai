@@ -19,6 +19,7 @@ import { resetEnvCache } from "@/lib/env";
 import { addDaysLocal, localDate } from "@/domain/slots";
 import { saveSettings } from "@/autopilot/settings";
 import { saveCycleAuthorization } from "@/cycle/authorization";
+import { encryptSecret } from "@/lib/crypto";
 
 /**
  * A whole Manila day of the daily cycle, driven the way Duet drives it: one MCP tools/call per routine slot through
@@ -712,6 +713,13 @@ describe("several Manila days", () => {
     const [auth] = await db()<{ expires_at: Date }[]>`select expires_at from cycle_authorizations where brand_id = ${brand} and ad_account_meta_id = ${acct} and revoked_at is null`;
     // the file's seeded ad sets were switched off in Ads Manager: this run neither uses nor needs them
     for (const id of [TEST, LOSER, READY]) await DemoAdapter.humanEdit(db(), id, { status: "PAUSED" });
+    // a Meta token stored on the account's connection, as a real connection has one (the simulated adapter never sends it):
+    // neither it nor its stored ciphertext may ever come back in a connector response
+    const metaToken = `EAAfake${randomBytes(24).toString("hex")}`;
+    const sealed = encryptSecret(metaToken);
+    await db()`update meta_connections set token_ciphertext = ${sealed.ciphertext}, token_key_version = ${sealed.keyVersion}
+      where id = (select connection_id from meta_assets where kind = 'ad_account' and meta_id = ${acct})`;
+    bearers.push(metaToken, sealed.ciphertext);
 
     const ran: PlanActionRow[] = [];
     /** The writes each night's cutoff made (each night checked against that night's executed actions). */
@@ -904,6 +912,17 @@ describe("several Manila days", () => {
         where o.brand_id = ${brand} and o.meta_id = ${id}`;
       expect(o?.management, `${w}: managed`).toBe("managed");
     }
+    // and every create went to the authorized account, and everything it made sits under a campaign the brand manages
+    const creates = m.writes.filter((x) => x.startsWith("create"));
+    expect(creates.length).toBeGreaterThan(0);
+    for (const w of creates) expect(w.slice(w.indexOf(":") + 1), `${w}: the authorized account`).toBe(acct);
+    const createdObjects = await db()<{ meta_id: string; level: string; management: string | null }[]>`
+      select s.meta_id, o.level, c.management from launch_steps s join schedule_batches b on b.launch_id = s.launch_id
+        left join meta_objects o on o.meta_id = s.meta_id left join meta_objects c on c.meta_id = o.campaign_meta_id and c.level = 'campaign'
+      where b.brand_id = ${brand} and b.requested_by = 'agent:cycle' and s.meta_id is not null
+        and (s.step_key in ('campaign', 'adset') or s.step_key like 'adset:%' or s.step_key like 'ad:%')`;
+    expect(createdObjects.length).toBeGreaterThanOrEqual(3);
+    for (const o of createdObjects) expect(o.management, `${o.level} ${o.meta_id}: under a managed campaign`).toBe("managed");
     // the one increase ran inside the standing authorization, at most the 50% step, with no record before it (nothing failed
     // or unmeasured yet); after its review held it, nothing raised this ad set again
     const [grant] = await db()<{ actions: string[]; created_at: Date; expires_at: Date }[]>`select actions, created_at, expires_at from cycle_authorizations

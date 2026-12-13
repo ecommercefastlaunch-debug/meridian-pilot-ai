@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { assessIncrease, thresholds, type AssessWindow, type Economics } from "@/autopilot/economics";
+import { assessIncrease, pooledChecks, thresholds, type AssessWindow, type Economics } from "@/autopilot/economics";
 
 const m = (n: number) => BigInt(n) * 100n;
 const econ = (currency: string, revenue: number, desired: number): Economics => ({
@@ -50,5 +50,33 @@ describe("assessIncrease", () => {
     expect(run({ ...w(400_000n, 15), days: 2 }).failed).toEqual(["window"]);
     expect(run(w(300_000n, 12)).failed).toEqual(["no_spend_delta"]);
     expect(run(w(339_999n, 12)).failed).toEqual(["min_evidence"]);
+  });
+});
+
+describe("pooledChecks and the ROAS floor (final wave, hardening)", () => {
+  // max CPP PHP 400 on PHP 600 revenue: the floor from costs is 600/400 = 1.5
+  const win = (spend: bigint, purchases: number, value: bigint): AssessWindow => ({ days: 3, spendMinor: spend, purchases, valueMinor: value, matured: true, covered: true });
+
+  it("the ROAS floor is the stricter of revenue / max CPP and the owner's target", () => {
+    expect(th.minRoasRatio).toEqual({ num: 60_000n, den: 40_000n });
+    const above = thresholds({ ...econ("PHP", 600, 200), targetRoas: 2 }, "PHP");
+    expect(above.minRoasRatio).toEqual({ num: 20_000n, den: 10_000n }); // 2.0 > 1.5: the target decides
+    expect(above.minRoas).toBe(2);
+    const below = thresholds({ ...econ("PHP", 600, 200), targetRoas: 1.2 }, "PHP");
+    expect(below.minRoasRatio).toEqual({ num: 60_000n, den: 40_000n }); // 1.2 < 1.5: never looser than the costs allow
+    expect(below.minRoas).toBe(1.5);
+    // a cost per purchase target under the max CPP tightens the floor too: 600/300 = 2
+    expect(thresholds({ ...econ("PHP", 600, 200), targetCppMinor: m(300) }, "PHP").minRoasRatio).toEqual({ num: 60_000n, den: 30_000n });
+    // targets only, no verified costs: no exact floor
+    expect(thresholds({ ...econ("PHP", 600, 200), costsKnown: false, targetRoas: 2 }, "PHP").minRoasRatio).toBeNull();
+  });
+
+  it("each pooled check fails on its own, exactly at its edge", () => {
+    // PHP 1,200 for 3 purchases worth PHP 1,800: CPP exactly 400, ROAS exactly 1.5, exactly 3 purchases
+    expect(pooledChecks(win(m(1200), 3, m(1800)), th, 3)).toEqual([]);
+    expect(pooledChecks(win(m(1200) + 1n, 3, m(1800) + 2n), th, 3)).toEqual(["pooled_cpp"]); // one centavo over the CPP; value keeps ROAS at the floor
+    expect(pooledChecks(win(m(1200), 3, m(1800) - 1n), th, 3)).toEqual(["roas_floor"]); // one centavo under 1.5
+    expect(pooledChecks(win(m(1200), 3, m(1800)), th, 4)).toEqual(["min_purchases"]);
+    expect(pooledChecks(win(m(1600), 3, m(1800)), th, 4)).toEqual(["pooled_cpp", "roas_floor", "min_purchases"]);
   });
 });

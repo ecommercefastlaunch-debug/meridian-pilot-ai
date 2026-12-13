@@ -351,11 +351,14 @@ export async function testCreative(tx: Db, brandId: string, req: {
   const { now, policy, auth } = await preconditions(tx, s, req.standing);
   // with a standing authorization the cap, the room and the currency are the account's (its authorization), never the brand settings'
   let room: { allocationMinor: bigint; committedMinor: bigint; currency: string | null };
-  if (req.standing && auth) {
+  if (req.standing) {
+    // never a fallback to the brand settings on the standing path: the account's own authorization decides, or nothing does
+    if (!auth) throw new DiscoveryError("This account's standing authorization changed or ended");
     if (auth.test_daily_minor === null) throw new DiscoveryError(CONFIRM_TEST_AMOUNT);
+    if (!auth.currency) throw new DiscoveryError("The standing authorization has no currency: save it again in Setup");
     const ctx = await accountContext(tx, brandId, req.standing.adAccountId);
     if (!ctx?.currency || !ctx.timezone) throw new DiscoveryError("The ad account's currency or time zone is unknown: sync it first");
-    if (auth.currency && auth.currency !== ctx.currency) throw new DiscoveryError(`The standing authorization is in ${auth.currency}; this account reports in ${ctx.currency}`);
+    if (auth.currency !== ctx.currency) throw new DiscoveryError(`The standing authorization is in ${auth.currency}; this account reports in ${ctx.currency}`);
     const cap = BigInt(auth.test_daily_minor);
     if (req.dailyMinor > cap) throw new DiscoveryError(`That is more than this account's per-test amount of ${formatMoney(cap, ctx.currency)} a day`);
     room = { ...(await accountSlots(tx, brandId, req.standing.adAccountId, ctx.currency, auth, now)), currency: ctx.currency };
