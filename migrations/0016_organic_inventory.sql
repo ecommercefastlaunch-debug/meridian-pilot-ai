@@ -9,7 +9,8 @@ create table if not exists organic_sources (
   brand_id uuid not null references brands(id) on delete cascade,
   platform text not null check (platform in ('facebook', 'instagram')),
   owner_meta_id text not null,
-  page_meta_id text not null,
+  -- the Page whose token reads the source; null for an Instagram account no Page is linked to (access 'not_linked')
+  page_meta_id text,
   connection_id uuid references meta_connections(id) on delete set null,
   access text not null default 'ok' check (access in ('ok', 'missing_permission', 'revoked', 'not_linked')),
   missing_permission text,

@@ -1,10 +1,11 @@
 import { readFile } from "node:fs/promises";
 import path from "node:path";
-import { beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { db, DemoAdapter, drain, sys } from "./helpers";
-import { organicBrand } from "./organic-helpers";
+import { organicBrand, ORGANIC_KINDS } from "./organic-helpers";
+import { countingFactory } from "./cycle-helpers";
 import { withBrandScope } from "@/lib/db";
-import { startLibrarySync } from "@/library/sync";
+import { startLibrarySync, storePosts } from "@/library/sync";
 import { ensureOrganicSource, markOrganicDeleted, organicFingerprint, storeOrganicNumbers, storeOrganicPosts } from "@/library/organic";
 import type { OrganicPlatform, OrganicPost } from "@/meta/types";
 import type { DemoIds } from "@/demo/seed";
@@ -72,13 +73,13 @@ describe("storing organic posts", () => {
     expect(await store(rd, posts, t0)).toEqual({ inserted: posts.length, updated: 0 });
     const run = new Date("2026-12-11T00:00:00Z");
     expect(await store(rd, posts.slice(1), t1)).toEqual({ inserted: 0, updated: posts.length - 1 });
-    expect(await sys((tx) => markOrganicDeleted(tx, rd, run, new Date("2026-12-11T01:00:00Z")))).toBe(1);
+    expect(await sys((tx) => markOrganicDeleted(tx, brand, rd, run, new Date("2026-12-11T01:00:00Z")))).toBe(1);
     const gone = await db()`select source_id, deleted_at, first_seen_at from organic_posts where source_row_id = ${rd} and deleted_at is not null`;
     expect(gone.map((g) => g.source_id)).toEqual([posts[0].sourceId]);
     // another source's rows are never touched
     const ig = await source("instagram", "demo_ig_rd");
     await store(ig, (await demo().listInstagramMedia("demo_ig_rd", "demo_page_rd", null)).items, t0);
-    expect(await sys((tx) => markOrganicDeleted(tx, rd, run, new Date()))).toBe(0);
+    expect(await sys((tx) => markOrganicDeleted(tx, brand, rd, run, new Date()))).toBe(0);
     expect((await db()`select count(*)::int as n from organic_posts where source_row_id = ${ig} and deleted_at is not null`)[0].n).toBe(0);
     await store(rd, posts, new Date("2026-12-12T00:00:00Z"));
     const [back] = await db()`select deleted_at, first_seen_at, last_seen_at from organic_posts where source_row_id = ${rd} and source_id = ${posts[0].sourceId}`;
@@ -152,5 +153,147 @@ describe("storing organic posts", () => {
       throw new Rollback();
     })).rejects.toBeInstanceOf(Rollback);
     expect((await db().unsafe<{ n: number }[]>(PRESENT))[0].n).toBe(3);
+  });
+});
+
+describe("the organic sync inside the library refresh", () => {
+  const sync = async (factory?: Parameters<typeof drain>[0]) => {
+    await sys((tx) => startLibrarySync(tx, brand, { reason: "manual" }));
+    return drain(factory, 200, ORGANIC_KINDS);
+  };
+  beforeEach(async () => {
+    // only the organic fixture's three published posts on the Page: the audience fixture's hidden and shared-link
+    // posts (also published) would add a page to every count below
+    await db()`delete from demo_meta_state where kind = 'post' and meta_id in ('demo_page_rd_hidden_1', 'demo_page_rd_ineligible_1')`;
+  });
+  afterEach(() => {
+    DemoAdapter.historyPageSize = 50;
+  });
+
+  it("published posts and Instagram media are imported in pages, each source with its own checkpoint", async () => {
+    DemoAdapter.historyPageSize = 2;
+    await sync();
+    const s = await db()`select platform, owner_meta_id, completeness, access, cursor, (checkpoint->>'pages')::int as pages, last_success_at is not null as ok from organic_sources where brand_id = ${brand} order by platform`;
+    expect(s).toEqual([{ platform: "facebook", owner_meta_id: "demo_page_rd", completeness: "complete", access: "ok", cursor: null, pages: 2, ok: true },
+      { platform: "instagram", owner_meta_id: "demo_ig_rd", completeness: "complete", access: "ok", cursor: null, pages: 2, ok: true }]);
+    expect((await db()`select count(*)::int as n from organic_posts where brand_id = ${brand} and deleted_at is null`)[0].n).toBe(6);
+  });
+
+  it("duplicate pagination: an overlapping page doubles nothing, and a repeated cursor stops as partial without deleting", async () => {
+    DemoAdapter.historyPageSize = 2;
+    await DemoAdapter.injectFault(db(), "dup", { type: "duplicate_page", edge: "published_posts", mode: "overlap", times: 1 });
+    await sync();
+    expect((await db()`select count(*)::int as n, count(distinct source_id)::int as d from organic_posts where platform = 'facebook'`)[0]).toEqual({ n: 3, d: 3 });
+    await DemoAdapter.injectFault(db(), "loop", { type: "duplicate_page", edge: "ig_media", mode: "same_cursor", times: 1 });
+    await sync();
+    const [ig] = await db()`select completeness, last_error from organic_sources where platform = 'instagram'`;
+    expect(ig).toEqual({ completeness: "partial", last_error: "Meta returned the same page twice; it continues at the next refresh" });
+    expect((await db()`select count(*)::int as n from organic_posts where platform = 'instagram' and deleted_at is not null`)[0].n).toBe(0);
+    await sync(); // resumes from the stored cursor
+    expect((await db()`select completeness from organic_sources where platform = 'instagram'`)[0].completeness).toBe("complete");
+  });
+
+  it("a post gone from Meta is marked deleted only after a complete pass", async () => {
+    await sync();
+    await DemoAdapter.humanEdit(db(), "demo_page_rd_pub_2", { unavailable: true });
+    await DemoAdapter.injectFault(db(), "t", { type: "throttle", times: 50, regainSeconds: 1 });
+    await sync().catch(() => undefined);
+    expect((await db()`select deleted_at from organic_posts where source_id = 'demo_page_rd_pub_2'`)[0].deleted_at).toBeNull();
+    const [fb] = await db()`select retry_count, next_retry_at is not null as waits from organic_sources where platform = 'facebook'`;
+    expect(fb).toEqual({ retry_count: 1, waits: true });
+    await DemoAdapter.clearFaults(db());
+    // the throttled jobs wait in their lane (as in tests/17); let that time pass
+    await db()`update jobs set run_after = now() where status = 'queued'`;
+    await db()`delete from lane_state`;
+    await sync();
+    expect((await db()`select deleted_at from organic_posts where source_id = 'demo_page_rd_pub_2'`)[0].deleted_at).not.toBeNull();
+    expect((await db()`select retry_count, next_retry_at from organic_sources where platform = 'facebook'`)[0]).toEqual({ retry_count: 0, next_retry_at: null });
+  });
+
+  it("the sync only reads Meta", async () => {
+    const c = countingFactory();
+    await sync(c.factory);
+    expect(c.writes).toEqual([]);
+    expect(c.reads).toEqual(expect.arrayContaining(["listPublishedPosts:demo_page_rd", "listInstagramMedia:demo_ig_rd"]));
+  });
+
+  it("a deleted post keeps its library row, shown as unavailable, and is available again when Meta lists it again", async () => {
+    await sync();
+    const [p] = await db()<{ asset_id: string }[]>`select asset_id from organic_posts where source_id = 'demo_page_rd_pub_2'`;
+    await DemoAdapter.humanEdit(db(), "demo_page_rd_pub_2", { unavailable: true });
+    await sync();
+    const gone = await db()`select availability, availability_detail from library_assets where id = ${p.asset_id}`;
+    expect(gone).toEqual([{ availability: "unavailable", availability_detail: "Meta no longer lists this post on the Page; its preview and details are kept" }]);
+    await DemoAdapter.humanEdit(db(), "demo_page_rd_pub_2", { unavailable: false });
+    await sync();
+    expect((await db()`select deleted_at from organic_posts where source_id = 'demo_page_rd_pub_2'`)[0].deleted_at).toBeNull();
+    expect((await db()`select availability from library_assets where id = ${p.asset_id}`)[0].availability).toBe("available");
+  });
+
+  it("a missing permission or revoked access is a state on the source: every stored post is kept and nothing is marked deleted", async () => {
+    DemoAdapter.historyPageSize = 2;
+    await sync();
+    await DemoAdapter.injectFault(db(), "perm", { type: "permission_missing", permission: "instagram_basic" });
+    await sync();
+    const [ig] = await db()`select access, missing_permission, completeness, last_success_at is not null as ok from organic_sources where platform = 'instagram'`;
+    expect(ig).toEqual({ access: "missing_permission", missing_permission: "instagram_basic", completeness: "complete", ok: true });
+    expect((await db()`select access from organic_sources where platform = 'facebook'`)[0].access).toBe("ok");
+    expect(await db()`select count(*)::int as n, count(deleted_at)::int as gone from organic_posts where platform = 'instagram'`).toEqual([{ n: 3, gone: 0 }]);
+    expect((await db()`select count(*)::int as n from jobs where kind = 'organic_sync' and status = 'queued'`)[0].n).toBe(0);
+
+    await DemoAdapter.clearFaults(db());
+    await sync();
+    expect((await db()`select access, missing_permission from organic_sources where platform = 'instagram'`)[0]).toEqual({ access: "ok", missing_permission: null });
+
+    await DemoAdapter.injectFault(db(), "rev", { type: "token_revoked" });
+    await sync();
+    expect((await db()`select access from organic_sources where platform = 'instagram'`)[0].access).toBe("revoked");
+    expect((await db()`select count(*)::int as n, count(deleted_at)::int as gone from organic_posts where brand_id = ${brand}`)[0]).toEqual({ n: 6, gone: 0 });
+  });
+
+  it("an Instagram account without a linked Page is not_linked and no job is queued for it", async () => {
+    await db()`update meta_assets set parent_meta_id = null where kind = 'ig_account' and meta_id = 'demo_ig_rd'`;
+    await sys((tx) => startLibrarySync(tx, brand, { reason: "manual" }));
+    expect(await db()`select access, completeness from organic_sources where platform = 'instagram'`).toEqual([{ access: "not_linked", completeness: "never" }]);
+    const jobs = await db()<{ owner: string }[]>`select s.owner_meta_id as owner from jobs j join organic_sources s on s.id = (j.payload->>'sourceRowId')::uuid where j.kind = 'organic_sync'`;
+    expect(jobs.map((j) => j.owner)).toEqual(["demo_page_rd"]);
+  });
+
+  it("an older retried page never moves last_seen_at back, and an older sighting never undoes a later deletion", async () => {
+    const rd = await source("facebook", "demo_page_rd");
+    const posts = (await demo().listPublishedPosts("demo_page_rd", null)).items;
+    const t = (h: number) => new Date(Date.UTC(2026, 11, 10, h));
+    await store(rd, posts, t(2));
+    await store(rd, posts, t(1)); // a retried page of an earlier pass
+    expect((await db()`select distinct last_seen_at from organic_posts where source_row_id = ${rd}`).map((r) => r.last_seen_at)).toEqual([t(2)]);
+    expect(await sys((tx) => markOrganicDeleted(tx, brand, rd, t(2), t(3)))).toBe(0);
+    await store(rd, posts.slice(1), t(4));
+    expect(await sys((tx) => markOrganicDeleted(tx, brand, rd, t(4), t(5)))).toBe(1);
+    await store(rd, posts, t(3)); // a page from an overlapping, older pass
+    expect((await db()`select deleted_at from organic_posts where source_id = ${posts[0].sourceId}`)[0].deleted_at).toEqual(t(5));
+    await store(rd, posts, t(6));
+    expect((await db()`select deleted_at from organic_posts where source_id = ${posts[0].sourceId}`)[0].deleted_at).toBeNull();
+    // another brand's call marks nothing
+    expect(await sys((tx) => markOrganicDeleted(tx, ids.brands.shop, rd, t(9), t(9)))).toBe(0);
+  });
+
+  it("the promotable listing stays authoritative for the shared library row: the stored link never flip-flops", async () => {
+    const promotable = (await demo().listPagePosts("demo_page_rd", null)).items.filter((p) => p.id === "demo_page_rd_pub_1").map((p) => ({ ...p, ctaLink: null, message: "Promotable text" }));
+    const published = (await demo().listPublishedPosts("demo_page_rd", null)).items.filter((p) => p.sourceId === "demo_page_rd_pub_1").map((p) => ({ ...p, caption: "Published text" }));
+    expect(published[0].ctaLink).not.toBeNull();
+    const rd = await source("facebook", "demo_page_rd");
+    const details = async () => (await db()<{ name: string; d: Record<string, unknown> }[]>`select a.name, a.details as d from library_assets a join library_asset_keys k on k.asset_id = a.id
+      where k.brand_id = ${brand} and k.key_kind = 'story' and k.meta_key = 'demo_page_rd_pub_1'`)[0];
+    const pick = (r: { name: string; d: Record<string, unknown> }) => ({ name: r.name, link: r.d.cta_link ?? null, message: r.d.message });
+    const runs = { promotable: () => sys((tx) => storePosts(tx, brand, promotable)), published: () => store(rd, published) };
+    for (const order of [["promotable", "published"], ["published", "promotable"]] as const) {
+      await db()`delete from library_assets where brand_id = ${brand} and source = 'page_post'`;
+      const seen = [];
+      for (let i = 0; i < 3; i++) {
+        for (const k of order) await runs[k]();
+        seen.push(pick(await details()));
+      }
+      expect(seen).toEqual(Array(3).fill({ name: "Promotable text", link: null, message: "Promotable text" }));
+    }
   });
 });
