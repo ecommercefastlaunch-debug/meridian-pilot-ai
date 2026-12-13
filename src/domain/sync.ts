@@ -199,7 +199,7 @@ export async function syncStructure(brandId: string, adAccountId: string, factor
  * Pull daily insights for all levels. Recent days are always re-fetched because conversions
  * arrive late (attribution); older days stop changing after 28 days.
  */
-export async function syncInsights(brandId: string, adAccountId: string, opts: { refetchDays?: number; backfillDays?: number } = {}, factory: AdapterFactory = defaultFactory): Promise<{ rows: number }> {
+export async function syncInsights(brandId: string, adAccountId: string, opts: { refetchDays?: number; backfillDays?: number; skipHistory?: boolean } = {}, factory: AdapterFactory = defaultFactory): Promise<{ rows: number }> {
   const ctx = await withSystem((tx) => accountContext(tx, brandId, adAccountId));
   if (!ctx) throw new MetaApiError("permission", "Ad account is not mapped to this brand");
   if (!ctx.currency) throw new MetaApiError("invalid", "Account currency unknown; verify the account first");
@@ -212,7 +212,8 @@ export async function syncInsights(brandId: string, adAccountId: string, opts: {
     from sync_state s where s.brand_id = ${brandId} and s.ad_account_meta_id = ${adAccountId} and s.kind = 'insights'`);
   const since = addDays(today, -(state?.last_success_at ? (opts.refetchDays ?? 7) : (opts.backfillDays ?? 30)));
   // Older days are added one chunk per run, so a long range fills in over a few hours without a burst of calls.
-  const plan = historyPlan(today, since, state?.last_success_at ? (state.history_since ?? state.oldest ?? since) : null);
+  // skipHistory (the cutoff's bounded sync): recent days only; the chunk waits for the next regular refresh, historySince unchanged
+  const plan = opts.skipHistory ? { chunk: null, historySince: null } : historyPlan(today, since, state?.last_success_at ? (state.history_since ?? state.oldest ?? since) : null);
   let rows = 0;
   try {
     for (const [from, to] of [[since, today] as const, ...(plan.chunk ? [plan.chunk] : [])]) for (const level of ["account", "campaign", "adset", "ad"] as const) {
@@ -241,8 +242,10 @@ export async function syncInsights(brandId: string, adAccountId: string, opts: {
       }
     }
     await markSuccess(brandId, adAccountId, "insights");
-    await withSystem((tx) => tx`update sync_state set cursor = coalesce(cursor, '{}'::jsonb) || ${tx.json({ historySince: plan.historySince })}
-      where brand_id = ${brandId} and ad_account_meta_id = ${adAccountId} and kind = 'insights'`);
+    if (!opts.skipHistory) {
+      await withSystem((tx) => tx`update sync_state set cursor = coalesce(cursor, '{}'::jsonb) || ${tx.json({ historySince: plan.historySince })}
+        where brand_id = ${brandId} and ad_account_meta_id = ${adAccountId} and kind = 'insights'`);
+    }
   } catch (err) {
     await markError(brandId, adAccountId, "insights", err);
     throw err;

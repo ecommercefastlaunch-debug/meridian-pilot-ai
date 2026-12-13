@@ -12,8 +12,12 @@ import type { MetaAdapter } from "@/meta/types";
  * and added exposure waits for fresh data. It is not a regular refresh: no cycle_runs row, no ranking, no 18:00 recheck.
  */
 
-/** How long the cutoff spends refreshing an account's data, at most. */
-export const CUTOFF_SYNC_BUDGET_MS = 60_000;
+/**
+ * How long the cutoff spends refreshing an account's data, at most (the cutoff also caps it at its own remaining time). A real
+ * sync waits at least 4 seconds per insights report before its first poll, and runs 4 reports, 9 reach calls and the structure
+ * pages: an estimated 30 to 80 seconds, not measured. Time one real refresh on staging before going live.
+ */
+export const CUTOFF_SYNC_BUDGET_MS = 150_000;
 const DEFAULT_LIMIT_MINUTES = 180;
 
 export interface Freshness {
@@ -140,6 +144,11 @@ export async function ensureFresh(
 
   const key = `${brandId}:${adAccountId}`;
   let flight = inFlight.get(key);
+  if (flight && Date.now() >= flight.deadline) {
+    // that sync was cut off: it certifies nothing. Once it has applied what it already received, this call starts its own.
+    await flight.applying.idle();
+    flight = undefined;
+  }
   let error: string | null = null;
   const started = Date.now();
   let deadline = started + budget;
@@ -149,7 +158,7 @@ export async function ensureFresh(
     const factory = cutoffSyncFactory(o.factory, () => Date.now() >= mine.deadline, applying);
     const run = (async () => {
       await syncStructure(brandId, adAccountId, factory);
-      await syncInsights(brandId, adAccountId, {}, factory);
+      await syncInsights(brandId, adAccountId, { skipHistory: true }, factory);
     })();
     mine.run = run;
     inFlight.set(key, mine);

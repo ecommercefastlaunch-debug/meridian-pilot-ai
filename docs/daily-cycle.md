@@ -134,8 +134,8 @@ Good to know:
 
 ## 3. Check Duet before going live (spec section 16)
 
-Do this after the connector is reconnected and before you turn the cycle on. Both checks are harmless: the
-cycle is still off, so nothing can run.
+Do this after the connector is reconnected and before you turn the cycle on. These checks are harmless: the
+cycle is still off, so nothing can run, and a refresh only reads Meta.
 
 1. One recurring routine that calls `cycle_status` every hour for 3 hours:
 
@@ -153,12 +153,20 @@ cycle is still off, so nothing can run.
    Expected reply: a result with an empty plans list. With the cycle off there is no plan, so nothing is
    sent.
 
+3. Time one real refresh on staging, against the real ad account, before switching anything on. At 10 PM the
+   cutoff reads Meta itself when the 6 PM data is too old, and it gives that read at most 2.5 minutes (less if
+   the run has less time left). If the read does not finish in time, nothing that adds spend runs that night.
+   The 2.5 minutes is an estimate (each insights report waits on Meta before it answers), not a measurement.
+   Call `refresh_data` once and note how long it took from the call to the reply. If it took more than about
+   2 minutes, tell the developer before going live.
+
 Record what happened:
 
 | Check | Date | Calls that ran (times) | Did Duet ask for approval? | Result text | Notes |
 | --- | --- | --- | --- | --- | --- |
 | `cycle_status` every hour, 3 times | | | | | |
 | `run_cutoff` with the cycle off | | | | | |
+| One real refresh on staging, timed | | | | | How long it took: |
 
 If Duet asked for approval on `run_cutoff`, follow the last point of section 2: the cycle stays on, and the
 owner presses **Run approved actions now** each night after review closes.

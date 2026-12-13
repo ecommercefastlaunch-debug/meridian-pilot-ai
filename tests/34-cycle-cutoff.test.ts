@@ -20,7 +20,7 @@ import { decisionEvidence } from "@/cycle/evidence";
 import { currentPlans, editAction, publishPlans, reviewAction, submitPlan, type PlanActionRow } from "@/cycle/plans";
 import { refreshData } from "@/cycle/refresh";
 import { CUTOFF_DEADLINE_MS, eligibleActions, expireStalePlans, runApprovedNow, runCutoff } from "@/cycle/cutoff";
-import { cutoffSyncFactory, SyncWriteRefused } from "@/cycle/freshness";
+import { cutoffSyncFactory, ensureFresh, SyncWriteRefused } from "@/cycle/freshness";
 import { withdrawAction } from "@/cycle/expire";
 import { reconcileUnknownWrites } from "@/cycle/unknown-writes";
 import { describeCutoff } from "@/ui/cycle/labels";
@@ -1321,6 +1321,26 @@ describe("freshness at the cutoff (finish-core)", () => {
     await new Promise((r) => setTimeout(r, 150)); // the abandoned read returns and is dropped
     expect(await syncedAt("structure")).toEqual(at(D, "18:00"));
     expect(await syncedAt("insights")).toEqual(at(D, "18:00"));
+  });
+
+  it("I1: a call after one whose refresh ran out of time starts its own refresh and gets fresh data", async () => {
+    await staleDay();
+    await setNow(TEN);
+    // the first call's structure read takes longer than its budget, so it is cut off with its sync still waiting on Meta
+    const slow = hookFactory(async (prop) => {
+      if (prop === "listObjects") await new Promise((r) => setTimeout(r, 300));
+    });
+    const first = await ensureFresh(brand, acct, TEN, { factory: slow.factory, budgetMs: 20 });
+    expect(first).toMatchObject({ fresh: false, synced: true, error: null });
+    // the second call does not join the cut-off sync: it reads Meta itself and its data is fresh
+    const c = countingFactory();
+    const second = await ensureFresh(brand, acct, TEN, { factory: c.factory, budgetMs: 10_000 });
+    expect(second).toMatchObject({ fresh: true, synced: true, error: null });
+    expect(lists(c.reads)).toBeGreaterThan(0);
+    // the cutoff's sync reads only the recent days: one insights report per level, no history chunk
+    expect(c.reads.filter((r) => r.startsWith("getInsightsDaily:"))).toHaveLength(4);
+    await new Promise((r) => setTimeout(r, 350)); // the abandoned read returns and is dropped; the stamp stays the second call's
+    expect((await syncedAt("structure")).getTime()).toBeGreaterThanOrEqual(TEN.getTime());
   });
 
   it("the cutoff's own sync is not a fifth refresh and writes nothing", async () => {
