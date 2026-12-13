@@ -11,7 +11,7 @@ import { recentDecisions } from "@/autopilot/decisions";
 import { getSettings, type AutopilotSettings } from "@/autopilot/settings";
 import { loadPromotedMediaBuyerSkill } from "@/audience/skill";
 import { activeAuthorization, type CycleAction, type CycleAuthorization } from "./authorization";
-import { allowedMoves, envelopes, OTHER_OFFER, type AllowedMove, type CandidateLine, type Hold, type MovesInput, type ScalingLine, type StopInput, type TestLine } from "./moves";
+import { allowedMoves, envelopes, type AllowedMove, type CandidateLine, type Hold, type MovesInput, type ScalingLine, type StopInput, type TestLine } from "./moves";
 import { manilaDate } from "./clock";
 import { EVENT_ACTION_TYPE } from "@/domain/measurement";
 import { baselineWindow, latestIncrease, readBudgetMinor } from "./increases";
@@ -138,14 +138,27 @@ async function collect(tx: Db, brandId: string, adAccountId: string, now: Date) 
   const money = (w: Window): MoneyWindow => ({ from: w.from, to: w.to, days: w.days, spendMinor: w.spendMinor.toString(), spend: fmt(w.spendMinor), purchases: w.purchases,
     valueMinor: w.valueMinor.toString(), value: fmt(w.valueMinor), matured: w.matured });
 
-  // economics of the first offer in scope (one cost per purchase limit per account plan)
+  /**
+   * Each line is judged on its own offer's economics in the account currency (a line without an offer uses the first offer in
+   * scope). Economics in another currency are passed as they are: allowedMoves sees the mismatch and holds the line.
+   */
+  const thByOffer = new Map<string, Thresholds>();
+  const thFor = async (offer: string | null): Promise<Thresholds> => {
+    const key = offer ?? "";
+    const hit = thByOffer.get(key);
+    if (hit) return hit;
+    const econ = offer ? await currentEconomics(tx, offer) : null;
+    let t: Thresholds;
+    try { t = thresholds(econ, currency); } catch (e) {
+      if (!(e instanceof CurrencyError) || !econ) throw e;
+      t = thresholds(econ, econ.currency);
+    }
+    thByOffer.set(key, t);
+    return t;
+  };
+  // the first offer in scope: shown as the plan's economics, and used for lines that name no offer
   const offerId = s.offerIds[0] ?? null;
-  const econ = offerId ? await currentEconomics(tx, offerId) : null;
-  let th: Thresholds;
-  try { th = thresholds(econ, currency); } catch (e) {
-    if (!(e instanceof CurrencyError) || !econ) throw e;
-    th = thresholds(econ, econ.currency); // allowedMoves sees the mismatch and holds every scaling move
-  }
+  const th = await thFor(offerId);
   const policy = await effectivePolicy(tx, brandId, adAccountId, null, now);
   const maxDataAge = policy.brand?.max_data_age_minutes ?? 180;
 
@@ -232,19 +245,14 @@ async function collect(tx: Db, brandId: string, adAccountId: string, now: Date) 
     const o = adsets.get(id);
     const campaign = o?.campaign_meta_id ?? t.campaign_meta_id;
     if (auth?.campaign_ids && !(campaign && auth.campaign_ids.includes(campaign))) {
-      holds.push({ subject: name, reason: `Not in the campaigns your standing authorization covers, so Autopilot leaves ${name} alone.` });
+      holds.push({ subject: name, category: "authority", reason: `Not in the campaigns your standing authorization covers, so Autopilot leaves ${name} alone.` });
       stillSpends(o, campaign);
       continue;
     }
-    if (!o) { holds.push({ subject: name, reason: `${name} was not found in the last sync of this account; nothing changes until it is.` }); stillSpends(o, campaign); continue; }
-    if (unmanaged(t)) { holds.push({ subject: name, reason: notManaged(name) }); stillSpends(o, campaign); continue; }
-    if (o.status !== "ACTIVE") { holds.push({ subject: name, reason: `${name} is ${String(o.status ?? "not active").toLowerCase()} on Meta, so it is left as it is.` }); continue; }
-    if (o.daily_budget_minor === null) { holds.push({ subject: name, reason: `${name} has no ad set daily budget, so its budget is not managed here.` }); stillSpends(o, campaign); continue; }
-    if ((t.offer_id ?? null) !== offerId) {
-      holds.push({ subject: name, reason: OTHER_OFFER });
-      stillSpends(o, campaign);
-      continue;
-    }
+    if (!o) { holds.push({ subject: name, category: "evidence", reason: `${name} was not found in the last sync of this account; nothing changes until it is.` }); stillSpends(o, campaign); continue; }
+    if (unmanaged(t)) { holds.push({ subject: name, category: "authority", reason: notManaged(name) }); stillSpends(o, campaign); continue; }
+    if (o.status !== "ACTIVE") { holds.push({ subject: name, category: "evidence", reason: `${name} is ${String(o.status ?? "not active").toLowerCase()} on Meta, so it is left as it is.` }); continue; }
+    if (o.daily_budget_minor === null) { holds.push({ subject: name, category: "evidence", reason: `${name} has no ad set daily budget, so its budget is not managed here.` }); stillSpends(o, campaign); continue; }
     const change = changes.get(id) ?? null;
     const startDay = t.started_at ? localDate(tz, t.started_at) : today;
     // the change day mixes the old and new budgets, so both windows leave it out (loop.ts does the same)
@@ -262,7 +270,7 @@ async function collect(tx: Db, brandId: string, adAccountId: string, now: Date) 
     scaling.push({
       adsetMetaId: id, campaignMetaId: campaign ?? "", name, dailyBudgetMinor: BigInt(o.daily_budget_minor), neverRaised: raise === null && last === null, record,
       // the change day (or the start day) mixes two states, so the baseline starts after it
-      baseline: await baselineFor(id, pivot), lastChangeAt: change ? new Date(change.executed_at) : null, recent,
+      baseline: await baselineFor(id, pivot), lastChangeAt: change ? new Date(change.executed_at) : null, recent, thresholds: await thFor(t.offer_id ?? offerId),
     });
     await addWindows(id, name, "scaling", afterFrom, change ? new Date(change.executed_at) : null);
   }
@@ -281,7 +289,7 @@ async function collect(tx: Db, brandId: string, adAccountId: string, now: Date) 
         verdict = judge(t, ev, tth, s, now, maxDataAge);
       } catch (e) {
         if (!(e instanceof CurrencyError)) throw e;
-        holds.push({ subject: name, reason: e.message });
+        holds.push({ subject: name, category: "economics", reason: e.message });
       }
     }
     const spent = BigInt(t.spend_minor) > ev.spendMinor ? BigInt(t.spend_minor) : ev.spendMinor;
@@ -292,7 +300,7 @@ async function collect(tx: Db, brandId: string, adAccountId: string, now: Date) 
     });
     if (!open || (t.adset_meta_id && scalingIds.has(t.adset_meta_id))) continue;
     // its budget still counts as committed (accountSlots sums the tests themselves); it is only left out of the moves
-    if (unmanaged(t)) { holds.push({ subject: name, reason: notManaged(name) }); continue; }
+    if (unmanaged(t)) { holds.push({ subject: name, category: "authority", reason: notManaged(name) }); continue; }
     const mirror = adsets.get(t.adset_meta_id ?? "");
     const testChange = t.adset_meta_id ? changes.get(t.adset_meta_id) : undefined;
     const baseline = t.adset_meta_id && t.started_at
@@ -301,7 +309,7 @@ async function collect(tx: Db, brandId: string, adAccountId: string, now: Date) 
     testLines.push({
       testId: t.id, adsetMetaId: t.adset_meta_id, campaignMetaId: t.campaign_meta_id, name, state: t.state, startedAt: t.started_at ? new Date(t.started_at) : null,
       pausedAt: t.paused_at ? new Date(t.paused_at) : null, spendMinor: BigInt(t.spend_minor), dailyBudgetMinor: BigInt(t.daily_budget_minor), maxSpendMinor: BigInt(t.max_spend_minor),
-      maxDays: t.max_days, evidence: ev, verdict, otherOffer: (t.offer_id ?? null) !== offerId,
+      maxDays: t.max_days, evidence: ev, verdict, thresholds: await thFor(t.offer_id ?? offerId),
       adsetStatus: mirror?.status ?? null, endTime: mirror?.end_time ? new Date(mirror.end_time) : null, baseline,
     });
     if (t.adset_meta_id && !windows.some((w) => w.metaId === t.adset_meta_id)) {
@@ -323,12 +331,12 @@ async function collect(tx: Db, brandId: string, adAccountId: string, now: Date) 
 
   // ---------------------------------------------------------------- authority
   let authorized: CycleAction[] = [];
-  if (!auth) holds.unshift({ subject: acct.name, reason: "No standing authorization for this account, so nothing changes. The owner can approve one in Settings." });
-  else if (ctl?.stopped) holds.unshift({ subject: acct.name, reason: "Automation is stopped for this brand, so nothing changes." });
-  else if (auth.currency && auth.currency !== currency) holds.unshift({ subject: acct.name, reason: `The standing authorization is in ${auth.currency}; this account reports in ${currency}. Nothing changes until they match.` });
+  if (!auth) holds.unshift({ subject: acct.name, category: "authority", reason: "No standing authorization for this account, so nothing changes. The owner can approve one in Settings." });
+  else if (ctl?.stopped) holds.unshift({ subject: acct.name, category: "authority", reason: "Automation is stopped for this brand, so nothing changes." });
+  else if (auth.currency && auth.currency !== currency) holds.unshift({ subject: acct.name, category: "authority", reason: `The standing authorization is in ${auth.currency}; this account reports in ${currency}. Nothing changes until they match.` });
   else authorized = auth.actions as CycleAction[];
   const testsStopped = s.discoveryStopped || (s.suppressTestsUntil !== null && s.suppressTestsUntil > now);
-  if (testsStopped && candidates.length) holds.push({ subject: "Testing", reason: `New tests are stopped${s.discoveryStoppedReason || s.suppressReason ? ` (${s.discoveryStoppedReason ?? s.suppressReason})` : ""}, so no test is launched.` });
+  if (testsStopped && candidates.length) holds.push({ subject: "Testing", category: "authority", reason: `New tests are stopped${s.discoveryStoppedReason || s.suppressReason ? ` (${s.discoveryStoppedReason ?? s.suppressReason})` : ""}, so no test is launched.` });
 
   // this account's testing room: its funded tests in its currency only (slotView is brand-wide)
   const slots = await accountSlots(tx, brandId, adAccountId, currency, auth ?? { daily_budget_minor: null, test_daily_minor: null });
@@ -341,7 +349,7 @@ async function collect(tx: Db, brandId: string, adAccountId: string, now: Date) 
     : { roomMinor: cc.roomMinor, daysToExpiry: cc.daysToExpiry, ceilingMinor: cc.ceilingMinor };
   const input: MovesInput = {
     currency, authorized, dailyBudgetMinor: auth?.daily_budget_minor != null ? BigInt(auth.daily_budget_minor) : 0n, reserveMinor: big(auth?.reserve_minor), testDailyMinor: big(auth?.test_daily_minor),
-    thresholds: th, scaling, tests: testLines, candidates: testsStopped ? [] : candidates, committedTestMinor: slots.committedMinor,
+    scaling, tests: testLines, candidates: testsStopped ? [] : candidates, committedTestMinor: slots.committedMinor,
     otherScalingCommittedMinor: otherScaling, scalingExposureUnknown: exposureUnknown, scaleStepPct: s.scaleStepPct,
     scaleCooldownHours: s.scaleCooldownHours, allowReverse: s.allowReverse, minPurchases: s.minPurchases, now, stop, cash, testMaxDays: s.testMaxDays,
     authorizationExpiresAt: auth?.expires_at ? new Date(auth.expires_at) : null,

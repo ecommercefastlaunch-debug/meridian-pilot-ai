@@ -29,6 +29,7 @@ let brand: string;
 let acct: string;
 let ids: DemoIds;
 let scalingTest: string;
+let seed: ReturnType<typeof cycleSeed>;
 
 /** A recording fake of Notion that can fail the first n page writes. */
 class FakeNotion implements NotionApi {
@@ -55,15 +56,27 @@ const SELECT_OUTCOME = { select: {} };
 const richText = (p: Record<string, unknown> | undefined, name: string) => ((p?.[name] as { rich_text?: Array<{ text: { content: string } }> } | undefined)?.rich_text ?? []).map((t) => t.text.content).join("");
 const selectName = (p: Record<string, unknown> | undefined, name: string) => (p?.[name] as { select?: { name: string } | null } | undefined)?.select?.name ?? null;
 
-/** A cycle decision on the scaling ad set: raised PHP 1,000 -> PHP 1,200 on Dec 6 (Manila), looked at again after the 72 h lag. */
+/**
+ * A cycle decision on the scaling ad set: raised PHP 1,000 -> PHP 1,200 at `changedAt`, looked at again after the 72 h lag. The
+ * increase is on record (its proposal, the frozen baseline Dec 3-5: PHP 3,000 for 10 purchases), still being measured.
+ */
 async function increase(key: string, changedAt: Date, due: Date) {
+  const { recordId, proposalId } = await seed.increase({ adset: SCALE, previous: PHP(1000), next: PHP(1200), effectiveAt: changedAt, baseline: { from: "2026-12-03", to: "2026-12-05", spend: PHP(3000), purchases: 10 } });
   const d = await sys((tx) => recordDecision(tx, {
     brandId: brand, key, kind: "increase", adAccountId: acct, campaignMetaId: SCALE_CAMPAIGN, adsetMetaId: SCALE, testId: scalingTest, hypothesis: "The winner can take 20% more budget at the same cost per purchase",
-    rationale: "Raise the winner from PHP 1,000.00 to PHP 1,200.00 a day", oldValue: String(PHP(1000)), newValue: String(PHP(1200)), budgetChangeMinor: PHP(200), currency: "PHP",
-    expected: "Extra purchases at or below PHP 400.00 each", ruleRef: "cycle:budget_increase", status: "executed", nextEvaluationAt: due,
+    rationale: "Raise the winner from PHP 1,000.00 to PHP 1,200.00 a day", oldValue: { dailyBudgetMinor: String(PHP(1000)) }, newValue: { dailyBudgetMinor: String(PHP(1200)) }, budgetChangeMinor: PHP(200), currency: "PHP",
+    expected: "Extra purchases at or below PHP 400.00 each", ruleRef: "cycle:budget_increase", status: "executed", proposalId, nextEvaluationAt: due,
   }));
   await db()`update autopilot_decisions set created_at = ${changedAt} where id = ${d.id}`;
-  return d;
+  return Object.assign(d, { recordId, proposalId });
+}
+
+/** Purchases on the review days Dec 7-9 (spend stays PHP 1,334 + 1,333 + 1,333); PHP 600 attributed per purchase. */
+async function reviewPurchases(perDay: [number, number, number]) {
+  for (const [k, date] of ["2026-12-07", "2026-12-08", "2026-12-09"].entries()) {
+    await db()`update insights_daily set actions = ${db().json({ purchase: perDay[k] })}, action_values = ${db().json({ purchase: perDay[k] * 60_000 })}
+      where brand_id = ${brand} and object_meta_id = ${SCALE} and date = ${date}::date`;
+  }
 }
 
 const decisionRow = async (id: string) => (await db()<{ outcome: Record<string, unknown> | null; outcome_label: string | null; next_evaluation_at: Date | null }[]>`
@@ -75,7 +88,7 @@ beforeAll(async () => {
   ({ brand, acct, ids } = await cycleBrand());
   await setNow(at(D, "08:00"));
   await db()`update cycle_settings set enabled_at = ${at("2026-12-01", "09:00")} where brand_id = ${brand}`;
-  const seed = cycleSeed(brand, acct, ids, at(D, "07:30"));
+  seed = cycleSeed(brand, acct, ids, at(D, "07:30"));
   // The scaling ad set. Before (Dec 3-5): PHP 3,000 for 10 purchases. After (Dec 7-9): PHP 4,000 for 11. 
   await seed.adset(SCALE, SCALE_CAMPAIGN, "Masterclass winner", PHP(1200));
   scalingTest = await seed.discoveryTest({ adset: SCALE, campaign: SCALE_CAMPAIGN, state: "scaling", daily: PHP(1000), startedAt: at("2026-11-25", "10:00"), key: "lr:scale" });
@@ -93,6 +106,8 @@ beforeAll(async () => {
 
 beforeEach(async () => {
   await db()`delete from autopilot_decisions where brand_id = ${brand} and key like 'cycle:%'`;
+  await db()`delete from increase_records where brand_id = ${brand}`;
+  await db()`delete from proposals where brand_id = ${brand} and idempotency_key like 'seed-increase:%'`;
   await db()`delete from notion_outbox where brand_id = ${brand}`;
   await db()`delete from cycle_runs where brand_id = ${brand}`;
   await db()`delete from cycle_summaries where brand_id = ${brand}`;
@@ -256,32 +271,50 @@ describe("daily learning", () => {
     expect(new Set(stored).size).toBe(stored.length);
   });
 
-  it.fails("planner and learning give the same verdict for PHP 4,000 and 12 purchases", async () => {
+  it("planner and learning give the same verdict for PHP 4,000 and 12 purchases", async () => {
     // the same change as the acceptance case, but Dec 9 brings 4 purchases: after Dec 7-9 is PHP 4,000 for 12 (before Dec 3-5: PHP 3,000 for 10).
     // +PHP 1,000 for +2 purchases: PHP 500.00 per extra purchase, above the PHP 400.00 limit, yet it still earns contribution
-    const [prop] = await db()<{ id: string }[]>`
-      insert into proposals (brand_id, action, target_level, target_meta_id, params, rationale, rule_ref, proposed_by, input_hash, idempotency_key, status, executed_at)
-      values (${brand}, 'change_budget', 'adset', ${SCALE}, ${db().json({ new_daily_budget_minor: String(PHP(1200)) })}, 'Raise the winner', 'cycle:budget_increase', 'agent:cycle', 'h-lr-agree', 'lr:agree', 'executed', ${at("2026-12-06", "10:00")})
-      returning id`;
-    await db()`update insights_daily set actions = '{"purchase":4}' where brand_id = ${brand} and object_meta_id = ${SCALE} and date = '2026-12-09'`;
+    await reviewPurchases([4, 4, 4]);
     try {
-      // the planner (data synced at 07:30, fresh at 08:00): holds on the incremental cost per purchase
-      const planner = allowedMoves(await sys((tx) => movesInputFor(tx, brand, acct, at(D, "08:00"))));
-      expect(planner.holds.find((h) => h.subject === "Masterclass winner")?.reason).toMatch(/incremental cost per purchase PHP 500\.00 is above PHP 400\.00/);
-      expect(planner.moves.filter((m) => m.metaId === SCALE && m.kind === "budget_increase")).toEqual([]);
-
-      // learning, on the same change and the same windows
+      // learning reviews the increase record first, then labels the decision from it
       const d = await increase("cycle:agree", at("2026-12-06", "10:00"), at("2026-12-09", "10:00"));
       await setNow(at(D, "23:00"));
       await runDailyLearning(brand, at(D, "23:00"), { caller: "test" });
       const row = await decisionRow(d.id);
-      expect(row.outcome).toMatchObject({ before: { purchases: 10 }, after: { spend: "PHP 4,000.00", purchases: 12 } });
-      expect(row.outcome_label).not.toBe("supported"); // fails until Task 11 gives learning the planner's verdict
+      expect(row.outcome).toMatchObject({ before: { purchases: 10 }, after: { spend: "PHP 4,000.00", purchases: 12 }, verdict: "hold", incremental_cpp: "PHP 500.00" });
+      expect(row.outcome_label).toBe("contradicted");
+
+      // the planner, on the same record: the same hold, with the same stored verdict
+      const planner = allowedMoves(await sys((tx) => movesInputFor(tx, brand, acct, at(D, "23:00"))));
+      const hold = planner.holds.find((h) => h.subject === "Masterclass winner");
+      expect(hold?.reason).toMatch(/marginal cost per purchase PHP 500\.00 against a PHP 400\.00 limit/);
+      expect(hold).toMatchObject({ category: "economics", metrics: { verdict: "hold", increaseRecordId: d.recordId } });
+      expect(planner.moves.filter((m) => m.metaId === SCALE && m.kind === "budget_increase")).toEqual([]);
     } finally {
-      await db()`update insights_daily set actions = '{"purchase":3}' where brand_id = ${brand} and object_meta_id = ${SCALE} and date = '2026-12-09'`;
-      await db()`delete from proposals where id = ${prop.id}`;
+      await reviewPurchases([4, 4, 3]);
     }
   });
+
+  it.each([[15, "increase_allowed", "supported", "passed"], [12, "hold", "contradicted", "held"], [11, "hold", "contradicted", "held"], [10, "no_further_increase", "contradicted", "held"]] as const)(
+    "after PHP 4,000 and %i purchases, planner, learning and the morning summary all say %s", async (purchases, verdict, label, status) => {
+      const third = Math.floor(purchases / 3);
+      await reviewPurchases([third + (purchases % 3 > 0 ? 1 : 0), third + (purchases % 3 > 1 ? 1 : 0), third]);
+      try {
+        const d = await increase(`cycle:each:${purchases}`, at("2026-12-06", "10:00"), at("2026-12-09", "10:00"));
+        await setNow(at(D, "23:05"));
+        await runDailyLearning(brand, at(D, "23:05"), { caller: "test" });
+        expect((await decisionRow(d.id)).outcome).toMatchObject({ verdict, assessment_version: 1 });
+        expect((await decisionRow(d.id)).outcome_label).toBe(label);
+        const e = await sys((tx) => decisionEvidence(tx, brand, acct, at("2026-12-13", "12:00")));
+        const seen = [...e.allowedMoves.map((m) => m.metrics), ...e.holds.map((h) => h.metrics ?? {})].find((x) => x.increaseRecordId === d.recordId) as { verdict: string };
+        expect(seen.verdict).toBe(verdict);
+        const m = await sys((tx) => publishMorningSummary(tx, brand, at("2026-12-13", "08:00")));
+        expect(m.increases[0]).toMatchObject({ status, verdict });
+        if (purchases <= 10) expect(m.increases[0].marginalCpp).toBeNull();
+      } finally {
+        await reviewPurchases([4, 4, 3]);
+      }
+    });
 
   it("a later plan sees the earlier lesson", async () => {
     await increase("cycle:lesson", at("2026-12-06", "10:00"), at("2026-12-09", "10:00"));
@@ -355,6 +388,17 @@ describe("the morning summary", () => {
     expect(JSON.stringify(s)).not.toMatch(/nothing (was )?sent/i);
     expect(s.exceptions).toContain("Last night's plan for act_second: 1 ran, 1 expired without running");
     expect(s.exceptions).not.toContain("Last night's plan for act_second expired without running");
+  });
+
+  it("an expired increase shows no verdict figures, only its reason", async () => {
+    const reason = "The review horizon ended without enough evidence, so it is held and not raised again.";
+    const a = { version: 1, verdict: "increase_allowed" as const, failed: [], extraSpendMinor: PHP(1000), extraPurchases: 5, marginalCpp: { spendMinor: PHP(1000), purchases: 5 },
+      marginalCppDisplayMinor: PHP(200), pooledCppDisplayMinor: PHP(267), extraContributionMinor: PHP(2000), explanation: reason };
+    await seed.increase({ adset: SCALE, previous: PHP(1000), next: PHP(1200), effectiveAt: at("2026-12-04", "10:00"), status: "expired", baseline: { from: "2026-12-01", to: "2026-12-03", spend: PHP(3000), purchases: 10 }, assessment: a });
+    const s = await sys((tx) => publishMorningSummary(tx, brand, at(D, "08:00")));
+    expect(s.increases).toEqual([expect.objectContaining({ adsetMetaId: SCALE, name: "Masterclass winner", status: "expired", verdict: null, marginalCpp: null, extraContribution: null, reason })]);
+    expect(s.increases[0].text).toContain(reason);
+    expect(s.text).toContain(reason);
   });
 
   it("calls a finished plan that sent nothing \"Finished, nothing sent\", not \"Ran\" (R30)", async () => {

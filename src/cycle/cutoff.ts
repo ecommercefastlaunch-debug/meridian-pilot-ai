@@ -497,6 +497,10 @@ const afterExecuted = (c: RunCtx, a: PlanActionRow, proposalId: string) => recor
 
 const DECISION_KIND: Record<string, DecisionInput["kind"]> = { pause: "pause", resume: "resume", budget_decrease: "reduce", budget_increase: "increase", launch_test: "launch_test" };
 
+/** A promotion's increase is a "promote" decision; learning labels both kinds from the increase record its proposal made. */
+const decisionKind = (a: PlanActionRow): DecisionInput["kind"] =>
+  a.kind === "budget_increase" && (a.evidence ?? {}).rule === "promote" ? "promote" : DECISION_KIND[a.kind] ?? "no_action";
+
 /**
  * A decision per executed action, looked at again after the conversion lag; queued for Notion by recordDecision.
  * The change already ran: if the record cannot be saved the owner is told, and the action stays executed.
@@ -518,7 +522,7 @@ async function recordCycleDecision(c: RunCtx, a: PlanActionRow, proposalId: stri
   await withSystem(async (tx) => {
     const s = await getSettings(tx, c.brandId);
     await recordDecision(tx, {
-      brandId: c.brandId, key: `cycle:${a.id}`, kind: DECISION_KIND[a.kind] ?? "no_action", adAccountId: c.plan.adAccountMetaId, campaignMetaId: a.campaignMetaId, adsetMetaId: a.adsetMetaId,
+      brandId: c.brandId, key: `cycle:${a.id}`, kind: decisionKind(a), adAccountId: c.plan.adAccountMetaId, campaignMetaId: a.campaignMetaId, adsetMetaId: a.adsetMetaId,
       postId: a.postId, testId, rationale: a.reason ?? a.kind, evidence: { ...(a.evidence ?? {}), plan_id: c.plan.id, plan_version: c.plan.version, move_id: a.moveId },
       oldValue: a.previous, newValue: a.proposed, budgetChangeMinor: a.spendImpactMinor, currency: c.plan.currency, ruleRef: `cycle:${a.moveId ?? a.kind}`,
       policyVersion: c.plan.policyVersionId, source: "loop", status: "executed", proposalId, nextEvaluationAt: new Date(c.now.getTime() + s.conversionLagHours * 3_600_000), createdAt: c.now,

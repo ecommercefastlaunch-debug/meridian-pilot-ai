@@ -191,7 +191,7 @@ describe("the standing authorization's stop conditions (I5)", () => {
     await setStop(PHP(400), 2, null);
     const ev = await sys((tx) => decisionEvidence(tx, brand, acct, NOON));
     expect(ev.allowedMoves.map((m) => m.moveId).sort()).toEqual([`pause:${LOSER}`, `pause:${READY}`, `pause:${TEST}`].sort());
-    expect(ev.holds).toContainEqual({ subject: "Stopped", reason: "Stopped: cost per purchase above PHP 400.00 for 2 days. No budget increase, resume or new test is offered for this account until results recover or you change the authorization." });
+    expect(ev.holds).toContainEqual(expect.objectContaining({ subject: "Stopped", reason: "Stopped: cost per purchase above PHP 400.00 for 2 days. No budget increase, resume or new test is offered for this account until results recover or you change the authorization." }));
     const { rejected } = await submit([`pause:${TEST}`, `budget_increase:${READY}`, `launch_test:${asset}`]);
     expect(rejected.map((r) => r.move_id).sort()).toEqual([`budget_increase:${READY}`, `launch_test:${asset}`].sort());
   });

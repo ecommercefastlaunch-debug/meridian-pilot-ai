@@ -3,6 +3,7 @@ import { ThumbImg } from "@/ui/thumb-img";
 import { SubmitButton } from "@/ui/submit-button";
 import type { CycleActionView, CyclePlanView } from "@/ui/autopilot-data";
 import { approveAction, approveAll, cancelAction, disapproveAction, disapproveAll, editPlanAction, runApprovedNowAction } from "@/app/b/[brandId]/autopilot/actions";
+import { verdictWords, type BusinessVerdict } from "@/autopilot/economics";
 import { amount, change, chip, clock, effect, endDateLine, headline, isReviewState, notionUrl, ranNotice, settledReason, undispatched, when } from "./labels";
 
 const LEVEL = { campaign: "Campaign", adset: "Ad set", ad: "Ad" } as const;
@@ -11,11 +12,15 @@ const LEVEL = { campaign: "Campaign", adset: "Ad set", ad: "Ad" } as const;
 const METRICS: Array<[string, string, "money" | "count" | "ratio"]> = [
   ["spendMinor", "Spend", "money"], ["purchases", "Purchases", "count"], ["cppMinor", "Cost per purchase", "money"], ["incrementalCppMinor", "Cost per extra purchase", "money"],
   ["maxCppMinor", "Cost per purchase limit", "money"], ["minRoas", "ROAS floor", "ratio"], ["extraSpendMinor", "Extra spend", "money"], ["extraPurchases", "Extra purchases", "count"],
+  ["incrementalContributionMinor", "Extra contribution", "money"],
 ];
+/** The one stored verdict on the ad set's last increase (moves.ts copies it from the record; absent while unmeasured). */
+const VERDICTS: BusinessVerdict[] = ["increase_allowed", "hold", "reverse", "no_further_increase", "profit_unverified"];
 
 function metrics(e: Record<string, unknown> | null, currency: string | null): Array<[string, string]> {
   if (!e) return [];
   const out: Array<[string, string]> = [];
+  if (typeof e.verdict === "string" && (VERDICTS as string[]).includes(e.verdict)) out.push(["Verdict", verdictWords(e.verdict as BusinessVerdict)]);
   for (const [k, label, kind] of METRICS) {
     const v = e[k];
     if (v === null || v === undefined || v === "") continue;

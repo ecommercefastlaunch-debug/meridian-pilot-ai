@@ -17,18 +17,6 @@
         "dailyBudgetMinor": "500000n",
         "reserveMinor": "0n",
         "testDailyMinor": "30000n",
-        "thresholds": {
-          "currency": "PHP",
-          "contributionBeforeAdsMinor": "60000n",
-          "maxCppMinor": "40000n",
-          "minRoas": 1.5,
-          "basis": "verified",
-          "note": "Max cost per purchase PHP 400.00 = PHP 600.00 per order before ads - PHP 200.00 desired contribution.",
-          "minRoasRatio": {
-            "num": "60000n",
-            "den": "40000n"
-          }
-        },
         "scaling": [
           {
             "adsetMetaId": "as_win",
@@ -78,6 +66,18 @@
               "valueMinor": "900000n",
               "days": 3,
               "matured": true
+            },
+            "thresholds": {
+              "currency": "PHP",
+              "contributionBeforeAdsMinor": "60000n",
+              "maxCppMinor": "40000n",
+              "minRoas": 1.5,
+              "basis": "verified",
+              "note": "Max cost per purchase PHP 400.00 = PHP 600.00 per order before ads - PHP 200.00 desired contribution.",
+              "minRoasRatio": {
+                "num": "60000n",
+                "den": "40000n"
+              }
             }
           }
         ],
@@ -109,18 +109,6 @@
         "dailyBudgetMinor": "500000n",
         "reserveMinor": "0n",
         "testDailyMinor": "30000n",
-        "thresholds": {
-          "currency": "PHP",
-          "contributionBeforeAdsMinor": "60000n",
-          "maxCppMinor": "40000n",
-          "minRoas": 1.5,
-          "basis": "verified",
-          "note": "Max cost per purchase PHP 400.00 = PHP 600.00 per order before ads - PHP 200.00 desired contribution.",
-          "minRoasRatio": {
-            "num": "60000n",
-            "den": "40000n"
-          }
-        },
         "scaling": [
           {
             "adsetMetaId": "as_win",
@@ -172,6 +160,18 @@
               "valueMinor": "720000n",
               "days": 3,
               "matured": true
+            },
+            "thresholds": {
+              "currency": "PHP",
+              "contributionBeforeAdsMinor": "60000n",
+              "maxCppMinor": "40000n",
+              "minRoas": 1.5,
+              "basis": "verified",
+              "note": "Max cost per purchase PHP 400.00 = PHP 600.00 per order before ads - PHP 200.00 desired contribution.",
+              "minRoasRatio": {
+                "num": "60000n",
+                "den": "40000n"
+              }
             }
           }
         ],
@@ -203,18 +203,6 @@
         "dailyBudgetMinor": "500000n",
         "reserveMinor": "0n",
         "testDailyMinor": "30000n",
-        "thresholds": {
-          "currency": "PHP",
-          "contributionBeforeAdsMinor": "60000n",
-          "maxCppMinor": "40000n",
-          "minRoas": 1.5,
-          "basis": "verified",
-          "note": "Max cost per purchase PHP 400.00 = PHP 600.00 per order before ads - PHP 200.00 desired contribution.",
-          "minRoasRatio": {
-            "num": "60000n",
-            "den": "40000n"
-          }
-        },
         "scaling": [],
         "tests": [
           {
@@ -240,8 +228,19 @@
               "fetchedAt": "2026-12-12T04:00:00.000Z"
             },
             "verdict": null,
-            "otherOffer": false,
-            "baseline": null
+            "baseline": null,
+            "thresholds": {
+              "currency": "PHP",
+              "contributionBeforeAdsMinor": "60000n",
+              "maxCppMinor": "40000n",
+              "minRoas": 1.5,
+              "basis": "verified",
+              "note": "Max cost per purchase PHP 400.00 = PHP 600.00 per order before ads - PHP 200.00 desired contribution.",
+              "minRoasRatio": {
+                "num": "60000n",
+                "den": "40000n"
+              }
+            }
           }
         ],
         "candidates": [],
@@ -271,18 +270,6 @@
         "dailyBudgetMinor": "500000n",
         "reserveMinor": "0n",
         "testDailyMinor": "30000n",
-        "thresholds": {
-          "currency": "PHP",
-          "contributionBeforeAdsMinor": "60000n",
-          "maxCppMinor": "40000n",
-          "minRoas": 1.5,
-          "basis": "verified",
-          "note": "Max cost per purchase PHP 400.00 = PHP 600.00 per order before ads - PHP 200.00 desired contribution.",
-          "minRoasRatio": {
-            "num": "60000n",
-            "den": "40000n"
-          }
-        },
         "scaling": [],
         "tests": [],
         "candidates": [
@@ -348,18 +335,6 @@
         "dailyBudgetMinor": "500000n",
         "reserveMinor": "0n",
         "testDailyMinor": "30000n",
-        "thresholds": {
-          "currency": "PHP",
-          "contributionBeforeAdsMinor": "60000n",
-          "maxCppMinor": "40000n",
-          "minRoas": 1.5,
-          "basis": "verified",
-          "note": "Max cost per purchase PHP 400.00 = PHP 600.00 per order before ads - PHP 200.00 desired contribution.",
-          "minRoasRatio": {
-            "num": "60000n",
-            "den": "40000n"
-          }
-        },
         "scaling": [
           {
             "adsetMetaId": "as_lose",
@@ -409,6 +384,18 @@
               "valueMinor": "0n",
               "days": 3,
               "matured": true
+            },
+            "thresholds": {
+              "currency": "PHP",
+              "contributionBeforeAdsMinor": "60000n",
+              "maxCppMinor": "40000n",
+              "minRoas": 1.5,
+              "basis": "verified",
+              "note": "Max cost per purchase PHP 400.00 = PHP 600.00 per order before ads - PHP 200.00 desired contribution.",
+              "minRoasRatio": {
+                "num": "60000n",
+                "den": "40000n"
+              }
             }
           },
           {
@@ -459,6 +446,18 @@
               "valueMinor": "900000n",
               "days": 3,
               "matured": true
+            },
+            "thresholds": {
+              "currency": "PHP",
+              "contributionBeforeAdsMinor": "60000n",
+              "maxCppMinor": "40000n",
+              "minRoas": 1.5,
+              "basis": "verified",
+              "note": "Max cost per purchase PHP 400.00 = PHP 600.00 per order before ads - PHP 200.00 desired contribution.",
+              "minRoasRatio": {
+                "num": "60000n",
+                "den": "40000n"
+              }
             }
           }
         ],

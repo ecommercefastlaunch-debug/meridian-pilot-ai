@@ -162,7 +162,7 @@ describe("the increase record", () => {
       expect(await record()).toMatchObject({ status: "held", statusReason: "The purchase event changed after this increase, so it is not measured", assessment: null });
       // the plan shows the record's own reason
       const r = await moves(at("2026-12-12", "12:00"));
-      expect(r.holds).toContainEqual({ subject: NAME, reason: EVENT_CHANGED });
+      expect(r.holds).toContainEqual(expect.objectContaining({ subject: NAME, reason: EVENT_CHANGED }));
     } finally {
       await db()`update autopilot_settings set goal_event = 'PURCHASE' where brand_id = ${brand}`;
     }
@@ -180,7 +180,7 @@ describe("the increase record", () => {
     const r = await moves(at("2026-12-08", "12:00"));
     expect(r.moves.some((m) => m.kind === "budget_increase")).toBe(false);
     expect(r.holds.some((h) => /still being measured; review due 2026-12-12\./.test(h.reason))).toBe(true);
-    expect(r.holds).toContainEqual({ subject: NAME, reason: `The last increase on ${NAME} is still being measured; review due 2026-12-12.` });
+    expect(r.holds).toContainEqual(expect.objectContaining({ subject: NAME, reason: `The last increase on ${NAME} is still being measured; review due 2026-12-12.` }));
   });
 
   it("an old rollback never overwrites a human change", async () => {
@@ -193,7 +193,7 @@ describe("the increase record", () => {
     await db()`update meta_objects set daily_budget_minor = 130000 where meta_id = ${INC}`;
     const later = await moves(at("2026-12-12", "12:00"));
     expect(later.moves.some((m) => m.kind === "budget_decrease")).toBe(false);
-    expect(later.holds).toContainEqual({ subject: NAME, reason: "Its budget is no longer what the increase set, so the old amount is not restored." });
+    expect(later.holds).toContainEqual(expect.objectContaining({ subject: NAME, reason: "Its budget is no longer what the increase set, so the old amount is not restored." }));
   });
 
   it("a reversal that runs restores the last verified amount and marks the record reversed", async () => {
@@ -253,7 +253,7 @@ describe("the increase record", () => {
       expect(await sys((tx) => adoptLegacyIncreases(tx, brand, at("2026-12-12", "12:00")))).toBe(0);
       const r = await moves(at("2026-12-12", "12:00"));
       expect(r.moves.some((m) => m.metaId === "as_leg_conflict")).toBe(false);
-      expect(r.holds).toContainEqual({ subject: "Legacy conflict", reason: "No verified record of the last increase on Legacy conflict, so it is not raised or reversed automatically." });
+      expect(r.holds).toContainEqual(expect.objectContaining({ subject: "Legacy conflict", reason: "No verified record of the last increase on Legacy conflict, so it is not raised or reversed automatically." }));
     } finally {
       await db()`update discovery_tests set state = 'cancelled' where brand_id = ${brand} and idempotency_key like 'inc:as_leg_%'`;
     }

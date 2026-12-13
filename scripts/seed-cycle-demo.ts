@@ -146,7 +146,9 @@ async function seedPlan(tx: Tx, B: string, date: string, authId: string, policyV
       id: ids.raise, kind: "budget_increase", level: "adset", metaId: "lib_adset_main", campaign: "lib_campaign_evergreen", adset: "lib_adset_main", assetId: null,
       previous: { dailyBudgetMinor: mainBudget.toString() }, proposed: { dailyBudgetMinor: raised.toString() }, impact: raised - mainBudget, priority: 3,
       reason: "Broad PH (DEMO) made 9 purchases at PHP 410 each over the last 7 days, under the PHP 650 cost per purchase limit. Raise its daily budget by 20%.",
-      evidence: { rule: "marginal", verdict: "profitable", spendMinor: "369000", purchases: 9, cppMinor: "41000", maxCppMinor: "65000", minRoas: 1.6 },
+      // the shape moves.ts gives a scaling increase: the stored verdict of the last increase's review and its figures (DEMO)
+      evidence: { rule: "increase", increaseKind: "increase", verdict: "increase_allowed", assessmentVersion: 1, failed: [], extraSpendMinor: "90000", extraPurchases: 3, incrementalCppMinor: "30000",
+        incrementalContributionMinor: "105000", spendMinor: "369000", purchases: 9, cppMinor: "41000", maxCppMinor: "65000", minRoas: 1.6 },
       preconditions: pre(main),
     },
     {

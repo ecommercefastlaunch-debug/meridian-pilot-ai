@@ -4,12 +4,14 @@ import { formatMoney } from "@/lib/money";
 import { effectivePolicy } from "@/domain/policy";
 import { EVENT_ACTION_TYPE } from "@/domain/measurement";
 import { addDaysLocal, localDate } from "@/domain/slots";
-import { CurrencyError, currentEconomics, performance, thresholds, type Thresholds, type Window as EconWindow } from "@/autopilot/economics";
+import { CurrencyError, currentEconomics, performance, thresholds, verdictWords, type BusinessVerdict, type Thresholds, type Window as EconWindow } from "@/autopilot/economics";
 import { queueNotion } from "@/autopilot/notion-outbox";
 import { getSettings } from "@/autopilot/settings";
 import { manilaAt, manilaDate, type Routine } from "./clock";
 import { missedSlots } from "./runs";
 import { finishedOutcome } from "./outcome";
+import { recentIncreases, type IncreaseStatus } from "./increases";
+import { MEASURED } from "./moves";
 
 /**
  * The 8 AM summary. It tells RD what happened since yesterday: whether the data is fresh, what each account
@@ -51,8 +53,16 @@ export interface MorningSummary {
   missedSlots: Array<{ routine: string; slot: string; account?: string }>;
   exceptions: string[];
   researchCount: number;
+  /**
+   * Budget increases that took effect in the last 14 days, with the one stored verdict. Only a measured review (passed, held,
+   * reversed) shows a verdict and figures; an unresolved or expired one shows none, and `reason` says why.
+   */
+  increases: Array<{ adsetMetaId: string; name: string; status: IncreaseStatus; verdict: BusinessVerdict | null; marginalCpp: string | null; extraContribution: string | null; reviewDueAt: string; reason: string | null; text: string }>;
   text: string;
 }
+
+const INCREASE_DAYS = 14;
+const STATUS_WORDS: Record<IncreaseStatus, string> = { unresolved: "Being measured", passed: "Passed", held: "Held", reversed: "Reversed", expired: "Expired" };
 
 const ROUTINE_WORD: Record<Routine, string> = { refresh: "data refresh", morning_summary: "morning summary", plan: "noon plan", publish: "evening publish", cutoff: "10 PM cutoff", learning: "learning pass" };
 const PLAN_RESULT: Record<string, string> = { done: "Ran", expired: "Expired", no_authority: "Skipped", draft: "Not published", superseded: "Replaced", published: "Waiting for cutoff", review_closed: "Locked", executing: "Locked" };
@@ -177,9 +187,27 @@ export async function publishMorningSummary(tx: Db, brandId: string, now: Date):
 
   const [r] = await tx<{ n: number }[]>`select count(*)::int as n from study_videos where brand_id = ${brandId} and status = 'reviewed' and reviewed_at >= ${new Date(now.getTime() - 24 * 3_600_000)} and reviewed_at <= ${now}`;
 
-  const text = summaryText(date, yesterday, receipts, exceptions);
+  // increases being measured or reviewed: the stored record, never a recomputed verdict
+  const increases: MorningSummary["increases"] = [];
+  for (const x of await recentIncreases(tx, brandId, new Date(now.getTime() - INCREASE_DAYS * 86_400_000), now)) {
+    const a = MEASURED.includes(x.status) ? x.assessment : null;
+    const f = (v: bigint | null | undefined) => (v === null || v === undefined ? null : formatMoney(v, x.currency));
+    const verdict = a?.verdict ?? null;
+    const marginalCpp = f(a?.marginalCppDisplayMinor);
+    const extraContribution = f(a?.extraContributionMinor);
+    const change = `${f(x.previousBudgetMinor)} to ${f(x.newBudgetMinor)} a day`;
+    const text = x.status === "unresolved"
+      ? `${x.name}: raised ${change}, being measured; review due ${localDate(x.accountTimezone, x.reviewDueAt)}`
+      : verdict
+        ? `${x.name}: raised ${change}. ${STATUS_WORDS[x.status]}: ${verdictWords(verdict)}, marginal cost per purchase ${marginalCpp ?? "none (no extra purchases)"}, extra contribution ${extraContribution ?? "unverified"}`
+        : `${x.name}: raised ${change}. ${STATUS_WORDS[x.status]}: ${x.statusReason ?? "not measured"}`;
+    increases.push({ adsetMetaId: x.budgetOwnerMetaId, name: x.name, status: x.status, verdict, marginalCpp, extraContribution, reviewDueAt: x.reviewDueAt.toISOString(),
+      reason: x.status === "unresolved" ? null : x.statusReason, text });
+  }
+
+  const text = summaryText(date, yesterday, receipts, exceptions, increases);
   const summary: MorningSummary = {
-    date, generatedAt: now.toISOString(), coverage, yesterday, receipts, missedSlots: missed.map((m) => ({ routine: m.routine, slot: m.slot.toISOString(), ...(m.account ? { account: m.account } : {}) })), exceptions, researchCount: r.n, text,
+    date, generatedAt: now.toISOString(), coverage, yesterday, receipts, missedSlots: missed.map((m) => ({ routine: m.routine, slot: m.slot.toISOString(), ...(m.account ? { account: m.account } : {}) })), exceptions, researchCount: r.n, increases, text,
   };
   const body = jsonSafe(summary) as Record<string, unknown>;
   await tx`insert into cycle_summaries (brand_id, kind, cycle_date, body) values (${brandId}, 'morning', ${date}::date, ${tx.json(body as never)})
@@ -196,13 +224,14 @@ export async function publishMorningSummary(tx: Db, brandId: string, now: Date):
   return summary;
 }
 
-function summaryText(date: string, yesterday: MorningSummary["yesterday"], receipts: MorningSummary["receipts"], exceptions: string[]): string {
+function summaryText(date: string, yesterday: MorningSummary["yesterday"], receipts: MorningSummary["receipts"], exceptions: string[], increases: MorningSummary["increases"]): string {
   const lines = [`Morning summary for ${date}`];
   for (const y of yesterday) {
     lines.push(`${y.name}, ${y.date}: spend ${y.spend}, ${y.purchases} purchase(s), CPP ${y.cpp ?? "n/a"}, ROAS ${y.roas ?? "n/a"}, contribution ${y.contribution ?? "unverified"}`);
   }
   if (receipts.length === 0) lines.push("Last night: no plan ran.");
   for (const p of receipts) lines.push(`Last night, ${p.account}: ${p.result}. ${p.actions.map((a) => `${a.kind} ${a.status.toLowerCase()}`).join(", ") || "No actions"}`);
+  for (const x of increases) lines.push(`Increase: ${x.text}`);
   if (exceptions.length) lines.push(`Needs attention: ${exceptions.join("; ")}`);
   return lines.join("\n");
 }

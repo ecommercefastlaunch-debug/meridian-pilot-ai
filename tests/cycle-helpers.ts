@@ -145,7 +145,7 @@ export function cycleSeed(brand: string, acct: string, ids: DemoIds, fetchedAt: 
       returning id`;
     const s = await sys((tx) => getSettings(tx, brand));
     const r = reviewSchedule("Asia/Manila", o.effectiveAt, s.conversionLagHours, s.reviewHorizonDays);
-    const [t] = await db()<{ id: string }[]>`select id from discovery_tests where brand_id = ${brand} and adset_meta_id = ${o.adset} order by created_at desc limit 1`;
+    const [t] = await db()<{ id: string; offer_id: string | null }[]>`select id, offer_id from discovery_tests where brand_id = ${brand} and adset_meta_id = ${o.adset} order by created_at desc limit 1`;
     const status = o.status ?? "unresolved";
     const days = Math.round((Date.parse(`${o.baseline.to}T00:00:00Z`) - Date.parse(`${o.baseline.from}T00:00:00Z`)) / 86_400_000) + 1;
     try {
@@ -153,7 +153,7 @@ export function cycleSeed(brand: string, acct: string, ids: DemoIds, fetchedAt: 
         insert into increase_records (brand_id, ad_account_meta_id, budget_owner_meta_id, proposal_id, test_id, kind, previous_budget_minor, new_budget_minor, currency, effective_at,
           account_timezone, offer_id, economics_version, attribution_basis, baseline_from, baseline_to, baseline_days, baseline_spend_minor, baseline_purchases, baseline_value_minor,
           review_from, review_to, review_due_at, horizon_ends_at, status, status_reason, assessment, resolved_at)
-        values (${brand}, ${acct}, ${o.adset}, ${p.id}, ${t?.id ?? null}, 'increase', ${o.previous}, ${o.next}, 'PHP', ${o.effectiveAt}, 'Asia/Manila', ${ids.offers.masterclass}, 1,
+        values (${brand}, ${acct}, ${o.adset}, ${p.id}, ${t?.id ?? null}, 'increase', ${o.previous}, ${o.next}, 'PHP', ${o.effectiveAt}, 'Asia/Manila', ${t?.offer_id ?? ids.offers.masterclass}, 1,
           'event=purchase;revenue=collected;lag_hours=72', ${o.baseline.from}, ${o.baseline.to}, ${days}, ${o.baseline.spend}, ${o.baseline.purchases}, ${BigInt(o.baseline.purchases) * 60_000n},
           ${r.reviewFrom}, ${r.reviewTo}, ${r.reviewDueAt}, ${r.horizonEndsAt}, ${status}, ${o.assessment?.explanation ?? null},
           ${o.assessment ? db().json(jsonSafe(o.assessment) as never) : null}, ${status === "unresolved" ? null : o.effectiveAt})
@@ -164,7 +164,13 @@ export function cycleSeed(brand: string, acct: string, ids: DemoIds, fetchedAt: 
       throw e;
     }
   };
-  return { insight, adset, discoveryTest, candidate, postCandidate, increase };
+  /** Another offer of this brand with its own verified economics (PHP, costs known): revenue and desired contribution per order. Returns its id. */
+  const secondOffer = async (name: string, revenueMinor: bigint, desiredMinor: bigint): Promise<string> => {
+    const [o] = await db()<{ id: string }[]>`insert into offers (brand_id, name, offer_type, markets, price_minor, currency) values (${brand}, ${name}, 'product', ${["PH"]}, ${revenueMinor}, 'PHP') returning id`;
+    await sys((tx) => saveEconomics(tx, brand, o.id, { currency: "PHP", revenueMinor, costsKnown: true, desiredContributionMinor: desiredMinor, source: "test" }, "test"));
+    return o.id;
+  };
+  return { insight, adset, discoveryTest, candidate, postCandidate, increase, secondOffer };
 }
 
 /**

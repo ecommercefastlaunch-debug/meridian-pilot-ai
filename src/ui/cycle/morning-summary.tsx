@@ -48,6 +48,20 @@ export function MorningSummaryCard({ c }: { c: CycleView }) {
         ) : <p className="mt-1 text-ink-soft">No plan ran.</p>}
       </div>
 
+      {s.increases?.length ? (
+        <div className="mt-3 border-t border-rule pt-3 text-[14px]">
+          <h3 className="font-semibold">Increases being measured</h3>
+          <ul className="mt-1 space-y-1">
+            {s.increases.map((x) => (
+              <li key={`${x.adsetMetaId}:${x.reviewDueAt}`}>
+                <span className="font-medium">{x.name}</span>{" "}
+                <span className="tabular-nums">{x.text.startsWith(`${x.name}: `) ? x.text.slice(x.name.length + 2) : x.text}</span>
+              </li>
+            ))}
+          </ul>
+        </div>
+      ) : null}
+
       {s.exceptions?.length ? (
         <div className="mt-3 border-t border-rule pt-3 text-[14px]">
           <h3 className="font-semibold">Needs attention</h3>

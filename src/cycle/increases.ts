@@ -335,6 +335,31 @@ export async function latestIncrease(tx: Db, brandId: string, budgetOwnerMetaId:
   return r ? toRecord(r) : null;
 }
 
+/** The record of the increase a proposal made, or null when it has none. */
+export async function increaseByProposal(tx: Db, proposalId: string): Promise<IncreaseRecord | null> {
+  const [r] = await tx`select * from increase_records where proposal_id = ${proposalId}`;
+  return r ? toRecord(r) : null;
+}
+
+/** The brand's increases that took effect in [since, now], newest first, with the ad set's name from the mirror. */
+export async function recentIncreases(tx: Db, brandId: string, since: Date, now: Date): Promise<Array<IncreaseRecord & { name: string }>> {
+  const rows = await tx`
+    select r.*, (select o.name from meta_objects o where o.brand_id = r.brand_id and o.meta_id = r.budget_owner_meta_id limit 1) as adset_name
+    from increase_records r where r.brand_id = ${brandId} and r.effective_at >= ${since} and r.effective_at <= ${now}
+    order by r.effective_at desc, r.id`;
+  return rows.map((r) => ({ ...toRecord(r), name: (r.adset_name as string | null) ?? (r.budget_owner_meta_id as string) }));
+}
+
+/** The thresholds a record was judged with: its stored economics version when still on record, else the offer's current ones. Null: none, or another currency. */
+export async function recordThresholds(tx: Db, r: Pick<IncreaseRecord, "offerId" | "economicsVersion" | "currency">): Promise<Thresholds | null> {
+  if (!r.offerId) return null;
+  const econ = (r.economicsVersion !== null ? await economicsVersion(tx, r.offerId, r.economicsVersion) : null) ?? await currentEconomics(tx, r.offerId);
+  try { return econ ? thresholds(econ, r.currency) : null; } catch (e) {
+    if (e instanceof CurrencyError) return null;
+    throw e;
+  }
+}
+
 // ------------------------------------------------------------------------------------------ legacy increases
 
 /**

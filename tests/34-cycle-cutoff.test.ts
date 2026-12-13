@@ -1595,7 +1595,7 @@ describe("promotion end date and unknown writes (task 8)", () => {
     // past the cooldown, the next plan holds the ad set: no verified record
     const e = await sys((tx) => decisionEvidence(tx, brand, acct, at("2026-12-15", "12:00")));
     expect(e.allowedMoves.some((m) => m.metaId === READY && (m.kind === "budget_increase" || m.kind === "budget_decrease"))).toBe(false);
-    expect(e.holds).toContainEqual({ subject: "Cutoff ready test", reason: "No verified record of the last increase on Cutoff ready test, so it is not raised or reversed automatically." });
+    expect(e.holds).toContainEqual(expect.objectContaining({ subject: "Cutoff ready test", reason: "No verified record of the last increase on Cutoff ready test, so it is not raised or reversed automatically." }));
   });
 
   it("an unknown write that did not apply is released", async () => {
