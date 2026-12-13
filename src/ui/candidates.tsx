@@ -1,4 +1,4 @@
-import { NEXT_TO_TEST, NO_PREVIEW, REVIEW_CANDIDATE, SOURCE_LABEL, STATUS, thumbAttrs, type CandidateRow } from "@/ui/candidates-data";
+import { EXPLORE_NOTE, NEXT_TO_TEST, NO_PREVIEW, REVIEW_CANDIDATE, SOURCE_LABEL, STATUS, thumbAttrs, type CandidateRow } from "@/ui/candidates-data";
 
 /**
  * "Next to test" (decision D20): the stored candidates in the noon plan's order, read only. One row each: its picture, then
@@ -24,6 +24,7 @@ export function NextToTest({ rows, source }: { rows: CandidateRow[]; source?: st
                   <span className="text-ink-soft">{r.rank}. </span>
                   {r.name}
                 </p>
+                {r.route === "explore" ? <p className="mt-0.5 text-[13px] text-ink-soft">{EXPLORE_NOTE}</p> : null}
                 <dl className="mt-2 grid gap-x-4 gap-y-1 sm:grid-cols-[9rem_1fr]">
                   <Pair label="Source">{SOURCE_LABEL[r.source]}</Pair>
                   {r.organic ? <Pair label="Organic signal">{r.organic}</Pair> : null}

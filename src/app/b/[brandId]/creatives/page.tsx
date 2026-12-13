@@ -19,7 +19,7 @@ import { createReuseAction } from "@/app/actions-launch";
 import { postSource } from "@/reuse/post";
 import { appNow } from "@/lib/clock";
 import { manilaDate } from "@/cycle/clock";
-import { candidatesSyncedAt, nextToTest, sourceLine } from "@/ui/candidates-data";
+import { candidateSources, nextToTest, sourceLine } from "@/ui/candidates-data";
 import { NextToTest } from "@/ui/candidates";
 
 const PAGE_SIZE = 50;
@@ -150,7 +150,7 @@ export default async function CreativeLibrary({ params, searchParams }: { params
     const [dl] = await tx<{ active: number; paused: number }[]>`select count(*) filter (where status in ('queued','downloading'))::int as active, count(*) filter (where status = 'paused')::int as paused from media_downloads where brand_id = ${brandId}`;
     // "Next to test": the stored candidates as the noon plan reads them, read only (decision D20)
     const now = await appNow(tx);
-    const next = { rows: await nextToTest(tx, brandId, scope.accountIds, now), source: sourceLine(await candidatesSyncedAt(tx, brandId, scope.accountIds), manilaDate(now)) };
+    const next = { rows: await nextToTest(tx, brandId, scope.accountIds, now), source: sourceLine(await candidateSources(tx, brandId, manilaDate(now))) };
     return { lib, coverage, campaigns, ready: new Map(ready.map((r) => [r.video_id, r.n])), dl, next };
   });
   const { lib, coverage } = data;

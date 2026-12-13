@@ -1,10 +1,20 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { db, sys } from "./helpers";
-import { at, cycleBrand, cycleSeed } from "./cycle-helpers";
-import { ORGANIC_POST_DELETED } from "@/autopilot/discovery";
-import { INSTAGRAM_OFF } from "@/reuse/instagram";
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { at, cycleBrand, cycleSeed, setNow } from "./cycle-helpers";
+import { jsonSafe } from "@/lib/json";
+import { NextToTest } from "@/ui/candidates";
+import { creativeRefusedReason, ORGANIC_ACCESS_LOST, ORGANIC_POST_DELETED } from "@/autopilot/discovery";
+import { INSTAGRAM_OFF, said } from "@/reuse/instagram";
+import { decisionEvidence, movesInputFor, offeredCandidates } from "@/cycle/evidence";
+import { allowedMoves } from "@/cycle/moves";
+import { buildCards, ask } from "@/autopilot/chat";
+import { setAgentProvider } from "@/agents/llm";
+import { resetEnvCache } from "@/lib/env";
 import {
-  blocked, NEXT_TO_TEST, nextToTest, NO_PREVIEW, RETIRED_LABEL, REVIEW_CANDIDATE, SLOT_NEXT_PLAN, SLOT_WAITING, slotTonight, SOURCE_LABEL, sourceLine, STATUS, thumbAttrs,
+  blocked, candidateSources, EXPLORE_NOTE, NEXT_TO_TEST, nextToTest, NO_PREVIEW, RETIRED_LABEL, REVIEW_CANDIDATE, SLOT_NEXT_PLAN, SLOT_NOT_SET_UP, SLOT_WAITING, slotTonight, SOURCE_LABEL,
+  sourceLine, STATUS, thumbAttrs, type CandidateRow,
 } from "@/ui/candidates-data";
 
 /**
@@ -13,7 +23,7 @@ import {
  * test database, synthetic names and the example.test picture address.
  */
 const D = "2026-12-12";
-const IG_PIC = "https://scontent.example.test/ig/abc.jpg?oe=1";
+const IG_PIC = "https://scontent.cdninstagram.com/v/t51.demo/abc.jpg?oe=1";
 const MEDIA = "demo_ig_media_59";
 const PHP = (n: number) => BigInt(n * 100);
 let brand: string;
@@ -21,18 +31,21 @@ let acct: string;
 let offer: string;
 let seed: ReturnType<typeof cycleSeed>;
 let driveAsset: string;
+let owner: { id: string; role: "owner" };
 
 /** An Instagram media as the organic sync stores it, and its candidate (key instagram:<media>:<offer>) as refreshCandidates stores it. */
-async function instagramCandidate(o: { rank: number; caption?: string; status?: string; blockedReason?: string | null; thumbnail?: string | null }) {
+async function instagramCandidate(o: { rank: number; caption?: string; status?: string; blockedReason?: string | null; thumbnail?: string | null; media?: string; publishedAt?: Date }) {
+  const media = o.media ?? MEDIA;
+  const published = o.publishedAt ?? at("2026-12-10", "09:00");
   const [src] = await db()<{ id: string }[]>`insert into organic_sources (brand_id, platform, owner_meta_id, access, completeness)
     values (${brand}, 'instagram', 'demo_ig_rd', 'ok', 'complete') on conflict (brand_id, platform, owner_meta_id) do update set access = 'ok' returning id`;
   const caption = o.caption ?? "Three habits that changed my mornings";
   await db()`insert into organic_posts (brand_id, source_row_id, platform, owner_meta_id, source_id, format, caption, thumbnail_url, published_at, eligible, fingerprint, first_seen_at, last_seen_at)
-    values (${brand}, ${src.id}, 'instagram', 'demo_ig_rd', ${MEDIA}, 'image', ${caption}, ${o.thumbnail === undefined ? IG_PIC : o.thumbnail}, ${at("2026-12-10", "09:00")}, true, 'fp59', ${at(D, "00:00")}, ${at(D, "00:00")})`;
-  const organic = { signal: null, standing: { route: "explore", reason: "No organic numbers yet" }, publishedAt: at("2026-12-10", "09:00").toISOString() };
+    values (${brand}, ${src.id}, 'instagram', 'demo_ig_rd', ${media}, 'image', ${caption}, ${o.thumbnail === undefined ? IG_PIC : o.thumbnail}, ${published}, true, ${`fp59:${media}`}, ${at(D, "00:00")}, ${at(D, "00:00")})`;
+  const organic = { signal: null, standing: { route: "explore", reason: "No organic numbers yet" }, publishedAt: published.toISOString() };
   await db()`update autopilot_settings set creative_sources = array_append(creative_sources, 'instagram') where brand_id = ${brand} and not ('instagram' = any(creative_sources))`;
   await db()`insert into discovery_candidates (brand_id, key, source, post_id, offer_id, hook, rank, reasons, status, blocked_reason, organic)
-    values (${brand}, ${`instagram:${MEDIA}:${offer}`}, 'instagram', ${MEDIA}, ${offer}, ${caption}, ${o.rank},
+    values (${brand}, ${`instagram:${media}:${offer}`}, 'instagram', ${media}, ${offer}, ${caption}, ${o.rank},
       ${db().json(["Existing Instagram post: the ad shows the post itself, with its likes and comments", "Organic: no numbers yet, so it is tried on the exploration route"])},
       ${o.status ?? "eligible"}, ${o.blockedReason ?? null}, ${db().json(organic)})`;
 }
@@ -52,6 +65,7 @@ beforeEach(async () => {
   brand = w.brand;
   acct = w.acct;
   offer = w.ids.offers.masterclass;
+  owner = w.owner;
   seed = cycleSeed(brand, acct, w.ids, at(D, "06:00"));
   driveAsset = await seed.candidate("Morning routine", 90);
   await seed.postCandidate("Behind the scenes", 80, "demo_page_rd_59");
@@ -82,10 +96,11 @@ describe("Next to test", () => {
     expect(SOURCE_LABEL).toEqual({ drive: "Drive video", facebook: "Facebook post", instagram: "Instagram post" });
   });
 
-  it("follows the stored ranking, never a ranking of its own, and stops at the limit", async () => {
+  it("follows the stored ranking, never a ranking of its own, and never cuts what the open slots take", async () => {
     await db()`update discovery_candidates set rank = 95 where key = ${`instagram:${MEDIA}:${offer}`}`;
     expect((await view(at(D, "13:00"))).map((r) => r.source)).toEqual(["instagram", "drive", "facebook"]);
-    expect((await view(at(D, "13:00"), 2)).map((r) => r.source)).toEqual(["instagram", "drive"]);
+    // three open slots take all three: a limit of 2 still shows them
+    expect((await view(at(D, "13:00"), 2)).map((r) => r.slot)).toEqual([SLOT_NEXT_PLAN, SLOT_NEXT_PLAN, SLOT_NEXT_PLAN]);
   });
 
   it("a test scheduled tonight shows its start time", async () => {
@@ -155,7 +170,13 @@ describe("Next to test", () => {
     expect(thumbAttrs(ig.thumb!.src)).toEqual({ src: ig.thumb!.src, referrerPolicy: "no-referrer", alt: "", loading: "lazy" });
   });
 
-  it("an Instagram picture that is missing or not https is no picture", async () => {
+  it("an Instagram picture that is missing, not https or not on Meta's picture hosts is no picture", async () => {
+    for (const bad of ["https://scontent.example.test/ig/abc.jpg", "http://scontent.cdninstagram.com/abc.jpg", "https://cdninstagram.com.evil.test/abc.jpg"]) {
+      await db()`update organic_posts set thumbnail_url = ${bad} where source_id = ${MEDIA}`;
+      expect((await view(at(D, "13:00"))).find((r) => r.source === "instagram")!.thumb).toBeNull();
+    }
+    await db()`update organic_posts set thumbnail_url = 'https://scontent-mnl1-1.xx.fbcdn.net/v/abc.jpg' where source_id = ${MEDIA}`;
+    expect((await view(at(D, "13:00"))).find((r) => r.source === "instagram")!.thumb).toEqual({ kind: "meta", src: "https://scontent-mnl1-1.xx.fbcdn.net/v/abc.jpg" });
     await db()`update organic_posts set thumbnail_url = 'javascript:alert(1)' where source_id = ${MEDIA}`;
     expect((await view(at(D, "13:00"))).find((r) => r.source === "instagram")!.thumb).toBeNull();
     await db()`update organic_posts set thumbnail_url = null where source_id = ${MEDIA}`;
@@ -168,7 +189,7 @@ describe("Next to test", () => {
       const tables = await db()<{ tablename: string }[]>`select tablename from pg_tables where schemaname = 'public' order by tablename`;
       const out: string[] = [];
       for (const t of tables) {
-        const [r] = await db().unsafe<{ n: number }[]>(`select count(*)::int as n from "${t.tablename}" x where x::text like '%scontent.example.test%'`);
+        const [r] = await db().unsafe<{ n: number }[]>(`select count(*)::int as n from "${t.tablename}" x where x::text like '%scontent.cdninstagram.com%'`);
         if (r.n) out.push(`${t.tablename}:${r.n}`);
       }
       return out;
@@ -206,8 +227,165 @@ describe("Next to test", () => {
     expect(rows.find((r) => r.source === "drive")!.name).toMatch(/^a video/);
   });
 
-  it("the section names its data source and last sync", async () => {
-    expect(sourceLine(at(D, "18:02"), D)).toBe("Meta and Google Drive, synced 6:02 PM");
-    expect(sourceLine(null, D)).toBe("Meta and Google Drive, not synced yet");
+  it("the section names each source it uses with its own last read, and a lost one says so", async () => {
+    // cycleBrand uses Drive; the seed adds Facebook posts and Instagram
+    const [t] = await db()<{ tenant_id: string }[]>`select tenant_id from brands where id = ${brand}`;
+    const [g] = await db()<{ id: string }[]>`insert into google_connections (tenant_id, kind, environment, identity_email, status) values (${t.tenant_id}, 'fixture', 'demo', 'drive59@example.test', 'active') returning id`;
+    const [tpl] = await db()<{ id: string }[]>`insert into launch_templates (brand_id, offer_id, name, objective, optimization_goal, custom_event_type, conversion_event, ad_account_meta_id, page_meta_id,
+      destination_url, test_daily_budget_minor, currency, timezone) values (${brand}, ${offer}, 'Demo template 59', 'OUTCOME_SALES', 'OFFSITE_CONVERSIONS', 'PURCHASE', 'purchase', ${acct}, 'demo_page_rd',
+      'https://rdmorales.example/masterclass', ${PHP(300)}, 'PHP', 'Asia/Manila') returning id`;
+    await db()`insert into drive_mappings (tenant_id, brand_id, offer_id, connection_id, template_id, folder_id, status) values (${t.tenant_id}, ${brand}, ${offer}, ${g.id}, ${tpl.id}, 'fld59', 'active')`;
+    await db()`insert into drive_cursors (connection_id, drive_key, page_token, updated_at) values (${g.id}, 'user', 'tok59', ${at(D, "18:02")})`;
+    await db()`insert into organic_sources (brand_id, platform, owner_meta_id, access, completeness, last_success_at) values (${brand}, 'facebook', 'demo_page_rd', 'ok', 'complete', ${at("2026-12-11", "12:01")})`;
+    await db()`update organic_sources set access = 'revoked', last_success_at = ${at(D, "18:30")} where brand_id = ${brand} and platform = 'instagram'`;
+    const line = sourceLine(await sys((tx) => candidateSources(tx, brand, D)));
+    expect(line).toBe("Drive: synced 6:02 PM · Facebook posts: synced yesterday 12:01 PM · Instagram: needs reconnecting");
+    // a source the brand does not use is not named
+    await db()`update autopilot_settings set creative_sources = array['drive'] where brand_id = ${brand}`;
+    expect(sourceLine(await sys((tx) => candidateSources(tx, brand, D)))).toBe("Drive: synced 6:02 PM");
+  });
+
+  it("no standing authorization: the offered rows say testing is not set up", async () => {
+    await db()`update cycle_authorizations set revoked_at = ${at("2026-12-11", "09:00")} where brand_id = ${brand}`;
+    const rows = await view(at(D, "13:00"));
+    expect(rows.filter((r) => r.group === "offered").map((r) => r.slot)).toEqual([SLOT_NOT_SET_UP, SLOT_NOT_SET_UP, SLOT_NOT_SET_UP]);
+    expect(SLOT_NOT_SET_UP).toBe("Testing is not set up for this account yet");
+  });
+
+  it("a launch with a material edit still waiting for the owner never reads 'Tonight'", async () => {
+    await plannedLaunch(`cand:${driveAsset}`, at(D, "22:30"));
+    await db()`update plan_actions set material_edit = true, review_status = 'pending' where candidate_key = ${`cand:${driveAsset}`}`;
+    const rows = await view(at(D, "21:00"));
+    expect(rows.some((r) => (r.slot ?? "").startsWith("Tonight"))).toBe(false);
+  });
+
+  it("the risky blocked cases read their stored reasons", async () => {
+    const refusedAt = at("2026-12-11", "22:05");
+    await db()`update discovery_candidates set status = 'blocked', blocked_reason = ${creativeRefusedReason(refusedAt)} where key = ${`cand:${driveAsset}`}`;
+    await db()`update discovery_candidates set status = 'blocked', blocked_reason = ${ORGANIC_ACCESS_LOST} where key = ${"post:demo_page_rd_59:" + offer}`;
+    const carousel = `Meta says this Instagram post can't be promoted: ${said("This carousel has a product tag that can't be used in an ad (DEMO)")}`;
+    await db()`update discovery_candidates set status = 'blocked', blocked_reason = ${carousel} where source = 'instagram'`;
+    const rows = await view(at(D, "13:00"));
+    expect(rows.map((r) => [r.source, r.group, r.slot])).toEqual([["drive", "blocked", null], ["facebook", "blocked", null], ["instagram", "blocked", null]]);
+    expect(rows[0].status).toBe(blocked(creativeRefusedReason(refusedAt)));
+    expect(rows[0].status).toMatch(/^Blocked: Meta refused this creative on Dec 11, 2026/);
+    expect(rows[1].status).toBe("Blocked: Access to this Page was lost; reconnect Meta");
+    expect(rows[2].status).toMatch(/^Blocked: Meta says this Instagram post can't be promoted: This carousel has a product tag/);
+    expect(rows[2].status.length).toBeLessThanOrEqual("Blocked: ".length + 120);
+  });
+
+  it("why it ranks here never repeats the organic and paid sentences shown above it", async () => {
+    await db()`update discovery_candidates set reasons = ${db().json(["Existing Page post: reusing it keeps its likes and comments", "Earlier ads with this post: 2 purchase(s) at about PHP 150.00 each", "Organic: ahead of 80% of 12 videos from the last 30 days (reach 4,200, 3.1% clicked)"])}
+      where key = ${"post:demo_page_rd_59:" + offer}`;
+    const fb = (await view(at(D, "13:00"))).find((r) => r.source === "facebook")!;
+    expect(fb.why).toBe("Existing Page post: reusing it keeps its likes and comments");
+    expect(fb.paid).toBe("Earlier ads with this post: 2 purchase(s) at about PHP 150.00 each");
+  });
+
+  it("the section shows the route in plain words and every picture with no referrer", async () => {
+    const rows = await view(at(D, "13:00"));
+    const html = renderToStaticMarkup(createElement(NextToTest, { rows, source: "Drive: synced 6:02 PM" }));
+    expect(html).toContain(EXPLORE_NOTE);
+    expect(EXPLORE_NOTE).toBe("New or unmeasured post: tried in a reserved slot");
+    expect(html.match(/<img /g)?.length).toBe(1);
+    expect(html).toMatch(/<img[^>]*referrerPolicy="no-referrer"|<img[^>]*referrerpolicy="no-referrer"/);
+    expect(html).toContain(NO_PREVIEW);
+    expect(html).toContain("Drive: synced 6:02 PM");
+    expect(html).not.toMatch(/cand:|post:demo|instagram:demo/);
+  });
+
+  it("the Instagram picture address reaches no connector reply and no chat fact", async () => {
+    await setNow(at(D, "13:00"));
+    const evidence = JSON.stringify(jsonSafe(await sys((tx) => decisionEvidence(tx, brand, acct, at(D, "13:00")))));
+    expect(evidence).toContain(`instagram:${MEDIA}:${offer}`); // the post is in the evidence, its picture is not
+    expect(evidence).not.toContain("cdninstagram");
+    const cards = JSON.stringify(jsonSafe(await sys((tx) => buildCards(tx, brand, "candidates", { account: acct }))));
+    expect(cards).not.toContain("cdninstagram");
+    process.env.CHAT_PROVIDER = "api";
+    resetEnvCache();
+    let seen = "";
+    setAgentProvider({ name: "anthropic", run: async <T,>(req: unknown) => { seen = JSON.stringify(jsonSafe(req)); return { reply: "ok", question: null, actions: [] } as T; } });
+    try {
+      await ask(brand, owner, { threadId: null, clientId: "client-59-ig-picture-0001", text: "What will you test next?", selection: null });
+    } finally {
+      setAgentProvider(null);
+      delete process.env.CHAT_PROVIDER;
+      resetEnvCache();
+    }
+    expect(seen).toContain("facts");
+    expect(seen).not.toContain("cdninstagram");
+  });
+});
+
+describe("Next to test is the plan's own answer", () => {
+  /**
+   * 14 Drive creatives ranked 100..87, two Instagram posts on the exploration route ranked far below them (the newer one is the
+   * one the plan's exploration slot takes), a creative whose broad test already ran (taken), one whose file is gone (no
+   * version) and a Facebook post whose source is switched off. Three open slots, one kept for exploration.
+   */
+  let drives: string[];
+  beforeEach(async () => {
+    await db()`delete from discovery_candidates where brand_id = ${brand}`;
+    await db()`delete from organic_posts where brand_id = ${brand}`;
+    drives = [];
+    for (let k = 0; k < 14; k++) drives.push(await seed.candidate(`Hook ${String(k + 1).padStart(2, "0")}`, 100 - k));
+    await instagramCandidate({ rank: 40, media: "demo_ig_media_59_old", publishedAt: at("2026-12-01", "09:00") });
+    await instagramCandidate({ rank: 35, media: "demo_ig_media_59_new", publishedAt: at("2026-12-11", "09:00") });
+    // taken: its broad test ran and was judged (no slot held)
+    const t = await seed.discoveryTest({ adset: "adset59_tk", campaign: "camp59_tk", state: "inconclusive", daily: PHP(300), startedAt: at("2026-12-05", "22:30"), key: "t59-taken" });
+    await db()`update discovery_tests set candidate_id = (select id from discovery_candidates where asset_id = ${drives[1]}) where id = ${t}`;
+    // no version: its file is no longer available
+    await db()`update library_assets set availability = 'unavailable' where id = ${drives[2]}`;
+    // a Facebook post whose source is switched off after it was stored eligible
+    await seed.postCandidate("Switched off", 99, "demo_page_rd_59_off");
+    await db()`update autopilot_settings set creative_sources = array['drive', 'instagram'] where brand_id = ${brand}`;
+  });
+
+  it("parity: the offered rows are the plan's offered lines, same keys, same order, and 'Next plan' is exactly what the plan launches", async () => {
+    const now = at(D, "13:00");
+    await setNow(now);
+    const rows = await view(now, 100);
+    const offered = rows.filter((r) => r.group === "offered");
+    const plan = await sys((tx) => offeredCandidates(tx, brand, acct, now));
+    const ev = await sys((tx) => decisionEvidence(tx, brand, acct, now));
+    expect(offered.map((r) => r.key)).toEqual(plan.lines.map((l) => l.key));
+    expect(offered.map((r) => r.key)).toEqual(ev.candidates.map((c) => c.key));
+    expect(offered.length).toBeGreaterThan(12);
+    // the plan's exclusions hold on the page: taken, no version and the switched-off source are not offered
+    for (const k of [`cand:${drives[1]}`, `cand:${drives[2]}`, `post:demo_page_rd_59_off:${offer}`]) expect(offered.map((r) => r.key)).not.toContain(k);
+    expect(rows.find((r) => r.key === `post:demo_page_rd_59_off:${offer}`)?.status).toBe(blocked("\"Existing Page posts\" is switched off in Limits"));
+    // "Next plan" on exactly the candidates the plan's moves launch today; the rest of the offer waits
+    const launches = allowedMoves(await sys((tx) => movesInputFor(tx, brand, acct, now))).moves.filter((m) => m.kind === "launch_test").map((m) => m.candidateKey);
+    expect(plan.openSlots).toBe(3);
+    expect(offered.filter((r) => r.slot === SLOT_NEXT_PLAN).map((r) => r.key).sort()).toEqual([...launches].sort());
+    expect(launches).toContain(`instagram:demo_ig_media_59_new:${offer}`);
+    expect(offered.filter((r) => r.slot !== SLOT_NEXT_PLAN).every((r) => r.slot === SLOT_WAITING)).toBe(true);
+  });
+
+  it("the default list keeps the exploration post the plan picks, though it ranks below the top 12", async () => {
+    const now = at(D, "13:00");
+    const rows = await view(now);
+    const offered = rows.filter((r) => r.group === "offered");
+    const plan = await sys((tx) => offeredCandidates(tx, brand, acct, now));
+    const pick = rows.find((r) => r.key === `instagram:demo_ig_media_59_new:${offer}`)!;
+    expect(pick).toMatchObject({ slot: SLOT_NEXT_PLAN, route: "explore" });
+    expect(plan.lines.findIndex((l) => l.key === pick.key)).toBeGreaterThanOrEqual(12);
+    expect(rows).toHaveLength(12);
+    // still the plan's order: the rows shown are the plan's lines with the unpicked tail left out
+    const order = plan.lines.map((l) => l.key);
+    expect(offered.map((r) => order.indexOf(r.key))).toEqual([...offered.map((r) => order.indexOf(r.key))].sort((a, b) => a - b));
+    expect(rows.find((r) => r.key === `instagram:demo_ig_media_59_old:${offer}`)).toBeUndefined();
+  });
+
+  it("testing, blocked and retired rows come after the offered rows and never push them out", async () => {
+    for (let k = 0; k < 20; k++) {
+      await db()`insert into discovery_candidates (brand_id, key, source, asset_id, offer_id, hook, rank, reasons, status, blocked_reason)
+        values (${brand}, ${`cand:blocked59:${k}`}, 'drive', null, ${offer}, ${`Blocked ${k}`}, ${500 + k}, '[]', ${k % 2 ? "blocked" : "tested"}, 'Not approved yet')`;
+    }
+    const rows = await view(at(D, "13:00"));
+    expect(rows.slice(0, 11).every((r) => r.group === "offered")).toBe(true);
+    expect(rows.filter((r) => r.slot === SLOT_NEXT_PLAN)).toHaveLength(3);
+    const groups = (await view(at(D, "13:00"), 40)).map((r: CandidateRow) => r.group);
+    expect(groups.indexOf("blocked")).toBeGreaterThan(groups.lastIndexOf("offered"));
   });
 });
