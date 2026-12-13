@@ -690,7 +690,8 @@ describe("several Manila days", () => {
   });
 
   // Part 2 final I1: a five-day PHP 300 test with a PHP 1,200 maximum. The pause point is checked at the noon plan and the pause
-  // runs at 10 PM, so the test can pass its pause point by up to a day's spend; this measures by how much. The owner's
+  // runs at 10 PM, so the test can pass its pause point by more than a day's spend; this measures by how much, in the
+  // simulated Meta (docs/daily-cycle.md quotes the two figures pinned below). The owner's
   // "Purchases needed to scale" is raised for the run (and put back), so the creative is never judged ready or a loser: the
   // only pause is the one for its maximum.
   it("a five-day PHP 300 test with a PHP 1,200 maximum is paused at the first 10 PM run after the noon that sees PHP 1,200 spent", async () => {
@@ -742,6 +743,11 @@ describe("several Manila days", () => {
       expect(spentAtNoon).toBeGreaterThanOrEqual(PHP(1200));
       expect(BigInt(spent)).toBeGreaterThanOrEqual(spentAtNoon);
       expect(BigInt(spent)).toBeLessThanOrEqual(PHP(1200) + PHP(525));
+      // what the docs state (C5): after the 10 PM pause the spend is above the pause point and, in this simulated case, above
+      // the card's planned spend (five days at PHP 300); and the two figures the docs quote
+      expect(BigInt(spent)).toBeGreaterThan(PHP(1200));
+      expect(BigInt(spent)).toBeGreaterThan(BigInt(tt.daily_budget_minor) * 5n);
+      expect([spentAtNoon, BigInt(spent)]).toEqual([133_489n, 161_918n]);
     } finally {
       await sys((tx) => saveSettings(tx, brand, { minPurchases: minBefore }, `user:${owner.id}`));
     }
