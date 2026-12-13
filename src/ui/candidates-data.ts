@@ -36,6 +36,8 @@ export const SLOT_NOT_SET_UP = "Testing is not set up for this account yet";
 export const SLOT_EDIT_WAITING = "Waiting for your approval of the edited launch";
 /** Shown once above the list when slots are open but the plan would launch no new test. */
 export const noNewTest = (reason: string) => `No new test can start right now: ${reason}`;
+/** Shown once when some chosen accounts have a standing authorization and others do not: the others by their names. */
+export const notSetUpFor = (names: string[]) => `Testing is not set up for: ${names.join(", ")}`;
 /** "Tonight 10:30 PM": the stored start of a launch in tonight's reviewed plan. */
 export const slotTonight = (startAt: Date) => `Tonight ${clock(startAt)}`;
 export const REVIEW_CANDIDATE = "Review candidate";
@@ -106,7 +108,7 @@ const CANDIDATE_COLUMNS = "id, key, source, asset_id, video_id, variant_id, post
 interface Entry { c: Candidate; group: RowGroup; status: string; slot: string | null; line: CandidateLine | null; picked: boolean }
 
 /** "Next to test" as the page shows it: the rows, and why no new test can start when slots are open but none would launch. */
-export interface NextToTestView { rows: CandidateRow[]; hold: string | null }
+export interface NextToTestView { rows: CandidateRow[]; hold: string | null; notSetUp: string | null }
 
 /**
  * The plan's answer for each chosen account, merged: its offered lines in its order (an account's lines after the previous
@@ -120,10 +122,10 @@ async function planAnswer(tx: Db, brandId: string, accountIds: string[], now: Da
   const slot = new Map<string, string>();
   const holds: string[] = [];
   let authorizedAccounts = 0;
-  let notSetUp = 0;
+  const notSetUp: string[] = [];
   const better = (a: string | undefined, b: string) => (a === SLOT_NEXT_PLAN ? a : b === SLOT_NEXT_PLAN ? b : a ?? b);
   for (const acct of accountIds) {
-    if (!(await activeAuthorization(tx, brandId, acct, now))) { notSetUp++; continue; }
+    if (!(await activeAuthorization(tx, brandId, acct, now))) { notSetUp.push(acct); continue; }
     let o: Awaited<ReturnType<typeof offeredCandidates>>;
     try {
       o = await offeredCandidates(tx, brandId, acct, now);
@@ -195,7 +197,7 @@ export async function nextToTestView(tx: Db, brandId: string, accountIds: string
       const status = c?.status === "testing" ? STATUS.secondAudience : STATUS.eligible;
       if (c) add({ c, group: "offered", status, slot: plan.slot.get(l.key) ?? SLOT_WAITING, line: l, picked: plan.slot.get(l.key) === SLOT_NEXT_PLAN });
     }
-  } else if (plan.notSetUp && !plan.authorizedAccounts) {
+  } else if (plan.notSetUp.length && !plan.authorizedAccounts) {
     // no chosen account has a standing authorization, so the plan is not asked: the stored eligible candidates (their source
     // switched on), in stored rank order, each saying testing is not set up
     const eligible = await tx<Candidate[]>`select ${tx.unsafe(CANDIDATE_COLUMNS)} from discovery_candidates
@@ -225,7 +227,19 @@ export async function nextToTestView(tx: Db, brandId: string, accountIds: string
   const room = Math.max(0, limit - entries.filter((e) => e.picked).length);
   let taken = 0;
   const kept = entries.filter((e) => e.picked || taken++ < room);
-  return { rows: await details(tx, brandId, accountIds, kept), hold: plan.hold };
+  // some chosen accounts are authorized and others are not: the others are named once (their rows are not listed)
+  const unset = plan.notSetUp.length && plan.authorizedAccounts ? notSetUpFor(await accountNames(tx, brandId, plan.notSetUp)) : null;
+  return { rows: await details(tx, brandId, accountIds, kept), hold: plan.hold, notSetUp: unset };
+}
+
+/** The accounts' names as the owner knows them (the brand account's name, else Meta's), cleaned; never an id. */
+async function accountNames(tx: Db, brandId: string, ids: string[]): Promise<string[]> {
+  const rows = await tx<{ meta_id: string; name: string | null }[]>`
+    select ag.meta_id, coalesce(ba.name, ma.name) as name from asset_grants ag left join meta_assets ma on ma.id = ag.asset_id
+      left join brand_accounts ba on ba.brand_id = ag.brand_id and ba.ad_account_meta_id = ag.meta_id
+    where ag.brand_id = ${brandId} and ag.kind = 'ad_account' and ag.meta_id = any(${ids})`;
+  const byId = new Map(rows.map((r) => [r.meta_id, untrustedText(r.name, 60)]));
+  return ids.map((id) => byId.get(id) || "an ad account without a name");
 }
 
 type Detail = { id: string; asset_name: string | null; asset_kind: string | null; asset_at: Date | null; thumbnail_key: string | null; thumbnail_url: string | null; ig_thumb: string | null; ig_at: Date | null };

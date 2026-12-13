@@ -15,7 +15,7 @@ import { money, num, pct, when } from "@/ui/format";
 import { appNow } from "@/lib/clock";
 import type { Db } from "@/lib/db";
 import { sourceLine } from "@/cycle/numbers";
-import { campaignLines, SEE_EVIDENCE, type CampaignLine } from "@/ui/campaign-decisions";
+import { campaignLines, SEE_EVIDENCE, type CampaignLine, type Viewer } from "@/ui/campaign-decisions";
 
 const EXTRA = {
   budget: "Daily budget",
@@ -47,7 +47,7 @@ export default async function Campaigns({ params, searchParams }: { params: Prom
   const { rows, launches, refresh, from, lines, source } = await brandRead(brandId, async (tx) => ({
     from: await historyFrom(tx, brandId, scope.accountIds),
     // each campaign's last increase and its stored result (read only), and where the figures come from
-    ...(await increaseLines(tx, brandId, scope.accountIds)),
+    ...(await increaseLines(tx, brandId, scope.accountIds, { role: ctx.role, userId: user.id })),
     rows: await loadCampaigns(tx, brandId, scope.accountIds, scope.w.since, scope.w.until),
     refresh: await refreshState(tx, scope.accountIds),
     launches: await tx<{ id: string; status: string; missing_input: string | null; daily_budget_minor: bigint | null; currency: string | null; created_at: Date; name: string | null; proposal_id: string | null; proposal_status: string | null }[]>`
@@ -177,7 +177,7 @@ export default async function Campaigns({ params, searchParams }: { params: Prom
           <ul>
             {shown.map((c) => (
               <Row key={c.meta_id} c={c} preset={preset} cols={cols} href={`${base}/${encodeURIComponent(c.meta_id)}${listQs}`} reviewHref={`${base}/${encodeURIComponent(c.meta_id)}${listQs}#review`}
-                line={lines.get(c.meta_id) ?? null} evidenceHref={`${base}/${encodeURIComponent(c.meta_id)}${listQs}#evidence`} />
+                line={lines.get(c.meta_id) ?? null} listQs={listQs} />
             ))}
           </ul>
         </div>
@@ -187,16 +187,16 @@ export default async function Campaigns({ params, searchParams }: { params: Prom
   );
 }
 
-async function increaseLines(tx: Db, brandId: string, accountIds: string[]) {
+async function increaseLines(tx: Db, brandId: string, accountIds: string[], viewer: Viewer) {
   const now = await appNow(tx);
-  return { lines: await campaignLines(tx, brandId, accountIds, now), source: await sourceLine(tx, brandId, accountIds, now) };
+  return { lines: await campaignLines(tx, brandId, accountIds, now, { viewer }), source: await sourceLine(tx, brandId, accountIds, now) };
 }
 
 function gridCols(cols: Set<string>) {
   return `minmax(0,2.4fr) minmax(7rem,0.9fr) repeat(${3 + cols.size}, minmax(6.5rem,1fr)) 6.5rem`;
 }
 
-function Row({ c, preset, cols, href, reviewHref, line, evidenceHref }: { c: CampaignRow; preset: Preset; cols: Set<Extra>; href: string; reviewHref: string; line: CampaignLine | null; evidenceHref: string }) {
+function Row({ c, preset, cols, href, reviewHref, line, listQs }: { c: CampaignRow; preset: Preset; cols: Set<Extra>; href: string; reviewHref: string; line: CampaignLine | null; listQs: string }) {
   const st = statusOf(c);
   const r = resultOf(c, preset);
   const cpr = r.count !== null && r.count > 0n && c.spend ? c.spend / r.count : null;
@@ -222,7 +222,7 @@ function Row({ c, preset, cols, href, reviewHref, line, evidenceHref }: { c: Cam
       <div className="text-[14px] md:text-right">
         {c.reviews ? <Link href={reviewHref} className="inline-flex min-h-11 items-center rounded-[10px] border border-steel/60 px-3 font-medium hover:bg-steel/15">{c.reviews} to review</Link> : <span className="text-ink-soft"><span className="md:hidden">Review: </span>—</span>}
       </div>
-      {line ? <IncreaseLine line={line} href={evidenceHref} /> : null}
+      {line ? <IncreaseLine line={line} listQs={listQs} /> : null}
     </li>
   );
 }
@@ -231,7 +231,7 @@ function Row({ c, preset, cols, href, reviewHref, line, evidenceHref }: { c: Cam
  * The campaign's last increase and its stored result, under the row and across its full width (D19); a link to the evidence on
  * the campaign page. On a phone the label sits above the text, like the row's other pairs; it wraps and never scrolls sideways.
  */
-function IncreaseLine({ line, href }: { line: CampaignLine; href: string }) {
+function IncreaseLine({ line, listQs }: { line: CampaignLine; listQs: string }) {
   return (
     <div className="min-w-0 text-[13px] md:col-span-full">
       <p className="flex flex-col gap-0.5 md:block">
@@ -239,7 +239,7 @@ function IncreaseLine({ line, href }: { line: CampaignLine; href: string }) {
         <span className={`break-words ${line.managed ? "" : "text-ink-soft"}`}>{line.text}</span>
       </p>
       {line.evidenceHref ? (
-        <Link href={href} className="inline-flex min-h-11 items-center text-[14px] text-steel underline-offset-2 hover:underline md:min-h-0 md:pt-1">{SEE_EVIDENCE}</Link>
+        <Link href={line.evidenceHref.replace(/#evidence$/, `${listQs}#evidence`)} className="inline-flex min-h-11 items-center text-[14px] text-steel underline-offset-2 hover:underline md:min-h-0 md:pt-1">{SEE_EVIDENCE}</Link>
       ) : null}
     </div>
   );
