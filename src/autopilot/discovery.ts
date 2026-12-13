@@ -829,12 +829,16 @@ async function followTest(tx: Db, first: FollowedTest, now: Date, ctx: () => Pro
     let c: Change | null = null;
     for (const r of RULES) if (r.from.includes(t.state) && (c = await r.apply(f))) break;
     if (!c) break;
+    // a move to unknown is stamped when it is made (after the launch call returned or threw), never with the caller's
+    // clock, which the cutoff read at its claim before any launch write: rule 10 then counts only a structure sync that
+    // started after the last launch write ended, so a sync that listed the objects before their switch-on is no proof
+    const stamp = c.to === "unknown" ? await appNow(tx) : now;
     const [row] = await tx<FollowedTest[]>`
       update discovery_tests set state = ${c.to}, state_reason = ${c.reason.slice(0, 500)},
         campaign_meta_id = coalesce(${c.ids?.campaign ?? null}, campaign_meta_id), adset_meta_id = coalesce(${c.ids?.adset ?? null}, adset_meta_id),
         ad_meta_id = coalesce(${c.ids?.ad ?? null}, ad_meta_id), schedule_item_id = coalesce(${c.ids?.item ?? null}::uuid, schedule_item_id),
         started_at = coalesce(${c.startedAt ?? null}::timestamptz, started_at), paused_at = coalesce(${c.pausedAt ?? null}::timestamptz, paused_at),
-        decided_at = case when ${!!c.decided} then ${now}::timestamptz else decided_at end, updated_at = ${now}
+        decided_at = case when ${!!c.decided} then ${now}::timestamptz else decided_at end, updated_at = ${stamp}
       where id = ${t.id} and state = ${t.state}
       returning *`;
     if (!row) break; // another call moved it first

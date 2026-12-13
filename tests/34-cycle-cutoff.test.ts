@@ -1722,9 +1722,10 @@ describe("test lifecycle (finish-core)", () => {
   /**
    * Final wave C1: real Meta classifies a lost answer on a POST (a timeout, a 5xx) as `ambiguous`, which the launch turns
    * into a failed batch. With `applied` the campaign switch-on reaches Meta before its answer is lost (everything is live);
-   * without it the first switch-on is lost before it applies (everything stays paused).
+   * without it the first switch-on is lost before it applies (everything stays paused). `beforeApply` runs right before
+   * the first switch-on is applied (the ad and ad set are switched on before the campaign).
    */
-  const switchOnAmbiguous = async (applied: boolean) => {
+  const switchOnAmbiguous = async (applied: boolean, o: { beforeApply?: () => Promise<void> } = {}) => {
     const launch = await launchMove();
     await published([moveOf("pause", TEST), launch]);
     const writes: string[] = [];
@@ -1736,6 +1737,7 @@ describe("test lifecycle (finish-core)", () => {
           if (typeof prop !== "string" || typeof v !== "function") return v;
           return async (...args: unknown[]) => {
             if (prop === "setStatus" && args[2] === "ACTIVE") {
+              if (!writes.length) await o.beforeApply?.(); // before the first switch-on applies: everything is still paused
               writes.push(`setStatus:${String(args[0])}:${String(args[1])}`);
               if (applied && args[0] === "campaign") {
                 await v.apply(target, args);
@@ -1780,6 +1782,21 @@ describe("test lifecycle (finish-core)", () => {
     } finally {
       await archive(created.map((s) => s.meta_id));
     }
+  });
+
+  it("C1: a structure sync that listed the launch before its switch-on applied is not proof that it failed", async () => {
+    const { a, created, reservation } = await switchOnAmbiguous(true, { beforeApply: async () => { await syncStructure(brand, acct); } }); // starts after the claim, sees everything paused
+    try {
+      expect((await cycleTest()).state).toBe("unknown");
+      await sys((tx) => reconcileTests(tx, brand, at(D, "22:10")));          // no newer sync: that one must not count
+      expect((await cycleTest()).state).toBe("unknown");
+      expect(await reservation()).toBe("held");
+      expect(byMove(await actionsNow(), a.moveId!).execStatus).toBe("ambiguous");
+      await setNow(at(NEXT, "00:00"));
+      await refreshData(brand, at(NEXT, "00:00"), { caller: "test", factory: countingFactory().factory }); // a sync started afterwards finds it active
+      expect((await cycleTest()).state).toMatch(/^(scheduled|testing)$/);
+      expect(await reservation()).toBe("committed");
+    } finally { await archive(created.map((s) => s.meta_id)); }
   });
 
   it("C1: an ambiguous switch-on that never applied: unknown at first, then failed with its money released", async () => {
