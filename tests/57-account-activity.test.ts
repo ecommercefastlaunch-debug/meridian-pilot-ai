@@ -9,8 +9,9 @@ import { enqueue } from "@/jobs/queue";
 import { makeDemoVideo, uploadDemoVideo } from "@/demo/seed";
 import { approveBatch, createBatch, executeItem, getItems, saveTemplate } from "@/domain/schedule";
 import { decideAndQueue, optInManagement, requestLaunchActivation } from "@/domain/workflow";
-import { journalSeam, JournalUnavailable, WRITE_JOURNAL } from "@/meta/journal";
-import { WRITE_METHODS } from "@/meta/methods";
+import { checkPost, journalSeam, JournalUnavailable, onlyStopsSpend, READ_POSTS, UnjournaledWrite, WRITE_JOURNAL } from "@/meta/journal";
+import { ADAPTER_METHODS, WRITE_METHODS } from "@/meta/methods";
+import { GraphClient } from "@/meta/graph-client";
 import { withBrandScope } from "@/lib/db";
 import { createProposal } from "@/domain/proposals";
 import { executeProposal } from "@/domain/executor";
@@ -23,7 +24,7 @@ import { adapterForConnection } from "@/meta";
 import type { AdapterFactory } from "@/domain/executor";
 import type { AccountActivity, MetaAdapter, Page } from "@/meta/types";
 import {
-  activityLine, activityState, coverage, reasonBeforeJournal, entryKey, EVENT_KINDS, kindOf, LOG_NOT_READ, LOG_ON, logOff, normalisedValue, parseExtra, REASON_PAGING, REASON_PERMISSION,
+  ACTIVITY_LOCK, activityLine, activityState, coverage, reasonBeforeJournal, entryKey, EVENT_KINDS, kindOf, LOG_NOT_READ, LOG_ON, logOff, normalisedValue, parseExtra, REASON_PAGING, REASON_PERMISSION,
   REASON_UNSUPPORTED, syncActivity, unmatchedChanges,
 } from "@/domain/activity";
 
@@ -608,7 +609,7 @@ describe("the app's own writes, through the real write paths", () => {
     await db()`delete from demo_meta_state where kind = 'activity' and data->>'application_id' = 'demo_app' and data->>'object_id' = ${SCALE}`;
     await setNow(at(D, "14:01"));
     await syncActivity(brand, acct, at(D, "14:01"));
-    const first = await db()<{ match_state: string }[]>`select match_state from meta_activity where object_meta_id = ${SCALE} and kind = 'budget' and application_match = false order by event_at limit 1`;
+    const first = await db()<{ match_state: string }[]>`select match_state from meta_activity where object_meta_id = ${SCALE} and kind = 'budget' and application_match = false and new_value = '120000' order by event_at limit 1`; // the set-back entry can share its second
     expect(first[0].match_state).toBe("ours"); // the only candidate so far
     await logEntry(acct, { eventType: ours[0].event_type, objectId: SCALE, at: new Date(ours[0].event_time), extra: JSON.parse(ours[0].extra_data!), appId: "demo_app" });
     await setNow(at(D, "14:30"));
@@ -721,6 +722,160 @@ describe("the journal itself", () => {
   });
 });
 
+describe("when the journal cannot be written (fix round 3)", () => {
+  const GHOST = "act57_ghost_adset";
+  const twinStatus = async (id: string) => (await db()<{ data: { status: string } }[]>`select data from demo_meta_state where meta_id = ${id} and kind <> 'fault'`)[0].data.status;
+  const missingTable = async () => { throw new Error('relation "meta_write_journal" does not exist'); };
+  /** An ad set Meta has and neither the mirror nor the journal knows (created with a lost answer, found by its client reference). */
+  const ghost = async (account: string, status: string) => {
+    const [row] = await db()<{ data: Record<string, unknown> }[]>`select data from demo_meta_state where meta_id = ${SCALE} and kind = 'adset'`;
+    const data = { ...row.data, id: GHOST, account, status };
+    await db()`insert into demo_meta_state (account_meta_id, kind, meta_id, data) values (${account}, 'adset', ${GHOST}, ${db().json(data as never)})`;
+  };
+  const reads = async (id: string) => (await db()<{ n: number }[]>`select count(*)::int as n from meta_calls where method = 'GET' and path like ${`%${id}%`}`)[0].n;
+
+  it("only setStatus(…, PAUSED) takes the fail-open path", () => {
+    expect(onlyStopsSpend("setStatus", ["campaign", "x", "PAUSED"])).toBe(true);
+    expect(onlyStopsSpend("setStatus", ["ad", "x", "PAUSED"])).toBe(true);
+    expect(onlyStopsSpend("setStatus", ["adset", "x", "ACTIVE"])).toBe(false);
+    expect(onlyStopsSpend("setStatus", ["adset", "x", "paused"])).toBe(false);
+    for (const m of WRITE_METHODS.filter((w) => w !== "setStatus")) expect(onlyStopsSpend(m, ["adset", "x", "PAUSED"])).toBe(false);
+  });
+
+  it("a pause whose journal insert fails is sent, and journaled after the call when it can be", async () => {
+    await setNow(at(D, "10:00"));
+    let fails = 1;
+    journalSeam.beforeInsert = async () => { if (fails-- > 0) throw new Error("connection pool exhausted"); };
+    await (await writer()).setStatus("adset", SCALE, "PAUSED");
+    expect(await twinStatus(SCALE)).toBe("PAUSED");
+    expect(await journaled(SCALE)).toEqual([["setStatus", "status", "PAUSED", "accepted"]]);
+  });
+
+  it("a pause is sent when the journal table does not exist; any other write is refused with the cause named", async () => {
+    journalSeam.beforeInsert = missingTable;
+    const w = await writer();
+    await w.setStatus("adset", SCALE, "PAUSED");
+    expect(await twinStatus(SCALE)).toBe("PAUSED");
+    const refused = w.setStatus("adset", SCALE, "ACTIVE");
+    await expect(refused).rejects.toBeInstanceOf(JournalUnavailable);
+    await expect(w.setStatus("adset", SCALE, "ACTIVE")).rejects.toThrow("the own-writes journal is not installed: apply migration 0017");
+    await expect(w.setDailyBudget("adset", SCALE, 150_000n)).rejects.toThrow("the own-writes journal is not installed: apply migration 0017");
+    expect(await twinStatus(SCALE)).toBe("PAUSED");
+    expect((await db()<{ data: { daily_budget: string } }[]>`select data from demo_meta_state where meta_id = ${SCALE}`)[0].data.daily_budget).toBe("100000");
+  });
+
+  it("an activation whose journal insert fails is not sent", async () => {
+    await (await writer()).setStatus("adset", SCALE, "PAUSED");
+    journalSeam.beforeInsert = async () => { throw new Error("database unavailable"); };
+    await expect((await writer()).setStatus("adset", SCALE, "ACTIVE")).rejects.toThrow(/Not sent to Meta/);
+    expect(await twinStatus(SCALE)).toBe("PAUSED");
+  });
+
+  it("a pause of an object unknown to the mirror and the journal is sent", async () => {
+    await ghost(acct, "ACTIVE");
+    await (await writer()).setStatus("adset", GHOST, "PAUSED");
+    expect(await twinStatus(GHOST)).toBe("PAUSED");
+  });
+
+  it("an activation of an object known only to Meta is placed by one read and journaled", async () => {
+    await ghost(acct, "PAUSED");
+    await (await writer()).setStatus("adset", GHOST, "ACTIVE");
+    expect(await twinStatus(GHOST)).toBe("ACTIVE");
+    expect(await reads(GHOST)).toBe(1);
+    const [j] = await db()<{ brand_id: string; ad_account_meta_id: string; outcome: string }[]>`select brand_id, ad_account_meta_id, outcome from meta_write_journal where object_meta_id = ${GHOST}`;
+    expect(j).toEqual({ brand_id: brand, ad_account_meta_id: acct, outcome: "accepted" });
+  });
+
+  it("a write on an object the one read cannot place is refused, not sent", async () => {
+    await ghost("act57_not_granted", "PAUSED");
+    await expect((await writer()).setStatus("adset", GHOST, "ACTIVE")).rejects.toThrow(/Not sent to Meta.*no brand or ad account/);
+    expect(await twinStatus(GHOST)).toBe("PAUSED");
+    expect(await reads(GHOST)).toBe(1);
+  });
+
+  it("the emergency pause with a failing journal still pauses every campaign and reports them paused", async () => {
+    const OTHER_C = "act57_other_campaign";
+    await demoAdset(brand, acct, owner, { adset: "act57_other_adset", campaign: OTHER_C, name: "Other (DEMO)", budget: 50_000n });
+    journalSeam.beforeInsert = missingTable;
+    const run = await sys((tx) => startEmergencyPause(tx, brand, owner.id));
+    const out = await runEmergencyPause(run);
+    expect(out.status).toBe("confirmed");
+    expect(out.results.length).toBeGreaterThanOrEqual(2);
+    expect(out.results.every((r) => r.confirmed)).toBe(true);
+    expect(await twinStatus(SCALE_C)).toBe("PAUSED");
+    expect(await twinStatus(OTHER_C)).toBe("PAUSED");
+    const [er] = await db()<{ status: string }[]>`select status from emergency_runs where id = ${run}`;
+    expect(er.status).toBe("confirmed");
+  });
+
+  it("a POST outside a journaled write call is refused before it leaves; the reads Meta takes over POST are allowed", async () => {
+    const methods = ADAPTER_METHODS as Record<string, string>;
+    methods.setDailyBudget = "read"; // a write method classified as a read by mistake
+    try {
+      await expect((await writer()).setDailyBudget("adset", SCALE, 150_000n)).rejects.toBeInstanceOf(UnjournaledWrite);
+    } finally {
+      methods.setDailyBudget = "write";
+    }
+    expect((await db()<{ data: { daily_budget: string } }[]>`select data from demo_meta_state where meta_id = ${SCALE}`)[0].data.daily_budget).toBe("100000");
+    const client = new GraphClient({ accessToken: "t", baseUrl: "https://graph.facebook.com" });
+    const p = (x: string) => new URL(client.url(x)).pathname;
+    const idle = { depth: 0 };
+    expect(() => checkPost(idle, "POST", p("act_123/insights"))).not.toThrow();
+    expect(() => checkPost(idle, "POST", new URL("https://graph.facebook.com/").pathname)).not.toThrow(); // the batch of GETs
+    expect(() => checkPost(idle, "GET", p("123"))).not.toThrow();
+    expect(() => checkPost(idle, "POST", p("123"))).toThrow(UnjournaledWrite);
+    expect(() => checkPost(idle, "POST", p("act_123/campaigns"))).toThrow(UnjournaledWrite);
+    expect(() => checkPost(idle, "POST", p("act_123/insights/extra"))).toThrow(UnjournaledWrite);
+    expect(() => checkPost({ depth: 1 }, "POST", p("act_123/campaigns"))).not.toThrow();
+    expect(READ_POSTS.length).toBe(2);
+  });
+});
+
+describe("matching runs once at a time and never flips an entry already acted on (fix round 3)", () => {
+  it("storing and matching takes the account's advisory lock", async () => {
+    await logEntry(acct, { eventType: "update_ad_set_budget", objectId: SCALE, at: at(D, "10:01"), extra: { new_value: "120000" } });
+    await setNow(at(D, "10:02"));
+    const held = await db().reserve();
+    try {
+      await held`select pg_advisory_lock(${ACTIVITY_LOCK}, hashtext(${`${brand}:${acct}`}))`;
+      let done = false;
+      const run = syncActivity(brand, acct, at(D, "10:02")).then(() => { done = true; });
+      await new Promise((r) => setTimeout(r, 400));
+      expect(done).toBe(false);
+      await held`select pg_advisory_unlock(${ACTIVITY_LOCK}, hashtext(${`${brand}:${acct}`}))`;
+      await run;
+      expect(done).toBe(true);
+    } finally {
+      held.release();
+    }
+    expect(await count()).toBe(1);
+  });
+
+  it("two concurrent reads match one journal row to one entry", async () => {
+    await journalRow(brand, acct, { objectId: SCALE, kind: "budget", value: "120000", sentAt: at(D, "10:00") });
+    await logEntry(acct, { eventType: "update_ad_set_budget", objectId: SCALE, at: at(D, "10:01"), extra: { new_value: "120000" } });
+    await logEntry(acct, { eventType: "update_ad_set_budget", objectId: SCALE, at: at(D, "10:03"), extra: { new_value: "120000" } });
+    await setNow(at(D, "10:05"));
+    await Promise.all([syncActivity(brand, acct, at(D, "10:05")), syncActivity(brand, acct, at(D, "10:05"))]);
+    expect((await matches(SCALE)).map(([, st]) => st)).toEqual(["ours", "unmatched"]);
+  });
+
+  it("an entry a later task already acted on is not matched again", async () => {
+    await journalRow(brand, acct, { objectId: SCALE, kind: "budget", value: "120000", sentAt: at(D, "10:00") });
+    await logEntry(acct, { eventType: "update_ad_set_budget", objectId: SCALE, at: at(D, "10:05"), extra: { new_value: "120000" } });
+    await setNow(at(D, "10:06"));
+    await syncActivity(brand, acct, at(D, "10:06"));
+    expect((await matches(SCALE)).map(([, st]) => st)).toEqual(["ours"]);
+    await db()`update meta_activity set applied_at = ${at(D, "10:30")} where object_meta_id = ${SCALE}`;
+    // a nearer entry arrives late: without the rule the journal row would move to it and the acted-on entry would flip
+    await logEntry(acct, { eventType: "update_ad_set_budget", objectId: SCALE, at: at(D, "10:01"), extra: { new_value: "120000" } });
+    await setNow(at(D, "11:00"));
+    await syncActivity(brand, acct, at(D, "11:00"));
+    const got = await db()<{ event_at: Date; match_state: string }[]>`select event_at, match_state from meta_activity where object_meta_id = ${SCALE} order by event_at`;
+    expect(got.map((g) => g.match_state)).toEqual(["unmatched", "ours"]);
+  });
+});
+
 describe("objects the mirror does not know yet", () => {
   it("are stored without values and decided on a later read: managed objects are matched, unmanaged ones deleted", async () => {
     const NEW = "act57_person_adset";
@@ -796,6 +951,14 @@ describe("migration 0017", () => {
     expect(pol.map((p) => p.tablename)).toEqual(tables);
     const rls = await db()`select relname, relrowsecurity, relforcerowsecurity from pg_class where relname = any(${tables}) order by relname`;
     expect(rls.every((r) => r.relrowsecurity && r.relforcerowsecurity)).toBe(true);
+  });
+
+  it("indexes the journal's lookups by object and the mirror's lookup by object id", async () => {
+    const idx = await db()<{ indexname: string; indexdef: string }[]>`
+      select indexname, indexdef from pg_indexes where indexname in ('meta_write_journal_object_only', 'meta_objects_meta_id') order by indexname`;
+    expect(idx.map((i) => i.indexname)).toEqual(["meta_objects_meta_id", "meta_write_journal_object_only"]);
+    expect(idx[1].indexdef).toMatch(/\(object_meta_id, sent_at\)/);
+    expect(await readFile(path.join(MIGRATIONS, "0017_account_activity.sql"), "utf8")).toMatch(/Retention: .*pruning them is not done in this part/);
   });
 
   it("0017 refuses to roll back over entries that already held something", async () => {

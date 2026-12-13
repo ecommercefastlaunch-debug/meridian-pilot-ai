@@ -97,14 +97,20 @@ function outcomeOf(err: unknown, sent: boolean): JournalOutcome {
   return "unknown"; // no answer, a timeout, a transient or ambiguous error: Meta may have applied it
 }
 
+/** The brand that holds an ad account (an account maps to one brand). */
+async function brandOfAccount(account: string): Promise<string | null> {
+  const [g] = await withSystem((tx) => tx<{ brand_id: string }[]>`select brand_id from asset_grants where kind = 'ad_account' and meta_id = ${account} order by created_at limit 1`);
+  return g?.brand_id ?? null;
+}
+
 /** The brand and ad account a write belongs to: from the account it names, the mirror, or an earlier journal row. */
 async function ownerOf(d: Described): Promise<{ brandId: string; account: string } | null> {
+  if (d.account) {
+    const brandId = await brandOfAccount(d.account);
+    return brandId ? { brandId, account: d.account } : null;
+  }
+  if (!d.objectId) return null;
   return withSystem(async (tx) => {
-    if (d.account) {
-      const [g] = await tx<{ brand_id: string }[]>`select brand_id from asset_grants where kind = 'ad_account' and meta_id = ${d.account} order by created_at limit 1`;
-      return g ? { brandId: g.brand_id, account: d.account } : null;
-    }
-    if (!d.objectId) return null;
     const [o] = await tx<{ brand_id: string; ad_account_meta_id: string }[]>`
       select brand_id, ad_account_meta_id from meta_objects where meta_id = ${d.objectId} and ad_account_meta_id is not null order by last_synced_at desc nulls last limit 1`;
     if (o) return { brandId: o.brand_id, account: o.ad_account_meta_id };
@@ -114,14 +120,82 @@ async function ownerOf(d: Described): Promise<{ brandId: string; account: string
   });
 }
 
-/** Test seam: replaces the journal insert (to show that a write whose row cannot be written is not sent). */
+/**
+ * When neither the mirror nor the journal knows the object (created a moment ago, found again by its client reference): ONE
+ * read of the object through the same adapter (a normal guarded read: call budget and lane) to learn its ad account.
+ */
+async function placeByReading(adapter: MetaAdapter, d: Described): Promise<{ brandId: string; account: string } | null> {
+  if (!d.objectId || (d.level !== "campaign" && d.level !== "adset" && d.level !== "ad")) return null;
+  const snap = await adapter.getObject(d.level, d.objectId);
+  const account = snap?.accountMetaId ?? null;
+  if (!account) return null;
+  const brandId = await brandOfAccount(account);
+  return brandId ? { brandId, account } : null;
+}
+
+/**
+ * THE fail-open boundary: a write that only stops spend. `setStatus(level, id, "PAUSED")` at any level, and nothing else.
+ * Such a write is never stopped by the journal: if the journal cannot be written it is sent anyway and journaled after, if
+ * possible. Every other write fails closed.
+ */
+export function onlyStopsSpend(method: string, args: unknown[]): boolean {
+  return method === "setStatus" && args[2] === "PAUSED";
+}
+
+/** The plain cause of a journal failure, for the operator: a missing table means the migration was not applied. */
+function causeOf(err: unknown): string {
+  const m = err instanceof Error ? err.message : String(err);
+  if (/relation "?meta_write_journal"? does not exist|relation "?meta_journal_start"? does not exist/.test(m)) return "the own-writes journal is not installed: apply migration 0017";
+  return m.slice(0, 120);
+}
+
+/** Test seam: runs just before the journal insert (to make it fail). */
 export const journalSeam: { beforeInsert: null | (() => Promise<void>) } = { beforeInsert: null };
+
+async function insertRow(owner: { brandId: string; account: string }, method: string, d: Described, sentAt: Date, outcome: JournalOutcome | "unknown", objectId: string | null): Promise<string> {
+  if (journalSeam.beforeInsert) await journalSeam.beforeInsert();
+  return withSystem(async (tx) => {
+    const [row] = await tx<{ id: string }[]>`
+      insert into meta_write_journal (brand_id, ad_account_meta_id, method, object_meta_id, object_level, parent_meta_id, kind, new_value, sent_at, outcome, settled_at)
+      values (${owner.brandId}, ${owner.account}, ${method}, ${d.objectId ?? objectId}, ${d.level}, ${d.parent}, ${d.kind}, ${d.value}, ${sentAt}, ${outcome},
+        ${outcome === "unknown" ? null : new Date()})
+      returning id`;
+    await tx`insert into meta_journal_start (brand_id, ad_account_meta_id, started_at) values (${owner.brandId}, ${owner.account}, ${sentAt})
+      on conflict (brand_id, ad_account_meta_id) do nothing`;
+    return row.id;
+  });
+}
+
+/**
+ * POSTs that are reads (they change nothing on Meta), allowed outside a journaled write call: the async insights report run
+ * (`act_x/insights`) and the Graph batch of GETs (posted to the API root, `/`). Any other POST outside a journaled write is refused: a write
+ * method classified as a read by mistake cannot reach Meta unjournaled. (The Graph client sends only GET and POST.)
+ */
+export const READ_POSTS: ReadonlyArray<RegExp> = [/\/act_[A-Za-z0-9_]+\/insights$/, /^\/(v\d+\.\d+\/?)?$/];
+
+/** Raised (nothing is sent) when a POST reaches Meta outside a journaled write call. */
+export class UnjournaledWrite extends Error {
+  constructor(path: string) {
+    super(`Not sent to Meta: a write outside the own-writes journal (${path.split("?")[0].slice(0, 80)})`);
+    this.name = "UnjournaledWrite";
+  }
+}
+
+/** Shared by an adapter's wrapper and its request hook: how many journaled write calls are in progress. */
+export interface WriteScope { depth: number }
+
+/** The request hook's check: a POST is allowed only inside a journaled write call, or when it is a listed read. */
+export function checkPost(scope: WriteScope, method: string, path: string): void {
+  if (method === "GET" || scope.depth > 0) return;
+  if (READ_POSTS.some((r) => r.test(path))) return;
+  throw new UnjournaledWrite(path);
+}
 
 /**
  * Wraps an adapter so that every write method is journaled. `requestsSent` counts requests that passed our own limits and
  * left for Meta (the lane hook increments it), so a write stopped before sending is recorded as refused.
  */
-export function journaled(adapter: MetaAdapter, requestsSent: () => number): MetaAdapter {
+export function journaled(adapter: MetaAdapter, requestsSent: () => number, scope: WriteScope = { depth: 0 }): MetaAdapter {
   return new Proxy(adapter, {
     get(target, prop, receiver) {
       const value = Reflect.get(target, prop, receiver);
@@ -130,42 +204,51 @@ export function journaled(adapter: MetaAdapter, requestsSent: () => number): Met
         const describe = Object.prototype.hasOwnProperty.call(WRITE_JOURNAL, prop) ? WRITE_JOURNAL[prop] : null;
         if (!describe) throw new JournalUnavailable(prop, "no journal kind for this method");
         const d = describe(args);
-        let id: string;
+        const pause = onlyStopsSpend(prop, args);
+        let id: string | null = null;
+        let sentAt: Date | null = null;
+        let owner: { brandId: string; account: string } | null = null;
         try {
-          if (journalSeam.beforeInsert) await journalSeam.beforeInsert();
-          const owner = await ownerOf(d);
+          owner = await ownerOf(d);
+          // not a pause: one guarded read of the object to place it before refusing (a pause never waits on Meta for this)
+          if (!owner && !pause) owner = await placeByReading(target, d);
           if (!owner) throw new Error("no brand or ad account for the object");
-          id = await withSystem(async (tx) => {
-            const sentAt = await appNow(tx);
-            const [row] = await tx<{ id: string }[]>`
-              insert into meta_write_journal (brand_id, ad_account_meta_id, method, object_meta_id, object_level, parent_meta_id, kind, new_value, sent_at, outcome)
-              values (${owner.brandId}, ${owner.account}, ${prop}, ${d.objectId}, ${d.level}, ${d.parent}, ${d.kind}, ${d.value}, ${sentAt}, 'unknown')
-              returning id`;
-            await tx`insert into meta_journal_start (brand_id, ad_account_meta_id, started_at) values (${owner.brandId}, ${owner.account}, ${sentAt})
-              on conflict (brand_id, ad_account_meta_id) do nothing`;
-            return row.id;
-          });
+          sentAt = await withSystem((tx) => appNow(tx));
+          id = await insertRow(owner, prop, d, sentAt, "unknown", null);
         } catch (err) {
-          throw new JournalUnavailable(prop, err instanceof Error ? err.message.slice(0, 120) : "unknown");
+          if (!pause) throw new JournalUnavailable(prop, causeOf(err));
+          // a pause only stops spend: it is sent anyway, and journaled after the call if that is possible by then
+          log.warn("journal: a pause is sent without its journal row", { method: prop, level: d.level, objectId: d.objectId, error: err instanceof Error ? err.name : "unknown" });
         }
         const before = requestsSent();
         const settle = async (outcome: JournalOutcome, objectId: string | null) => {
           try {
-            await withSystem((tx) => tx`update meta_write_journal set outcome = ${outcome}, object_meta_id = coalesce(object_meta_id, ${objectId}), settled_at = now() where id = ${id}`);
+            if (id !== null) {
+              await withSystem((tx) => tx`update meta_write_journal set outcome = ${outcome}, object_meta_id = coalesce(object_meta_id, ${objectId}), settled_at = now() where id = ${id}`);
+              return;
+            }
+            // the pause that went out unjournaled: written now, with its true outcome, if it can be placed
+            const place = owner ?? (await ownerOf(d)); // no extra Meta read for a pause
+            if (!place) return;
+            await insertRow(place, prop, d, sentAt ?? (await withSystem((tx) => appNow(tx))), outcome, objectId);
           } catch (e) {
-            // the row stays "unknown" (Meta may have applied it): the safe reading
-            log.warn("journal: settling a write failed", { error: e instanceof Error ? e.message.slice(0, 200) : "unknown" });
+            // the row stays "unknown", or is missing for a pause: both read as possibly someone else's, the safe side
+            log.warn("journal: settling a write failed", { method: prop, error: e instanceof Error ? e.name : "unknown" });
           }
         };
+        scope.depth += 1;
+        let result: unknown;
         try {
-          const result = await (value as (...a: unknown[]) => Promise<unknown>).apply(target, args);
-          const created = result && typeof result === "object" ? str((result as Record<string, unknown>).id) : null;
-          await settle("accepted", d.kind === "created" ? created : null);
-          return result;
+          result = await (value as (...a: unknown[]) => Promise<unknown>).apply(target, args);
         } catch (err) {
+          scope.depth -= 1;
           await settle(outcomeOf(err, requestsSent() > before), null);
           throw err;
         }
+        scope.depth -= 1;
+        const created = result && typeof result === "object" ? str((result as Record<string, unknown>).id) : null;
+        await settle("accepted", d.kind === "created" ? created : null);
+        return result;
       };
     },
   }) as MetaAdapter;

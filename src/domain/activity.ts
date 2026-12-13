@@ -296,6 +296,8 @@ function assign(cands: Candidate[], rows: JournalRow[]): void {
 const LEVELS = new Set(["campaign", "adset", "ad"]);
 /** Entries this recent are matched again, as one set, on every read; older ones keep their stored result. */
 export const REMATCH_MS = 24 * 3_600_000;
+/** First key of the transaction advisory lock taken around storing and matching one account's entries. */
+export const ACTIVITY_LOCK = 5701;
 /** An entry whose object the mirror still does not know after this long is deleted. */
 export const UNKNOWN_KEEP_MS = 30 * 86_400_000;
 
@@ -309,6 +311,8 @@ export const UNKNOWN_KEEP_MS = 30 * 86_400_000;
 async function storeEntries(tx: Db, brandId: string, adAccountId: string, entries: AccountActivity[], now: Date): Promise<{ stored: number; unmanaged: number; unknown: number }> {
   let unmanaged = 0;
   let unknown = 0;
+  // one store-and-match at a time per account: two concurrent reads would otherwise give one journal row to two entries
+  await tx`select pg_advisory_xact_lock(${ACTIVITY_LOCK}, hashtext(${`${brandId}:${adAccountId}`}))`;
   // the journal is active for this account from now at the latest (its first journaled write may be earlier)
   await tx`insert into meta_journal_start (brand_id, ad_account_meta_id, started_at) values (${brandId}, ${adAccountId}, ${now}) on conflict (brand_id, ad_account_meta_id) do nothing`;
   const [{ started_at: start }] = await tx<{ started_at: Date }[]>`select started_at from meta_journal_start where brand_id = ${brandId} and ad_account_meta_id = ${adAccountId}`;
@@ -321,6 +325,7 @@ async function storeEntries(tx: Db, brandId: string, adAccountId: string, entrie
     new_value: string | null; reported_uncomparable: boolean; match_state: string; matched_journal_id: string | null; application_match: boolean | null }[]>`
     select id, entry_key, event_at, event_type, kind, object_meta_id, object_level, new_value, reported_uncomparable, match_state, matched_journal_id, application_match from meta_activity
     where brand_id = ${brandId} and ad_account_meta_id = ${adAccountId} and match_state in ('ours', 'unmatched') and object_meta_id is not null
+      and applied_at is null -- an entry a later task already acted on never flips
       and event_at >= ${new Date(now.getTime() - REMATCH_MS)}`;
   const keys = entries.map(entryKey);
   const ids = [...new Set([...entries.map((e) => e.objectId), ...pending.map((p) => p.object_meta_id), ...recent.map((r) => r.object_meta_id)].filter((x): x is string => !!x))];

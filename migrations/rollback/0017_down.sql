@@ -21,6 +21,7 @@ begin
   end if;
 end $$;
 alter table increase_records drop column if exists edits_checked;
+drop index if exists meta_objects_meta_id;
 drop table if exists meta_activity_state;
 drop table if exists meta_activity;
 drop table if exists meta_journal_start;

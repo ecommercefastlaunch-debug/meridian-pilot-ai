@@ -1,6 +1,7 @@
 -- Meta's account activity log (Part 3, decisions D9 to D12): read only, stored per brand and ad account, each entry
 -- matched (or not) to one row of the journal of Ads Pilot's own writes (also created here). Additive and safe to run again. Installing this reads nothing from
 -- Meta. Who made an edit is never stored: no actor id, actor name, object name or application name column exists.
+-- Retention: journal and activity rows are small; pruning them is not done in this part.
 
 -- One row per log entry. Meta gives no entry id: `entry_key` is a hash of the fields that define an entry, so reading the
 -- same page twice stores nothing twice. `event_type` is untrusted text, length-bounded. `old_value` and `new_value` are kept
@@ -67,6 +68,10 @@ create table if not exists meta_write_journal (
   settled_at timestamptz
 );
 create index if not exists meta_write_journal_object on meta_write_journal (brand_id, ad_account_meta_id, object_meta_id, sent_at);
+-- the journal's own lookups by object alone (placing a write, and the owner of an object found by its client reference)
+create index if not exists meta_write_journal_object_only on meta_write_journal (object_meta_id, sent_at);
+-- the owner lookup on the mirror by object id alone (its unique index leads with the ad account)
+create index if not exists meta_objects_meta_id on meta_objects (meta_id);
 -- the activity entry's match points at a journal row; created after the journal (re-runs keep the existing constraint)
 do $$ begin
   if not exists (select 1 from pg_constraint where conname = 'meta_activity_matched_journal_fk') then
