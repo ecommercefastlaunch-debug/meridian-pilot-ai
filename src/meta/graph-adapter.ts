@@ -28,6 +28,7 @@ import type {
   CustomAudienceInfo, DeliveryEstimate, InterestResult, LookalikeSpec, PostGone, WebsiteAudienceSpec,
   OrganicFormat, OrganicNumbers, OrganicPlatform, OrganicPost,
 } from "./types";
+import { askedFigures, FB_POST_METRICS, IG_MEDIA_METRICS, ORGANIC_FIGURES } from "./types";
 
 type Paged<T> = { data: T[]; paging?: { cursors?: { after?: string }; next?: string }; summary?: { total_count?: number } };
 const totalOf = (r: { summary?: { total_count?: number } }) => (typeof r.summary?.total_count === "number" ? r.summary.total_count : null);
@@ -561,18 +562,21 @@ export class GraphAdapter implements MetaAdapter {
   }
 
   async listPublishedPosts(pageId: string, cursor: string | null): Promise<HistoryPage<OrganicPost>> {
+    requireMetaIds(pageId);
     const pc = await this.pageClient(pageId);
     const r = await pc.get<Paged<Record<string, unknown>>>(`${pageId}/published_posts`, { fields: PUBLISHED_POST_FIELDS, limit: 50, after: cursor ?? undefined });
     return { items: r.data.map((p) => toPublishedPost(p, pageId)), nextCursor: r.paging?.next ? (r.paging.cursors?.after ?? null) : null, read: r.data.length };
   }
 
   async listInstagramMedia(igUserId: string, pageId: string, cursor: string | null): Promise<HistoryPage<OrganicPost>> {
+    requireMetaIds(igUserId, pageId);
     const pc = await this.pageClient(pageId);
     const r = await pc.get<Paged<Record<string, unknown>>>(`${igUserId}/media`, { fields: IG_MEDIA_FIELDS, limit: 50, after: cursor ?? undefined });
     return { items: r.data.map((m) => toIgMedia(m, igUserId)), nextCursor: r.paging?.next ? (r.paging.cursors?.after ?? null) : null, read: r.data.length };
   }
 
   async getInstagramMedia(igUserId: string, pageId: string, mediaId: string): Promise<OrganicPost | PostGone> {
+    requireMetaIds(igUserId, pageId, mediaId);
     const pc = await this.pageClient(pageId);
     try {
       return toIgMedia(await pc.get<Record<string, unknown>>(mediaId, { fields: IG_MEDIA_FIELDS }), igUserId);
@@ -583,10 +587,11 @@ export class GraphAdapter implements MetaAdapter {
     }
   }
 
-  async getOrganicNumbers(platform: OrganicPlatform, _ownerId: string, pageId: string, sourceId: string, format: OrganicFormat): Promise<OrganicNumbers> {
+  async getOrganicNumbers(platform: OrganicPlatform, ownerId: string, pageId: string, sourceId: string, format: OrganicFormat): Promise<OrganicNumbers> {
+    requireMetaIds(ownerId, pageId, sourceId);
     const map = platform === "facebook" ? FB_POST_METRICS : IG_MEDIA_METRICS;
     // views exist only for videos; asking for a metric a media type lacks fails the whole call
-    const wanted = ORGANIC_FIGURES.filter((k) => map[k] && (k !== "views" || format === "video"));
+    const wanted = askedFigures(platform, format);
     const pc = await this.pageClient(pageId);
     const r = await pc.get<{ data?: Array<{ name?: string; values?: Array<{ value?: unknown }>; total_value?: { value?: unknown } }> }>(`${sourceId}/insights`, {
       metric: wanted.map((k) => map[k]).join(","),
@@ -768,20 +773,21 @@ const AUDIENCE_FIELDS = "id,name,subtype,approximate_count_lower_bound,approxima
 // (docs/meta-capabilities.md §9).
 export const PUBLISHED_POST_FIELDS = "id,message,created_time,updated_time,permalink_url,full_picture,is_published,is_eligible_for_promotion,call_to_action,from,attachments{media_type,target{id}}";
 export const IG_MEDIA_FIELDS = "id,caption,media_type,media_product_type,permalink,thumbnail_url,media_url,timestamp,username,children{id,media_type},boost_eligibility_info";
-const ORGANIC_FIGURES = ["reach", "views", "engagements", "saves", "shares", "clicks"] as const;
-type OrganicFigure = (typeof ORGANIC_FIGURES)[number];
-/** Our figure → Meta's post insight metric. Figures not listed are not asked for and come back unavailable. */
-export const FB_POST_METRICS: Readonly<Partial<Record<OrganicFigure, string>>> = { reach: "post_impressions_unique", views: "post_video_views", engagements: "post_reactions_by_type_total", clicks: "post_clicks" };
-/** Our figure → Meta's Instagram media insight metric. */
-export const IG_MEDIA_METRICS: Readonly<Partial<Record<OrganicFigure, string>>> = { reach: "reach", views: "views", engagements: "total_interactions", saves: "saved", shares: "shares" };
+export { FB_POST_METRICS, IG_MEDIA_METRICS };
+/** Meta's object ids are digits, and a Page post id is "<page id>_<post id>". Anything else never reaches a Graph path. */
+const META_ID = /^\d+(_\d+)?$/;
+function requireMetaIds(...ids: string[]) {
+  if (!ids.every((id) => typeof id === "string" && META_ID.test(id))) throw new MetaApiError("invalid", "Refused a Meta id that is not a numeric Graph id");
+}
 
 /** A whole count, or the sum of a breakdown (reactions by type); null when Meta gave nothing usable. */
-function metricValue(v: unknown): bigint | null {
+export function metricValue(v: unknown): bigint | null {
   if (typeof v === "number" && Number.isFinite(v) && v >= 0) return BigInt(Math.trunc(v));
   if (typeof v === "string" && /^\d+$/.test(v)) return BigInt(v);
-  if (v && typeof v === "object") {
+  if (v && typeof v === "object" && !Array.isArray(v)) {
+    // an empty breakdown is a real zero (no reactions of any type)
     const parts = Object.values(v as Record<string, unknown>).map(metricValue);
-    return parts.length && parts.every((x) => x !== null) ? parts.reduce((a, b) => a! + b!, 0n) : null;
+    return parts.every((x) => x !== null) ? parts.reduce((a, b) => a! + b!, 0n) : null;
   }
   return null;
 }

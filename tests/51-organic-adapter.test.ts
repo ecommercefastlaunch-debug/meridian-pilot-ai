@@ -1,7 +1,9 @@
 import { afterEach, beforeAll, describe, expect, it } from "vitest";
 import { db, DemoAdapter } from "./helpers";
 import { grantScopes, organicBrand, secondPage } from "./organic-helpers";
-import { GraphAdapter, IG_MEDIA_FIELDS, PUBLISHED_POST_FIELDS } from "@/meta/graph-adapter";
+import { GraphAdapter, IG_MEDIA_FIELDS, metricValue, PUBLISHED_POST_FIELDS } from "@/meta/graph-adapter";
+import { GraphClient } from "@/meta/graph-client";
+import type { OrganicFormat, OrganicPlatform } from "@/meta/types";
 
 /** Organic inventory reads (brief step 7): published Page posts, Instagram media and their numbers. Reads only. */
 const demo = () => new DemoAdapter();
@@ -88,6 +90,24 @@ describe("organic reads (simulated)", () => {
     expect(f3.items.map((p) => p.sourceId)).toEqual(f2.items.map((p) => p.sourceId));
   });
 
+  it("the simulator reports only the figures the live adapter asks for (Facebook has no saves or shares)", async () => {
+    expect(await demo().getOrganicNumbers("facebook", "demo_page_rd", "demo_page_rd", "demo_page_rd_pub_1", "video")).toEqual({
+      sourceId: "demo_page_rd_pub_1", reach: 4200n, views: 6100n, engagements: 310n, saves: null, shares: null, clicks: 131n, unavailable: ["saves", "shares"] });
+    // views are asked for videos only
+    expect((await demo().getOrganicNumbers("instagram", "demo_ig_rd", "demo_page_rd", "demo_ig_rd_reel_1", "image")).unavailable).toEqual(["views", "clicks"]);
+  });
+
+  it("ownership: another account's media, another owner's post or an unlinked account is a permission error, never data", async () => {
+    await expect(demo().listInstagramMedia("demo_ig_rd", "demo_page_shop", null)).rejects.toMatchObject({ errorClass: "permission" });
+    await expect(demo().getInstagramMedia("demo_ig_rd", "demo_page_shop", "demo_ig_rd_reel_1")).rejects.toMatchObject({ errorClass: "permission" });
+    await DemoAdapter.seedOrganicFixture(db());
+    await db()`insert into demo_meta_state (account_meta_id, kind, meta_id, data) values ('demo_ig_other', 'ig_media', 'demo_ig_other_1', ${db().json({ id: "demo_ig_other_1", account: "demo_ig_other", level: "ig_media", media_type: "IMAGE" } as never)}) on conflict do nothing`;
+    await expect(demo().getInstagramMedia("demo_ig_rd", "demo_page_rd", "demo_ig_other_1")).rejects.toMatchObject({ errorClass: "permission" });
+    await expect(demo().getOrganicNumbers("facebook", "demo_page_rd", "demo_page_rd", "demo_page_shop_pub_1", "video")).rejects.toMatchObject({ errorClass: "permission" });
+    await expect(demo().getOrganicNumbers("facebook", "demo_page_shop", "demo_page_rd", "demo_page_shop_pub_1", "video")).rejects.toMatchObject({ errorClass: "permission" });
+    await expect(demo().getOrganicNumbers("instagram", "demo_ig_rd", "demo_page_shop", "demo_ig_rd_reel_1", "video")).rejects.toMatchObject({ errorClass: "permission" });
+  });
+
   it("seeding twice changes nothing, and granting scopes adds to the connection", async () => {
     const before = await db()`select kind, meta_id, data from demo_meta_state where kind in ('post', 'ig_media') order by kind, meta_id`;
     await DemoAdapter.seedOrganicFixture(db());
@@ -141,6 +161,79 @@ describe("organic reads (live adapter, injected fetch)", () => {
     const call = seen.find((u) => u.pathname.endsWith("/insights"))!;
     expect(call.pathname).toBe("/v27.0/17900000000000001/insights");
     expect(n).toEqual({ sourceId: "17900000000000001", reach: 8000n, views: null, engagements: 640n, saves: 210n, shares: null, clicks: null, unavailable: ["views", "shares", "clicks"] });
+  });
+
+  /** A live adapter whose insights answer every metric it was asked for (reactions as a breakdown). */
+  function answeringAdapter(seen: URL[] = []) {
+    return new GraphAdapter("TOKEN", undefined, async (u) => { const url = new URL(String(u)); seen.push(url);
+      if (url.pathname.endsWith("/insights")) {
+        return new Response(JSON.stringify({ data: (url.searchParams.get("metric") ?? "").split(",").map((name) => ({ name, values: [{ value: name === "post_reactions_by_type_total" ? { like: 3, love: 1 } : 7 }] })) }));
+      }
+      return new Response(JSON.stringify({ access_token: "PAGE" }));
+    });
+  }
+
+  it("the twins agree on which figures exist: a Facebook video, an Instagram reel and an Instagram image", async () => {
+    const cases: Array<[OrganicPlatform, string, string, OrganicFormat]> = [
+      ["facebook", "demo_page_rd", "demo_page_rd_pub_1", "video"], ["instagram", "demo_ig_rd", "demo_ig_rd_reel_1", "video"], ["instagram", "demo_ig_rd", "demo_ig_rd_image_1", "image"]];
+    for (const [platform, owner, id, format] of cases) {
+      const sim = await demo().getOrganicNumbers(platform, owner, "demo_page_rd", id, format);
+      const live = await answeringAdapter().getOrganicNumbers(platform, platform === "facebook" ? "1000" : "1784", "1000", platform === "facebook" ? "1000_1" : "1790", format);
+      expect([platform, format, sim.unavailable]).toEqual([platform, format, live.unavailable]);
+    }
+  });
+
+  it("pins the metric= query: views only for videos, no saves or shares on Facebook", async () => {
+    const seen: URL[] = [];
+    const g = answeringAdapter(seen);
+    const fb = await g.getOrganicNumbers("facebook", "1000", "1000", "1000_1", "video");
+    await g.getOrganicNumbers("instagram", "1784", "1000", "1790", "image");
+    await g.getOrganicNumbers("instagram", "1784", "1000", "1791", "video");
+    expect(seen.filter((u) => u.pathname.endsWith("/insights")).map((u) => [u.pathname, u.searchParams.get("metric")])).toEqual([
+      ["/v27.0/1000_1/insights", "post_impressions_unique,post_video_views,post_reactions_by_type_total,post_clicks"],
+      ["/v27.0/1790/insights", "reach,total_interactions,saved,shares"],
+      ["/v27.0/1791/insights", "reach,views,total_interactions,saved,shares"]]);
+    expect(fb.engagements).toBe(4n); // the reactions breakdown summed
+  });
+
+  it("an empty breakdown is a real zero", () => {
+    expect(metricValue({})).toBe(0n);
+    expect(metricValue({ like: 2, wow: "3" })).toBe(5n);
+    expect(metricValue({ like: "x" })).toBeNull();
+    expect(metricValue(undefined)).toBeNull();
+  });
+
+  it("refuses ids that are not numeric Graph ids before any call, without echoing them", async () => {
+    let calls = 0;
+    const g = new GraphAdapter("TOKEN", undefined, async () => { calls++; return new Response(JSON.stringify({ access_token: "PAGE" })); });
+    for (const bad of ["https://evil.example/x", "123/../me/accounts", "me", ""]) {
+      const attempts = [
+        () => g.listPublishedPosts(bad, null), () => g.listInstagramMedia(bad, "1000", null), () => g.listInstagramMedia("1784", bad, null),
+        () => g.getInstagramMedia("1784", "1000", bad), () => g.getInstagramMedia(bad, "1000", "1790"),
+        () => g.getOrganicNumbers("instagram", "1784", "1000", bad, "image"), () => g.getOrganicNumbers("facebook", "1000", bad, "1000_1", "video"),
+      ];
+      for (const a of attempts) {
+        const err = await a().catch((e) => e);
+        expect(err).toMatchObject({ errorClass: "invalid" });
+        if (bad.length > 2) expect(String(err.message)).not.toContain(bad); // "me" is a word of the message itself
+      }
+    }
+    expect(calls).toBe(0);
+  });
+
+  it("the Graph client sends its token only to Meta's Graph host", async () => {
+    const seen: string[] = [];
+    const c = new GraphClient({ accessToken: "TOKEN", fetchImpl: async (u) => { seen.push(String(u)); return new Response(JSON.stringify({ ok: true })); } });
+    for (const bad of ["https://evil.example/v27.0/me", "http://graph.facebook.com/v27.0/me", "https://graph.facebook.com.evil.example/x", "https://user:pw@graph.facebook.com/x", "//evil.example/x", "javascript:alert(1)"]) {
+      const err = await c.get(bad).catch((e: Error) => e);
+      expect(err).toMatchObject({ errorClass: "invalid" });
+      expect(String((err as Error).message)).not.toMatch(/TOKEN|evil/);
+      await expect(c.post(bad, {})).rejects.toMatchObject({ errorClass: "invalid" });
+    }
+    expect(seen).toEqual([]);
+    expect(await c.get("https://graph.facebook.com/v27.0/1000/published_posts?after=A")).toEqual({ ok: true });
+    expect(await c.get("1000")).toEqual({ ok: true });
+    expect(seen.map((u) => new URL(u).host)).toEqual(["graph.facebook.com", "graph.facebook.com"]);
   });
 
   it("a permission error from Meta stays an error and carries no token", async () => {

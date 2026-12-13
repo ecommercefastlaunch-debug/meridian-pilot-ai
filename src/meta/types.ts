@@ -336,6 +336,10 @@ export interface OrganicPost {
   thumbnailUrl: string | null;
   /** The video or image the story shows, when Meta names it (two stories may show the same one). */
   mediaRef: string | null;
+  /**
+   * Instagram carousel cards. Facebook albums come back as `carousel` with NO children (subattachments are not read):
+   * never use the child count for Facebook.
+   */
   children: Array<{ id: string; format: "image" | "video" }>;
   publishedAt: Date | null;
   updatedAt: Date | null;
@@ -351,11 +355,32 @@ export interface OrganicNumbers {
   sourceId: string;
   reach: bigint | null;
   views: bigint | null;
+  /**
+   * NOT the same measure on both platforms: Facebook is reactions only (post_reactions_by_type_total); Instagram is
+   * total interactions (likes, comments, saves and shares). Compare engagements only within one platform.
+   */
   engagements: bigint | null;
   saves: bigint | null;
   shares: bigint | null;
   clicks: bigint | null;
   unavailable: string[];
+}
+
+/** The organic figures, in the order `unavailable` lists them. */
+export const ORGANIC_FIGURES = ["reach", "views", "engagements", "saves", "shares", "clicks"] as const;
+export type OrganicFigure = (typeof ORGANIC_FIGURES)[number];
+/**
+ * Our figure → Meta's Page post insight metric (UNVERIFIED names). Facebook has no saves metric, and shares are not an
+ * insight (only a post field this build does not read), so both are always unavailable for Facebook.
+ */
+export const FB_POST_METRICS: Readonly<Partial<Record<OrganicFigure, string>>> = { reach: "post_impressions_unique", views: "post_video_views", engagements: "post_reactions_by_type_total", clicks: "post_clicks" };
+/** Our figure → Meta's Instagram media insight metric (UNVERIFIED names). Instagram has no clicks metric here. */
+export const IG_MEDIA_METRICS: Readonly<Partial<Record<OrganicFigure, string>>> = { reach: "reach", views: "views", engagements: "total_interactions", saves: "saved", shares: "shares" };
+
+/** The figures asked of Meta for a post: those the platform has, and views only for videos. Both adapters use this. */
+export function askedFigures(platform: OrganicPlatform, format: OrganicFormat): OrganicFigure[] {
+  const map = platform === "facebook" ? FB_POST_METRICS : IG_MEDIA_METRICS;
+  return ORGANIC_FIGURES.filter((k) => map[k] && (k !== "views" || format === "video"));
 }
 
 export interface MetaAdapter {

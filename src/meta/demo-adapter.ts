@@ -28,6 +28,7 @@ import type {
   CustomAudienceInfo, DeliveryEstimate, InterestResult, LookalikeSpec, PostGone, WebsiteAudienceSpec,
   OrganicFormat, OrganicNumbers, OrganicPlatform, OrganicPost,
 } from "./types";
+import { askedFigures, ORGANIC_FIGURES } from "./types";
 
 /**
  * Deterministic Meta simulator. Every id starts with "demo_" and every name carries "(DEMO)" so
@@ -110,8 +111,6 @@ function demoPost(p: Record<string, unknown> & { id: string }, pageId: string): 
     promotableId: p.id, ctaType: (p.cta_type as string) ?? null, ctaLink: (p.cta_link as string) ?? null,
   };
 }
-
-const ORGANIC_FIGURES = ["reach", "views", "engagements", "saves", "shares", "clicks"] as const;
 
 function demoFormat(t: unknown): OrganicFormat {
   const v = String(t ?? "").toUpperCase();
@@ -690,32 +689,44 @@ export class DemoAdapter implements MetaAdapter {
     return { ...page, items: page.items.map((p) => demoPagePost(p, pageId)) };
   }
 
-  async listInstagramMedia(igUserId: string, _pageId: string, cursor: string | null): Promise<HistoryPage<OrganicPost>> {
+  /** Meta's answer when the Page token is used for an account or object that is not that Page's (or that owner's). */
+  private static notYours(): MetaApiError {
+    return new MetaApiError("permission", "(#10) Requires a role on the owner of this object (DEMO)", { code: 10 });
+  }
+
+  async listInstagramMedia(igUserId: string, pageId: string, cursor: string | null): Promise<HistoryPage<OrganicPost>> {
     await this.gate("GET", `${igUserId}/media`);
     await this.needPermission("instagram_basic");
+    if (DEMO_WORLD.pages.find((p) => p.id === pageId)?.ig !== igUserId) throw DemoAdapter.notYours();
     const media = (await this.all(igUserId, "ig_media")).filter((m) => !m.unavailable);
     const page = await this.organicPage("ig_media", media, cursor);
     return { ...page, items: page.items.map(demoIgMedia) };
   }
 
-  async getInstagramMedia(igUserId: string, _pageId: string, mediaId: string): Promise<OrganicPost | PostGone> {
+  async getInstagramMedia(igUserId: string, pageId: string, mediaId: string): Promise<OrganicPost | PostGone> {
     await this.gate("GET", mediaId);
     await this.needPermission("instagram_basic");
+    if (DEMO_WORLD.pages.find((p) => p.id === pageId)?.ig !== igUserId) throw DemoAdapter.notYours();
     const m = await this.byId(mediaId);
     if (!m || m.level !== "ig_media" || m.unavailable) return { missing: "deleted", detail: "Meta no longer returns this media (deleted, or removed by Meta) (DEMO)" };
-    if (m.inaccessible || m.account !== igUserId) return { missing: "inaccessible", detail: "This media does not belong to the connected Instagram account (DEMO)" };
+    if (m.account !== igUserId) throw DemoAdapter.notYours();
     return demoIgMedia(m);
   }
 
-  async getOrganicNumbers(platform: OrganicPlatform, _ownerId: string, _pageId: string, sourceId: string, _format: OrganicFormat): Promise<OrganicNumbers> {
+  async getOrganicNumbers(platform: OrganicPlatform, ownerId: string, pageId: string, sourceId: string, format: OrganicFormat): Promise<OrganicNumbers> {
     await this.gate("GET", `${sourceId}/insights`);
     await this.needPermission(platform === "facebook" ? "read_insights" : "instagram_manage_insights");
+    const linked = platform === "facebook" ? ownerId === pageId : DEMO_WORLD.pages.find((p) => p.id === pageId)?.ig === ownerId;
+    if (!linked) throw DemoAdapter.notYours();
     const o = await this.byId(sourceId);
     if (!o || o.level !== (platform === "facebook" ? "post" : "ig_media") || o.unavailable) throw new MetaApiError("not_found", `Object ${sourceId} does not exist (DEMO)`, { code: 100 });
+    if (o.account !== ownerId) throw DemoAdapter.notYours();
+    // only the figures the live adapter asks Meta for (same platform metrics, views for videos only)
+    const asked = askedFigures(platform, format);
     const stored = (o.organic as Record<string, number | undefined> | undefined) ?? {};
     const out: OrganicNumbers = { sourceId, reach: null, views: null, engagements: null, saves: null, shares: null, clicks: null, unavailable: [] };
     for (const k of ORGANIC_FIGURES) {
-      const v = stored[k];
+      const v = asked.includes(k) ? stored[k] : undefined;
       if (v === undefined || v === null) out.unavailable.push(k);
       else out[k] = BigInt(v);
     }
