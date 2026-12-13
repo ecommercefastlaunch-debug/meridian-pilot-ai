@@ -3,7 +3,8 @@ import { appNow } from "@/lib/clock";
 import { signedReadUrl } from "@/media/storage";
 import { brandRead, loadBrand } from "@/ui/data";
 import { Empty, FlashMessages, PageHead, Panel } from "@/ui/components";
-import { loadAutopilot, loadCycle } from "@/ui/autopilot-data";
+import { autopilotTop, heldToday, loadAutopilot, loadCycle } from "@/ui/autopilot-data";
+import { HeldToday, TonightStrip } from "@/ui/cycle/tonight";
 import { PlanBlock } from "@/ui/cycle/action-card";
 import { Activity } from "@/ui/cycle/activity";
 import { planState } from "@/ui/cycle/labels";
@@ -20,10 +21,15 @@ export default async function AutopilotPage({ params, searchParams }: { params: 
   const user = await requireUser();
   const ctx = await loadBrand(user, brandId);
   // reads only: opening this page changes nothing in the database or on Meta
-  const { c, v, offers, videos, tactics } = await brandRead(brandId, async (tx) => {
+  const isOwner = ctx.role === "owner";
+  const { c, v, offers, videos, tactics, top, held } = await brandRead(brandId, async (tx) => {
     const now = await appNow(tx);
+    const c = await loadCycle(tx, brandId, now);
+    // the answer first (D21): tonight from the day sheet; "Held today" from the stored hold records (the owner's to see)
+    const top = await autopilotTop(tx, brandId, now, isOwner);
+    const held = isOwner ? await Promise.all(top.lines.map(async (l) => ({ ...l, holds: await heldToday(tx, brandId, l.accountId, c.today) }))) : [];
     return {
-      c: await loadCycle(tx, brandId, now),
+      c, top, held,
       v: await loadAutopilot(tx, brandId, 40),
       offers: await tx<{ id: string; name: string }[]>`select id, name from offers where brand_id = ${brandId} and archived_at is null order by name`,
       videos: await tx<StudyRow[]>`select v.id, v.url, v.title, v.channel, v.status, v.skip_reason, v.transcript_coverage::float as coverage, v.frames_analyzed, v.near_duplicate_of, v.reviewed_at,
@@ -36,7 +42,8 @@ export default async function AutopilotPage({ params, searchParams }: { params: 
   const thumbs = new Map<string, string | null>();
   await Promise.all(c.plans.flatMap((p) => p.actions).map(async (a) => {
     const t = a.thumb;
-    thumbs.set(a.id, !t ? null : t.key ? await signedReadUrl(t.key, 900).catch(() => null) : t.url && t.url.startsWith("https://") ? t.url : null);
+    // only a stored file is signed; Meta's own picture address (already checked to be on its picture hosts) is used as is
+    thumbs.set(a.id, !t ? null : t.kind === "stored" ? await signedReadUrl(t.key, 900).catch(() => null) : t.src);
   }));
 
   const base = `/b/${brandId}/autopilot`;
@@ -55,12 +62,15 @@ export default async function AutopilotPage({ params, searchParams }: { params: 
       <FlashMessages msg={sp.msg} error={sp.error} />
       {/* an automation stop is announced by the brand layout's banner and the status pill ("Not live") */}
 
+      {top.lines.length ? <TonightStrip text={top.lines.length > 1 ? top.lines.map((l) => `${l.name}: ${l.text}`) : top.lines.map((l) => l.text)} source={top.source} href="#plan" /> : null}
+
       <div className="space-y-5">
         <div className="grid gap-5 xl:grid-cols-2">
           <PlanHeader c={c} role={ctx.role} hidden={hidden} />
           <MorningSummaryCard c={c} />
         </div>
 
+        <div id="plan" className="scroll-mt-4">
         <Panel title="Tonight's plan" aside={<span className="text-[13px] text-ink-soft">Manila time</span>}>
           {c.plans.length ? (
             <div className="space-y-6">
@@ -77,10 +87,13 @@ export default async function AutopilotPage({ params, searchParams }: { params: 
             </Empty>
           )}
         </Panel>
+        </div>
+
+        {held.map((h) => <HeldToday key={h.accountId} holds={h.holds} currency={h.currency} heading={held.length > 1 ? h.name : undefined} />)}
 
         <Activity c={c} tests={v.tests} maxCppMinor={maxCpp} brandId={brandId} />
 
-        <Setup c={c} v={v} ctx={ctx} offers={offers} videos={videos} tactics={tactics} hidden={hidden} canChangeGuidance={user.isTenantAdmin && ctx.role === "owner"} />
+        <div id="setup" className="scroll-mt-4"><Setup c={c} v={v} ctx={ctx} offers={offers} videos={videos} tactics={tactics} hidden={hidden} canChangeGuidance={user.isTenantAdmin && ctx.role === "owner"} /></div>
       </div>
     </>
   );

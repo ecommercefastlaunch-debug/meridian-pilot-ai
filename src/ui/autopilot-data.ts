@@ -12,6 +12,11 @@ import type { MorningSummary } from "@/cycle/summary";
 import { researchReport, type ResearchReport } from "@/research/daily";
 import { addDaysLocal } from "@/domain/slots";
 import { cashCeiling } from "@/domain/budget";
+import { untrustedText } from "@/lib/untrusted";
+import type { HoldCategory } from "@/cycle/moves";
+import { readDaySheet } from "@/cycle/records";
+import { sourceLine } from "@/cycle/numbers";
+import { afterRunStrip, NO_PLAN_YET, ranNotice, tonightStrip } from "@/ui/cycle/labels";
 
 export interface AutopilotTest {
   id: string;
@@ -102,7 +107,12 @@ export const STATUS_LABEL: Record<AutopilotSettings["status"], string> = { off: 
 
 export interface CycleActionView extends PlanActionRow {
   names: { campaign: string | null; adset: string | null; ad: string | null; target: string | null; asset: string | null };
-  thumb: { key: string | null; url: string | null } | null;
+  /**
+   * The card's picture: a stored file (signed on the page, for 15 minutes) or Meta's own picture address (an Instagram post's
+   * or an ad creative's), used as is in the owner's browser only. Null when there is none, or Meta's address is not on its
+   * picture hosts.
+   */
+  thumb: { kind: "stored"; key: string } | { kind: "meta"; src: string } | null;
   decision: { nextEvaluationAt: Date | null; notionPageId: string | null } | null;
 }
 export type CyclePlanView = PlanRow & {
@@ -261,14 +271,34 @@ export async function loadCycle(tx: Db, brandId: string, now: Date): Promise<Cyc
   };
 }
 
+/** Meta's picture hosts: only an https address on one of them is ever drawn. */
+const META_PICTURE_HOST = /(^|\.)(fbcdn\.net|cdninstagram\.com)$/i;
+
+/** The address when it is https on Meta's picture hosts (`*.fbcdn.net`, `*.cdninstagram.com`) with no user part; null otherwise. */
+export function metaPicture(url: string | null | undefined): string | null {
+  if (!url) return null;
+  let u: URL;
+  try { u = new URL(url); } catch { return null; }
+  if (u.protocol !== "https:" || u.username || u.password || !META_PICTURE_HOST.test(u.hostname)) return null;
+  return url;
+}
+
+/** A card's picture: a stored file first, else Meta's address for the ad's creative, else the Instagram post's. */
+function thumbOf(t: { thumbnail_key: string | null; thumbnail_url: string | null; ig_picture: string | null } | undefined): CycleActionView["thumb"] {
+  if (!t) return null;
+  if (t.thumbnail_key) return { kind: "stored", key: t.thumbnail_key };
+  const src = metaPicture(t.thumbnail_url) ?? metaPicture(t.ig_picture);
+  return src ? { kind: "meta", src } : null;
+}
+
 /** Names of the campaign, ad set and ad behind each action, its thumbnail, and the decision recorded after it ran. */
 async function withDetails(tx: Db, brandId: string, plans: Array<PlanRow & { actions: PlanActionRow[] }>): Promise<CyclePlanView[]> {
   const actions = plans.flatMap((p) => p.actions);
   if (actions.length === 0) return plans.map((p) => ({ ...p, actions: [], cutoffFinishedAt: null }));
   const ids = [...new Set(actions.flatMap((a) => [a.metaId, a.campaignMetaId, a.adsetMetaId]).filter((x): x is string => !!x))];
   const names = new Map((await tx<{ meta_id: string; name: string }[]>`select meta_id, name from meta_objects where brand_id = ${brandId} and meta_id = any(${ids})`).map((o) => [o.meta_id, o.name]));
-  const thumbs = await tx<{ id: string; asset_name: string | null; thumbnail_key: string | null; thumbnail_url: string | null; ad_name: string | null }[]>`
-    select a.id, la.name as asset_name, la.thumbnail_key, la.thumbnail_url, ad.name as ad_name
+  const thumbs = await tx<{ id: string; asset_name: string | null; thumbnail_key: string | null; thumbnail_url: string | null; ig_picture: string | null; ad_name: string | null }[]>`
+    select a.id, la.name as asset_name, la.thumbnail_key, la.thumbnail_url, ig.thumbnail_url as ig_picture, ad.name as ad_name
     from plan_actions a
     left join lateral (
       select o.name, l.asset_id from meta_objects o left join library_ads l on l.ad_meta_id = o.meta_id and l.brand_id = o.brand_id
@@ -276,6 +306,8 @@ async function withDetails(tx: Db, brandId: string, plans: Array<PlanRow & { act
       order by (o.status = 'ACTIVE') desc, (l.asset_id is not null) desc, o.meta_id limit 1
     ) ad on true
     left join library_assets la on la.id = coalesce(a.asset_id, ad.asset_id)
+    -- an Instagram launch: the post's own picture address, as Meta gave it (never fetched or stored by us)
+    left join organic_posts ig on ig.brand_id = a.brand_id and a.source_type = 'instagram' and ig.platform = 'instagram' and ig.source_id = a.post_id and ig.deleted_at is null
     where a.id = any(${actions.map((a) => a.id)})`;
   const decisions = await tx<{ key: string; next_evaluation_at: Date | null; notion_page_id: string | null }[]>`
     select d.key, d.next_evaluation_at, n.notion_page_id from autopilot_decisions d
@@ -297,10 +329,82 @@ async function withDetails(tx: Db, brandId: string, plans: Array<PlanRow & { act
           ad: a.level === "ad" ? target : t?.ad_name ?? null,
           target, asset,
         },
-        thumb: t && (t.thumbnail_key || t.thumbnail_url) ? { key: t.thumbnail_key, url: t.thumbnail_url } : null,
+        thumb: thumbOf(t),
         decision: d ? { nextEvaluationAt: d.next_evaluation_at, notionPageId: d.notion_page_id } : null,
       };
     }),
   }));
 }
 /* eslint-enable @typescript-eslint/no-explicit-any */
+
+// ------------------------------------------------------------------------------------------ the strip and "Held today" (D21)
+
+export interface HeldItem { category: HoldCategory; subject: string; reason: string; amountMinor: bigint | null }
+
+const HOLD_CATEGORIES: HoldCategory[] = ["economics", "evidence", "capacity", "authority"];
+
+/**
+ * The stored hold records of one account's plan day (`cycle-hold:<account>:<date>:…`), oldest first: their group, subject and
+ * reason as they were cleaned when stored (bounded again here) and the daily amount each holds back. Information only: a hold is
+ * never an action. Brand-scoped; runs in the pages' role.
+ */
+export async function heldToday(tx: Db, brandId: string, accountId: string, date: string): Promise<HeldItem[]> {
+  const rows = await tx<{ status_reason: string | null; rationale: string; budget_change_minor: bigint | null; evidence: Record<string, unknown> | null }[]>`
+    select status_reason, rationale, budget_change_minor, evidence from autopilot_decisions
+    where brand_id = ${brandId} and starts_with(key, ${`cycle-hold:${accountId}:${date}:`}) order by created_at, key`;
+  return rows.map((r) => {
+    const e = r.evidence ?? {};
+    const category = HOLD_CATEGORIES.find((c) => c === e.category) ?? "evidence";
+    const amount = r.budget_change_minor === null ? null : BigInt(r.budget_change_minor);
+    return {
+      category, subject: untrustedText(typeof e.subject === "string" ? e.subject : null, 120) || "This item",
+      reason: untrustedText(r.status_reason ?? r.rationale, 300) || "Held", amountMinor: amount !== null && amount > 0n ? amount : null,
+    };
+  });
+}
+
+export interface StripLine {
+  accountId: string; name: string; currency: string;
+  /** The day sheet's figures, as stored (null before the noon plan's sheet exists or when the account has no plan). */
+  tonight: { deltaMinor: bigint; actions: number; vetoUntil: Date | null; heldMinor: bigint } | null;
+  text: string;
+}
+
+/**
+ * The Autopilot strip (D21), one line per account of today's day sheet: before the 10 PM run, tonight's change, the number of
+ * actions, the veto deadline while review is open (with the time left on the application clock) and what is held; after the run,
+ * what ran, from the stored records. Every figure is the day sheet's (`readDaySheet`), never recomputed. `owner`: only the owner
+ * is shown what is held. `source` is the reader's source line for the same accounts.
+ */
+export async function autopilotTop(tx: Db, brandId: string, now: Date, owner: boolean): Promise<{ lines: StripLine[]; source: string }> {
+  const today = manilaDate(now);
+  const sheet = await readDaySheet(tx, brandId, today);
+  const facts = await tx<{ meta_id: string; name: string | null; currency: string | null }[]>`
+    select g.meta_id, ma.name, ma.currency from asset_grants g join meta_assets ma on ma.id = g.asset_id where g.brand_id = ${brandId} and g.kind = 'ad_account'`;
+  const nameOf = (id: string) => facts.find((f) => f.meta_id === id)?.name || "Ad account";
+  const accountIds = sheet ? sheet.accounts.map((a) => a.accountId) : (await getSettings(tx, brandId)).accountIds.filter((id) => facts.some((f) => f.meta_id === id));
+  const plans = sheet ? await currentPlans(tx, brandId, today) : [];
+  const [cut] = sheet ? await tx<{ finished_at: Date | null }[]>`
+    select finished_at from cycle_runs where brand_id = ${brandId} and routine = 'cutoff' and slot >= ${manilaAt(today, "00:00")} and slot < ${manilaAt(today, "24:00")}
+    order by started_at desc limit 1` : [];
+  const lines: StripLine[] = [];
+  for (const id of accountIds) {
+    const a = sheet?.accounts.find((x) => x.accountId === id) ?? null;
+    const currency = a?.currency || facts.find((f) => f.meta_id === id)?.currency || "";
+    const base = { accountId: id, name: nameOf(id), currency };
+    if (!a || !a.planId) { lines.push({ ...base, tonight: null, text: a?.noPlanReason ?? NO_PLAN_YET }); continue; }
+    const tonight = { deltaMinor: BigInt(a.tonightDeltaMinor), actions: a.tonightActions, vetoUntil: a.vetoUntil ? new Date(a.vetoUntil) : null, heldMinor: BigInt(a.heldMinor) };
+    const held = owner ? tonight.heldMinor : 0n;
+    const p = plans.find((x) => x.id === a.planId) ?? plans.find((x) => x.adAccountMetaId === id);
+    const finished = cut?.finished_at ? new Date(cut.finished_at) : null;
+    if (p && (p.status === "done" || finished)) {
+      const ran = a.recordKeys.filter((k) => k.startsWith("cycle:")).length;
+      const notRun = a.recordKeys.filter((k) => k.startsWith("cycle-not:")).length;
+      lines.push({ ...base, tonight, text: afterRunStrip(ranNotice({ ...p, cutoffFinishedAt: finished }), { ran, notRun, heldMinor: held }, currency) });
+      continue;
+    }
+    const veto = tonight.vetoUntil && now < tonight.vetoUntil ? tonight.vetoUntil : null;
+    lines.push({ ...base, tonight, text: tonightStrip({ ...tonight, vetoUntil: veto, heldMinor: held }, currency, now) });
+  }
+  return { lines, source: await sourceLine(tx, brandId, accountIds, now) };
+}

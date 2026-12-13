@@ -3,6 +3,8 @@ import { plannedSpend } from "@/cycle/calendar";
 import type { PlanActionRow, PlanRow } from "@/cycle/plans";
 import type { CutoffReport } from "@/cycle/cutoff";
 import { finishedOutcome, NOT_CONFIRMED, NOTHING_SENT } from "@/cycle/outcome";
+import { OBSERVED_LABEL } from "@/cycle/records";
+import type { HoldCategory } from "@/cycle/moves";
 
 /** Shared wording for the daily cycle on the Autopilot page. Every time shown is Manila time. */
 
@@ -190,3 +192,53 @@ export function settledReason(reason: string | null, over: boolean): string | nu
   const kept = reason.split(/(?<=\.)\s+/).filter((x) => !/\b(tried|try|retried|retry)\b[^.]*\bagain\b|\bbefore 11:59 PM\b/i.test(x)).join(" ").trim();
   return kept || null;
 }
+
+// ------------------------------------------------------------------------------------------ the strip and "Held today" (D21)
+
+export const REVIEW_PLAN = "Review plan";
+export const HELD_TODAY = "Held today";
+/** Shown in the strip before the noon plan exists (chosen here: the brief gives no sentence for it). */
+export const NO_PLAN_YET = "Tonight: no plan yet";
+/** The plain group of each hold category, in the order "Held today" lists them. */
+export const HOLD_GROUP: Record<HoldCategory, string> = {
+  economics: "Does not pass the profit rule", evidence: "Not enough data yet", capacity: "No room", authority: "Not allowed",
+};
+
+/** Time left until `until`, whole minutes rounded up: "1 h 12 min", "1 h", "12 min", "0 min" once it has passed. */
+export function countdown(until: Date, now: Date): string {
+  const mins = Math.max(0, Math.ceil((until.getTime() - now.getTime()) / 60_000));
+  const h = Math.floor(mins / 60);
+  const m = mins % 60;
+  if (h === 0) return `${m} min`;
+  return m === 0 ? `${h} h` : `${h} h ${m} min`;
+}
+
+const actionsWord = (n: number) => `${n} action${n === 1 ? "" : "s"}`;
+
+/**
+ * The strip's one line, from the day sheet's figures: "Tonight: +PHP 600/day in 3 actions · you can veto until 10:00 PM
+ * (1 h 12 min) · PHP 450/day held". No veto time: that part is left out; nothing held: the last part is left out.
+ */
+export function tonightStrip(s: { deltaMinor: bigint; actions: number; vetoUntil: Date | null; heldMinor: bigint }, currency: string, now: Date): string {
+  const parts = [s.actions === 0 ? "Tonight: nothing to run"
+    : s.deltaMinor === 0n ? `Tonight: ${actionsWord(s.actions)}, no change in daily spend`
+    : `Tonight: ${effect(s.deltaMinor, currency)} in ${actionsWord(s.actions)}`];
+  if (s.vetoUntil) parts.push(`you can veto until ${clock(s.vetoUntil)} (${countdown(s.vetoUntil, now)})`);
+  if (s.heldMinor > 0n) parts.push(`${perDay(s.heldMinor, currency)} held`);
+  return parts.join(" · ");
+}
+
+/**
+ * The strip after the 10 PM run: what the run did (`ranNotice`'s words) and, from the stored records, how many changes ran and
+ * how many did not; then what was held. Parts that are zero are left out.
+ */
+export function afterRunStrip(notice: string, s: { ran: number; notRun: number; heldMinor: bigint }, currency: string): string {
+  const parts = [notice.replace(/\.$/, "")];
+  if (s.ran) parts.push(`${s.ran} change${s.ran === 1 ? "" : "s"} ran`);
+  if (s.notRun) parts.push(`${s.notRun} did not run`);
+  if (s.heldMinor > 0n) parts.push(`${perDay(s.heldMinor, currency)} held`);
+  return parts.join(" · ");
+}
+
+/** A measured verdict on its card: `${verdict} · Observed before and after` (D17). */
+export const verdictLine = (verdict: string) => `${verdict} · ${OBSERVED_LABEL}`;
