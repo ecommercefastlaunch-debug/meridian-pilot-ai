@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { sql, type Db, type Tx } from "@/lib/db";
-import { MetaApiError } from "./errors";
+import { MetaApiError, nextAfter } from "./errors";
 import type { GraphClientHooks } from "./graph-client";
 import type {
   CreativeInfo,
@@ -75,7 +75,12 @@ export type DemoFault =
    * Meta pages a list oddly. overlap: a page after the first starts again with the previous page's last item.
    * same_cursor: a page asked for with a cursor hands back that same cursor as its next one.
    */
-  | { type: "duplicate_page"; edge: "published_posts" | "ig_media"; mode: "overlap" | "same_cursor"; times: number };
+  | { type: "duplicate_page"; edge: "published_posts" | "ig_media"; mode: "overlap" | "same_cursor"; times: number }
+  /**
+   * Meta's page says there is a next page (`paging.next`) but gives no cursor: the live adapter's PagingFault, made
+   * through the same check. `at`: only the page asked for with this cursor (null: the first page; omitted: any page).
+   */
+  | { type: "paging_fault"; edge: "published_posts" | "ig_media"; at?: string | null; times: number };
 
 export interface AdProfile {
   cpmMinor: number; // cost per 1000 impressions in minor units
@@ -691,6 +696,9 @@ export class DemoAdapter implements MetaAdapter {
 
   /** pageOf, with the duplicate_page fault applied to pages asked for with a cursor. */
   private async organicPage<T>(edge: "published_posts" | "ig_media", items: T[], cursor: string | null): Promise<HistoryPage<T>> {
+    if (await this.takeFault("paging_fault", (f) => f.edge === edge && (f.at === undefined || f.at === cursor))) {
+      nextAfter({ next: `https://graph.facebook.com/${edge}?after=`, cursors: {} }); // throws, as the live adapter does
+    }
     const page = this.pageOf(items, cursor);
     const start = cursor ? Number(cursor) : 0;
     if (cursor === null || start <= 0) return page;

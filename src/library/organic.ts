@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { withSystem, type Db } from "@/lib/db";
 import { appNow } from "@/lib/clock";
 import { adapterForConnection } from "@/meta";
-import { MetaApiError } from "@/meta/errors";
+import { MetaApiError, PagingFault } from "@/meta/errors";
 import { LaneDeferred, laneForConnection } from "@/meta/lanes";
 import { backoffMs } from "@/meta/usage";
 import type { HistoryPage, OrganicFormat, OrganicNumbers, OrganicPlatform, OrganicPost } from "@/meta/types";
@@ -139,6 +139,23 @@ export const COMPLETE_PASS_EVERY_DAYS = 7;
 const NUMBERS_MAX_POSTS = 200;
 const NUMBERS_PER_JOB = 25;
 const SAME_PAGE_TWICE = "Meta returned the same page twice; it continues at the next refresh";
+const PAGING_FAULT = "Meta said there were more posts but gave no position to continue from; it continues at the next refresh";
+/**
+ * The end of a listing is never inferred from an empty answer. Rule: a COMPLETE pass that ends having read zero items
+ * while the source still holds live posts is not a finish: it stays partial with this note and sweeps nothing.
+ */
+const EMPTY_READ = "Meta listed no posts although this source holds some; nothing was marked deleted, and it reads again at the next refresh";
+/**
+ * A complete pass never resumes from a bad position forever: it starts again from the first page, with a new start
+ * time (so its sweep's "seen in this pass" boundary is fresh), when Meta rejects the stored cursor as invalid, when
+ * the same cursor comes back twice running, or when the interrupted pass started 7 days ago or more. The abandoned
+ * pass sweeps nothing. A pass restarts at most once per refresh (a cursor Meta gave moments ago that fails again waits).
+ */
+const RESTART_REJECTED = "Meta rejected the saved position in the listing, so the import started again from the first page";
+const RESTART_REPEATED = "Meta returned the same page twice running, so the import started again from the first page";
+const RESTART_OLD = "The interrupted import was more than 7 days old, so it started again from the first page";
+/** Fixed notes about a pass that did not finish cleanly: the screen shows them with a partial source (never Meta's raw text). */
+const PASS_NOTES = new Set([SAME_PAGE_TWICE, PAGING_FAULT, EMPTY_READ, RESTART_REJECTED, RESTART_REPEATED, RESTART_OLD]);
 const NOT_LINKED = "This Instagram account is not linked to a Facebook Page the brand can read; link it to a Page in Meta to import its media";
 const INACTIVE = "The Meta connection for this source is not active; reconnect Meta";
 
@@ -163,6 +180,8 @@ export interface OrganicPayload {
   mode?: OrganicPassMode;
   /** Numbers step: posts this refresh skipped (Meta no longer returns them), so a later job of the step does not ask again. */
   skip?: string[];
+  /** A pass this refresh started again from the first page: its jobs are keyed apart from the abandoned pass's. */
+  restarted?: boolean;
 }
 
 interface Checkpoint {
@@ -174,17 +193,23 @@ interface Checkpoint {
   mode?: OrganicPassMode;
   pages?: number;
   items?: number;
+  /** Reads in a row of this pass that came back with the cursor they asked for. */
+  stuck?: number;
+  /** Why this pass started again from the first page (kept until it finishes, for the screen). */
+  restarted?: string;
+  /** The refresh that restarted it: at most one restart per refresh. */
+  restartedRun?: string;
 }
 
-const jobKey = (p: Pick<OrganicPayload, "brandId" | "sourceRowId" | "run" | "step" | "cursor">) =>
-  `organic:${p.brandId}:${p.sourceRowId}:${p.run}:${p.step}:${p.cursor ?? "start"}`;
+const jobKey = (p: Pick<OrganicPayload, "brandId" | "sourceRowId" | "run" | "step" | "cursor" | "restarted">) =>
+  `organic:${p.brandId}:${p.sourceRowId}:${p.run}:${p.step}:${p.cursor ?? "start"}${p.restarted ? ":restarted" : ""}`;
 
 /**
  * Called by the library refresh (no second scheduler): one source per granted Page and per granted Instagram account
  * (read through its linked Page), each on an active connection, and one `organic_sync` job per source.
  * - A source that never finished a complete pass, or whose last one is 7 days old, gets a COMPLETE pass. A complete
  *   pass left `partial` resumes from its stored cursor and keeps its start time, so its sweep still covers the pages
- *   read before the interruption.
+ *   read before the interruption, unless it started 7 days ago or more: then it starts again from the first page.
  * - Otherwise the pass is INCREMENTAL: the newest pages back to 90 days, no sweep, and it never leaves the source
  *   `partial` (an incremental pass's position is never stored, so a later complete pass starts from the first page).
  * An Instagram account with no linked Page is `not_linked`; a source whose connection is no longer active is `revoked`.
@@ -217,15 +242,20 @@ export async function startOrganicSync(tx: Db, brandId: string, run: string, sta
     }
     const [s] = await tx<{ completeness: string; cursor: string | null; checkpoint: Checkpoint; last_complete_at: Date | null }[]>`
       select completeness, cursor, checkpoint, last_complete_at from organic_sources where id = ${id} for update`;
-    const resume = s.completeness === "partial" && !!s.checkpoint.startedAt && (s.checkpoint.mode ?? "complete") === "complete";
+    const unfinished = s.completeness === "partial" && !!s.checkpoint.startedAt && (s.checkpoint.mode ?? "complete") === "complete";
+    const tooOld = unfinished && startedAt.getTime() - new Date(s.checkpoint.startedAt!).getTime() >= COMPLETE_PASS_EVERY_DAYS * DAY_MS;
+    const resume = unfinished && !tooOld;
     const completeDue = !s.last_complete_at || startedAt.getTime() - s.last_complete_at.getTime() >= COMPLETE_PASS_EVERY_DAYS * DAY_MS;
-    const mode: OrganicPassMode = resume || completeDue ? "complete" : "incremental";
+    const mode: OrganicPassMode = unfinished || completeDue ? "complete" : "incremental";
     const runAt = startedAt.toISOString();
     const checkpoint: Checkpoint = resume
-      ? { run, mode, runAt, startedAt: s.checkpoint.startedAt, pages: s.checkpoint.pages ?? 0, items: s.checkpoint.items ?? 0 }
-      : { run, mode, runAt, startedAt: runAt, pages: 0, items: 0 };
+      ? { run, mode, runAt, startedAt: s.checkpoint.startedAt, pages: s.checkpoint.pages ?? 0, items: s.checkpoint.items ?? 0,
+          stuck: s.checkpoint.stuck ?? 0, ...(s.checkpoint.restarted ? { restarted: s.checkpoint.restarted } : {}) }
+      : { run, mode, runAt, startedAt: runAt, pages: 0, items: 0, ...(tooOld ? { restarted: RESTART_OLD } : {}) };
     const cursor = resume ? s.cursor : null;
     await tx`update organic_sources set cursor = ${cursor}, checkpoint = ${tx.json(checkpoint as never)} where id = ${id}`;
+    // the old pass is abandoned (it sweeps nothing); the source says so until the new one finishes
+    if (tooOld) await tx`update organic_sources set last_error = ${RESTART_OLD} where id = ${id}`;
     const payload: OrganicPayload = { brandId, sourceRowId: id, step: "posts", cursor, run, startedAt: checkpoint.startedAt!, mode };
     await enqueue(tx, { kind: "organic_sync", lane: laneForConnection(g.connection_id), brandId, tenantId: g.tenant_id, priority, payload: payload as never, idempotencyKey: jobKey(payload) });
   }
@@ -283,38 +313,77 @@ export async function organicSyncPage(p: OrganicPayload, factory: AdapterFactory
   if (p.step === "numbers") return organicNumbers(p, src, factory, guarded);
   const mode: OrganicPassMode = p.mode ?? src.checkpoint.mode ?? "complete";
   await guarded({ last_attempt_at: attemptAt });
+  /**
+   * Starts this complete pass again from the first page, with a new start time, inside `tx` (which holds the source row
+   * and has checked the run). Nothing of the abandoned pass is swept; the next job reads page one.
+   */
+  const restart = async (tx: Db, from: Checkpoint, reason: string, now: Date) => {
+    const fresh: Checkpoint = { run: p.run, mode: "complete", runAt: from.runAt, startedAt: now.toISOString(), pages: 0, items: 0, stuck: 0, restarted: reason, restartedRun: p.run };
+    await tx`update organic_sources set ${tx({ access: "ok", missing_permission: null, retry_count: 0, next_retry_at: null, completeness: "partial", cursor: null, last_error: reason,
+      checkpoint: tx.json(fresh as never) })} where id = ${p.sourceRowId}`;
+    const payload: OrganicPayload = { brandId: p.brandId, sourceRowId: p.sourceRowId, step: "posts", cursor: null, run: p.run, startedAt: fresh.startedAt!, mode: "complete", restarted: true };
+    await enqueue(tx, { brandId: p.brandId, tenantId: src.tenant_id, lane: laneForConnection(src.connection_id!), kind: "organic_sync", priority: PAGE_PRIORITY, payload: payload as never, idempotencyKey: jobKey(payload) });
+  };
+  /** A restart is for a complete pass reading a stored position, once per refresh. */
+  const canRestart = (c: Checkpoint) => mode === "complete" && p.cursor !== null && c.restartedRun !== p.run;
   let page: HistoryPage<OrganicPost>;
+  /** A page that could not lead on: the cursor came back unchanged, or Meta gave a next page without a cursor. */
+  let fault: string | null = null;
   try {
     const adapter = await factory(src.connection_id, "read");
     page = src.platform === "facebook"
       ? await adapter.listPublishedPosts(src.owner_meta_id, p.cursor)
       : await adapter.listInstagramMedia(src.owner_meta_id, src.page_meta_id, p.cursor);
   } catch (err) {
-    const msg = (err as Error).message.slice(0, 400);
-    if (isRefusal(err)) {
-      const e = err as MetaApiError;
-      // every stored post is kept: lost access is a state of the source, never an empty or deleted library
-      const access = ACCESS_OF[e.errorClass];
-      await guarded({ last_error: msg, ...(access ? { access } : {}), ...(access === "missing_permission" ? { missing_permission: permissionOf(e) ?? POSTS_PERMISSION[src.platform] } : {}) });
-      return { stored: 0, next: null, note: msg };
-    }
-    if (isRetry(err)) {
-      const now = await withSystem((tx) => appNow(tx));
-      await guarded({ last_error: msg, retry_count: src.retry_count + 1, next_retry_at: new Date(now.getTime() + retryWaitMs(err, src.retry_count)) });
+    if (err instanceof PagingFault) {
+      // never the last page: nothing on it is stored, and the pass stops here as a paging fault (below)
+      page = { items: [], nextCursor: null };
+      fault = PAGING_FAULT;
     } else {
-      await guarded({ last_error: msg });
+      const msg = (err as Error).message.slice(0, 400);
+      if (err instanceof MetaApiError && err.errorClass === "invalid" && canRestart(src.checkpoint)) {
+        // Meta rejects the stored position (expired or malformed cursor): reading it again can never succeed
+        const restarted = await withSystem(async (tx) => {
+          const [s] = await tx<{ checkpoint: Checkpoint }[]>`select checkpoint from organic_sources where id = ${p.sourceRowId} for update`;
+          if (s.checkpoint.run !== p.run || !canRestart(s.checkpoint)) return false;
+          await restart(tx, s.checkpoint, RESTART_REJECTED, await appNow(tx));
+          return true;
+        });
+        if (restarted) return { stored: 0, next: null, note: RESTART_REJECTED };
+      }
+      if (isRefusal(err)) {
+        const e = err as MetaApiError;
+        // every stored post is kept: lost access is a state of the source, never an empty or deleted library
+        const access = ACCESS_OF[e.errorClass];
+        await guarded({ last_error: msg, ...(access ? { access } : {}), ...(access === "missing_permission" ? { missing_permission: permissionOf(e) ?? POSTS_PERMISSION[src.platform] } : {}) });
+        return { stored: 0, next: null, note: msg };
+      }
+      if (isRetry(err)) {
+        const now = await withSystem((tx) => appNow(tx));
+        await guarded({ last_error: msg, retry_count: src.retry_count + 1, next_retry_at: new Date(now.getTime() + retryWaitMs(err, src.retry_count)) });
+      } else {
+        await guarded({ last_error: msg });
+      }
+      throw err; // the queue retries (or not) as for every read; pages already stored stay stored
     }
-    throw err; // the queue retries (or not) as for every read; pages already stored stay stored
   }
-  const repeated = page.nextCursor !== null && page.nextCursor === p.cursor;
-  const next = repeated ? null : page.nextCursor;
+  if (page.nextCursor !== null && page.nextCursor === p.cursor) fault = SAME_PAGE_TWICE;
+  const next = fault ? null : page.nextCursor;
   let queued: string | null = null;
   const result = await withSystem(async (tx) => {
     const [s] = await tx<{ checkpoint: Checkpoint }[]>`select checkpoint from organic_sources where id = ${p.sourceRowId} for update`;
     if (s.checkpoint.run !== p.run) return null;
     const now = await appNow(tx);
     await storeOrganicPosts(tx, p.brandId, p.sourceRowId, page.items, now);
-    const checkpoint: Checkpoint = { ...s.checkpoint, pages: (s.checkpoint.pages ?? 0) + 1, items: (s.checkpoint.items ?? 0) + page.items.length };
+    const repeated = fault === SAME_PAGE_TWICE;
+    if (mode === "complete" && repeated && (s.checkpoint.stuck ?? 0) + 1 >= 2 && canRestart(s.checkpoint)) {
+      // the same cursor twice running: what this read listed is kept (stored above), and the pass starts again from page one
+      await restart(tx, s.checkpoint, RESTART_REPEATED, now);
+      fault = RESTART_REPEATED;
+      return page.items.length;
+    }
+    const checkpoint: Checkpoint = { ...s.checkpoint, pages: (s.checkpoint.pages ?? 0) + 1, items: (s.checkpoint.items ?? 0) + page.items.length,
+      stuck: repeated ? (s.checkpoint.stuck ?? 0) + 1 : 0 };
     const ok = { access: "ok", missing_permission: null, retry_count: 0, next_retry_at: null, checkpoint: tx.json(checkpoint as never) };
     const base = { brandId: p.brandId, tenantId: src.tenant_id, lane: laneForConnection(src.connection_id!) };
     const queueNext = (payload: OrganicPayload) => enqueue(tx, { ...base, kind: "organic_sync", priority: PAGE_PRIORITY, payload: payload as never, idempotencyKey: jobKey(payload) });
@@ -332,9 +401,9 @@ export async function organicSyncPage(p: OrganicPayload, factory: AdapterFactory
       const cutoff = now.getTime() - ORGANIC_WINDOW_DAYS * DAY_MS;
       const dated = page.items.filter((i) => i.publishedAt);
       const allOld = dated.length > 0 && dated.every((i) => i.publishedAt!.getTime() < cutoff);
-      if (repeated) {
+      if (fault) {
         // a paging fault is not a clean finish: what was read is kept, the fault is shown, no pass time is recorded
-        await tx`update organic_sources set ${tx({ ...ok, last_error: SAME_PAGE_TWICE })} where id = ${p.sourceRowId}`;
+        await tx`update organic_sources set ${tx({ ...ok, last_error: fault })} where id = ${p.sourceRowId}`;
         await finish();
       } else if (next && !allOld) {
         // completeness and the stored cursor stay as the last complete pass left them: an incremental pass never resumes
@@ -345,13 +414,18 @@ export async function organicSyncPage(p: OrganicPayload, factory: AdapterFactory
         await tx`update organic_sources set ${tx({ ...ok, last_error: null, last_success_at: now, last_incremental_at: now })} where id = ${p.sourceRowId}`;
         await finish();
       }
-    } else if (repeated) {
+    } else if (fault) {
       // keep the cursor that was asked for: the next refresh resumes there and this pass's start time
-      await tx`update organic_sources set ${tx({ ...ok, completeness: "partial", cursor: p.cursor, last_error: SAME_PAGE_TWICE })} where id = ${p.sourceRowId}`;
+      await tx`update organic_sources set ${tx({ ...ok, completeness: "partial", cursor: p.cursor, last_error: fault })} where id = ${p.sourceRowId}`;
     } else if (next) {
       await tx`update organic_sources set ${tx({ ...ok, completeness: "partial", cursor: next, last_error: null })} where id = ${p.sourceRowId}`;
       await queueNext({ ...p, mode, step: "posts", cursor: next });
       queued = next;
+    } else if ((checkpoint.items ?? 0) === 0 && (await tx<{ held: number }[]>`
+        select count(*)::int as held from organic_posts where source_row_id = ${p.sourceRowId} and deleted_at is null`)[0].held > 0) {
+      // an empty answer for a source that holds posts looks like an empty Page but is an incomplete read: no sweep
+      await tx`update organic_sources set ${tx({ ...ok, completeness: "partial", cursor: null, last_error: EMPTY_READ })} where id = ${p.sourceRowId}`;
+      fault = EMPTY_READ;
     } else {
       await tx`update organic_sources set ${tx({ ...ok, completeness: "complete", cursor: null, last_error: null, last_success_at: now, last_complete_at: now })} where id = ${p.sourceRowId}`;
       await markOrganicDeleted(tx, p.brandId, p.sourceRowId, new Date(checkpoint.startedAt ?? p.startedAt), now);
@@ -360,7 +434,7 @@ export async function organicSyncPage(p: OrganicPayload, factory: AdapterFactory
     return page.items.length;
   });
   if (result === null) return superseded;
-  return { stored: result, next: queued, note: repeated ? SAME_PAGE_TWICE : undefined };
+  return { stored: result, next: queued, note: fault ?? undefined };
 }
 
 /**
@@ -468,11 +542,17 @@ export interface OrganicSourceState {
   note: string | null;
 }
 
+/** A partial source's note: what it holds, and the fixed reason its pass did not finish cleanly, if there is one. */
+function partialNote(posts: number, why: string | null): string {
+  if (!why) return `Partly imported (${posts} so far); it continues at the next refresh.`;
+  return `Partly imported (${posts} so far). ${why}${/next refresh$/.test(why) ? "" : "; it continues at the next refresh"}.`;
+}
+
 /** Each organic source of a brand, with what it holds and the first thing that is wrong with it (never "empty"). */
 export async function organicSourceStates(tx: Db, brandId: string): Promise<OrganicSourceState[]> {
   const rows = await tx<{ platform: OrganicPlatform; owner_meta_id: string; access: string; missing_permission: string | null; numbers_access: string; numbers_missing_permission: string | null;
-    completeness: string; last_success_at: Date | null; last_complete_at: Date | null; last_incremental_at: Date | null; posts: number; with_numbers: number }[]>`
-    select s.platform, s.owner_meta_id, s.access, s.missing_permission, s.numbers_access, s.numbers_missing_permission, s.completeness,
+    completeness: string; last_error: string | null; checkpoint: Checkpoint; last_success_at: Date | null; last_complete_at: Date | null; last_incremental_at: Date | null; posts: number; with_numbers: number }[]>`
+    select s.platform, s.owner_meta_id, s.access, s.missing_permission, s.numbers_access, s.numbers_missing_permission, s.completeness, s.last_error, s.checkpoint,
       s.last_success_at, s.last_complete_at, s.last_incremental_at,
       (select count(*) from organic_posts p where p.source_row_id = s.id and p.deleted_at is null)::int as posts,
       (select count(*) from organic_posts p join organic_numbers n on n.post_id = p.id where p.source_row_id = s.id and p.deleted_at is null)::int as with_numbers
@@ -484,7 +564,7 @@ export async function organicSourceStates(tx: Db, brandId: string): Promise<Orga
       : r.access === "not_linked" ? "This Instagram account has no linked Page in this connection."
       : r.access === "unavailable" ? "Meta no longer returns this Page or account. What was imported is kept."
       : r.access === "refused" ? "Meta refused to list this source's posts. What was imported is kept."
-      : r.completeness === "partial" ? `Partly imported (${r.posts} so far); it continues at the next refresh.`
+      : r.completeness === "partial" ? partialNote(r.posts, r.last_error && PASS_NOTES.has(r.last_error) ? r.last_error : (r.checkpoint.restarted ?? null))
       : r.numbers_access === "missing_permission" ? `Organic numbers need the ${r.numbers_missing_permission ?? NUMBERS_PERMISSION[r.platform]} permission`
       : null;
     return {

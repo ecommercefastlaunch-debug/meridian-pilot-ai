@@ -1,6 +1,6 @@
 import { env } from "@/lib/env";
 import { parseDecimalToMinor, toBig } from "@/lib/money";
-import { MetaApiError } from "./errors";
+import { MetaApiError, nextAfter } from "./errors";
 import { GraphClient, type GraphClientHooks } from "./graph-client";
 import type {
   AccountInfo,
@@ -593,14 +593,16 @@ export class GraphAdapter implements MetaAdapter {
     requireMetaIds(pageId);
     const pc = await this.pageClient(pageId);
     const r = await pc.get<Paged<Record<string, unknown>>>(`${pageId}/published_posts`, { fields: PUBLISHED_POST_FIELDS, limit: 50, after: cursor ?? undefined });
-    return { items: r.data.map((p) => toPublishedPost(p, pageId)), nextCursor: r.paging?.next ? (r.paging.cursors?.after ?? null) : null, read: r.data.length };
+    // the end of the listing is never inferred: a next page without a cursor is a fault, not the last page
+    return { items: r.data.map((p) => toPublishedPost(p, pageId)), nextCursor: nextAfter(r.paging), read: r.data.length };
   }
 
   async listInstagramMedia(igUserId: string, pageId: string, cursor: string | null): Promise<HistoryPage<OrganicPost>> {
     requireMetaIds(igUserId, pageId);
     const pc = await this.pageClient(pageId);
     const r = await pc.get<Paged<Record<string, unknown>>>(`${igUserId}/media`, { fields: IG_MEDIA_FIELDS, limit: 50, after: cursor ?? undefined });
-    return { items: r.data.map((m) => toIgMedia(m, igUserId)), nextCursor: r.paging?.next ? (r.paging.cursors?.after ?? null) : null, read: r.data.length };
+    // the end of the listing is never inferred: a next page without a cursor is a fault, not the last page
+    return { items: r.data.map((m) => toIgMedia(m, igUserId)), nextCursor: nextAfter(r.paging), read: r.data.length };
   }
 
   async getInstagramMedia(igUserId: string, pageId: string, mediaId: string): Promise<OrganicPost | PostGone> {
@@ -822,7 +824,12 @@ export function metricValue(v: unknown): bigint | null {
 
 /** Media addresses Meta returns carry no token; refuse one that does rather than pass it on. */
 const safeUrl = (u: unknown): string | null => (typeof u === "string" && u && !/access_token|appsecret_proof/i.test(u) ? u : null);
-const when = (t: unknown): Date | null => (t === undefined || t === null ? null : new Date(typeof t === "number" ? t * 1000 : String(t)));
+/** Meta's time, or null when there is none or it does not parse (one bad item never fails its whole page with an Invalid Date). */
+const when = (t: unknown): Date | null => {
+  if (t === undefined || t === null || t === "") return null;
+  const d = new Date(typeof t === "number" ? t * 1000 : String(t));
+  return Number.isNaN(d.getTime()) ? null : d;
+};
 
 function igFormat(t: unknown): OrganicFormat {
   return t === "VIDEO" ? "video" : t === "IMAGE" ? "image" : t === "CAROUSEL_ALBUM" ? "carousel" : "other";
@@ -866,7 +873,7 @@ function toPagePost(p: Record<string, unknown>, pageId: string): PagePost {
     id: String(p.id),
     pageMetaId: pageId,
     message: (p.message as string | undefined) ?? null,
-    createdTime: created ? new Date(typeof created === "number" ? created * 1000 : String(created)) : null,
+    createdTime: when(created),
     pictureUrl: (p.full_picture as string | undefined) ?? null,
     mediaType,
     videoId,

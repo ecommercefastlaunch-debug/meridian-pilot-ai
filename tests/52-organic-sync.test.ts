@@ -554,6 +554,101 @@ describe("organic numbers, permissions and source states", () => {
     expect(await sourceRow("facebook")).toMatchObject({ completeness: "complete", cursor: null });
   });
 
+  /** A complete pass due (8 days on), with zold_4 gone on Meta, stopped by a throttle at page 2; its jobs abandoned. */
+  const interruptedPass = async () => {
+    DemoAdapter.historyPageSize = 2;
+    await oldPosts(4); // 7 posts listed: 4 pages, then 6 posts once zold_4 is gone
+    await sync();
+    await DemoAdapter.humanEdit(db(), "demo_page_rd_zold_4", { unavailable: true });
+    await advanceSimClock(db(), 8 * DAY);
+    await sync(listing(async (real, pageId, cursor) => {
+      if (cursor) throw new MetaApiError("throttled", "limit (DEMO)");
+      return real(pageId, cursor);
+    })).catch(() => undefined);
+    await abandonOrganicJobs();
+    const mid = await sourceRow("facebook");
+    expect(mid).toMatchObject({ completeness: "partial", cursor: "2" });
+    return mid.checkpoint.startedAt as string;
+  };
+  const abandonOrganicJobs = async () => {
+    await db()`update jobs set status = 'failed' where kind = 'organic_sync' and status in ('queued', 'running')`;
+    await db()`update jobs set run_after = now() where status = 'queued'`;
+    await db()`delete from lane_state`;
+    await drain(undefined, 200, ORGANIC_KINDS);
+  };
+  /** Numbers steps queued for the Page in this test: one per finished complete pass (only a finish sweeps). */
+  const finishes = async () => (await db()`select count(*)::int as n from jobs where kind = 'organic_sync' and payload->>'step' = 'numbers'
+    and payload->>'sourceRowId' = ${(await sourceRow("facebook")).id}`)[0].n as number;
+
+  it("a resumed read Meta rejects as invalid restarts the pass from the first page with a new start time; it sweeps once, when it truly finishes", async () => {
+    const oldStart = await interruptedPass();
+    const before = await finishes();
+    let rejected = 0;
+    const reads: Array<string | null> = [];
+    // the stored cursor is rejected; the restarted pass is then throttled at page 2 (so its state can be seen)
+    await sync(listing(async (real, pageId, cursor) => {
+      reads.push(cursor);
+      if (cursor === "2" && rejected++ === 0) throw new MetaApiError("invalid", "Invalid cursor (DEMO)", { code: 100 });
+      if (cursor) throw new MetaApiError("throttled", "limit (DEMO)");
+      return real(pageId, cursor);
+    })).catch(() => undefined);
+    expect(reads).toEqual(["2", null, "2"]);
+    const mid = await sourceRow("facebook");
+    expect(mid).toMatchObject({ completeness: "partial", cursor: "2" });
+    expect(new Date(mid.checkpoint.startedAt).getTime()).toBeGreaterThan(new Date(oldStart).getTime());
+    expect((await db()`select count(*)::int as n from organic_posts where deleted_at is not null`)[0].n).toBe(0);
+    const [st] = (await sys((tx) => organicSourceStates(tx, brand))).filter((x) => x.platform === "facebook");
+    expect(st.note).toBe("Partly imported (7 so far). Meta rejected the saved position in the listing, so the import started again from the first page; it continues at the next refresh.");
+    await abandonOrganicJobs();
+    // the restarted pass continues where it stopped, finishes and sweeps once
+    const next = countingFactory();
+    await sync(next.factory);
+    expect(next.reads.filter((r) => r === "listPublishedPosts:demo_page_rd")).toHaveLength(2);
+    expect(await sourceRow("facebook")).toMatchObject({ completeness: "complete", cursor: null, last_error: null });
+    expect((await db()`select source_id from organic_posts where deleted_at is not null`).map((r) => r.source_id)).toEqual(["demo_page_rd_zold_4"]);
+    expect(await finishes()).toBe(before + 1);
+  });
+
+  it("a cursor Meta repeats twice running restarts the pass from the first page; the restarted pass completes and sweeps once", async () => {
+    DemoAdapter.historyPageSize = 2;
+    await oldPosts(4);
+    await sync();
+    await DemoAdapter.humanEdit(db(), "demo_page_rd_zold_4", { unavailable: true });
+    await advanceSimClock(db(), 8 * DAY);
+    const before = await finishes();
+    await DemoAdapter.injectFault(db(), "loop", { type: "duplicate_page", edge: "published_posts", mode: "same_cursor", times: 2 });
+    await sync(); // page 2 comes back with its own cursor: partial, resumed next time
+    const first = await sourceRow("facebook");
+    expect(first).toMatchObject({ completeness: "partial", cursor: "2", last_error: "Meta returned the same page twice; it continues at the next refresh" });
+    const c = countingFactory();
+    await sync(c.factory); // the same again on the resumed read: the pass starts again from page 1 and finishes
+    expect(c.reads.filter((r) => r === "listPublishedPosts:demo_page_rd")).toHaveLength(1 + 3); // the stuck page, then all 3 pages of 6 posts
+    const done = await sourceRow("facebook");
+    expect(done).toMatchObject({ completeness: "complete", cursor: null, last_error: null });
+    expect(new Date(done.checkpoint.startedAt).getTime()).toBeGreaterThan(new Date(first.checkpoint.startedAt).getTime());
+    expect((await db()`select source_id from organic_posts where deleted_at is not null`).map((r) => r.source_id)).toEqual(["demo_page_rd_zold_4"]);
+    expect(await finishes()).toBe(before + 1);
+  });
+
+  it("a partial pass whose checkpoint is older than 7 days starts again from the first page with a new start time", async () => {
+    const oldStart = await interruptedPass();
+    const before = await finishes();
+    await advanceSimClock(db(), 7 * DAY + 60_000);
+    await sys((tx) => startLibrarySync(tx, brand, { reason: "manual" }));
+    const fresh = await sourceRow("facebook");
+    expect(fresh).toMatchObject({ completeness: "partial", cursor: null,
+      last_error: "The interrupted import was more than 7 days old, so it started again from the first page" });
+    expect(new Date(fresh.checkpoint.startedAt).getTime()).toBeGreaterThan(new Date(oldStart).getTime() + 7 * DAY);
+    const [st] = (await sys((tx) => organicSourceStates(tx, brand))).filter((x) => x.platform === "facebook");
+    expect(st.note).toBe("Partly imported (7 so far). The interrupted import was more than 7 days old, so it started again from the first page; it continues at the next refresh.");
+    const c = countingFactory();
+    await drain(c.factory, 200, ORGANIC_KINDS);
+    expect(c.reads.filter((r) => r === "listPublishedPosts:demo_page_rd")).toHaveLength(3); // every page of 6 posts, from the first
+    expect(await sourceRow("facebook")).toMatchObject({ completeness: "complete", cursor: null, last_error: null });
+    expect((await db()`select source_id from organic_posts where deleted_at is not null`).map((r) => r.source_id)).toEqual(["demo_page_rd_zold_4"]);
+    expect(await finishes()).toBe(before + 1);
+  });
+
   it("numbers are read only for posts that can matter, once per refresh, and a throttle stops them cleanly without zeros", async () => {
     await grantScopes("read_insights", "instagram_manage_insights");
     await oldPosts(2);
@@ -628,6 +723,46 @@ describe("organic numbers, permissions and source states", () => {
     await sync(); // incremental
     expect(await sourceRow("instagram")).toMatchObject({ completeness: "complete", cursor: null, last_incremental_at: null, last_error: "Meta returned the same page twice; it continues at the next refresh" });
     expect((await db()`select count(*)::int as n from organic_posts where platform = 'instagram' and deleted_at is null`)[0].n).toBe(3);
+  });
+
+  it("a page with a next link but no cursor stops the complete pass as partial with a paging fault; nothing is marked deleted", async () => {
+    DemoAdapter.historyPageSize = 2;
+    await oldPosts(2);
+    await sync();
+    await DemoAdapter.humanEdit(db(), "demo_page_rd_zold_2", { unavailable: true }); // 4 posts listed: 2 pages
+    await advanceSimClock(db(), 7 * DAY + 60_000);
+    await DemoAdapter.injectFault(db(), "nocur", { type: "paging_fault", edge: "published_posts", at: "2", times: 1 });
+    await sync();
+    expect(await sourceRow("facebook")).toMatchObject({ completeness: "partial", cursor: "2",
+      last_error: "Meta said there were more posts but gave no position to continue from; it continues at the next refresh" });
+    expect((await db()`select count(*)::int as n from organic_posts where deleted_at is not null`)[0].n).toBe(0);
+    const [st] = (await sys((tx) => organicSourceStates(tx, brand))).filter((s) => s.platform === "facebook");
+    expect(st.note).toBe("Partly imported (5 so far). Meta said there were more posts but gave no position to continue from; it continues at the next refresh.");
+    await sync(); // the next refresh continues from the stored position, finishes and sweeps
+    expect(await sourceRow("facebook")).toMatchObject({ completeness: "complete", cursor: null, last_error: null });
+    expect((await db()`select source_id from organic_posts where deleted_at is not null`).map((r) => r.source_id)).toEqual(["demo_page_rd_zold_2"]);
+  });
+
+  it("a complete pass that reads nothing while the source holds posts stays partial and sweeps nothing; a new empty Page is complete and empty", async () => {
+    // rule: a COMPLETE pass that ends with zero items read while the source has live posts stored is never a finish
+    const empty = listing(async () => ({ items: [], nextCursor: null }));
+    await sync(empty); // a Page with nothing on it yet: a real, complete, empty listing
+    expect(await sourceRow("facebook")).toMatchObject({ completeness: "complete", last_error: null });
+    expect((await db()`select count(*)::int as n from organic_posts where platform = 'facebook'`)[0].n).toBe(0);
+    await advanceSimClock(db(), 7 * DAY + 60_000);
+    await sync(); // now it holds the fixture's three posts
+    expect((await db()`select count(*)::int as n from organic_posts where platform = 'facebook' and deleted_at is null`)[0].n).toBe(3);
+    const before = (await sourceRow("facebook")).last_complete_at;
+    await advanceSimClock(db(), 7 * DAY + 60_000);
+    await sync(empty); // Meta answers 200 with an empty list
+    expect(await sourceRow("facebook")).toMatchObject({ completeness: "partial", last_complete_at: before,
+      last_error: "Meta listed no posts although this source holds some; nothing was marked deleted, and it reads again at the next refresh" });
+    expect((await db()`select count(*)::int as n from organic_posts where platform = 'facebook' and deleted_at is not null`)[0].n).toBe(0);
+    expect((await db()`select count(*)::int as n from library_assets where availability_detail like 'Meta no longer lists this post%'`)[0].n).toBe(0);
+    const [st] = (await sys((tx) => organicSourceStates(tx, brand))).filter((s) => s.platform === "facebook");
+    expect(st.note).toBe("Partly imported (3 so far). Meta listed no posts although this source holds some; nothing was marked deleted, and it reads again at the next refresh.");
+    await sync(); // a normal answer finishes the pass
+    expect(await sourceRow("facebook")).toMatchObject({ completeness: "complete", last_error: null });
   });
 
   it("a Page Meta refuses on policy grounds is refused, not ok", async () => {
