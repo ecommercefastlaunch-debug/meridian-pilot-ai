@@ -139,8 +139,9 @@ async function collect(tx: Db, brandId: string, adAccountId: string, now: Date) 
     valueMinor: w.valueMinor.toString(), value: fmt(w.valueMinor), matured: w.matured });
 
   /**
-   * Each line is judged on its own offer's economics in the account currency (a line without an offer uses the first offer in
-   * scope). Economics in another currency are passed as they are: allowedMoves sees the mismatch and holds the line.
+   * Each line is judged on its own offer's economics in the account currency. A line without an offer has none (basis
+   * "missing": allowedMoves holds it "Profit unverified"), never another offer's. Economics in another currency are passed as
+   * they are: allowedMoves sees the mismatch and holds the line.
    */
   const thByOffer = new Map<string, Thresholds>();
   const thFor = async (offer: string | null): Promise<Thresholds> => {
@@ -156,7 +157,7 @@ async function collect(tx: Db, brandId: string, adAccountId: string, now: Date) 
     thByOffer.set(key, t);
     return t;
   };
-  // the first offer in scope: shown as the plan's economics, and used for lines that name no offer
+  // the first offer in scope: shown as the plan's economics only
   const offerId = s.offerIds[0] ?? null;
   const th = await thFor(offerId);
   const policy = await effectivePolicy(tx, brandId, adAccountId, null, now);
@@ -270,7 +271,7 @@ async function collect(tx: Db, brandId: string, adAccountId: string, now: Date) 
     scaling.push({
       adsetMetaId: id, campaignMetaId: campaign ?? "", name, dailyBudgetMinor: BigInt(o.daily_budget_minor), neverRaised: raise === null && last === null, record,
       // the change day (or the start day) mixes two states, so the baseline starts after it
-      baseline: await baselineFor(id, pivot), lastChangeAt: change ? new Date(change.executed_at) : null, recent, thresholds: await thFor(t.offer_id ?? offerId),
+      baseline: await baselineFor(id, pivot), lastChangeAt: change ? new Date(change.executed_at) : null, recent, thresholds: await thFor(t.offer_id ?? null),
     });
     await addWindows(id, name, "scaling", afterFrom, change ? new Date(change.executed_at) : null);
   }
@@ -309,7 +310,7 @@ async function collect(tx: Db, brandId: string, adAccountId: string, now: Date) 
     testLines.push({
       testId: t.id, adsetMetaId: t.adset_meta_id, campaignMetaId: t.campaign_meta_id, name, state: t.state, startedAt: t.started_at ? new Date(t.started_at) : null,
       pausedAt: t.paused_at ? new Date(t.paused_at) : null, spendMinor: BigInt(t.spend_minor), dailyBudgetMinor: BigInt(t.daily_budget_minor), maxSpendMinor: BigInt(t.max_spend_minor),
-      maxDays: t.max_days, evidence: ev, verdict, thresholds: await thFor(t.offer_id ?? offerId),
+      maxDays: t.max_days, evidence: ev, verdict, thresholds: await thFor(t.offer_id ?? null),
       adsetStatus: mirror?.status ?? null, endTime: mirror?.end_time ? new Date(mirror.end_time) : null, baseline,
     });
     if (t.adset_meta_id && !windows.some((w) => w.metaId === t.adset_meta_id)) {

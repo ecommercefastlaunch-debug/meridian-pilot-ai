@@ -113,7 +113,7 @@ describe("allowed moves and the profit rule", () => {
     // judged on the last 3 full days at this budget, which the increase records as its frozen baseline
     expect(inc[0].metrics).toMatchObject({ rule: "increase", increaseKind: "increase", lastIncreaseRecordId: "rec_as_win", baseline: { from: "2026-12-07", to: "2026-12-09", days: 3, spendMinor: "400000", purchases: 15, valueMinor: "900000" } });
     // the rest of the scaling budget is explained, never left silent
-    expect(r.holds).toEqual([{ subject: "Scaling budget", category: "capacity", reason: "PHP 2,560.00 of the scaling budget is unused: the rest is waiting for room or cooldown." }]);
+    expect(r.holds).toEqual([{ subject: "Scaling budget", category: "capacity", reason: "PHP 2,560.00 of the scaling budget is unused: every ad set that passed took its one step today; the next step waits for its review." }]);
   });
 
   it("insufficient evidence holds", () => {
@@ -489,19 +489,57 @@ describe("one verdict, ranked steps and explained room (task 11)", () => {
   };
 
   it("ranks by lowest marginal CPP, then extra contribution, then id", () => {
-    // marginal PHP 1,000 / 5 at PHP 600 (contribution PHP 2,000); the same marginal at PHP 700 (PHP 2,500); PHP 1,500 / 5 (PHP 300 each)
-    const cheap = passedLine("as_c", { spend: 4000, purchases: 15 });
-    const richer = passedLine("as_b", { spend: 4000, purchases: 15 }, 700);
+    // marginal PHP 1,000 / 5 at PHP 600 (contribution PHP 2,000); the same marginal at PHP 700 (PHP 2,500); PHP 1,500 / 5 (PHP 300 each).
+    // Ids sort against the expected order, so only the marginal CPP and the contribution can put them there.
+    const cheap = passedLine("as_b", { spend: 4000, purchases: 15 });
+    const richer = passedLine("as_c", { spend: 4000, purchases: 15 }, 700);
     const dearer = passedLine("as_a", { spend: 4500, purchases: 15 });
     // PHP 4,250 a day: PHP 3,400 scaling, PHP 3,000 committed, room for two PHP 200 steps
     const r = allowedMoves(input({ dailyBudget: 4250, scaling: [dearer, cheap, richer] }));
-    expect(r.moves.filter((x) => x.kind === "budget_increase").map((x) => x.metaId)).toEqual(["as_b", "as_c"]);
+    expect(r.moves.filter((x) => x.kind === "budget_increase").map((x) => x.metaId)).toEqual(["as_c", "as_b"]);
     expect(r.holds.find((h) => h.subject === "Ad set as_a")).toMatchObject({ category: "capacity", reason: expect.stringMatching(/^It would scale/) });
     // the move carries the one stored verdict and its figures
     expect(r.moves[0].metrics).toMatchObject({
       verdict: "increase_allowed", assessmentVersion: 1, failed: [], extraSpendMinor: "100000", extraPurchases: 5, incrementalCppMinor: "20000",
-      incrementalContributionMinor: "250000", maxCppMinor: "50000", increaseRecordId: "rec_as_b",
+      incrementalContributionMinor: "250000", maxCppMinor: "50000", increaseRecordId: "rec_as_c",
     });
+  });
+
+  it("an exact tie on marginal CPP and contribution goes by ad set id", () => {
+    const y = passedLine("as_y", { spend: 4000, purchases: 15 });
+    const x = passedLine("as_x", { spend: 4000, purchases: 15 });
+    // PHP 2,750 a day: PHP 2,200 scaling, PHP 2,000 committed, room for one PHP 200 step
+    const r = allowedMoves(input({ dailyBudget: 2750, scaling: [y, x] }));
+    expect(r.moves.map((m) => m.moveId)).toEqual(["budget_increase:as_x"]);
+    expect(r.holds.find((h) => h.subject === "Ad set as_y")).toMatchObject({ category: "capacity" });
+  });
+
+  it("unused room says what happened: nothing passed, waiting for room or cooldown, or every step taken", () => {
+    const unused = (r: ReturnType<typeof allowedMoves>) => r.holds.find((h) => h.subject === "Scaling budget")?.reason;
+    expect(unused(allowedMoves(input({ scaling: [line({ baseline: null })] })))).toBe("PHP 2,800.00 of the scaling budget is unused: no ad set passed the profit rule today.");
+    expect(unused(allowedMoves(input({ scaling: [line({ lastChange: daysAgo(1) })] })))).toBe("PHP 2,800.00 of the scaling budget is unused: the rest is waiting for room or cooldown.");
+    expect(unused(allowedMoves(input({ scaling: [line()] })))).toBe("PHP 2,560.00 of the scaling budget is unused: every ad set that passed took its one step today; the next step waits for its review.");
+  });
+
+  it("no unused-room hold when nothing is authorized or what some ad set spends is unknown", () => {
+    for (const o of [{ authorized: [] as CycleAction[] }, { authorized: ["pause", "launch_test"] as CycleAction[] }, { exposureUnknown: true }]) {
+      const r = allowedMoves(input({ scaling: [line()], ...o }));
+      expect(r.holds.some((h) => h.subject === "Scaling budget")).toBe(false);
+    }
+  });
+
+  it("an offer whose costs were removed after the review still gets the reverse its review called for, and no increase", () => {
+    const a = assess({ spend: 3000, purchases: 10 }, { spend: 4000, purchases: 11 }, { allowReverse: true });
+    expect(a.verdict).toBe("reverse");
+    for (const th of [thresholds(null, "PHP"), thresholds({ ...econ("PHP", 600, 200), costsKnown: false, targetCppMinor: m(350) }, "PHP")]) {
+      const r = allowedMoves(input({ scaling: [line({ record: { status: "held", assessment: a }, thresholds: th })], allowReverse: true }));
+      expect(r.moves.map((x) => x.moveId)).toEqual(["budget_decrease:as_win"]);
+      expect(r.moves[0]).toMatchObject({ proposed: { dailyBudgetMinor: "100000" }, metrics: { rule: "reverse", verdict: "reverse", increaseRecordId: "rec_as_win" } });
+      // without reversing allowed it is the Profit unverified hold, and still no increase
+      const held = allowedMoves(input({ scaling: [line({ record: { status: "held", assessment: a }, thresholds: th })] }));
+      expect(held.moves).toEqual([]);
+      expect(held.holds[0].reason).toMatch(/^Profit unverified/);
+    }
   });
 
   it("separates rejected economics from profitable moves waiting for room, and explains unused room", () => {

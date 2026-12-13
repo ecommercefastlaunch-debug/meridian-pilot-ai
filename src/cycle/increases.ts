@@ -463,8 +463,11 @@ export async function reviewIncreases(tx: Db, brandId: string, now: Date): Promi
     // a review day not fetched after it matured is never judged: the record waits, then expires at its horizon
     if (!cov.covered || (a.failed.length > 0 && a.failed.every((f) => WAITING.includes(f)))) {
       if (now < r.horizonEndsAt) continue;
-      const missing = cov.missing.length ? ` No data was confirmed for ${cov.missing.join(", ")}.` : "";
-      await settle(r, "expired", `The review horizon ended without enough evidence, so it is held and not raised again. ${a.explanation}${missing}`, a);
+      // never repeat figures from an assessment that may rest on unconfirmed days
+      const reason = cov.missing.length
+        ? `The review horizon ended before these days were confirmed: ${cov.missing.join(", ")}.`
+        : "The review horizon ended without enough evidence, so it is held and not raised again.";
+      await settle(r, "expired", reason, a);
       continue;
     }
     if (a.verdict === "increase_allowed") { await settle(r, "passed", a.explanation, a); continue; }

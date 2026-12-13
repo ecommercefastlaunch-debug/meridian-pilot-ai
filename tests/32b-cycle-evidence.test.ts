@@ -202,6 +202,28 @@ describe("evidence", () => {
       } finally { await cleanup(); }
     });
 
+    it("a scaling ad set and a ready test with no offer are Profit unverified, never judged on another offer's economics", async () => {
+      try {
+        await adset("as_fx_nooffer", "c_fx_nooffer", "No-offer winner", PHP(500));
+        await discoveryTest({ adset: "as_fx_nooffer", campaign: "c_fx_nooffer", state: "scaling", daily: PHP(500), startedAt: at("2026-11-20", "10:00"), key: "fx:nooffer" });
+        await adset("as_fx_noready", "c_fx_noready", "No-offer ready test", PHP(300));
+        await discoveryTest({ adset: "as_fx_noready", campaign: "c_fx_noready", state: "ready_to_scale", daily: PHP(300), startedAt: at("2026-12-05", "10:00"), key: "fx:noready" });
+        for (const d of ["2026-12-06", "2026-12-07", "2026-12-08", "2026-12-09", "2026-12-10", "2026-12-11"]) {
+          await insight("as_fx_nooffer", d, PHP(200), 2);
+          await insight("as_fx_noready", d, PHP(200), 2);
+        }
+        await db()`update discovery_tests set offer_id = null where brand_id = ${brand} and idempotency_key in ('fx:nooffer', 'fx:noready')`;
+        const e = await sys((tx) => decisionEvidence(tx, brand, acct, NOW));
+        for (const name of ["No-offer winner", "No-offer ready test"]) {
+          expect(e.holds.find((h) => h.subject === name)).toMatchObject({ category: "economics", reason: expect.stringMatching(/^Profit unverified/) });
+        }
+        expect(e.allowedMoves.filter((m) => ["as_fx_nooffer", "as_fx_noready"].includes(m.metaId ?? "") && (m.kind === "budget_increase" || m.kind === "resume"))).toEqual([]);
+      } finally {
+        await cleanup();
+        await db()`delete from insights_daily where brand_id = ${brand} and object_meta_id like 'as_fx_%'`;
+      }
+    });
+
     it("two offers in one account are each judged on their own economics", async () => {
       try {
         // offer B: PHP 1,000 before ads, PHP 200 wanted, so max CPP PHP 800; the masterclass offer allows PHP 400

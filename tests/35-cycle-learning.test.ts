@@ -391,7 +391,8 @@ describe("the morning summary", () => {
   });
 
   it("an expired increase shows no verdict figures, only its reason", async () => {
-    const reason = "The review horizon ended without enough evidence, so it is held and not raised again.";
+    // the wording reviewIncreases stores: the unconfirmed days, never the figures of an assessment made on them
+    const reason = "The review horizon ended before these days were confirmed: 2026-12-06.";
     const a = { version: 1, verdict: "increase_allowed" as const, failed: [], extraSpendMinor: PHP(1000), extraPurchases: 5, marginalCpp: { spendMinor: PHP(1000), purchases: 5 },
       marginalCppDisplayMinor: PHP(200), pooledCppDisplayMinor: PHP(267), extraContributionMinor: PHP(2000), explanation: reason };
     await seed.increase({ adset: SCALE, previous: PHP(1000), next: PHP(1200), effectiveAt: at("2026-12-04", "10:00"), status: "expired", baseline: { from: "2026-12-01", to: "2026-12-03", spend: PHP(3000), purchases: 10 }, assessment: a });
@@ -399,6 +400,9 @@ describe("the morning summary", () => {
     expect(s.increases).toEqual([expect.objectContaining({ adsetMetaId: SCALE, name: "Masterclass winner", status: "expired", verdict: null, marginalCpp: null, extraContribution: null, reason })]);
     expect(s.increases[0].text).toContain(reason);
     expect(s.text).toContain(reason);
+    // nothing from the unconfirmed assessment (PHP 200 marginal, PHP 2,000 contribution) reaches the owner
+    expect(s.increases[0].reason).not.toMatch(/PHP \d/);
+    expect(JSON.stringify(s.increases)).not.toMatch(/PHP 200\.00|PHP 2,000\.00/);
   });
 
   it("calls a finished plan that sent nothing \"Finished, nothing sent\", not \"Ran\" (R30)", async () => {

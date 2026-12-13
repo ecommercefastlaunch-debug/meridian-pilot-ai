@@ -449,36 +449,46 @@ export function allowedMoves(i: MovesInput): { moves: AllowedMove[]; holds: Hold
 
   // ---------------------------------------------------------------- 3. scaling ad sets: from the record of the last increase
   const increases: Array<{ l: ScalingLine; b: BaselineWindow; inc: bigint; lm: Record<string, unknown> }> = [];
-  /** Ad sets that passed the profit rule today, or wait only for their cooldown: room left over is then explained as waiting. */
-  let waitingOrQualified = 0;
+  /** What happened to the steps that qualified, so room left over is explained by what actually happened. */
+  let passedRule = 0;
+  let deferredForCapacity = 0;
+  const inCooldown = (l: ScalingLine) => l.lastChangeAt !== null && hoursBetween(l.lastChangeAt, i.now) < i.scaleCooldownHours;
+  /** The reverse of a held increase whose stored review said "reverse" (judged then on its stored economics), while the budget is still what it set. */
+  const offerReverse = (l: ScalingLine, rec: ScalingRecord, lm: Record<string, unknown>) => offer({
+    kind: "budget_decrease", level: "adset", metaId: l.adsetMetaId, assetId: null, postId: null,
+    previous: { dailyBudgetMinor: l.dailyBudgetMinor.toString() }, proposed: { dailyBudgetMinor: rec.previousBudgetMinor.toString() },
+    spendImpactMinor: rec.previousBudgetMinor - l.dailyBudgetMinor, fundedBy: [],
+    reason: `Reverse the last increase on ${l.name}, ${fmt(l.dailyBudgetMinor)} back to ${fmt(rec.previousBudgetMinor)} a day: ${rec.assessment!.explanation}`,
+    metrics: { rule: "reverse", ...lm },
+  }, l.name);
+  const reversible = (rec: ScalingRecord | null): boolean => rec?.status === "held" && rec.assessment?.verdict === "reverse" && i.allowReverse;
   for (const l of i.scaling) {
     if (lossPaused.has(l.adsetMetaId)) continue;
     const th = l.thresholds;
     const lm = lineMetrics(l);
-    // this offer's own economics first: without verified costs no record or profit rule can make it scalable
-    const econ = econProblem(th, l.name);
-    if (econ) { hold(l.name, "economics", econ, lm); continue; }
     const rec = l.record;
+    // this offer's own economics first: without verified costs no record or profit rule can make it scalable. Only increases and
+    // promotions are blocked: a reverse its review already called for still reduces spend.
+    const econ = econProblem(th, l.name);
+    if (econ) {
+      if (rec && reversible(rec) && !inCooldown(l) && l.dailyBudgetMinor === rec.newBudgetMinor) { offerReverse(l, rec, lm); continue; }
+      hold(l.name, "economics", econ, lm);
+      continue;
+    }
     // one unresolved increase per budget owner: nothing moves this budget until its review (it outlasts the cooldown)
     if (rec?.status === "unresolved") { hold(l.name, "evidence", measuring(l.name, rec.reviewDueAt, rec.timezone), lm); continue; }
-    if (l.lastChangeAt && hoursBetween(l.lastChangeAt, i.now) < i.scaleCooldownHours) {
-      waitingOrQualified++;
+    if (inCooldown(l) && l.lastChangeAt) {
+      deferredForCapacity++;
       hold(l.name, "capacity", `Its budget changed ${Math.floor(hoursBetween(l.lastChangeAt, i.now))} h ago; the next change waits for the ${i.scaleCooldownHours}-hour cooldown.`, lm);
       continue;
     }
     if (rec === null && !l.neverRaised) { hold(l.name, "evidence", noRecord(l.name), lm); continue; }
     if (rec !== null && rec.status !== "passed") {
       // held, reversed or expired: automatic scaling of this ad set ends; only a verified reverse is offered
-      if (rec.status === "held" && rec.assessment?.verdict === "reverse" && i.allowReverse) {
+      if (reversible(rec)) {
         // never let an old rollback overwrite a person's change: the budget must still be what the increase set
         if (l.dailyBudgetMinor !== rec.newBudgetMinor) { hold(l.name, "evidence", NOT_RESTORED, lm); continue; }
-        offer({
-          kind: "budget_decrease", level: "adset", metaId: l.adsetMetaId, assetId: null, postId: null,
-          previous: { dailyBudgetMinor: l.dailyBudgetMinor.toString() }, proposed: { dailyBudgetMinor: rec.previousBudgetMinor.toString() },
-          spendImpactMinor: rec.previousBudgetMinor - l.dailyBudgetMinor, fundedBy: [],
-          reason: `Reverse the last increase on ${l.name}, ${fmt(l.dailyBudgetMinor)} back to ${fmt(rec.previousBudgetMinor)} a day: ${rec.assessment.explanation}`,
-          metrics: { rule: "reverse", ...lm },
-        }, l.name);
+        offerReverse(l, rec, lm);
         continue;
       }
       // the record's own reason first (an outside edit, an expired horizon, a changed purchase event), then its review
@@ -495,7 +505,7 @@ export function allowedMoves(i: MovesInput): { moves: AllowedMove[]; holds: Hold
     if (failed.length) { hold(l.name, "economics", baselineHold(l, b, failed, th, i.minPurchases, fmt), { ...lm, failed: [...(lm.failed as FailedCheck[]), ...failed] }); continue; }
     const inc = step(l.dailyBudgetMinor);
     if (inc <= 0n) { hold(l.name, "capacity", `A ${i.scaleStepPct}% step on ${fmt(l.dailyBudgetMinor)} is too small to make.`, lm); continue; }
-    waitingOrQualified++;
+    passedRule++;
     increases.push({ l, b, inc, lm });
   }
 
@@ -531,10 +541,11 @@ export function allowedMoves(i: MovesInput): { moves: AllowedMove[]; holds: Hold
     if (!authorized.has("budget_increase")) { offer({ kind: "budget_increase", level: "adset", metaId: l.adsetMetaId, assetId: null, postId: null, previous: {}, proposed: {}, spendImpactMinor: inc, fundedBy: [], reason, metrics: lm }, l.name); continue; }
     // it passed the profit rule; what follows only defers it for room
     const overCash = cashProblem(inc, null);
-    if (overCash) { hold(l.name, cashCategory, `${overCash}. ${reason}`, lm); continue; }
+    if (overCash) { deferredForCapacity++; hold(l.name, cashCategory, `${overCash}. ${reason}`, lm); continue; }
     const envBefore = envelopeMetrics();
     const fundedBy = fund(inc);
     if (fundedBy === null) {
+      deferredForCapacity++;
       hold(l.name, "capacity", `It would scale (${why}), but ${noRoom(inc, `the ${i.scaleStepPct}% step`)}`, lm);
       continue;
     }
@@ -587,16 +598,17 @@ export function allowedMoves(i: MovesInput): { moves: AllowedMove[]; holds: Hold
       pauseInstead();
       continue;
     }
-    waitingOrQualified++;
+    passedRule++;
     const envBefore = envelopeMetrics();
     // moving into the scaling envelope: the whole new budget must fit there (its test slot frees from tomorrow).
     // Charged once, even when the promotion is a resume plus an increase.
     const need = raise ? next : t.dailyBudgetMinor;
     // the cash ceiling: its whole new budget, to the authorization's last day
     const overCash = cashProblem(need, null);
-    if (overCash) { hold(subject, cashCategory, `${overCash}. ${t.name} is ready to scale. ${waiting}`); pauseInstead(); continue; }
+    if (overCash) { deferredForCapacity++; hold(subject, cashCategory, `${overCash}. ${t.name} is ready to scale. ${waiting}`); pauseInstead(); continue; }
     const pauseIds = fund(need);
     if (pauseIds === null) {
+      deferredForCapacity++;
       hold(subject, "capacity", `Ready to scale, but ${noRoom(need, "moving it onto the scaling budget")} ${waiting}`);
       pauseInstead();
       continue;
@@ -631,8 +643,12 @@ export function allowedMoves(i: MovesInput): { moves: AllowedMove[]; holds: Hold
   }
 
   // ---------------------------------------------------------------- unused scaling room, explained
-  if (i.reserveMinor !== null && freeNow() > 0n) {
-    hold("Scaling budget", "capacity", `${fmt(freeNow())} of the scaling budget is unused: ${waitingOrQualified === 0 ? "no ad set passed the profit rule today" : "the rest is waiting for room or cooldown"}.`);
+  // only when the room could be used at all: increases authorized, the reserve confirmed and every managed ad set's spend known
+  if (i.reserveMinor !== null && authorized.has("budget_increase") && !i.scalingExposureUnknown && freeNow() > 0n) {
+    const why = deferredForCapacity > 0 ? "the rest is waiting for room or cooldown"
+      : passedRule === 0 ? "no ad set passed the profit rule today"
+      : "every ad set that passed took its one step today; the next step waits for its review";
+    hold("Scaling budget", "capacity", `${fmt(freeNow())} of the scaling budget is unused: ${why}.`);
   }
 
   // ---------------------------------------------------------------- 5. launch tests into fully funded slots (slotView)

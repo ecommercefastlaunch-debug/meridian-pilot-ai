@@ -110,7 +110,9 @@ describe("the increase record", () => {
     expect((await record()).status).toBe("unresolved");
     const r = await record();
     const out = await sys((tx) => reviewIncreases(tx, brand, r.horizonEndsAt));
-    expect(out).toEqual([{ id: r.id, status: "expired", reason: expect.stringMatching(/2026-12-08/) }]);
+    expect(out).toEqual([{ id: r.id, status: "expired", reason: "The review horizon ended before these days were confirmed: 2026-12-08." }]);
+    // never figures from an assessment made on unconfirmed days
+    expect(out[0].reason).not.toMatch(/PHP \d/);
     expect(await record()).toMatchObject({ status: "expired", statusReason: out[0].reason });
   });
 

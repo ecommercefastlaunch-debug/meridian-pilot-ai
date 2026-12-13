@@ -204,7 +204,8 @@ async function fromRecord(tx: Db, r: IncreaseRecord, s: AutopilotSettings, base:
   if (!a) {
     return { label, after, outcome: { ...base, ...windows, ...stored, explanation: r.statusReason ?? "The increase was not measured, so no verdict is given." } };
   }
-  const days = r.baselineDays ?? 0;
+  // the review window's days (the extra spend was measured over these), not the baseline's
+  const days = Math.round((Date.parse(`${r.reviewTo}T00:00:00Z`) - Date.parse(`${r.reviewFrom}T00:00:00Z`)) / 86_400_000) + 1;
   return {
     label, after, outcome: {
       ...base, ...windows, ...stored, verdict: a.verdict, assessment_version: a.version, failed: a.failed,
