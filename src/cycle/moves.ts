@@ -463,6 +463,8 @@ export function allowedMoves(i: MovesInput): { moves: AllowedMove[]; holds: Hold
   /** What happened to the steps that qualified, so room left over is explained by what actually happened. */
   let passedRule = 0;
   let deferredForCapacity = 0;
+  /** Lines (and promotions) held only because their step is too small to measure. */
+  let tooSmall = 0;
   const inCooldown = (l: ScalingLine) => l.lastChangeAt !== null && hoursBetween(l.lastChangeAt, i.now) < i.scaleCooldownHours;
   /** The reverse of a held increase whose stored review said "reverse" (judged then on its stored economics), while the budget is still what it set. */
   const offerReverse = (l: ScalingLine, rec: ScalingRecord, lm: Record<string, unknown>) => offer({
@@ -518,7 +520,7 @@ export function allowedMoves(i: MovesInput): { moves: AllowedMove[]; holds: Hold
     const inc = step(l.dailyBudgetMinor);
     if (inc <= 0n) { hold(l.name, "capacity", `A ${i.scaleStepPct}% step on ${fmt(l.dailyBudgetMinor)} is too small to make.`, lm); continue; }
     const small = unmeasurable(l.dailyBudgetMinor, inc, th.maxCppMinor!);
-    if (small) { hold(l.name, "capacity", small, lm); continue; }
+    if (small) { tooSmall++; hold(l.name, "capacity", small, lm); continue; }
     passedRule++;
     increases.push({ l, b, inc, lm });
   }
@@ -602,7 +604,7 @@ export function allowedMoves(i: MovesInput): { moves: AllowedMove[]; holds: Hold
     const next = t.dailyBudgetMinor + inc;
     if (!raise && !paused) { hold(subject, "capacity", `A ${i.scaleStepPct}% step on ${fmt(t.dailyBudgetMinor)} is too small to make.`); pauseInstead(); continue; }
     const small = raise ? unmeasurable(t.dailyBudgetMinor, inc, th.maxCppMinor!) : null;
-    if (small) { hold(subject, "capacity", small); pauseInstead(); continue; }
+    if (small) { tooSmall++; hold(subject, "capacity", small); pauseInstead(); continue; }
     // the increase is recorded with a frozen baseline, so a promotion that raises needs one
     if (raise && t.baseline === null) { hold(subject, "evidence", `${NEEDS_BASELINE} ${t.name} is ready to scale. ${waiting}`); pauseInstead(); continue; }
     const resumeReason = `Turn ${t.name} back on as a scaling ad set at ${fmt(t.dailyBudgetMinor)} a day: ${verdictText}`;
@@ -664,8 +666,9 @@ export function allowedMoves(i: MovesInput): { moves: AllowedMove[]; holds: Hold
   // only when the room could be used at all: increases authorized, the reserve confirmed and every managed ad set's spend known
   if (i.reserveMinor !== null && authorized.has("budget_increase") && !i.scalingExposureUnknown && freeNow() > 0n) {
     const why = deferredForCapacity > 0 ? "the rest is waiting for room or cooldown"
-      : passedRule === 0 ? "no ad set passed the profit rule today"
-      : "every ad set that passed took its one step today; the next step waits for its review";
+      : tooSmall > 0 ? `the step on ${tooSmall} ad set(s) is too small to measure`
+      : passedRule > 0 ? "every ad set that passed took its one step today; the next step waits for its review"
+      : "no ad set passed the profit rule today";
     hold("Scaling budget", "capacity", `${fmt(freeNow())} of the scaling budget is unused: ${why}.`);
   }
 

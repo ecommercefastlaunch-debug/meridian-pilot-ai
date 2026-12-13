@@ -504,6 +504,15 @@ describe("a step too small to be measured (final wave I2)", () => {
     const winner = test({ ...ready, adsetStatus: "PAUSED", pausedAt: daysAgo(1) });
     expect(allowedMoves(input({ tests: [winner] })).moves.map((x) => x.kind)).toEqual(["resume"]);
   });
+
+  it("the unused scaling room says when steps were too small to measure (after waiting, before every step taken or none passed)", () => {
+    const unused = (r: ReturnType<typeof allowedMoves>) => r.holds.find((h) => h.subject === "Scaling budget")?.reason;
+    const small = (id: string) => line({ id, budget: 600 });
+    expect(unused(allowedMoves(input({ scaling: [small("as_a"), small("as_b")] })))).toMatch(/ of the scaling budget is unused: the step on 2 ad set\(s\) is too small to measure\.$/);
+    // a line waiting for its cooldown comes first
+    const waiting = line({ id: "as_w", lastChange: daysAgo(1) });
+    expect(unused(allowedMoves(input({ scaling: [small("as_a"), waiting] })))).toMatch(/: the rest is waiting for room or cooldown\.$/);
+  });
 });
 
 describe("one verdict, ranked steps and explained room (task 11)", () => {
