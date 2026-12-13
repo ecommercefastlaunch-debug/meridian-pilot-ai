@@ -56,6 +56,9 @@ let dayN = 0;
 /** A Manila day of its own for each case (each source has an open slot on its day). */
 const nextDay = () => addDaysLocal(TODAY, ++dayN);
 const LINK = "https://rdmorales.example/masterclass";
+/** Final wave M13: links in a caption's first 80 characters (with a scheme, with www., a bare domain), a handle and a phone number. */
+const CAPTION_LINKS = "Deal at https://leak-one.example/x www.leak-two.example leak-three.example.net/buy @leakhandle +63 917 555 0199 ";
+const LINK_LEAKS = /leak-one|leak-two|leak-three|leakhandle|917 555/i;
 const CAPTION_TAIL = " And the rest of this long caption, well past any hook, ends with the words zebra-tail-marker.";
 const IDENTITY = "inbox@demo-project.iam.gserviceaccount.com";
 const REDIRECT = "https://claude.ai/api/mcp/auth_callback";
@@ -140,7 +143,7 @@ beforeAll(async () => {
   await db()`delete from demo_meta_state where kind = 'post' and meta_id in ('demo_page_rd_hidden_1', 'demo_page_rd_ineligible_1', 'demo_page_rd_pub_3')`;
   // a caption longer than a hook (80 characters): its tail must never reach the planner or the connector
   await db()`update demo_meta_state set data = jsonb_set(data, '{message}', to_jsonb(data->>'message' || ${CAPTION_TAIL})) where kind = 'post' and meta_id = 'demo_page_rd_pub_1'`;
-  await db()`update demo_meta_state set data = jsonb_set(data, '{caption}', to_jsonb(data->>'caption' || ${CAPTION_TAIL})) where kind = 'ig_media' and meta_id = 'demo_ig_rd_reel_1'`;
+  await db()`update demo_meta_state set data = jsonb_set(data, '{caption}', to_jsonb(${CAPTION_LINKS} || (data->>'caption') || ${CAPTION_TAIL})) where kind = 'ig_media' and meta_id = 'demo_ig_rd_reel_1'`;
 
   // one Drive creative, imported and prepared (its copy passes the claims check), as the owner's Drive import leaves it
   await sys(async (tx) => {
@@ -395,6 +398,14 @@ describe("each valid source, traced through the connector to one ad and one rece
     // a caption is cut to its hook: the tail of a long caption (stored with the post) never leaves the server
     expect((await db()`select count(*)::int as n from organic_posts where brand_id = ${brand} and caption like '%zebra-tail-marker%'`)[0].n).toBe(2);
     expect(all).not.toContain("zebra-tail-marker");
+    // M13: a link, handle or phone number in a caption's first 80 characters reaches no reply: not the name, hook, reason,
+    // next-up line or hypothesis
+    expect(all).not.toMatch(LINK_LEAKS);
+    const stored = await db()<{ t: string }[]>`select coalesce(reason, '') || ' ' || coalesce(hypothesis, '') || ' ' || coalesce(proposed::text, '') || ' ' || coalesce(evidence::text, '') as t
+      from plan_actions where plan_id in (select id from daily_plans where brand_id = ${brand})
+      union all select coalesce(hypothesis, '') from discovery_tests where brand_id = ${brand}
+      union all select coalesce(reasons::text, '') || ' ' || coalesce(blocked_reason, '') from discovery_candidates where brand_id = ${brand}`;
+    expect(stored.filter((r) => LINK_LEAKS.test(r.t)).map((r) => r.t.slice(0, 200))).toEqual([]);
     // and what is left of a caption appears only as a candidate's name or hook, or in the sentences built from that name
     // (hypothesis, reason, why, and a past decision's lesson), never in any other field
     const captions = (await db()<{ caption: string }[]>`select left(caption, 60) as caption from organic_posts where brand_id = ${brand} and caption is not null

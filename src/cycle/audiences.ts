@@ -1,4 +1,5 @@
 import type { Db } from "@/lib/db";
+import { untrustedText } from "@/lib/untrusted";
 import type { Candidate } from "@/autopilot/discovery";
 
 /**
@@ -31,12 +32,9 @@ const KEY_RE = /^[A-Za-z0-9_-]{1,64}$/;
 const ORDER: Record<string, number> = { interest: 0, lookalike: 1, retargeting: 2 };
 const NAME_MAX = 60;
 
-/** An audience name as text only: links, handles and addresses dropped, quotes made plain, spacing collapsed, bounded. */
+/** An audience name as text only, by the one cleaner (lib/untrusted.ts); "an approved audience" when nothing is left. */
 export function audienceName(t: string | null | undefined): string {
-  const s = (t ?? "").replace(/\S*(https?:\/\/|www\.)\S*/gi, "").replace(/\S*@\S*/g, "").replace(/\S*[a-z0-9-]\.[a-z]{2,}\S*/gi, "")
-    .replace(/["<>`]/g, "'").replace(/[\u0000-\u001f\u007f]/g, " ").replace(/\s+/g, " ").trim();
-  if (!s) return "an approved audience";
-  return s.length <= NAME_MAX ? s : `${s.slice(0, NAME_MAX - 1)}…`;
+  return untrustedText(t, NAME_MAX) || "an approved audience";
 }
 
 /** True for a ref this module can produce: "broad" or "<strategy>:<plain key>". */

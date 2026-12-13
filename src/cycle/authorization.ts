@@ -1,4 +1,5 @@
 import type { Db } from "@/lib/db";
+import { untrustedText } from "@/lib/untrusted";
 import { UserError } from "@/lib/errors";
 import { audit, raiseAlert } from "@/domain/audit";
 import { appNow } from "@/lib/clock";
@@ -177,11 +178,8 @@ export const REVOKE_SPEND_NOTE = "Ads already running keep spending, and Ads Pil
 export const NO_LONGER_MANAGED_TITLE = "This account is no longer managed";
 
 const NAME_MAX = 80;
-/** A test's name as text only (a creative or ad set name is untrusted): control characters removed, spacing collapsed, bounded. */
-const shownName = (t: string | null | undefined): string | null => {
-  const s = (t ?? "").replace(/[\u0000-\u001f\u007f]/g, " ").replace(/\s+/g, " ").trim();
-  return s ? (s.length <= NAME_MAX ? s : `${s.slice(0, NAME_MAX - 1)}…`) : null;
-};
+/** A test's name as text only (a creative or ad set name is untrusted), by the one cleaner; null when nothing is left. */
+const shownName = (t: string | null | undefined): string | null => untrustedText(t, NAME_MAX) || null;
 
 /**
  * This account's tests in state `scheduled`, or `unknown` (the launch answer was lost, so it may be on Meta), whose schedule

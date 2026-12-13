@@ -1,4 +1,5 @@
 import type { Db } from "@/lib/db";
+import { untrustedText } from "@/lib/untrusted";
 import { UserError } from "@/lib/errors";
 import { formatMoney } from "@/lib/money";
 import { effectivePolicy } from "@/domain/policy";
@@ -128,11 +129,12 @@ const big = (v: bigint | string | number | null | undefined) => (v === null || v
 const EVIDENCE_LINES = 20;
 const EXPLORE_LINES = 7;
 
+/** Bounds text the server built itself (guidance, a hypothesis made of cleaned parts). */
 const clip = (t: string, n: number) => (t.length <= n ? t : `${t.slice(0, n - 1)}…`);
-/** Free text (names, hooks, lessons) is copy, not customer data; still, drop anything shaped like a handle, address or phone number. */
+/** Free text (names, hooks, reasons, lessons) is untrusted: cleaned by the one cleaner (lib/untrusted.ts), then bounded. */
 /** One untrusted part of a server sentence, cleaned and bounded on its own; null when nothing is left. */
-const part = (t: string | null | undefined, max: number): string | null => (t ? clip(clean(t), max) || null : null);
-const clean = (t: string) => t.replace(/\S*@\S*/g, "[removed]").replace(/\+?\d{2,4}[\s-]\d{3,4}[\s-]\d{3,4}/g, "[removed]").replace(/\s+/g, " ").trim();
+const part = (t: string | null | undefined, max: number): string | null => untrustedText(t, max) || null;
+const clean = (t: string) => untrustedText(t, Number.MAX_SAFE_INTEGER);
 
 interface AdsetRow { meta_id: string; campaign_meta_id: string | null; name: string; status: string | null; daily_budget_minor: bigint | null; management: string; end_time: Date | null }
 interface ChangeRow { id: string; target_meta_id: string; action: string; executed_at: Date }
@@ -341,7 +343,7 @@ async function collect(tx: Db, brandId: string, adAccountId: string, now: Date) 
     shownTests.push({
       id: t.id, name, state: t.state, adsetMetaId: t.adset_meta_id, startedAt: iso(t.started_at), pausedAt: iso(t.paused_at), dailyBudgetMinor: String(t.daily_budget_minor),
       dailyBudget: formatMoney(BigInt(t.daily_budget_minor), t.currency), spendMinor: spent.toString(), spend: formatMoney(spent, t.currency), purchases: ev.purchases,
-      maxSpend: formatMoney(BigInt(t.max_spend_minor), t.currency), maxDays: t.max_days, hypothesis: clip(clean(t.hypothesis), LESSON_MAX), verdict,
+      maxSpend: formatMoney(BigInt(t.max_spend_minor), t.currency), maxDays: t.max_days, hypothesis: clip(t.hypothesis, LESSON_MAX), verdict, // built by hypothesisFor from cleaned parts (its landing host kept)
       audienceRef: t.audience_ref ?? "broad", funnel: t.funnel === "retargeting" ? "retargeting" : "prospecting",
     });
     if (!open || (t.adset_meta_id && scalingIds.has(t.adset_meta_id))) continue;

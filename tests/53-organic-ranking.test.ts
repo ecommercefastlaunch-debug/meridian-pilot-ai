@@ -3,7 +3,7 @@ import { db, DemoAdapter, drain, sys } from "./helpers";
 import { grantScopes, ORGANIC_KINDS, secondPage } from "./organic-helpers";
 import { at, countingFactory, cycleBrand, setNow, stampSync } from "./cycle-helpers";
 import { exploreSlots, organicStanding, organicSummary, type OrganicSignal } from "@/autopilot/organic-rank";
-import { candidateVersion, organicPostVersion, parseStoredOrganic, rankedCandidates, refreshCandidates, SHARED_POST, type StoredOrganic } from "@/autopilot/discovery";
+import { candidateVersion, organicPostVersion, parseStoredOrganic, POST_LINK_NOT_APPROVED, rankedCandidates, refreshCandidates, SHARED_POST, type StoredOrganic } from "@/autopilot/discovery";
 import { saveSettings } from "@/autopilot/settings";
 import { startLibrarySync } from "@/library/sync";
 import { decisionEvidence, organicLine } from "@/cycle/evidence";
@@ -135,6 +135,19 @@ describe("organic candidates in the daily cycle", () => {
     expect(e.candidates.find((x) => x.key.startsWith("post:demo_page_rd_pub_3:"))).toMatchObject({ route: "explore" });
     const [noLink] = await db()`select status, blocked_reason from discovery_candidates where post_id = 'demo_page_rd_pub_2'`;
     expect(noLink).toEqual({ status: "blocked", blocked_reason: "The post has no link button to send people to the offer" });
+    // M13: a link button to a page that is not approved: the post's own link is never echoed into its reason
+    const [asset] = await db()<{ id: string; details: unknown }[]>`select a.id, a.details from library_assets a join library_asset_keys k on k.asset_id = a.id and k.key_kind = 'story'
+      where a.brand_id = ${brand} and k.meta_key = 'demo_page_rd_pub_2'`;
+    await db()`update library_assets set details = jsonb_set(details, '{cta_link}', '"https://elsewhere-leak.example/buy?ref=1"') where id = ${asset.id}`;
+    try {
+      await sys((tx) => refreshCandidates(tx, brand));
+      const [other] = await db()<{ status: string; blocked_reason: string }[]>`select status, blocked_reason from discovery_candidates where post_id = 'demo_page_rd_pub_2'`;
+      expect(other).toEqual({ status: "blocked", blocked_reason: POST_LINK_NOT_APPROVED });
+      expect(POST_LINK_NOT_APPROVED).toBe("The post's link button goes to a page that is not an approved link of the offers in scope");
+    } finally {
+      await db()`update library_assets set details = ${db().json(asset.details as never)} where id = ${asset.id}`;
+      await sys((tx) => refreshCandidates(tx, brand));
+    }
     // a missing figure is null, never 0
     expect(e.candidates.find((x) => x.key.startsWith("post:demo_page_rd_pub_3:"))!.organic).toEqual({ score: null, reach: null, summary: "Organic: no numbers yet, so it is tried on the exploration route" });
     // three open slots: one is kept for the exploration route (the new published post); the Page's dark post was made inside

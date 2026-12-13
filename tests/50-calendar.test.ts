@@ -13,7 +13,8 @@ import { appNow } from "@/lib/clock";
 import { calendarSentence, maxCommitment, calendarFrom, DAYS_TOO_FEW } from "@/cycle/calendar";
 import { START_TOO_EARLY } from "@/cycle/plans";
 import { approvedAudience, at, baseAuthorization, countingFactory, cycleBrand, cycleSeed, setNow, stampSync } from "./cycle-helpers";
-import { approvedAudiences, AUDIENCE_GONE, SECOND_AUDIENCE_OFF } from "@/cycle/audiences";
+import { approvedAudiences, AUDIENCE_GONE, audienceName, SECOND_AUDIENCE_OFF } from "@/cycle/audiences";
+import { untrustedText } from "@/lib/untrusted";
 import { activeAuthorization, CYCLE_ACTIONS, revokeCycleAuthorization, saveCycleAuthorization } from "@/cycle/authorization";
 import { revokeAuthorizationAction } from "@/app/b/[brandId]/autopilot/actions";
 
@@ -585,11 +586,23 @@ describe("the reviewed card states one calendar", () => {
     expect(h).toBe(`Drive creative "spring-promo.mp4" with the hook "Get yours now or today" can sell Offer at or below the cost per purchase limit when run on its own to a broad audience.`);
   });
 
+  it("M3/M4: one cleaner for untrusted text: links (scheme, www., bare domain), handles, phone numbers and control characters go; file names, amounts and dates stay", () => {
+    expect(untrustedText("Deal at https://a.example/x www.b.example c.example.net/buy @handle +63 917 555 0199 60 seconds\u0000\u202e now", 200)).toBe("Deal at 60 seconds now");
+    expect(untrustedText("hook-v1.mp4 costs PHP 1,500.00 on 2026-12-13", 200)).toBe("hook-v1.mp4 costs PHP 1,500.00 on 2026-12-13");
+    expect(untrustedText("Call 09175550199 or mail me@x.example", 200)).toBe("Call or mail");
+    expect(untrustedText('say "hi" <b>', 200)).toBe("say 'hi' 'b'");
+    expect(untrustedText("x".repeat(100), 80)).toBe(`${"x".repeat(79)}…`);
+    // every name the cycle shows goes through it: a creative's name in the hypothesis, an audience's name
+    expect(hypothesisFor({ source: "post", name: "Promo www.leak.example +63 917 555 0199", hook: "Hook", offerName: "Offer", audienceName: "a broad audience" })).not.toMatch(/leak|917/);
+    expect(audienceName("Fans of shop.example.com/buy @brand")).toBe("Fans of");
+    expect(audienceName("https://only.example")).toBe("an approved audience");
+  });
+
   it("the hypothesis names the creative by its name, never by an internal id; a name is untrusted text", () => {
     const drive = hypothesisFor({ source: "drive", name: null, hook: "Hook", offerName: "Offer", audienceName: "a broad audience" });
     expect(drive).toBe(`A Drive creative with the hook "Hook" can sell Offer at or below the cost per purchase limit when run on its own to a broad audience.`);
     const post = hypothesisFor({ source: "post", name: `Promo "x" https://evil.example/a @handle ${"y".repeat(200)}`, hook: "Hook", offerName: "Offer", audienceName: "a broad audience" });
-    expect(post).toMatch(/^Existing post "Promo 'x' y+" \("Hook"\) can sell Offer/);
+    expect(post).toMatch(/^Existing post "Promo 'x' y+…" \("Hook"\) can sell Offer/); // cut at 80 characters, the cut shown
     expect(post.match(/"Promo[^"]*"/)![0].length).toBeLessThanOrEqual(82);
   });
 

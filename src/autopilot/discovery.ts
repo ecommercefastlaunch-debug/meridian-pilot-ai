@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { untrustedText } from "@/lib/untrusted";
 import type { Db, Tx } from "@/lib/db";
 import { log } from "@/lib/log";
 import { formatMoney } from "@/lib/money";
@@ -43,6 +44,8 @@ import { approvedAudiences, AUDIENCE_GONE, BROAD, broadTestOpen, otherAudienceUs
  * may be on Meta (an ambiguous write or a lost readback), so it is left as it is and the owner checks it; testing:
  * delivering. A failed, stopped, cancelled or inconclusive test frees its slot.
  */
+/** A post whose link button goes elsewhere: the post's own link is never echoed (it is untrusted text). */
+export const POST_LINK_NOT_APPROVED = "The post's link button goes to a page that is not an approved link of the offers in scope";
 export const OPEN_STATES = ["launching", "scheduled", "unknown", "testing", "awaiting_attribution", "ready_to_scale", "scaling"] as const;
 /** States whose daily budget still counts against the testing allocation. */
 export const FUNDED_STATES: string[] = ["launching", "scheduled", "unknown", "testing", "ready_to_scale"];
@@ -323,7 +326,7 @@ export async function refreshCandidates(db: Db, brandId: string, s?: AutopilotSe
       const access = rec?.access ?? (p.page_id ? pageAccess.get(p.page_id) : undefined);
       const blocked = access === "revoked" || access === "missing_permission" ? ORGANIC_ACCESS_LOST
         : rec?.deleted ? ORGANIC_POST_DELETED
-        : !offer ? (p.cta_link ? `The post links to ${p.cta_link}, which is not an approved link of the offers in scope` : "The post has no link button to send people to the offer") : null;
+        : !offer ? (p.cta_link ? POST_LINK_NOT_APPROVED : "The post has no link button to send people to the offer") : null;
       rows.push({ key, source: "post", asset_id: p.asset_id, video_id: null, variant_id: null, post_id: p.post_id, offer_id: offer?.id ?? null, hook, rank, reasons, status: blocked ? "blocked" : "eligible", blocked_reason: blocked, organic });
     }
   } else {
@@ -735,20 +738,9 @@ export async function testCreative(tx: Db, brandId: string, req: {
 /** The brand's broad targeting, the audience every test runs to unless the plan chose an approved one (cycle/audiences.ts). */
 export const BROAD_AUDIENCE = { ref: BROAD.ref, name: BROAD.name } as const;
 
-/**
- * Hooks are untrusted text: shown as text only, with links (with or without a scheme, bare domains such as shop.example.com/buy
- * too), handles and addresses dropped and spacing collapsed.
- */
-const hookText = (t: string | null) => (t ?? "").replace(/\S*(https?:\/\/|www\.)\S*/gi, "").replace(/\S*@\S*/g, "").replace(/\S*[a-z0-9-]\.[a-z]{2,}\S*/gi, "")
-  .replace(/"/g, "'").replace(/\s+/g, " ").trim();
-
-/**
- * A creative's name (a library asset's name: often the uploaded file's name) as untrusted text: control characters,
- * links with a scheme or "www." and handles dropped, quotes made single, spacing collapsed, at most 80 characters.
- * File names are kept (a bare-domain rule would drop "hook-v1.mp4").
- */
-const nameText = (t: string | null) => (t ?? "").replace(/[\u0000-\u001f\u007f]/g, " ").replace(/\S*(https?:\/\/|www\.)\S*/gi, "").replace(/\S*@\S*/g, "")
-  .replace(/"/g, "'").replace(/\s+/g, " ").trim().slice(0, 80).trim();
+/** Hooks and creative names are untrusted text, cleaned by the one cleaner (lib/untrusted.ts): a hook up to 120 characters, a name up to 80. */
+const hookText = (t: string | null) => untrustedText(t, 120);
+const nameText = (t: string | null) => untrustedText(t, 80);
 
 /**
  * What a test of this candidate would show, in two plain sentences, built only from the candidate's own fields: the
