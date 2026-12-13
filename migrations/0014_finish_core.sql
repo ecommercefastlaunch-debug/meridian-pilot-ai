@@ -26,3 +26,63 @@ alter table discovery_tests add constraint discovery_tests_state_check check (st
   'ready_to_scale', 'inconclusive', 'stopped', 'scaling', 'failed', 'cancelled'));
 -- the schedule item the test's Meta ids and delivery dates were read from
 alter table discovery_tests add column if not exists schedule_item_id uuid references schedule_items(id) on delete set null;
+
+-- The increase record (decision 5): one typed row per confirmed budget increase, tied to the executed proposal, its
+-- plan action and its test. Previous and new budget in minor units, the effective time from the receipt, the account's
+-- time zone, the frozen baseline (the last 3 complete, matured, covered account-local days before the increase) and the
+-- review window that will be compared with it. At most one unresolved increase per budget owner.
+create table if not exists increase_records (
+  id uuid primary key default gen_random_uuid(),
+  brand_id uuid not null references brands(id) on delete cascade,
+  ad_account_meta_id text not null,
+  budget_owner_meta_id text not null,
+  proposal_id uuid not null unique references proposals(id),
+  plan_action_id uuid references plan_actions(id) on delete set null,
+  test_id uuid references discovery_tests(id) on delete set null,
+  kind text not null check (kind in ('promotion', 'increase')),
+  previous_budget_minor bigint not null,
+  new_budget_minor bigint not null,
+  currency text not null,
+  effective_at timestamptz not null,
+  account_timezone text not null,
+  offer_id uuid references offers(id) on delete set null,
+  economics_version int,
+  attribution_basis text,
+  creative_ref text,
+  audience_ref text,
+  baseline_from date,
+  baseline_to date,
+  baseline_days int,
+  baseline_spend_minor bigint,
+  baseline_purchases int,
+  baseline_value_minor bigint,
+  review_from date not null,
+  review_to date not null,
+  review_due_at timestamptz not null,
+  horizon_ends_at timestamptz not null,
+  status text not null default 'unresolved' check (status in ('unresolved', 'passed', 'held', 'reversed', 'expired')),
+  status_reason text,
+  assessment jsonb,
+  resolved_at timestamptz,
+  created_at timestamptz not null default now(),
+  check (new_budget_minor > previous_budget_minor and previous_budget_minor > 0)
+);
+create unique index if not exists increase_records_one_unresolved on increase_records (brand_id, budget_owner_meta_id) where status = 'unresolved';
+create index if not exists increase_records_owner on increase_records (brand_id, budget_owner_meta_id, effective_at desc);
+
+do $$
+begin
+  alter table increase_records enable row level security;
+  alter table increase_records force row level security;
+  drop policy if exists brand_isolation on increase_records;
+  create policy brand_isolation on increase_records using (
+      current_setting('app.system', true) = 'on'
+      or brand_id = any (string_to_array(nullif(current_setting('app.brand_ids', true), ''), ',')::uuid[])
+    ) with check (
+      current_setting('app.system', true) = 'on'
+      or brand_id = any (string_to_array(nullif(current_setting('app.brand_ids', true), ''), ',')::uuid[])
+    );
+  if exists (select 1 from pg_roles where rolname = 'mab_app') then
+    grant select, insert, update, delete on increase_records to mab_app;
+  end if;
+end $$;

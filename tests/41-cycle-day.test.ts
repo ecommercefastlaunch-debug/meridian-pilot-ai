@@ -1,7 +1,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { db, drain, DemoAdapter, sys } from "./helpers";
-import { at, countingFactory, cycleBrand, cycleSeed, setNow } from "./cycle-helpers";
+import { at, countingFactory, cycleBrand, cycleSeed, demoAdset, setNow } from "./cycle-helpers";
 import type { AdapterFactory } from "@/domain/executor";
 import type { MetaAdapter } from "@/meta/types";
 import { makeDemoVideo, type DemoIds } from "@/demo/seed";
@@ -11,7 +11,6 @@ import { createFolderBatch } from "@/launch/batch";
 import { syncLocalAssets } from "@/library/sync";
 import { refreshCandidates } from "@/autopilot/discovery";
 import { syncInsights, syncStructure } from "@/domain/sync";
-import { optInManagement } from "@/domain/workflow";
 import { exchange, issueCode, principalFor, registerClient, type McpPrincipal, type Scope } from "@/mcp/oauth";
 import { handleRpc } from "@/mcp/server";
 import { currentPlans, reviewAction, type PlanActionRow } from "@/cycle/plans";
@@ -157,21 +156,7 @@ function expectOneWriteEach(writes: string[], executed: PlanActionRow[]) {
 /** Puts the demo Meta objects back as the plan expects them and re-syncs the mirror (as tests/34 does). */
 async function resetMeta() {
   await DemoAdapter.clearFaults(db());
-  for (const o of OBJECTS) {
-    const now = new Date().toISOString();
-    for (const row of [
-      { id: o.campaign, account: acct, level: "campaign", name: `${o.name} campaign`, objective: "OUTCOME_SALES", status: "ACTIVE", special_ad_categories: [], updated_time: now },
-      { id: o.adset, account: acct, level: "adset", name: o.name, campaign_id: o.campaign, status: "ACTIVE", daily_budget: o.budget.toString(), optimization_goal: "OFFSITE_CONVERSIONS", updated_time: now },
-    ]) {
-      await db()`insert into demo_meta_state (account_meta_id, kind, meta_id, data) values (${acct}, ${row.level}, ${row.id}, ${db().json(row as never)})
-        on conflict (account_meta_id, kind, meta_id) do update set data = excluded.data`;
-    }
-  }
-  await syncStructure(brand, acct);
-  for (const o of OBJECTS) {
-    const [m] = await db()<{ management: string }[]>`select management from meta_objects where meta_id = ${o.campaign}`;
-    if (m.management !== "managed") await sys((tx) => optInManagement(tx, brand, o.campaign, owner));
-  }
+  for (const o of OBJECTS) await demoAdset(brand, acct, owner, o);
   await db()`update meta_objects set manual_override_until = null, pause_reason = null where brand_id = ${brand}`;
 }
 
@@ -225,8 +210,10 @@ beforeAll(async () => {
   for (const n of [-5, -4, -3, -2, -1]) await seed.insight(TEST, day(n), PHP(200), 0);
   await seed.discoveryTest({ adset: LOSER, campaign: "demo_day_c_lose", state: "scaling", daily: PHP(3700), startedAt: at(day(-22), "10:00"), key: "day:lose" });
   for (const n of [-5, -4, -3]) await seed.insight(LOSER, day(n), PHP(1000), 0);
-  await seed.discoveryTest({ adset: READY, campaign: "demo_day_c_ready", state: "ready_to_scale", daily: PHP(300), startedAt: at(day(-4), "10:00"), key: "day:ready" });
-  for (const n of [-4, -3, -2, -1]) await seed.insight(READY, day(n), PHP(200), 2);
+  await seed.increase({ adset: LOSER, previous: PHP(3000), next: PHP(3700), effectiveAt: at(day(-14), "22:00"), status: "passed", baseline: { from: day(-18), to: day(-16), spend: PHP(9000), purchases: 30 } });
+  // started a week ago with the six days before D reported, so three full matured days are the promotion's baseline
+  await seed.discoveryTest({ adset: READY, campaign: "demo_day_c_ready", state: "ready_to_scale", daily: PHP(300), startedAt: at(day(-7), "10:00"), key: "day:ready" });
+  for (const n of [-6, -5, -4, -3, -2, -1]) await seed.insight(READY, day(n), PHP(200), 2);
   // the owner turned the cycle on the evening before; every slot of the day counts from then
   await db()`update cycle_settings set enabled_at = ${at(PREV, "23:30")} where brand_id = ${brand}`;
 
@@ -246,6 +233,7 @@ beforeEach(async () => {
   await db()`update automation_controls set automation_stopped = false, reason = null where brand_id = ${brand}`;
   // an earlier case's cycle writes: their cooldowns and reservations must not leak into the next case
   await db()`delete from budget_reservations where proposal_id in (select id from proposals where brand_id = ${brand} and (proposed_by = 'agent:cycle' or rule_ref = 'manual'))`;
+  await db()`delete from increase_records where proposal_id in (select id from proposals where brand_id = ${brand} and (proposed_by = 'agent:cycle' or rule_ref = 'manual'))`;
   await db()`delete from proposals where brand_id = ${brand} and (proposed_by = 'agent:cycle' or rule_ref = 'manual') and action <> 'schedule_delivery'`;
   await db()`update proposals set status = 'cancelled' where brand_id = ${brand} and proposed_by = 'agent:cycle' and status <> 'executed'`;
   await db()`update discovery_tests set state = 'cancelled' where brand_id = ${brand} and created_by = 'agent:cycle' and state not in ('cancelled')`;

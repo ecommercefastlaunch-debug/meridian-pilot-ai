@@ -14,6 +14,7 @@ import { queueResearchSplit } from "@/research/daily";
 import { manilaAt, slotFor } from "./clock";
 import { cycleLock } from "./invalidate";
 import { beginRun, finishRun, type Caller } from "./runs";
+import { reviewIncreases } from "./increases";
 import { accountFacts, windowFigures, CONTRIBUTION_NOTE, offerThresholds, type AccountFacts, type WindowFigures } from "./summary";
 
 /**
@@ -71,6 +72,8 @@ export async function runDailyLearning(brandId: string, now: Date, opts: { calle
   try {
     const result = await withSystem(async (tx) => {
       await cycleLock(tx, brandId);
+      // first: increases whose review days have matured are judged against their frozen baselines (decision 5)
+      await reviewIncreases(tx, brandId, now);
       const r = await learn(tx, brandId, s.cycleDate, now);
       await audit(tx, { brandId, actor: `system:cycle:${opts.caller}`, action: "cycle.learning", detail: { slot: s.slot.toISOString(), caller: opts.caller, revisited: r.revisited } });
       return r;

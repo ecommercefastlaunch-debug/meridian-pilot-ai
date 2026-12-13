@@ -8,6 +8,12 @@ import { CYCLE_ACTIONS, enableCycle, saveCycleAuthorization, type CycleAuthoriza
 import { manilaAt } from "@/cycle/clock";
 import { advanceSimClock, resetSimClock } from "@/lib/clock";
 import type { DemoIds } from "@/demo/seed";
+import { getSettings } from "@/autopilot/settings";
+import type { IncreaseAssessment } from "@/autopilot/economics";
+import { reviewSchedule, type IncreaseStatus } from "@/cycle/increases";
+import { syncStructure } from "@/domain/sync";
+import { optInManagement } from "@/domain/workflow";
+import { jsonSafe } from "@/lib/json";
 
 const PHP = (n: number) => BigInt(n * 100);
 const WRITE = /^(set|create|update|upload|delete|cancel|archive|remove|add)/;
@@ -126,7 +132,58 @@ export function cycleSeed(brand: string, acct: string, ids: DemoIds, fetchedAt: 
       values (${brand}, ${`post:${postId}`}, 'post', ${a.id}, ${postId}, ${ids.offers.masterclass}, ${acct}, ${name}, ${rank}, ${db().json(["Strong hook"])}, 'eligible')`;
     return a.id;
   };
-  return { insight, adset, discoveryTest, candidate, postCandidate };
+  /**
+   * A confirmed increase on an ad set: an executed change_budget proposal (previous -> next, read back) and its increase
+   * record with the frozen baseline, reviewed on the brand's conversion lag and horizon. Unresolved unless `status` says otherwise.
+   */
+  const increase = async (o: { adset: string; previous: bigint; next: bigint; effectiveAt: Date; status?: IncreaseStatus; baseline: { from: string; to: string; spend: bigint; purchases: number }; assessment?: IncreaseAssessment }) => {
+    const key = `seed-increase:${o.adset}:${o.effectiveAt.toISOString()}:${o.next}`;
+    const [p] = await db()<{ id: string }[]>`
+      insert into proposals (brand_id, action, target_level, target_meta_id, params, rationale, rule_ref, proposed_by, input_hash, idempotency_key, status, executed_at, result)
+      values (${brand}, 'change_budget', 'adset', ${o.adset}, ${db().json({ new_daily_budget_minor: o.next.toString(), ad_account_id: acct })}, 'Seeded increase', 'test.increase', 'test', ${`h-${key}`}, ${key},
+        'executed', ${o.effectiveAt}, ${db().json({ status: "ACTIVE", daily_budget_minor: o.next.toString() })})
+      returning id`;
+    const s = await sys((tx) => getSettings(tx, brand));
+    const r = reviewSchedule("Asia/Manila", o.effectiveAt, s.conversionLagHours, s.reviewHorizonDays);
+    const [t] = await db()<{ id: string }[]>`select id from discovery_tests where brand_id = ${brand} and adset_meta_id = ${o.adset} order by created_at desc limit 1`;
+    const status = o.status ?? "unresolved";
+    const days = Math.round((Date.parse(`${o.baseline.to}T00:00:00Z`) - Date.parse(`${o.baseline.from}T00:00:00Z`)) / 86_400_000) + 1;
+    try {
+      const [rec] = await db()<{ id: string }[]>`
+        insert into increase_records (brand_id, ad_account_meta_id, budget_owner_meta_id, proposal_id, test_id, kind, previous_budget_minor, new_budget_minor, currency, effective_at,
+          account_timezone, offer_id, economics_version, attribution_basis, baseline_from, baseline_to, baseline_days, baseline_spend_minor, baseline_purchases, baseline_value_minor,
+          review_from, review_to, review_due_at, horizon_ends_at, status, status_reason, assessment, resolved_at)
+        values (${brand}, ${acct}, ${o.adset}, ${p.id}, ${t?.id ?? null}, 'increase', ${o.previous}, ${o.next}, 'PHP', ${o.effectiveAt}, 'Asia/Manila', ${ids.offers.masterclass}, 1,
+          'event=purchase;revenue=collected;lag_hours=72', ${o.baseline.from}, ${o.baseline.to}, ${days}, ${o.baseline.spend}, ${o.baseline.purchases}, ${BigInt(o.baseline.purchases) * 60_000n},
+          ${r.reviewFrom}, ${r.reviewTo}, ${r.reviewDueAt}, ${r.horizonEndsAt}, ${status}, ${o.assessment?.explanation ?? null},
+          ${o.assessment ? db().json(jsonSafe(o.assessment) as never) : null}, ${status === "unresolved" ? null : o.effectiveAt})
+        returning id`;
+      return { recordId: rec.id, proposalId: p.id };
+    } catch (e) {
+      await db()`delete from proposals where id = ${p.id}`;
+      throw e;
+    }
+  };
+  return { insight, adset, discoveryTest, candidate, postCandidate, increase };
+}
+
+/**
+ * One managed ad set and its campaign on the demo adapter, mirrored: the two demo_meta_state rows, a structure sync, the
+ * campaign opted into management and the sync's manual-override mark cleared (the reset is ours, not a person's edit).
+ */
+export async function demoAdset(brand: string, acct: string, owner: { id: string; role: "owner" }, o: { adset: string; campaign: string; name: string; budget: bigint }): Promise<void> {
+  const now = new Date().toISOString();
+  for (const row of [
+    { id: o.campaign, account: acct, level: "campaign", name: `${o.name} campaign`, objective: "OUTCOME_SALES", status: "ACTIVE", special_ad_categories: [], updated_time: now },
+    { id: o.adset, account: acct, level: "adset", name: o.name, campaign_id: o.campaign, status: "ACTIVE", daily_budget: o.budget.toString(), optimization_goal: "OFFSITE_CONVERSIONS", updated_time: now },
+  ]) {
+    await db()`insert into demo_meta_state (account_meta_id, kind, meta_id, data) values (${acct}, ${row.level}, ${row.id}, ${db().json(row as never)})
+      on conflict (account_meta_id, kind, meta_id) do update set data = excluded.data`;
+  }
+  await syncStructure(brand, acct);
+  const [m] = await db()<{ management: string }[]>`select management from meta_objects where meta_id = ${o.campaign}`;
+  if (m.management !== "managed") await sys((tx) => optInManagement(tx, brand, o.campaign, owner));
+  await db()`update meta_objects set manual_override_until = null, pause_reason = null where brand_id = ${brand}`;
 }
 
 /** Moves the demo ad account act_demo_ash (PHP, Asia/Manila) to this brand: an ad account maps to one brand only. */

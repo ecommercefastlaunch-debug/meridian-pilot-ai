@@ -79,11 +79,13 @@ beforeAll(async () => {
   await seed.adset(LOSER, "c_pl_lose", "Old winner", PHP(3700));
   await seed.discoveryTest({ adset: LOSER, campaign: "c_pl_lose", state: "scaling", daily: PHP(3700), startedAt: at("2026-11-20", "10:00"), key: "pl:lose" });
   for (const d of ["2026-12-07", "2026-12-08", "2026-12-09"]) await seed.insight(LOSER, d, PHP(1000), 0);
+  // its last increase passed review (it is paused now for its recent losses, before any increase rule)
+  await seed.increase({ adset: LOSER, previous: PHP(3000), next: PHP(3700), effectiveAt: at("2026-11-28", "22:00"), status: "passed", baseline: { from: "2026-11-24", to: "2026-11-26", spend: PHP(9000), purchases: 30 } });
 
-  // 8 purchases for PHP 800 since Dec 8: ready to scale, but only PHP 200 of the scaling budget is free
+  // 12 purchases for PHP 1,200 since Dec 6 (Dec 7-9 are the promotion's baseline): ready to scale, but only PHP 200 of the scaling budget is free
   await seed.adset(READY, "c_pl_ready", "Masterclass ready test", PHP(300));
-  await seed.discoveryTest({ adset: READY, campaign: "c_pl_ready", state: "ready_to_scale", daily: PHP(300), startedAt: at("2026-12-08", "10:00"), key: "pl:ready" });
-  for (const d of ["2026-12-08", "2026-12-09", "2026-12-10", "2026-12-11"]) await seed.insight(READY, d, PHP(200), 2);
+  await seed.discoveryTest({ adset: READY, campaign: "c_pl_ready", state: "ready_to_scale", daily: PHP(300), startedAt: at("2026-12-05", "10:00"), key: "pl:ready" });
+  for (const d of ["2026-12-06", "2026-12-07", "2026-12-08", "2026-12-09", "2026-12-10", "2026-12-11"]) await seed.insight(READY, d, PHP(200), 2);
 
   asset = await seed.candidate("Morning routine hook", 10);
 

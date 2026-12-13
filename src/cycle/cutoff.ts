@@ -26,6 +26,7 @@ import { finishedOutcome, NOTHING_SENT } from "./outcome";
 import { cycleLock } from "./invalidate";
 import { currentPlans, toAction, toPlan, type PlanActionRow, type PlanRow } from "./plans";
 import { recheckPlans } from "./refresh";
+import { settleIncrease, unrecordedAlert } from "./increases";
 import { beginRun, finishRun, type Caller } from "./runs";
 
 export { expireStalePlans } from "./expire";
@@ -400,7 +401,10 @@ async function runChange(c: RunCtx, a: PlanActionRow, markSent: () => void): Pro
     throw made.error;
   }
   const p = made.proposal;
-  if (p.status === "executed") return settle(a, { status: "executed", reason: null, proposalId: p.id, receipt: receiptOf(c, a, p, "executed", "Already executed") });
+  if (p.status === "executed") {
+    await settle(a, { status: "executed", reason: null, proposalId: p.id, receipt: receiptOf(c, a, p, "executed", "Already executed") });
+    return afterExecuted(c, a, p.id);
+  }
   if (p.status !== "approved") return settle(a, { status: "skipped", reason: p.status_reason ?? `The proposal is ${p.status}`, proposalId: p.id });
 
   const stopAgain = await stopReason(c.brandId, c.plan.adAccountMetaId, c.auth.id, c.now);
@@ -410,7 +414,10 @@ async function runChange(c: RunCtx, a: PlanActionRow, markSent: () => void): Pro
   const after = (await withSystem((tx) => getProposal(tx, p.id)))!;
   const f = fromOutcome(outcome);
   await settle(a, { ...f, proposalId: p.id, receipt: receiptOf(c, a, after, outcome.status, outcome.detail) });
-  if (f.status === "executed") await decide(c, a, p.id, null);
+  if (f.status === "executed") {
+    await decide(c, a, p.id, null);
+    await afterExecuted(c, a, p.id);
+  }
   // a test whose ad set this changed follows the verified receipt too (a pause moves it to awaiting attribution)
   if (a.level === "adset") await follow(c.brandId, c.now, { adsetMetaId: a.metaId }, f.status);
 }
@@ -483,6 +490,26 @@ async function runLaunch(c: RunCtx, a: PlanActionRow, markSent: () => void): Pro
   if (out.status === "failed") return settleLaunch({ status: "failed", reason: out.detail, proposalId: b.proposal_id, receipt: await receipt(out.status, out.detail) });
   // held, stale or missed: nothing reached Meta; settle withdraws the test so nothing else sends it later
   return settle(a, { status: "skipped", reason: out.detail, proposalId: b.proposal_id });
+}
+
+/**
+ * After a budget change ran: an increase is recorded with its frozen baseline (increases.ts), and a reverse marks the
+ * increase it undid. The change already ran: a record that cannot be written is told to the owner, the action stays
+ * executed, and the planner holds that ad set until a person looks ("no verified record").
+ */
+async function afterExecuted(c: RunCtx, a: PlanActionRow, proposalId: string): Promise<void> {
+  if (a.kind !== "budget_increase" && a.kind !== "budget_decrease") return;
+  let refused: string | null = null;
+  try {
+    refused = await withSystem(async (tx) => {
+      const [row] = await tx`select * from plan_actions where id = ${a.id}`;
+      const p = await getProposal(tx, proposalId);
+      return row && p ? settleIncrease(tx, c.brandId, toAction(row), p, c.now) : "The executed action or its proposal is missing";
+    });
+  } catch (e) {
+    refused = e instanceof Error ? e.message : String(e);
+  }
+  if (refused) await withSystem((tx) => unrecordedAlert(tx, c.brandId, c.plan.adAccountMetaId, a, refused!)).catch(() => undefined);
 }
 
 const DECISION_KIND: Record<string, DecisionInput["kind"]> = { pause: "pause", resume: "resume", budget_decrease: "reduce", budget_increase: "increase", launch_test: "launch_test" };

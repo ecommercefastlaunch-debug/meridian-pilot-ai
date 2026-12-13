@@ -2,6 +2,7 @@ import { beforeAll, describe, expect, it } from "vitest";
 import { db, sys } from "./helpers";
 import { at, cycleBrand, cycleSeed, setNow } from "./cycle-helpers";
 import { decisionEvidence, movesInputFor } from "@/cycle/evidence";
+import { reviewIncreases } from "@/cycle/increases";
 import { recordDecision } from "@/autopilot/decisions";
 import type { DemoIds } from "@/demo/seed";
 
@@ -33,15 +34,11 @@ beforeAll(async () => {
   // 72 h conversion lag: matured through Dec 9. Before: Dec 3-5, PHP 3,000 for 10 purchases.
   // After: Dec 7-9, PHP 4,000 for 11 purchases. +PHP 1,000 for +1 purchase: RD's acceptance case.
   await adset(SCALE, SCALE_CAMPAIGN, "Masterclass winner", PHP(1200));
-  const scalingTest = await discoveryTest({ adset: SCALE, campaign: SCALE_CAMPAIGN, state: "scaling", daily: PHP(1000), startedAt: at("2026-11-25", "10:00"), key: "ev:scale" });
+  await discoveryTest({ adset: SCALE, campaign: SCALE_CAMPAIGN, state: "scaling", daily: PHP(1000), startedAt: at("2026-11-25", "10:00"), key: "ev:scale" });
   for (const [d, p] of [["2026-12-03", 4], ["2026-12-04", 3], ["2026-12-05", 3]] as const) await insight(SCALE, d, PHP(1000), p);
   for (const [d, s, p] of [["2026-12-07", 1334, 4], ["2026-12-08", 1333, 4], ["2026-12-09", 1333, 3]] as const) await insight(SCALE, d, PHP(s), p);
-  const [prop] = await db()<{ id: string }[]>`
-    insert into proposals (brand_id, action, target_level, target_meta_id, params, rationale, rule_ref, proposed_by, input_hash, idempotency_key, status, executed_at)
-    values (${brand}, 'change_budget', 'adset', ${SCALE}, ${db().json({ new_daily_budget_minor: String(PHP(1200)) })}, 'Promote', 'autopilot.promote', 'agent:autopilot', 'h-ev', 'ev:promote', 'executed', ${at("2026-12-06", "10:00")})
-    returning id`;
-  await sys((tx) => recordDecision(tx, { brandId: brand, key: "ev:promote", kind: "promote", adAccountId: acct, adsetMetaId: SCALE, testId: scalingTest, rationale: "Promoted to scaling.",
-    oldValue: String(PHP(1000)), newValue: String(PHP(1200)), currency: "PHP", ruleRef: "autopilot.promote", status: "executed", proposalId: prop.id }));
+  // the increase is on record with its frozen baseline, still being measured
+  await seed.increase({ adset: SCALE, previous: PHP(1000), next: PHP(1200), effectiveAt: at("2026-12-06", "10:00"), baseline: { from: "2026-12-03", to: "2026-12-05", spend: PHP(3000), purchases: 10 } });
 
   // A test past its approved 5 days: the rules may pause it.
   await adset(TEST, "c_ev_test", "Masterclass test 1", PHP(300));
@@ -88,11 +85,13 @@ describe("evidence", () => {
   });
 
   it("RD's acceptance case: +PHP 1,000 for +1 purchase after the last change is held, not scaled", async () => {
+    // its review days (Dec 7-9) matured on Dec 12: the review holds it
+    expect((await sys((tx) => reviewIncreases(tx, brand, NOW)))).toMatchObject([{ status: "held" }]);
     const e = await sys((tx) => decisionEvidence(tx, brand, acct, NOW));
     expect(e.allowedMoves.find((m) => m.metaId === SCALE && m.kind === "budget_increase")).toBeUndefined();
     const hold = e.holds.find((h) => h.subject === "Masterclass winner");
     expect(hold?.reason).toContain("PHP 1,000");
-    expect(hold?.reason).toMatch(/incremental cost per purchase PHP 1,000\.00 is above PHP 400\.00/);
+    expect(hold?.reason).toMatch(/marginal cost per purchase PHP 1,000\.00 against a PHP 400\.00 limit/);
   });
 
   it("is deterministic for the same data and time", async () => {
@@ -135,10 +134,11 @@ describe("evidence", () => {
 
     it("excluded scaling ad sets still count against the envelope; unknown spending holds promotions", async () => {
       try {
-        // a winner ready to scale: PHP 800 for 8 purchases since Dec 8
+        // a winner ready to scale: PHP 1,200 for 12 purchases since Dec 6
         await adset("as_fx_ready", "c_fx_ready", "Masterclass ready test", PHP(300));
-        await discoveryTest({ adset: "as_fx_ready", campaign: "c_fx_ready", state: "ready_to_scale", daily: PHP(300), startedAt: at("2026-12-08", "10:00"), key: "fx:ready" });
-        for (const d of ["2026-12-08", "2026-12-09", "2026-12-10", "2026-12-11"]) await insight("as_fx_ready", d, PHP(200), 2);
+        // started Dec 5: three full matured days after its start (Dec 7-9) are the promotion's baseline
+        await discoveryTest({ adset: "as_fx_ready", campaign: "c_fx_ready", state: "ready_to_scale", daily: PHP(300), startedAt: at("2026-12-05", "10:00"), key: "fx:ready" });
+        for (const d of ["2026-12-06", "2026-12-07", "2026-12-08", "2026-12-09", "2026-12-10", "2026-12-11"]) await insight("as_fx_ready", d, PHP(200), 2);
         const promoted = await sys((tx) => decisionEvidence(tx, brand, acct, NOW));
         expect(promoted.allowedMoves.find((m) => m.moveId === "budget_increase:as_fx_ready")).toBeTruthy();
 
@@ -208,21 +208,17 @@ describe("evidence", () => {
     });
   });
 
-  it.fails("a structured previous budget written by the cycle is read back", async () => {
-    // the cycle itself raised the scaling ad set PHP 1,000 -> PHP 1,200 on Dec 10 and recorded the budgets as { dailyBudgetMinor }
-    const [prop] = await db()<{ id: string }[]>`
-      insert into proposals (brand_id, action, target_level, target_meta_id, params, rationale, rule_ref, proposed_by, input_hash, idempotency_key, status, executed_at)
-      values (${brand}, 'change_budget', 'adset', ${SCALE}, ${db().json({ new_daily_budget_minor: String(PHP(1200)) })}, 'Raise the winner', 'cycle:budget_increase', 'agent:cycle', 'h-ev-x', 'ev:cycle-x', 'executed', ${at("2026-12-10", "22:00")})
-      returning id`;
+  it("a structured previous budget written by the cycle is read back", async () => {
+    // the cycle itself raised the scaling ad set PHP 1,000 -> PHP 1,200 on Dec 10; its record keeps the verified amounts in minor units
+    const { recordId, proposalId } = await seed.increase({ adset: SCALE, previous: PHP(1000), next: PHP(1200), effectiveAt: at("2026-12-10", "22:00"), baseline: { from: "2026-12-07", to: "2026-12-09", spend: PHP(4000), purchases: 11 } });
     try {
-      await sys((tx) => recordDecision(tx, { brandId: brand, key: "cycle:x", kind: "increase", adAccountId: acct, adsetMetaId: SCALE, rationale: "Raise the winner",
-        oldValue: { dailyBudgetMinor: "100000" }, newValue: { dailyBudgetMinor: "120000" }, currency: "PHP", ruleRef: "cycle:budget_increase", status: "executed", proposalId: prop.id }));
       const input = await sys((tx) => movesInputFor(tx, brand, acct, NOW));
       expect(input.scaling.map((l) => l.adsetMetaId)).toEqual([SCALE]);
-      expect(input.scaling[0].previousBudgetMinor).toBe(100000n); // fails until Task 10 reads the structured { dailyBudgetMinor } shape
+      expect(input.scaling[0].record!.previousBudgetMinor).toBe(100000n);
+      expect(input.scaling[0].record).toMatchObject({ id: recordId, status: "unresolved", newBudgetMinor: 120000n });
     } finally {
-      await db()`delete from autopilot_decisions where brand_id = ${brand} and key = 'cycle:x'`;
-      await db()`delete from proposals where id = ${prop.id}`;
+      await db()`delete from increase_records where id = ${recordId}`;
+      await db()`delete from proposals where id = ${proposalId}`;
     }
   });
 

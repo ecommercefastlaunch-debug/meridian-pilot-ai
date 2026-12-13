@@ -1,5 +1,6 @@
-import { marginal, performance, type MarginalResult, type Thresholds, type Window } from "@/autopilot/economics";
+import { performance, pooledChecks, type AssessWindow, type FailedCheck, type IncreaseAssessment, type Thresholds, type Window } from "@/autopilot/economics";
 import type { TestEvidence, Verdict } from "@/autopilot/discovery";
+import type { IncreaseStatus } from "./increases";
 import { formatMoney } from "@/lib/money";
 import { cashCeilingReason, overdelivered, testWindowDays } from "@/domain/budget";
 import type { CycleAction } from "./authorization";
@@ -17,11 +18,13 @@ import { manilaDate } from "./clock";
  * src/autopilot/discovery.ts slotView/judge), restated without side effects:
  *   - pause a test at its approved exposure limit (max days or max spend), or when judge() says pause;
  *   - pause a scaling ad set whose last matured days clearly lose money;
- *   - reverse the last increase when the extra spend lost contribution and reversing is allowed;
- *   - raise a budget only when the extra spend paid for itself (marginal() says expand AND the
- *     incremental cost per purchase is within the limit), there were at least min_purchases since the
- *     last change, the window is mature, the cooldown has passed, the step is at most scale_step_pct
- *     and the scaling envelope has the money (pauses pay down any over-commitment before funding);
+ *   - work from the record of the last confirmed increase (increases.ts), never from a recomputed window:
+ *     while it is being measured nothing moves; when its review held it with a "reverse" verdict, reversing is
+ *     allowed and the budget is still what the increase set, offer a decrease back to the verified amount;
+ *     held, reversed or expired ends automatic scaling; passed (or never raised, promoted by a resume alone)
+ *     may be raised once the last 3 full matured days at the current budget meet the thresholds, the
+ *     cooldown has passed, the step is at most scale_step_pct and the scaling envelope has the money
+ *     (pauses pay down any over-commitment before funding);
  *   - promote a ready test into the scaling envelope under the same envelope rule, charged once; a
  *     winner that is already paused gets a resume (and the increase depends on it), never a pause;
  *   - launch the top-ranked candidates into fully funded test slots only.
@@ -49,6 +52,23 @@ export interface AllowedMove {
   metrics: Record<string, unknown>;
 }
 
+/** The frozen comparison window: the last 3 complete, matured, covered account-local days at the current budget. */
+export type BaselineWindow = AssessWindow & { from: string; to: string };
+
+/** The record of the last confirmed increase on a scaling ad set, as the planner reads it (increases.ts). */
+export interface ScalingRecord {
+  id: string;
+  status: IncreaseStatus;
+  /** The verified budget before the increase: what a reverse goes back to. */
+  previousBudgetMinor: bigint;
+  /** What the increase set: a reverse runs only while the budget is still this. */
+  newBudgetMinor: bigint;
+  effectiveAt: Date;
+  reviewDueAt: Date;
+  /** The stored review; null until reviewed (or when held without one, e.g. after an outside edit). */
+  assessment: IncreaseAssessment | null;
+}
+
 /** An ad set funded from the scaling envelope (a promoted test, or a managed ad set being scaled). */
 export interface ScalingLine {
   /** Meta id of the ad set whose daily budget is managed. */
@@ -59,18 +79,16 @@ export interface ScalingLine {
   name: string;
   /** Current daily budget on Meta, minor units; counts against the scaling envelope. */
   dailyBudgetMinor: bigint;
-  /** Daily budget before the last increase (what a reverse goes back to); null if not recorded. */
-  previousBudgetMinor: bigint | null;
+  /** No executed raising budget change exists for this ad set (it was promoted by a resume alone): its first increase is allowed. */
+  neverRaised: boolean;
+  /** The last confirmed increase; null when there is none, or when a later raise has no verified record. */
+  record: ScalingRecord | null;
+  /** The baseline an increase today would be judged against; null when 3 full matured, covered days since the last change do not exist yet. */
+  baseline: BaselineWindow | null;
   /** When the last budget change reached Meta; null if never changed by Ads Pilot. Drives the cooldown. */
   lastChangeAt: Date | null;
-  /** Comparable window before the last change (account-local complete days). */
-  before: Window & { days: number };
-  /** Window since the last change, up to the last matured day. */
-  after: Window & { days: number };
   /** The last 3 matured account-local days, for the protective loss check. */
   recent: Window & { days: number };
-  /** True when the conversion lag has passed for the after window, so late purchases are counted. */
-  matured: boolean;
 }
 
 /** One discovery test (discovery_tests row plus its evidence). */
@@ -110,6 +128,8 @@ export interface TestLine {
    * (exposure limit, judge), but is never promoted: as a scaling line it would be judged on the wrong thresholds.
    */
   otherOffer: boolean;
+  /** The last 3 full matured, covered days since its start (or last change): a promotion's frozen baseline. Null: not yet. */
+  baseline: BaselineWindow | null;
 }
 
 /** A ranked candidate from the queue (approved Drive creative or reusable post). */
@@ -198,10 +218,16 @@ const PRIORITY: Record<PlanActionKind, number> = { pause: 10, resume: 25, budget
 export const OTHER_OFFER = "Economics for this offer differ from the plan's offer; set them per offer first.";
 export const EXPOSURE_UNKNOWN = "Spending on some managed ad sets is unknown; sync first.";
 export const NO_END_DATE = "Promotion needs the last day of your authorization, to set the ad set's end date";
+export const NEEDS_BASELINE = "Needs 3 full matured days at the current budget before an increase.";
+export const NOT_RESTORED = "Its budget is no longer what the increase set, so the old amount is not restored.";
+export const noRecord = (name: string) => `No verified record of the last increase on ${name}, so it is not raised or reversed automatically.`;
+export const measuring = (name: string, due: Date) => `The last increase on ${name} is still being measured; review due ${manilaDate(due)}.`;
 const KIND_WORDS: Record<PlanActionKind, string> = { pause: "pause", resume: "resume", budget_decrease: "budget decrease", budget_increase: "budget increase", launch_test: "launch a test" };
 
 const s = (v: bigint | null | undefined) => (v === null || v === undefined ? null : v.toString());
 const win = (w: Window & { days: number }) => ({ days: w.days, spendMinor: w.spendMinor.toString(), purchases: w.purchases, valueMinor: w.valueMinor.toString(), matured: w.matured });
+/** The frozen baseline as the reviewed action carries it (strings and numbers), for recordIncrease at the cutoff. */
+const baselineMetrics = (b: BaselineWindow) => ({ from: b.from, to: b.to, days: b.days, spendMinor: b.spendMinor.toString(), purchases: b.purchases, valueMinor: b.valueMinor.toString() });
 const hoursBetween = (a: Date, b: Date) => (b.getTime() - a.getTime()) / 3_600_000;
 
 /** Plain reason when a stop condition is breached, e.g. "Stopped: cost per purchase above PHP 400.00 for 2 days"; null otherwise. */
@@ -381,77 +407,67 @@ export function allowedMoves(i: MovesInput): { moves: AllowedMove[]; holds: Hold
     offer(testPause(t, atLimit, spent, hours, fmt), t.name);
   }
 
-  // ---------------------------------------------------------------- 3. scaling ad sets: reverse, hold or expand
-  const increases: Array<{ l: ScalingLine; m: MarginalResult; inc: bigint }> = [];
+  // ---------------------------------------------------------------- 3. scaling ad sets: from the record of the last increase
+  const increases: Array<{ l: ScalingLine; b: BaselineWindow; inc: bigint }> = [];
   for (const l of i.scaling) {
     if (lossPaused.has(l.adsetMetaId)) continue;
     if (thProblem) { holds.push({ subject: l.name, reason: thProblem }); continue; }
-    const limit = maxCpp!;
+    const rec = l.record;
+    // one unresolved increase per budget owner: nothing moves this budget until its review (it outlasts the cooldown)
+    if (rec?.status === "unresolved") { holds.push({ subject: l.name, reason: measuring(l.name, rec.reviewDueAt) }); continue; }
     if (l.lastChangeAt && hoursBetween(l.lastChangeAt, i.now) < i.scaleCooldownHours) {
       holds.push({ subject: l.name, reason: `Its budget changed ${Math.floor(hoursBetween(l.lastChangeAt, i.now))} h ago; the next change waits for the ${i.scaleCooldownHours}-hour cooldown.` });
       continue;
     }
-    const before = { ...l.before, matured: l.before.matured && l.matured };
-    const after = { ...l.after, matured: l.after.matured && l.matured };
-    if (!before.matured || !after.matured) {
-      holds.push({ subject: l.name, reason: `Waiting for conversions to mature before judging the last budget change on ${l.name}; late purchases may still arrive.` });
-      continue;
-    }
-    const m = marginal(before, after, th, { minExtraSpendMinor: limit, allowReverse: i.allowReverse });
-    const metrics = {
-      rule: "marginal", verdict: m.verdict, extraSpendMinor: m.extraSpendMinor.toString(), extraPurchases: m.extraPurchases, incrementalCppMinor: s(m.incrementalCppMinor),
-      incrementalContributionMinor: s(m.incrementalContributionMinor), maxCppMinor: limit.toString(), minRoas: th.minRoas, basis: th.basis, before: win(l.before), after: win(l.after),
-    };
-    if (m.verdict === "insufficient_evidence") { holds.push({ subject: l.name, reason: `Not enough evidence to judge ${l.name} yet. ${m.explanation}` }); continue; }
-    const profit = profitText(m, limit, fmt);
-    if (m.verdict === "reverse") {
-      if (l.previousBudgetMinor === null || l.previousBudgetMinor >= l.dailyBudgetMinor) {
-        holds.push({ subject: l.name, reason: `Holding ${l.name}: ${profit} The budget before the last increase is not recorded, so it is not reversed automatically.` });
+    if (rec === null && !l.neverRaised) { holds.push({ subject: l.name, reason: noRecord(l.name) }); continue; }
+    if (rec !== null && rec.status !== "passed") {
+      // held, reversed or expired: automatic scaling of this ad set ends; only a verified reverse is offered
+      if (rec.status === "held" && rec.assessment?.verdict === "reverse" && i.allowReverse) {
+        // never let an old rollback overwrite a person's change: the budget must still be what the increase set
+        if (l.dailyBudgetMinor !== rec.newBudgetMinor) { holds.push({ subject: l.name, reason: NOT_RESTORED }); continue; }
+        offer({
+          kind: "budget_decrease", level: "adset", metaId: l.adsetMetaId, assetId: null, postId: null,
+          previous: { dailyBudgetMinor: l.dailyBudgetMinor.toString() }, proposed: { dailyBudgetMinor: rec.previousBudgetMinor.toString() },
+          spendImpactMinor: rec.previousBudgetMinor - l.dailyBudgetMinor, fundedBy: [],
+          reason: `Reverse the last increase on ${l.name}, ${fmt(l.dailyBudgetMinor)} back to ${fmt(rec.previousBudgetMinor)} a day: ${rec.assessment.explanation}`,
+          metrics: { rule: "reverse", increaseRecordId: rec.id, verdict: rec.assessment.verdict, failed: rec.assessment.failed, assessmentVersion: rec.assessment.version },
+        }, l.name);
         continue;
       }
-      offer({
-        kind: "budget_decrease", level: "adset", metaId: l.adsetMetaId, assetId: null, postId: null,
-        previous: { dailyBudgetMinor: l.dailyBudgetMinor.toString() }, proposed: { dailyBudgetMinor: l.previousBudgetMinor.toString() },
-        spendImpactMinor: l.previousBudgetMinor - l.dailyBudgetMinor, fundedBy: [],
-        reason: `Reverse the last increase on ${l.name}, ${fmt(l.dailyBudgetMinor)} back to ${fmt(l.previousBudgetMinor)} a day: ${profit}`, metrics,
-      }, l.name);
+      const stored = rec.assessment?.explanation ?? null;
+      holds.push({ subject: l.name, reason: stored ?? (l.dailyBudgetMinor !== rec.newBudgetMinor ? NOT_RESTORED : `The last increase on ${l.name} was not measured, so it is not raised again automatically.`) });
       continue;
     }
-    // purchase volume: too few purchases since the last change say nothing reliable about the next step
-    if (l.after.purchases < i.minPurchases) {
-      holds.push({ subject: l.name, reason: `Only ${l.after.purchases} purchases since the last change; scaling needs at least ${i.minPurchases}.` });
-      continue;
-    }
-    // the profit rule: the extra spend must have earned contribution AND each extra purchase must cost no more than the limit
-    const incOk = m.verdict === "expand" && m.incrementalCppMinor !== null && m.incrementalCppMinor <= limit;
-    if (!incOk) { holds.push({ subject: l.name, reason: `Holding ${l.name} at ${fmt(l.dailyBudgetMinor)} a day: ${profit}` }); continue; }
-    // pooled results must meet the thresholds too
-    const perf = performance(l.after, th);
-    const cppOk = perf.cppMinor !== null && perf.cppMinor <= limit;
-    const roasOk = th.minRoas === null || (perf.roas !== null && perf.roas >= th.minRoas);
-    if (!cppOk || !roasOk) {
-      holds.push({ subject: l.name, reason: `Holding ${l.name}: since the last change it ran at ${perf.cppMinor !== null ? `cost per purchase ${fmt(perf.cppMinor)}` : "no purchases"}${perf.roas !== null ? ` and ROAS ${perf.roas}` : ""}, outside the ${fmt(limit)} limit${th.minRoas !== null ? ` and ROAS floor ${th.minRoas}` : ""}.` });
-      continue;
-    }
+    // passed, or never raised (its first increase): the last 3 full days at this budget must meet the thresholds
+    const b = l.baseline;
+    if (b === null) { holds.push({ subject: l.name, reason: NEEDS_BASELINE }); continue; }
+    const failed = pooledChecks(b, th, i.minPurchases);
+    if (failed.length) { holds.push({ subject: l.name, reason: baselineHold(l, b, failed, th, i.minPurchases, fmt) }); continue; }
     const inc = step(l.dailyBudgetMinor);
     if (inc <= 0n) { holds.push({ subject: l.name, reason: `A ${i.scaleStepPct}% step on ${fmt(l.dailyBudgetMinor)} is too small to make.` }); continue; }
-    increases.push({ l, m: { ...m, explanation: profit }, inc });
+    increases.push({ l, b, inc });
   }
 
-  // best incremental cost per purchase first, so the envelope goes to the strongest ad set
-  increases.sort((a, b) => (a.m.incrementalCppMinor! < b.m.incrementalCppMinor! ? -1 : a.m.incrementalCppMinor! > b.m.incrementalCppMinor! ? 1 : a.l.adsetMetaId.localeCompare(b.l.adsetMetaId)));
-  for (const { l, m, inc } of increases) {
+  // lowest cost per purchase over the baseline first (cross-multiplied), so the envelope goes to the strongest ad set
+  increases.sort((x, y) => {
+    const a = x.b.spendMinor * BigInt(y.b.purchases);
+    const c = y.b.spendMinor * BigInt(x.b.purchases);
+    return a < c ? -1 : a > c ? 1 : x.l.adsetMetaId.localeCompare(y.l.adsetMetaId);
+  });
+  for (const { l, b, inc } of increases) {
     const next = l.dailyBudgetMinor + inc;
-    const reason = `Raise ${l.name} from ${fmt(l.dailyBudgetMinor)} to ${fmt(next)} a day (+${i.scaleStepPct}%): ${m.explanation}`;
+    const cpp = b.purchases > 0 ? fmt(b.spendMinor / BigInt(b.purchases)) : "none";
+    const why = `${l.record ? "its last increase passed review" : "it has not been raised since it became a scaling ad set"}, and from ${b.from} to ${b.to} it spent ${fmt(b.spendMinor)} for ${b.purchases} purchase(s) (cost per purchase ${cpp}, limit ${fmt(maxCpp!)}).`;
+    const reason = `Raise ${l.name} from ${fmt(l.dailyBudgetMinor)} to ${fmt(next)} a day (+${i.scaleStepPct}%): ${why}`;
     if (i.reserveMinor === null) { holds.push({ subject: l.name, reason: CONFIRM_RESERVE }); continue; }
-    if (i.scalingExposureUnknown) { holds.push({ subject: l.name, reason: `${EXPOSURE_UNKNOWN} It would scale otherwise (${m.explanation})` }); continue; }
+    if (i.scalingExposureUnknown) { holds.push({ subject: l.name, reason: `${EXPOSURE_UNKNOWN} It would scale otherwise (${why})` }); continue; }
     if (!authorized.has("budget_increase")) { offer({ kind: "budget_increase", level: "adset", metaId: l.adsetMetaId, assetId: null, postId: null, previous: {}, proposed: {}, spendImpactMinor: inc, fundedBy: [], reason, metrics: {} }, l.name); continue; }
     const overCash = cashProblem(inc, null);
     if (overCash) { holds.push({ subject: l.name, reason: `${overCash}. ${reason}` }); continue; }
     const envBefore = envelopeMetrics();
     const fundedBy = fund(inc);
     if (fundedBy === null) {
-      holds.push({ subject: l.name, reason: `It would scale (${m.explanation}), but ${noRoom(inc, `the ${i.scaleStepPct}% step`)}` });
+      holds.push({ subject: l.name, reason: `It would scale (${why}), but ${noRoom(inc, `the ${i.scaleStepPct}% step`)}` });
       continue;
     }
     chargeCash(inc, null);
@@ -459,7 +475,10 @@ export function allowedMoves(i: MovesInput): { moves: AllowedMove[]; holds: Hold
       kind: "budget_increase", level: "adset", metaId: l.adsetMetaId, assetId: null, postId: null,
       previous: { dailyBudgetMinor: l.dailyBudgetMinor.toString() }, proposed: { dailyBudgetMinor: next.toString() }, spendImpactMinor: inc, fundedBy,
       reason: fundedBy.length ? `${reason} Funded by pausing ${fundedBy.join(", ")}.` : reason,
-      metrics: { rule: "marginal", verdict: m.verdict, extraSpendMinor: m.extraSpendMinor.toString(), extraPurchases: m.extraPurchases, incrementalCppMinor: s(m.incrementalCppMinor), incrementalContributionMinor: s(m.incrementalContributionMinor), maxCppMinor: s(maxCpp), minRoas: th.minRoas, stepPct: i.scaleStepPct, before: win(l.before), after: win(l.after), ...envBefore },
+      metrics: {
+        rule: "increase", increaseKind: l.record ? "increase" : "promotion", lastIncreaseRecordId: l.record?.id ?? null, baseline: baselineMetrics(b),
+        maxCppMinor: s(maxCpp), minRoas: th.minRoas, stepPct: i.scaleStepPct, ...envBefore,
+      },
     }, l.name);
   }
 
@@ -485,6 +504,8 @@ export function allowedMoves(i: MovesInput): { moves: AllowedMove[]; holds: Hold
     const raise = inc > 0n;
     const next = t.dailyBudgetMinor + inc;
     if (!raise && !paused) { holds.push({ subject, reason: `A ${i.scaleStepPct}% step on ${fmt(t.dailyBudgetMinor)} is too small to make.` }); pauseInstead(); continue; }
+    // the increase is recorded with a frozen baseline, so a promotion that raises needs one
+    if (raise && t.baseline === null) { holds.push({ subject, reason: `${NEEDS_BASELINE} ${t.name} is ready to scale. ${waiting}` }); pauseInstead(); continue; }
     const resumeReason = `Turn ${t.name} back on as a scaling ad set at ${fmt(t.dailyBudgetMinor)} a day: ${verdictText}`;
     const raiseReason = `Promote ${t.name} to scaling and raise it from ${fmt(t.dailyBudgetMinor)} to ${fmt(next)} a day (+${i.scaleStepPct}%): ${verdictText}`;
     // authorization before money, so a refused move never reserves part of the envelope
@@ -514,7 +535,10 @@ export function allowedMoves(i: MovesInput): { moves: AllowedMove[]; holds: Hold
     // the completing move (the increase, or the resume when there is no raise) moves the end date to the authorization's last day
     const endDate = { previous: { endTime: t.endTime ? t.endTime.toISOString() : null }, proposed: { endTime: expires.toISOString() } };
     const endText = ` Its end date moves to ${manilaDate(expires)}, the last day of your authorization.`;
-    const metrics = { rule: "promote", testId: t.testId, spendMinor: spent.toString(), purchases: t.evidence.purchases, maxCppMinor: s(maxCpp), minRoas: th.minRoas, stepPct: i.scaleStepPct, envelopeChargeMinor: need.toString(), ...envBefore };
+    const metrics = {
+      rule: "promote", increaseKind: "promotion", testId: t.testId, spendMinor: spent.toString(), purchases: t.evidence.purchases, maxCppMinor: s(maxCpp), minRoas: th.minRoas, stepPct: i.scaleStepPct,
+      envelopeChargeMinor: need.toString(), ...(t.baseline ? { baseline: baselineMetrics(t.baseline) } : {}), ...envBefore,
+    };
     let resumeId: string | null = null;
     if (paused) {
       const r = offer({
@@ -580,10 +604,14 @@ function testPause(t: TestLine, atLimit: boolean, spent: bigint, hours: number, 
   };
 }
 
-/** Plain sentence for the profit rule, e.g. "... incremental cost per purchase PHP 1,000.00 is above PHP 400.00 ...". */
-function profitText(m: MarginalResult, limit: bigint, fmt: (v: bigint) => string): string {
-  const contribution = m.incrementalContributionMinor !== null ? ` Incremental contribution ${fmt(m.incrementalContributionMinor)}.` : "";
-  if (m.incrementalCppMinor === null) return `the extra ${fmt(m.extraSpendMinor)} of spend brought no more purchases.${contribution}`;
-  const cmp = m.incrementalCppMinor <= limit ? "is within" : "is above";
-  return `the extra ${fmt(m.extraSpendMinor)} of spend brought ${m.extraPurchases} more purchase(s), so the incremental cost per purchase ${fmt(m.incrementalCppMinor)} ${cmp} ${fmt(limit)}, the most a purchase can cost.${contribution}`;
+const CHECK_TEXT: Partial<Record<FailedCheck, (th: Thresholds, minPurchases: number, fmt: (v: bigint) => string) => string>> = {
+  pooled_cpp: (th, _m, fmt) => `the cost per purchase is over the ${fmt(th.maxCppMinor!)} limit`,
+  roas_floor: (th) => `ROAS is under the ${th.minRoas} floor`,
+  min_purchases: (_t, m) => `fewer than ${m} purchases`,
+};
+
+/** Why the baseline does not support an increase, e.g. "Holding X at PHP 1,200.00 a day: from ... it spent ..., so fewer than 3 purchases." */
+function baselineHold(l: ScalingLine, b: BaselineWindow, failed: FailedCheck[], th: Thresholds, minPurchases: number, fmt: (v: bigint) => string): string {
+  const words = failed.map((f) => CHECK_TEXT[f]?.(th, minPurchases, fmt) ?? f).join("; ");
+  return `Holding ${l.name} at ${fmt(l.dailyBudgetMinor)} a day: from ${b.from} to ${b.to} it spent ${fmt(b.spendMinor)} for ${b.purchases} purchase(s), so ${words}.`;
 }

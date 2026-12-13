@@ -14,6 +14,7 @@ import { cycleState } from "./authorization";
 import { expireStalePlans } from "./expire";
 import { followUnknownLaunches, reconcileUnknownWrites } from "./unknown-writes";
 import { cycleLock } from "./invalidate";
+import { reviewIncreases } from "./increases";
 
 export type AccountStatus = "done" | "partial" | "deferred" | "failed";
 export interface RefreshReport {
@@ -84,6 +85,8 @@ export async function refreshData(brandId: string, now: Date, opts: { caller: Ca
     // the tests follow what the monitor and the receipts verified, before candidates are ranked again (decision 3)
     const { errors } = await withSystem((tx) => reconcileTests(tx, brandId, now));
     if (errors.length) report.testErrors = errors.length;
+    // increases whose review days have matured are judged against their frozen baselines (decision 5)
+    await withSystem((tx) => reviewIncreases(tx, brandId, now)).catch((e) => log.warn("refresh: increases not reviewed", { brandId, error: e instanceof Error ? e.message : String(e) }));
     if (accounts.some((a) => a.status === "done")) await withSystem((tx) => refreshCandidates(tx, brandId)).catch(() => undefined); // no Autopilot settings yet is fine
     await tick(now).catch(() => undefined);
   }

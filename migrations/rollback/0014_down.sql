@@ -1,7 +1,8 @@
 -- Rollback of 0014: removes the per-account test amount and reserve from the standing authorizations, and the test
--- lifecycle states and link (a scheduled or unknown test goes back to launching, as before 0014).
+-- lifecycle states and link (a scheduled or unknown test goes back to launching, as before 0014), and the increase records.
 -- The brand's autopilot_settings values were never changed by 0014, so nothing is restored there.
 begin;
+drop table if exists increase_records;
 alter table cycle_authorizations drop column if exists test_daily_minor;
 alter table cycle_authorizations drop column if exists reserve_minor;
 update discovery_tests set state = 'launching' where state in ('scheduled', 'unknown');

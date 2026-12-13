@@ -1,6 +1,6 @@
 import { beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { db, drain, DemoAdapter, sys } from "./helpers";
-import { at, countingFactory, cycleBrand, cycleSeed, secondAccount, setNow, stampSync } from "./cycle-helpers";
+import { at, countingFactory, cycleBrand, cycleSeed, demoAdset, secondAccount, setNow, stampSync } from "./cycle-helpers";
 import { makeDemoVideo } from "@/demo/seed";
 import type { DemoIds } from "@/demo/seed";
 import { FixtureDriveClient } from "@/drive/fixture";
@@ -10,7 +10,6 @@ import { syncLocalAssets } from "@/library/sync";
 import { accountSlots, reconcileTests, refreshCandidates, testCreative } from "@/autopilot/discovery";
 import { stopAutomation, resumeAutomation } from "@/domain/emergency";
 import { syncStructure } from "@/domain/sync";
-import { optInManagement } from "@/domain/workflow";
 import { adapterForConnection } from "@/meta";
 import type { MetaAdapter } from "@/meta/types";
 import type { AdapterFactory } from "@/domain/executor";
@@ -57,21 +56,7 @@ let launchAsset: string; // the top-ranked ready Drive creative (has a prepared 
 /** Puts the demo Meta objects back as the plan expects them and re-syncs the mirror. */
 async function resetMeta() {
   await DemoAdapter.clearFaults(db());
-  for (const o of OBJECTS) {
-    const now = new Date().toISOString();
-    for (const row of [
-      { id: o.campaign, account: acct, level: "campaign", name: `${o.name} campaign`, objective: "OUTCOME_SALES", status: "ACTIVE", special_ad_categories: [], updated_time: now },
-      { id: o.adset, account: acct, level: "adset", name: o.name, campaign_id: o.campaign, status: "ACTIVE", daily_budget: o.budget.toString(), optimization_goal: "OFFSITE_CONVERSIONS", updated_time: now },
-    ]) {
-      await db()`insert into demo_meta_state (account_meta_id, kind, meta_id, data) values (${acct}, ${row.level}, ${row.id}, ${db().json(row as never)})
-        on conflict (account_meta_id, kind, meta_id) do update set data = excluded.data`;
-    }
-  }
-  await syncStructure(brand, acct);
-  for (const o of OBJECTS) {
-    const [m] = await db()<{ management: string }[]>`select management from meta_objects where meta_id = ${o.campaign}`;
-    if (m.management !== "managed") await sys((tx) => optInManagement(tx, brand, o.campaign, owner));
-  }
+  for (const o of OBJECTS) await demoAdset(brand, acct, owner, o);
   // the re-sync above is our own reset, not a person's edit on Meta
   await db()`update meta_objects set manual_override_until = null, pause_reason = null where brand_id = ${brand}`;
   // fresh data for the 10 PM cutoff, on the application clock the guards read
@@ -161,8 +146,10 @@ beforeAll(async () => {
   for (const d of ["2026-12-07", "2026-12-08", "2026-12-09", "2026-12-10", "2026-12-11"]) await seed.insight(TEST, d, PHP(200), 0);
   await seed.discoveryTest({ adset: LOSER, campaign: "demo_co_c_lose", state: "scaling", daily: PHP(3700), startedAt: at("2026-11-20", "10:00"), key: "co:lose" });
   for (const d of ["2026-12-07", "2026-12-08", "2026-12-09"]) await seed.insight(LOSER, d, PHP(1000), 0);
-  await seed.discoveryTest({ adset: READY, campaign: "demo_co_c_ready", state: "ready_to_scale", daily: PHP(300), startedAt: at("2026-12-08", "10:00"), key: "co:ready" });
-  for (const d of ["2026-12-08", "2026-12-09", "2026-12-10", "2026-12-11"]) await seed.insight(READY, d, PHP(200), 2);
+  await seed.increase({ adset: LOSER, previous: PHP(3000), next: PHP(3700), effectiveAt: at("2026-11-28", "22:00"), status: "passed", baseline: { from: "2026-11-24", to: "2026-11-26", spend: PHP(9000), purchases: 30 } });
+  // started a week ago with the six days before D reported, so three full matured days (Dec 7-9) are the promotion's baseline
+  await seed.discoveryTest({ adset: READY, campaign: "demo_co_c_ready", state: "ready_to_scale", daily: PHP(300), startedAt: at("2026-12-05", "10:00"), key: "co:ready" });
+  for (const d of ["2026-12-06", "2026-12-07", "2026-12-08", "2026-12-09", "2026-12-10", "2026-12-11"]) await seed.insight(READY, d, PHP(200), 2);
 
   const [top] = await db()<{ asset_id: string }[]>`select asset_id from discovery_candidates where brand_id = ${brand} and status = 'eligible' and video_id is not null and asset_id is not null order by rank desc limit 1`;
   launchAsset = top.asset_id;
@@ -177,6 +164,7 @@ beforeEach(async () => {
   await db()`update automation_controls set automation_stopped = false, reason = null where brand_id = ${brand}`;
   // earlier cases' cycle writes: their cooldowns and reservations must not leak into the next case
   await db()`delete from budget_reservations where proposal_id in (select id from proposals where brand_id = ${brand} and proposed_by = 'agent:cycle')`;
+  await db()`delete from increase_records where proposal_id in (select id from proposals where brand_id = ${brand} and proposed_by = 'agent:cycle')`;
   await db()`delete from proposals where brand_id = ${brand} and proposed_by = 'agent:cycle' and action <> 'schedule_delivery'`;
   await db()`update proposals set status = 'cancelled' where brand_id = ${brand} and proposed_by = 'agent:cycle' and status <> 'executed'`;
   await db()`update discovery_tests set state = 'cancelled' where brand_id = ${brand} and created_by = 'agent:cycle' and state not in ('cancelled')`;
@@ -1456,6 +1444,24 @@ describe("promotion end date and unknown writes (task 8)", () => {
     expect(c.writes.length).toBe(n);
     expect((await readyTest()).state).toBe("scaling");
     expect(await committed()).toBe(before - 30000n);
+  });
+
+  it("a confirmed increase leaves one typed record tied to its proposal and plan action", async () => {
+    await published([moveOf("pause", LOSER), moveOf("budget_increase", READY)]);
+    await cutoff(TEN, countingFactory().factory);
+    const a = byMove(await actionsNow(), moveOf("budget_increase", READY));
+    expect(a.execStatus).toBe("executed");
+    const rows = await db()<{ kind: string; previous_budget_minor: bigint; new_budget_minor: bigint; status: string; proposal_id: string; plan_action_id: string; baseline_days: number;
+      effective_at: Date; account_timezone: string; baseline_from: Date | string; test_id: string | null }[]>`select * from increase_records where brand_id = ${brand} and budget_owner_meta_id = ${READY}`;
+    expect(rows).toHaveLength(1);
+    const r = rows[0];
+    expect(r).toMatchObject({ kind: "promotion", status: "unresolved", proposal_id: (a.receipt as { proposal_id: string }).proposal_id, plan_action_id: a.id, baseline_days: 3, account_timezone: "Asia/Manila" });
+    expect(BigInt(r.previous_budget_minor)).toBe(30000n);
+    expect(BigInt(r.new_budget_minor)).toBe(36000n);
+    expect(Math.abs(new Date(r.effective_at).getTime() - TEN.getTime())).toBeLessThan(5 * 60_000);
+    expect(r.test_id).toBe((await readyTest()).id);
+    await cutoff(at(D, "22:30"));
+    expect(await db()`select id from increase_records where brand_id = ${brand} and budget_owner_meta_id = ${READY}`).toHaveLength(1);
   });
 
   const mirrorBudget = async (metaId: string) => String((await db()<{ daily_budget_minor: bigint }[]>`select daily_budget_minor from meta_objects where meta_id = ${metaId}`)[0].daily_budget_minor);

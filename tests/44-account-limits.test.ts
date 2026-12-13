@@ -99,14 +99,18 @@ describe("per-account test amount and reserve", () => {
     const ITEM = "select count(*)::int n from information_schema.columns where table_name = 'discovery_tests' and column_name = 'schedule_item_id'";
     expect((await db().unsafe<{ n: number }[]>(COLS))[0].n).toBe(2);
     expect((await db().unsafe<{ n: number }[]>(ITEM))[0].n).toBe(1);
+    const RECORDS = "select to_regclass('increase_records') is not null as present";
+    expect((await db().unsafe<{ present: boolean }[]>(RECORDS))[0].present).toBe(true);
     class Rollback extends Error {}
     await expect(db().begin(async (tx) => {
       await tx.unsafe(down);
       expect((await tx.unsafe<{ n: number }[]>(COLS))[0].n).toBe(0);
       expect((await tx.unsafe<{ n: number }[]>(ITEM))[0].n).toBe(0);
+      expect((await tx.unsafe<{ present: boolean }[]>(RECORDS))[0].present).toBe(false);
       throw new Rollback();
     })).rejects.toBeInstanceOf(Rollback);
     expect((await db().unsafe<{ n: number }[]>(COLS))[0].n).toBe(2);
     expect((await db().unsafe<{ n: number }[]>(ITEM))[0].n).toBe(1);
+    expect((await db().unsafe<{ present: boolean }[]>(RECORDS))[0].present).toBe(true);
   });
 });

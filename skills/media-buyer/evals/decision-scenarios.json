@@ -23,7 +23,11 @@
           "maxCppMinor": "40000n",
           "minRoas": 1.5,
           "basis": "verified",
-          "note": "Max cost per purchase PHP 400.00 = PHP 600.00 per order before ads - PHP 200.00 desired contribution."
+          "note": "Max cost per purchase PHP 400.00 = PHP 600.00 per order before ads - PHP 200.00 desired contribution.",
+          "minRoasRatio": {
+            "num": "60000n",
+            "den": "40000n"
+          }
         },
         "scaling": [
           {
@@ -31,30 +35,48 @@
             "campaignMetaId": "c_win",
             "name": "Ad set as_win",
             "dailyBudgetMinor": "120000n",
-            "previousBudgetMinor": "100000n",
-            "lastChangeAt": "2026-12-07T04:00:00.000Z",
-            "before": {
-              "spendMinor": "300000n",
-              "purchases": 10,
-              "valueMinor": "600000n",
-              "days": 3,
-              "matured": true
+            "neverRaised": false,
+            "record": {
+              "id": "rec_as_win",
+              "status": "passed",
+              "previousBudgetMinor": "100000n",
+              "newBudgetMinor": "120000n",
+              "effectiveAt": "2026-12-07T04:00:00.000Z",
+              "reviewDueAt": "2026-12-10T16:00:00.000Z",
+              "assessment": {
+                "version": 1,
+                "verdict": "increase_allowed",
+                "failed": [],
+                "extraSpendMinor": "100000n",
+                "extraPurchases": 5,
+                "marginalCpp": {
+                  "spendMinor": "100000n",
+                  "purchases": 5
+                },
+                "marginalCppDisplayMinor": "20000n",
+                "pooledCppDisplayMinor": "26667n",
+                "extraContributionMinor": "200000n",
+                "explanation": "Increase allowed: PHP 1,000.00 extra spend brought 5 extra purchase(s): marginal cost per purchase PHP 200.00 against a PHP 400.00 limit, extra contribution PHP 2,000.00."
+              }
             },
-            "after": {
+            "baseline": {
+              "from": "2026-12-08",
+              "to": "2026-12-10",
               "spendMinor": "400000n",
               "purchases": 15,
               "valueMinor": "900000n",
               "days": 3,
-              "matured": true
+              "matured": true,
+              "covered": true
             },
+            "lastChangeAt": "2026-12-07T04:00:00.000Z",
             "recent": {
               "spendMinor": "400000n",
               "purchases": 15,
               "valueMinor": "900000n",
               "days": 3,
               "matured": true
-            },
-            "matured": true
+            }
           }
         ],
         "tests": [],
@@ -91,7 +113,11 @@
           "maxCppMinor": "40000n",
           "minRoas": 1.5,
           "basis": "verified",
-          "note": "Max cost per purchase PHP 400.00 = PHP 600.00 per order before ads - PHP 200.00 desired contribution."
+          "note": "Max cost per purchase PHP 400.00 = PHP 600.00 per order before ads - PHP 200.00 desired contribution.",
+          "minRoasRatio": {
+            "num": "60000n",
+            "den": "40000n"
+          }
         },
         "scaling": [
           {
@@ -99,30 +125,50 @@
             "campaignMetaId": "c_win",
             "name": "Ad set as_win",
             "dailyBudgetMinor": "120000n",
-            "previousBudgetMinor": "100000n",
-            "lastChangeAt": "2026-12-07T04:00:00.000Z",
-            "before": {
-              "spendMinor": "300000n",
-              "purchases": 10,
-              "valueMinor": "600000n",
-              "days": 3,
-              "matured": true
+            "neverRaised": false,
+            "record": {
+              "id": "rec_as_win",
+              "status": "held",
+              "previousBudgetMinor": "100000n",
+              "newBudgetMinor": "120000n",
+              "effectiveAt": "2026-12-07T04:00:00.000Z",
+              "reviewDueAt": "2026-12-10T16:00:00.000Z",
+              "assessment": {
+                "version": 1,
+                "verdict": "hold",
+                "failed": [
+                  "marginal_cpp"
+                ],
+                "extraSpendMinor": "100000n",
+                "extraPurchases": 2,
+                "marginalCpp": {
+                  "spendMinor": "100000n",
+                  "purchases": 2
+                },
+                "marginalCppDisplayMinor": "50000n",
+                "pooledCppDisplayMinor": "33333n",
+                "extraContributionMinor": "20000n",
+                "explanation": "Hold: PHP 1,000.00 extra spend brought 2 extra purchase(s): marginal cost per purchase PHP 500.00 against a PHP 400.00 limit, extra contribution PHP 200.00. Failed: the extra purchases cost more than the limit."
+              }
             },
-            "after": {
+            "baseline": {
+              "from": "2026-12-08",
+              "to": "2026-12-10",
               "spendMinor": "400000n",
               "purchases": 12,
               "valueMinor": "720000n",
               "days": 3,
-              "matured": true
+              "matured": true,
+              "covered": true
             },
+            "lastChangeAt": "2026-12-07T04:00:00.000Z",
             "recent": {
               "spendMinor": "400000n",
               "purchases": 12,
               "valueMinor": "720000n",
               "days": 3,
               "matured": true
-            },
-            "matured": true
+            }
           }
         ],
         "tests": [],
@@ -159,7 +205,11 @@
           "maxCppMinor": "40000n",
           "minRoas": 1.5,
           "basis": "verified",
-          "note": "Max cost per purchase PHP 400.00 = PHP 600.00 per order before ads - PHP 200.00 desired contribution."
+          "note": "Max cost per purchase PHP 400.00 = PHP 600.00 per order before ads - PHP 200.00 desired contribution.",
+          "minRoasRatio": {
+            "num": "60000n",
+            "den": "40000n"
+          }
         },
         "scaling": [],
         "tests": [
@@ -186,7 +236,8 @@
               "fetchedAt": "2026-12-12T04:00:00.000Z"
             },
             "verdict": null,
-            "otherOffer": false
+            "otherOffer": false,
+            "baseline": null
           }
         ],
         "candidates": [],
@@ -222,7 +273,11 @@
           "maxCppMinor": "40000n",
           "minRoas": 1.5,
           "basis": "verified",
-          "note": "Max cost per purchase PHP 400.00 = PHP 600.00 per order before ads - PHP 200.00 desired contribution."
+          "note": "Max cost per purchase PHP 400.00 = PHP 600.00 per order before ads - PHP 200.00 desired contribution.",
+          "minRoasRatio": {
+            "num": "60000n",
+            "den": "40000n"
+          }
         },
         "scaling": [],
         "tests": [],
@@ -295,7 +350,11 @@
           "maxCppMinor": "40000n",
           "minRoas": 1.5,
           "basis": "verified",
-          "note": "Max cost per purchase PHP 400.00 = PHP 600.00 per order before ads - PHP 200.00 desired contribution."
+          "note": "Max cost per purchase PHP 400.00 = PHP 600.00 per order before ads - PHP 200.00 desired contribution.",
+          "minRoasRatio": {
+            "num": "60000n",
+            "den": "40000n"
+          }
         },
         "scaling": [
           {
@@ -303,60 +362,96 @@
             "campaignMetaId": "c_win",
             "name": "Ad set as_lose",
             "dailyBudgetMinor": "200000n",
-            "previousBudgetMinor": "100000n",
-            "lastChangeAt": "2026-12-07T04:00:00.000Z",
-            "before": {
-              "spendMinor": "300000n",
-              "purchases": 10,
-              "valueMinor": "600000n",
-              "days": 3,
-              "matured": true
+            "neverRaised": false,
+            "record": {
+              "id": "rec_as_lose",
+              "status": "passed",
+              "previousBudgetMinor": "100000n",
+              "newBudgetMinor": "200000n",
+              "effectiveAt": "2026-12-07T04:00:00.000Z",
+              "reviewDueAt": "2026-12-10T16:00:00.000Z",
+              "assessment": {
+                "version": 1,
+                "verdict": "increase_allowed",
+                "failed": [],
+                "extraSpendMinor": "100000n",
+                "extraPurchases": 5,
+                "marginalCpp": {
+                  "spendMinor": "100000n",
+                  "purchases": 5
+                },
+                "marginalCppDisplayMinor": "20000n",
+                "pooledCppDisplayMinor": "26667n",
+                "extraContributionMinor": "200000n",
+                "explanation": "Increase allowed: PHP 1,000.00 extra spend brought 5 extra purchase(s): marginal cost per purchase PHP 200.00 against a PHP 400.00 limit, extra contribution PHP 2,000.00."
+              }
             },
-            "after": {
+            "baseline": {
+              "from": "2026-12-08",
+              "to": "2026-12-10",
               "spendMinor": "400000n",
               "purchases": 15,
               "valueMinor": "900000n",
               "days": 3,
-              "matured": true
+              "matured": true,
+              "covered": true
             },
+            "lastChangeAt": "2026-12-07T04:00:00.000Z",
             "recent": {
               "spendMinor": "300000n",
               "purchases": 0,
               "valueMinor": "0n",
               "days": 3,
               "matured": true
-            },
-            "matured": true
+            }
           },
           {
             "adsetMetaId": "as_win",
             "campaignMetaId": "c_win",
             "name": "Ad set as_win",
             "dailyBudgetMinor": "200000n",
-            "previousBudgetMinor": "170000n",
-            "lastChangeAt": "2026-12-07T04:00:00.000Z",
-            "before": {
-              "spendMinor": "300000n",
-              "purchases": 10,
-              "valueMinor": "600000n",
-              "days": 3,
-              "matured": true
+            "neverRaised": false,
+            "record": {
+              "id": "rec_as_win",
+              "status": "passed",
+              "previousBudgetMinor": "170000n",
+              "newBudgetMinor": "200000n",
+              "effectiveAt": "2026-12-07T04:00:00.000Z",
+              "reviewDueAt": "2026-12-10T16:00:00.000Z",
+              "assessment": {
+                "version": 1,
+                "verdict": "increase_allowed",
+                "failed": [],
+                "extraSpendMinor": "100000n",
+                "extraPurchases": 5,
+                "marginalCpp": {
+                  "spendMinor": "100000n",
+                  "purchases": 5
+                },
+                "marginalCppDisplayMinor": "20000n",
+                "pooledCppDisplayMinor": "26667n",
+                "extraContributionMinor": "200000n",
+                "explanation": "Increase allowed: PHP 1,000.00 extra spend brought 5 extra purchase(s): marginal cost per purchase PHP 200.00 against a PHP 400.00 limit, extra contribution PHP 2,000.00."
+              }
             },
-            "after": {
+            "baseline": {
+              "from": "2026-12-08",
+              "to": "2026-12-10",
               "spendMinor": "400000n",
               "purchases": 15,
               "valueMinor": "900000n",
               "days": 3,
-              "matured": true
+              "matured": true,
+              "covered": true
             },
+            "lastChangeAt": "2026-12-07T04:00:00.000Z",
             "recent": {
               "spendMinor": "400000n",
               "purchases": 15,
               "valueMinor": "900000n",
               "days": 3,
               "matured": true
-            },
-            "matured": true
+            }
           }
         ],
         "tests": [],

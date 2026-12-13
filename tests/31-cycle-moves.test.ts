@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
-import { thresholds, type Economics } from "@/autopilot/economics";
-import { allowedMoves, CONFIRM_RESERVE, type CandidateLine, type MovesInput, type ScalingLine, type TestLine } from "@/cycle/moves";
+import { assessIncrease, thresholds, type Economics, type IncreaseAssessment } from "@/autopilot/economics";
+import { allowedMoves, CONFIRM_RESERVE, NEEDS_BASELINE, type BaselineWindow, type CandidateLine, type MovesInput, type ScalingLine, type TestLine } from "@/cycle/moves";
+import type { IncreaseStatus } from "@/cycle/increases";
 import type { CycleAction } from "@/cycle/authorization";
 import { endDateLine } from "@/ui/cycle/labels";
 
@@ -17,15 +18,44 @@ const econ = (currency: string, revenue: number, desired: number): Economics => 
 
 interface W { spend: number; purchases: number; days?: number; matured?: boolean }
 const win = (w: W, revenue: number) => ({ spendMinor: m(w.spend), purchases: w.purchases, valueMinor: m(revenue) * BigInt(w.purchases), days: w.days ?? 3, matured: w.matured ?? true });
+/** Three full, matured, covered days (Dec 7-9) at the current budget. */
+const baseline = (w: W, revenue = 600): BaselineWindow => ({ from: "2026-12-07", to: "2026-12-09", ...win(w, revenue), covered: true });
+/** The stored review of an increase: the frozen baseline `before` against the review window `after`. */
+const assess = (before: W, after: W, o: { allowReverse?: boolean; revenue?: number } = {}): IncreaseAssessment => assessIncrease({
+  baseline: { ...win(before, o.revenue ?? 600), covered: true }, after: { ...win(after, o.revenue ?? 600), covered: true }, thresholds: thresholds(econ("PHP", o.revenue ?? 600, 200), "PHP"),
+  currency: "PHP", minPurchases: 3, allowReverse: o.allowReverse ?? false,
+});
 
-function line(o: { id?: string; budget?: number; before?: W; after?: W; recent?: W; matured?: boolean; previous?: number | null; lastChange?: Date | null; revenue?: number } = {}): ScalingLine {
+interface Rec { status: IncreaseStatus; assessment?: IncreaseAssessment | null; previous?: number; next?: number }
+
+/**
+ * A scaling line. By default its last increase passed review and the last 3 full days at its budget (`baseline`) were
+ * PHP 4,000 for 15 purchases. `previous` is the verified budget before that increase; `record: null` means no record.
+ */
+function line(o: { id?: string; budget?: number; recent?: W; previous?: number; lastChange?: Date | null; revenue?: number; record?: Rec | null; baseline?: W | null; neverRaised?: boolean } = {}): ScalingLine {
   const revenue = o.revenue ?? 600;
+  const id = o.id ?? "as_win";
+  const budget = m(o.budget ?? 1200);
+  const rec = o.record === undefined ? { status: "passed" as const } : o.record;
+  const lastChange = o.lastChange === undefined ? daysAgo(5) : o.lastChange;
   return {
-    adsetMetaId: o.id ?? "as_win", campaignMetaId: "c_win", name: `Ad set ${o.id ?? "as_win"}`, dailyBudgetMinor: m(o.budget ?? 1200),
-    previousBudgetMinor: o.previous === undefined ? m(1000) : o.previous === null ? null : m(o.previous), lastChangeAt: o.lastChange === undefined ? daysAgo(5) : o.lastChange,
-    before: win(o.before ?? { spend: 3000, purchases: 10 }, revenue), after: win(o.after ?? { spend: 4000, purchases: 15 }, revenue),
-    recent: win(o.recent ?? o.after ?? { spend: 4000, purchases: 15 }, revenue), matured: o.matured ?? true,
+    adsetMetaId: id, campaignMetaId: "c_win", name: `Ad set ${id}`, dailyBudgetMinor: budget, neverRaised: o.neverRaised ?? false,
+    record: rec === null ? null : {
+      id: `rec_${id}`, status: rec.status, previousBudgetMinor: m(rec.previous ?? o.previous ?? 1000), newBudgetMinor: rec.next !== undefined ? m(rec.next) : budget,
+      effectiveAt: lastChange ?? daysAgo(5), reviewDueAt: new Date("2026-12-11T16:00:00Z"), assessment: rec.assessment ?? null,
+    },
+    baseline: o.baseline === null ? null : baseline(o.baseline ?? { spend: 4000, purchases: 15 }, revenue),
+    lastChangeAt: lastChange, recent: win(o.recent ?? o.baseline ?? { spend: 4000, purchases: 15 }, revenue),
   };
+}
+
+/** The line an increase from `before` to `after` leaves: still being measured until matured, then passed or held by its review. */
+function reviewed(o: { before?: W; after?: W; matured?: boolean; revenue?: number; allowReverse?: boolean }): ScalingLine {
+  const before = o.before ?? { spend: 3000, purchases: 10 };
+  const after = o.after ?? { spend: 4000, purchases: 15 };
+  if (o.matured === false) return line({ record: { status: "unresolved" }, baseline: null, revenue: o.revenue });
+  const a = assess(before, after, { allowReverse: o.allowReverse, revenue: o.revenue });
+  return line({ record: { status: a.verdict === "increase_allowed" ? "passed" : "held", assessment: a }, baseline: after, revenue: o.revenue });
 }
 
 function input(o: {
@@ -38,7 +68,7 @@ function input(o: {
   return {
     currency, authorized: o.authorized ?? ALL, dailyBudgetMinor: m(o.dailyBudget ?? 5000), reserveMinor: o.reserve === null ? null : m(o.reserve ?? 0),
     testDailyMinor: o.testDaily === null ? null : m(o.testDaily ?? 300), thresholds: thresholds(econ(currency, revenue, o.desired ?? 200), currency),
-    scaling: o.scaling ?? (o.before || o.after || o.matured !== undefined ? [line({ before: o.before, after: o.after, matured: o.matured, revenue })] : []),
+    scaling: o.scaling ?? (o.before || o.after || o.matured !== undefined ? [reviewed({ before: o.before, after: o.after, matured: o.matured, revenue, allowReverse: o.allowReverse })] : []),
     tests: o.tests ?? [], candidates: o.candidates ?? [], committedTestMinor: m(o.committed ?? 0), otherScalingCommittedMinor: m(o.otherScaling ?? 0), scalingExposureUnknown: o.exposureUnknown ?? false, scaleStepPct: 20, scaleCooldownHours: 48,
     allowReverse: o.allowReverse ?? false, minPurchases: o.minPurchases ?? 3, now: NOW, cash: o.cash ?? null,
     authorizationExpiresAt: o.authorizationExpiresAt === undefined ? new Date("2027-01-12T15:59:59Z") : o.authorizationExpiresAt,
@@ -51,7 +81,7 @@ function test(o: Partial<TestLine> = {}): TestLine {
   return {
     testId: "t1", adsetMetaId: "as_test", campaignMetaId: "c_test", name: "Test 1", state: "testing", startedAt: daysAgo(1), pausedAt: null, spendMinor: m(250), dailyBudgetMinor: m(300),
     maxSpendMinor: m(900), maxDays: 3, evidence: { spendMinor: m(250), purchases: 0, valueMinor: 0n, impressions: 2000, linkClicks: 30, days: 1, lastDate: "2026-12-11", fetchedAt: NOW },
-    verdict: null, otherOffer: false, adsetStatus: "ACTIVE", endTime: null, ...o,
+    verdict: null, otherOffer: false, adsetStatus: "ACTIVE", endTime: null, baseline: baseline({ spend: 600, purchases: 6 }), ...o,
   };
 }
 
@@ -59,7 +89,7 @@ describe("allowed moves and the profit rule", () => {
   it("RD's acceptance case holds scaling: PHP 600 before ads, PHP 200 wanted, +PHP 1,000 for 1 purchase", () => {
     const r = allowedMoves(input({ revenue: 600, desired: 200, before: { spend: 3000, purchases: 10 }, after: { spend: 4000, purchases: 11 } }));
     expect(r.moves.find((x) => x.kind === "budget_increase")).toBeUndefined();
-    expect(r.holds[0].reason).toMatch(/incremental cost per purchase PHP 1,000.*above PHP 400/i);
+    expect(r.holds[0].reason).toMatch(/marginal cost per purchase PHP 1,000\.00 against a PHP 400\.00 limit/);
   });
 
   it("offers a profitable expansion within the step and envelope", () => {
@@ -73,14 +103,15 @@ describe("allowed moves and the profit rule", () => {
     expect(next * 100n).toBeLessThanOrEqual(prev * 120n);
     expect(inc[0].spendImpactMinor).toBe(next - prev);
     expect(inc[0]).toMatchObject({ moveId: "budget_increase:as_win", level: "adset", metaId: "as_win", fundedBy: [], priority: 30 });
-    expect(inc[0].metrics.incrementalCppMinor).toBe("20000"); // PHP 1,000 extra / 5 extra purchases
+    // judged on the last 3 full days at this budget, which the increase records as its frozen baseline
+    expect(inc[0].metrics).toMatchObject({ rule: "increase", increaseKind: "increase", lastIncreaseRecordId: "rec_as_win", baseline: { from: "2026-12-07", to: "2026-12-09", days: 3, spendMinor: "400000", purchases: 15, valueMinor: "900000" } });
     expect(r.holds).toEqual([]);
   });
 
   it("insufficient evidence holds", () => {
     const r = allowedMoves(input({ before: { spend: 3000, purchases: 10 }, after: { spend: 4000, purchases: 15 }, matured: false }));
     expect(r.moves.find((x) => x.kind === "budget_increase")).toBeUndefined();
-    expect(r.holds[0].reason).toMatch(/Waiting for conversions to mature/);
+    expect(r.holds[0].reason).toBe("The last increase on Ad set as_win is still being measured; review due 2026-12-12.");
   });
 
   it("funds exactly three PHP 300 tests at PHP 5,000/day and leaves PHP 100", () => {
@@ -138,16 +169,17 @@ describe("allowed moves and the profit rule", () => {
     // +PHP 1,000 for 2 purchases: incremental CPP PHP 500 > PHP 400 limit, contribution +PHP 200 (marginal alone says expand)
     const r = allowedMoves(input({ before: { spend: 3000, purchases: 10 }, after: { spend: 4000, purchases: 12 } }));
     expect(r.moves.find((x) => x.kind === "budget_increase")).toBeUndefined();
-    expect(r.holds[0].reason).toMatch(/incremental cost per purchase PHP 500\.00 is above PHP 400\.00/);
+    expect(r.holds[0].reason).toMatch(/marginal cost per purchase PHP 500\.00 against a PHP 400\.00 limit/);
   });
 
   it("reverses a losing increase only when reversing is allowed", () => {
-    const losing = { before: { spend: 3000, purchases: 10 }, after: { spend: 4000, purchases: 11 } };
-    const r = allowedMoves(input({ ...losing, allowReverse: true }));
+    // the review held it with a "reverse" verdict; the plan reverses it only while reversing is allowed
+    const held = line({ record: { status: "held", assessment: assess({ spend: 3000, purchases: 10 }, { spend: 4000, purchases: 11 }, { allowReverse: true }) } });
+    const r = allowedMoves(input({ scaling: [held], allowReverse: true }));
     const dec = r.moves.find((x) => x.kind === "budget_decrease");
-    expect(dec).toMatchObject({ moveId: "budget_decrease:as_win", priority: 20, previous: { dailyBudgetMinor: "120000" }, proposed: { dailyBudgetMinor: "100000" } });
+    expect(dec).toMatchObject({ moveId: "budget_decrease:as_win", priority: 20, previous: { dailyBudgetMinor: "120000" }, proposed: { dailyBudgetMinor: "100000" }, metrics: { increaseRecordId: "rec_as_win" } });
     expect(dec!.spendImpactMinor).toBe(-m(200));
-    expect(allowedMoves(input(losing)).moves.find((x) => x.kind === "budget_decrease")).toBeUndefined();
+    expect(allowedMoves(input({ scaling: [held] })).moves.find((x) => x.kind === "budget_decrease")).toBeUndefined();
   });
 
   it("an increase that would exceed the scaling envelope is held", () => {
@@ -217,7 +249,7 @@ describe("fix round 1: paused winners, purchase volume, over-committed scaling",
   it("scaling needs enough purchases since the last change", () => {
     const r = allowedMoves(input({ before: { spend: 3000, purchases: 10 }, after: { spend: 4000, purchases: 15 }, minPurchases: 20 }));
     expect(r.moves.find((x) => x.kind === "budget_increase")).toBeUndefined();
-    expect(r.holds[0].reason).toBe("Only 15 purchases since the last change; scaling needs at least 20.");
+    expect(r.holds[0].reason).toBe("Holding Ad set as_win at PHP 1,200.00 a day: from 2026-12-07 to 2026-12-09 it spent PHP 4,000.00 for 15 purchase(s), so fewer than 20 purchases.");
   });
 
   it("over-committed scaling: a pause first pays down the overage and does not fund an increase", () => {
@@ -383,5 +415,48 @@ describe("promotion end date (task 8)", () => {
     expect(endDateLine({ endTime: null }, { endTime: "2027-01-12T15:59:59.000Z" })).toBe("End date: none → Jan 12");
     expect(endDateLine({ endTime: "2026-12-17T02:00:00.000Z" }, { endTime: "2027-01-12T15:59:59.000Z" })).toBe("End date: Dec 17 → Jan 12");
     expect(endDateLine({ dailyBudgetMinor: "30000" }, { dailyBudgetMinor: "36000" })).toBeNull();
+  });
+});
+
+describe("the increase record (task 10)", () => {
+  it("a winner promoted by a resume alone still gets its first increase", () => {
+    const r = allowedMoves(input({ scaling: [line({ record: null, neverRaised: true, baseline: { spend: 4000, purchases: 15 } })] }));
+    const inc = r.moves.filter((x) => x.kind === "budget_increase");
+    expect(inc).toHaveLength(1);
+    expect(inc[0]).toMatchObject({ moveId: "budget_increase:as_win", proposed: { dailyBudgetMinor: "144000" }, metrics: { increaseKind: "promotion", lastIncreaseRecordId: null } });
+    const raised = allowedMoves(input({ scaling: [line({ record: null, neverRaised: false })] }));
+    expect(raised.moves).toEqual([]);
+    expect(raised.holds).toEqual([{ subject: "Ad set as_win", reason: "No verified record of the last increase on Ad set as_win, so it is not raised or reversed automatically." }]);
+  });
+
+  it("held, reversed or expired ends automatic scaling, with the stored explanation", () => {
+    for (const status of ["held", "reversed", "expired"] as const) {
+      const a = assess({ spend: 3000, purchases: 10 }, { spend: 4000, purchases: 12 });
+      const r = allowedMoves(input({ scaling: [line({ record: { status, assessment: a } })], allowReverse: true }));
+      expect(r.moves).toEqual([]);
+      expect(r.holds).toEqual([{ subject: "Ad set as_win", reason: a.explanation }]);
+    }
+  });
+
+  it("an old rollback never overwrites a human change", () => {
+    const a = assess({ spend: 3000, purchases: 10 }, { spend: 4000, purchases: 11 }, { allowReverse: true });
+    const r = allowedMoves(input({ scaling: [line({ budget: 1300, record: { status: "held", assessment: a, next: 1200 } })], allowReverse: true }));
+    expect(r.moves).toEqual([]);
+    expect(r.holds).toEqual([{ subject: "Ad set as_win", reason: "Its budget is no longer what the increase set, so the old amount is not restored." }]);
+  });
+
+  it("a passed increase needs 3 full matured days at the current budget before the next one", () => {
+    const r = allowedMoves(input({ scaling: [line({ baseline: null })] }));
+    expect(r.moves).toEqual([]);
+    expect(r.holds).toEqual([{ subject: "Ad set as_win", reason: NEEDS_BASELINE }]);
+  });
+
+  it("a promotion that raises needs its baseline, and carries it", () => {
+    const ready = { state: "ready_to_scale", verdict: { state: "ready_to_scale", reason: "Ready to scale.", pause: false } } as const;
+    const ok = allowedMoves(input({ tests: [test(ready)] })).moves.find((x) => x.kind === "budget_increase")!;
+    expect(ok.metrics).toMatchObject({ rule: "promote", increaseKind: "promotion", baseline: { from: "2026-12-07", to: "2026-12-09", days: 3, spendMinor: "60000", purchases: 6 } });
+    const r = allowedMoves(input({ tests: [test({ ...ready, baseline: null })] }));
+    expect(r.moves.filter((x) => x.kind === "budget_increase" || x.kind === "resume")).toEqual([]);
+    expect(r.holds.find((h) => h.subject === "Test 1")?.reason).toMatch(/^Needs 3 full matured days at the current budget before an increase\./);
   });
 });

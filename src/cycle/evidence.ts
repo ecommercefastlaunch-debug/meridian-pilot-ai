@@ -14,6 +14,7 @@ import { activeAuthorization, type CycleAction, type CycleAuthorization } from "
 import { allowedMoves, envelopes, OTHER_OFFER, type AllowedMove, type CandidateLine, type Hold, type MovesInput, type ScalingLine, type StopInput, type TestLine } from "./moves";
 import { manilaDate } from "./clock";
 import { EVENT_ACTION_TYPE } from "@/domain/measurement";
+import { baselineWindow, latestIncrease, readBudgetMinor } from "./increases";
 
 /**
  * The noon evidence bundle for one ad account: what Duet reads before it picks moves, and what
@@ -110,8 +111,6 @@ const clip = (t: string, n: number) => (t.length <= n ? t : `${t.slice(0, n - 1)
 /** Free text (names, hooks, lessons) is copy, not customer data; still, drop anything shaped like a handle, address or phone number. */
 const clean = (t: string) => t.replace(/\S*@\S*/g, "[removed]").replace(/\+?\d{2,4}[\s-]\d{3,4}[\s-]\d{3,4}/g, "[removed]").replace(/\s+/g, " ").trim();
 
-const daysInclusive = (from: string, to: string) => Math.round((Date.parse(`${to}T00:00:00Z`) - Date.parse(`${from}T00:00:00Z`)) / 86_400_000) + 1;
-
 interface AdsetRow { meta_id: string; campaign_meta_id: string | null; name: string; status: string | null; daily_budget_minor: bigint | null; management: string; end_time: Date | null }
 interface ChangeRow { id: string; target_meta_id: string; action: string; executed_at: Date }
 
@@ -165,10 +164,22 @@ async function collect(tx: Db, brandId: string, adAccountId: string, now: Date) 
     select distinct on (target_meta_id) id, target_meta_id, action, executed_at from proposals
     where brand_id = ${brandId} and target_meta_id = any(${adsetIds}) and status = 'executed' and executed_at is not null and executed_at <= ${now}
     order by target_meta_id, executed_at desc, id desc`).map((r) => [r.target_meta_id, r]));
-  const oldBudgets = new Map((await tx<{ proposal_id: string; old_value: unknown }[]>`
-    select distinct on (proposal_id) proposal_id, old_value from autopilot_decisions
-    where brand_id = ${brandId} and proposal_id = any(${[...changes.values()].map((c) => c.id)}) and old_value is not null
-    order by proposal_id, created_at desc, id desc`).map((r) => [r.proposal_id, r.old_value]));
+  // the last executed raise on each ad set: a change_budget above the budget the executor saw before it (one that cannot be
+  // told apart from a raise counts as one). It must have a record, or the planner holds the ad set (decision 5).
+  const raises = new Map<string, { id: string; executedAt: Date }>();
+  for (const r of await tx<{ id: string; target_meta_id: string; executed_at: Date; next: unknown; before: unknown }[]>`
+    select p.id, p.target_meta_id, p.executed_at, p.params->'new_daily_budget_minor' as next,
+      (select a.detail->'before'->'daily_budget_minor' from audit_log a where a.proposal_id = p.id and a.action = 'execution.change_budget' order by a.id desc limit 1) as before
+    from proposals p
+    where p.brand_id = ${brandId} and p.target_meta_id = any(${adsetIds}) and p.action = 'change_budget' and p.status = 'executed' and p.executed_at is not null and p.executed_at <= ${now}
+    order by p.executed_at desc, p.id desc`) {
+    if (raises.has(r.target_meta_id)) continue;
+    const next = readBudgetMinor(r.next);
+    const before = readBudgetMinor(r.before);
+    if (next === null || before === null || next > before) raises.set(r.target_meta_id, { id: r.id, executedAt: new Date(r.executed_at) });
+  }
+  const baselineFor = (adset: string, after: string | null) =>
+    baselineWindow(tx, { adAccountId, adsetMetaId: adset, tz, goalEvent: s.goalEvent, lagHours: s.conversionLagHours, now, after });
 
   const nameOf = (t: TestRow) => clean(adsets.get(t.adset_meta_id ?? "")?.name ?? `Test ${t.id.slice(0, 8)}`);
   const windows: DecisionEvidence["windows"] = [];
@@ -239,15 +250,18 @@ async function collect(tx: Db, brandId: string, adAccountId: string, now: Date) 
     // the change day mixes the old and new budgets, so both windows leave it out (loop.ts does the same)
     const pivot = change ? localDate(tz, change.executed_at) : startDay;
     const afterFrom = change ? addDaysLocal(pivot, 1) : startDay;
-    const n = Math.max(1, daysInclusive(afterFrom, maturedBy));
-    const after = await win(id, afterFrom, maturedBy);
-    const before = await win(id, addDaysLocal(pivot, -n), addDaysLocal(pivot, -1));
     const recent = await win(id, addDaysLocal(maturedBy, -2), maturedBy);
-    const old = change?.action === "change_budget" ? oldBudgets.get(change.id) : undefined;
-    const previous = old === undefined || old === null || !/^-?\d+$/.test(String(old)) ? null : BigInt(String(old));
+    // the last confirmed increase, by when it took effect; a later raise without a record of its own means no verified record
+    const last = await latestIncrease(tx, brandId, id);
+    const raise = raises.get(id) ?? null;
+    const unrecorded = raise !== null && (last === null || (raise.id !== last.proposalId && raise.executedAt > last.effectiveAt));
+    const record: ScalingLine["record"] = last && !unrecorded
+      ? { id: last.id, status: last.status, previousBudgetMinor: last.previousBudgetMinor, newBudgetMinor: last.newBudgetMinor, effectiveAt: last.effectiveAt, reviewDueAt: last.reviewDueAt, assessment: last.assessment }
+      : null;
     scaling.push({
-      adsetMetaId: id, campaignMetaId: campaign ?? "", name, dailyBudgetMinor: BigInt(o.daily_budget_minor), previousBudgetMinor: previous,
-      lastChangeAt: change ? new Date(change.executed_at) : null, before, after, recent, matured: after.matured,
+      adsetMetaId: id, campaignMetaId: campaign ?? "", name, dailyBudgetMinor: BigInt(o.daily_budget_minor), neverRaised: raise === null && last === null, record,
+      // the change day (or the start day) mixes two states, so the baseline starts after it
+      baseline: await baselineFor(id, pivot), lastChangeAt: change ? new Date(change.executed_at) : null, recent,
     });
     await addWindows(id, name, "scaling", afterFrom, change ? new Date(change.executed_at) : null);
   }
@@ -279,11 +293,15 @@ async function collect(tx: Db, brandId: string, adAccountId: string, now: Date) 
     // its budget still counts as committed (accountSlots sums the tests themselves); it is only left out of the moves
     if (unmanaged(t)) { holds.push({ subject: name, reason: notManaged(name) }); continue; }
     const mirror = adsets.get(t.adset_meta_id ?? "");
+    const testChange = t.adset_meta_id ? changes.get(t.adset_meta_id) : undefined;
+    const baseline = t.adset_meta_id && t.started_at
+      ? await baselineFor(t.adset_meta_id, testChange ? localDate(tz, testChange.executed_at) : localDate(tz, t.started_at))
+      : null;
     testLines.push({
       testId: t.id, adsetMetaId: t.adset_meta_id, campaignMetaId: t.campaign_meta_id, name, state: t.state, startedAt: t.started_at ? new Date(t.started_at) : null,
       pausedAt: t.paused_at ? new Date(t.paused_at) : null, spendMinor: BigInt(t.spend_minor), dailyBudgetMinor: BigInt(t.daily_budget_minor), maxSpendMinor: BigInt(t.max_spend_minor),
       maxDays: t.max_days, evidence: ev, verdict, otherOffer: (t.offer_id ?? null) !== offerId,
-      adsetStatus: mirror?.status ?? null, endTime: mirror?.end_time ? new Date(mirror.end_time) : null,
+      adsetStatus: mirror?.status ?? null, endTime: mirror?.end_time ? new Date(mirror.end_time) : null, baseline,
     });
     if (t.adset_meta_id && !windows.some((w) => w.metaId === t.adset_meta_id)) {
       const change = changes.get(t.adset_meta_id);
