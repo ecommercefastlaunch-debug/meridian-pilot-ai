@@ -12,7 +12,16 @@ interface Terms { kind: string; amount: string; account: string; frequency: stri
 type Cards =
   | { kind: "candidates"; items: Array<{ assetId: string | null; name: string; source: string; hook: string | null; rank: number; evidence: string[]; href: string }> }
   | { kind: "activity"; account: string | null; items: Array<{ at: string; text: string; outcome: string; href: string }> }
-  | { kind: "routines"; items: Array<{ id: string; summary: string; account: string; status: string; perTest: string | null; nextRunAt: string | null; lastRunAt: string | null; lastResult: { note?: string | null; started?: number; queued?: number } | null }> };
+  | { kind: "routines"; items: Array<{ id: string; summary: string; account: string; status: string; perTest: string | null; nextRunAt: string | null; lastRunAt: string | null; lastResult: { note?: string | null; started?: number; queued?: number } | null }> }
+  | { kind: "tonight"; title: string; strip: string; actions: Array<{ text: string; href: string }> }
+  | { kind: "held"; title: string; groups: Array<{ title: string; items: string[] }> };
+
+/**
+ * A card link is the server's, built from a stored action id: only an action card on this app's Autopilot page is followed. Any
+ * other value (it can only come from a damaged stored row) is shown as plain text with no link.
+ */
+const ACTION_HREF = /^\/b\/[0-9a-f-]{36}\/autopilot#act-[0-9a-f-]{36}$/;
+const actionHref = (href: string): string | null => (ACTION_HREF.test(href) ? href : null);
 interface Msg { id: string; role: "user" | "assistant"; body: string; provider?: string; actions?: Action[]; cards?: Cards | null; pending?: boolean }
 interface Account { metaId: string; name: string | null }
 
@@ -405,6 +414,36 @@ function ActionCard({ a, busy, onDecide, accounts }: { a: Action; busy: boolean;
 }
 
 function CardsView({ cards }: { cards: Cards }) {
+  if (cards.kind === "tonight") {
+    // every word and link here is the server's: the strip from the stored plan, each action's link to its own card
+    return (
+      <div className="mt-2 rounded-[10px] border border-rule bg-card px-3 py-2 text-[13px]" data-testid="assistant-cards">
+        <p className="font-medium">{cards.title}</p>
+        <p className="whitespace-pre-line text-ink-soft">{cards.strip}</p>
+        {cards.actions.length ? (
+          <ul className="mt-1.5 space-y-1">
+            {cards.actions.map((a) => {
+              const href = actionHref(a.href);
+              return <li key={a.href} className="break-words">{href ? <Link href={href} className="text-steel underline">{a.text}</Link> : a.text}</li>;
+            })}
+          </ul>
+        ) : null}
+      </div>
+    );
+  }
+  if (cards.kind === "held") {
+    return (
+      <div className="mt-2 rounded-[10px] border border-rule bg-card px-3 py-2 text-[13px]" data-testid="assistant-cards">
+        <p className="font-medium">{cards.title}</p>
+        {cards.groups.length ? cards.groups.map((g) => (
+          <section key={g.title} className="mt-1.5">
+            <p className="font-medium">{g.title}</p>
+            <ul className="list-disc pl-4 text-ink-soft">{g.items.map((i, n) => <li key={n} className="break-words">{i}</li>)}</ul>
+          </section>
+        )) : <p className="text-ink-soft">Nothing is held today.</p>}
+      </div>
+    );
+  }
   if (cards.kind === "candidates") {
     if (!cards.items.length) return <p className="mt-2 text-[13px] text-ink-soft">No creative is ready to test yet: each needs an approved file or post and copy for an offer Autopilot may advertise.</p>;
     return (

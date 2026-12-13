@@ -1,4 +1,4 @@
-import { afterEach, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import { resetEnvCache } from "@/lib/env";
 import { db, freshDemo, sys } from "./helpers";
 import type { DemoIds } from "@/demo/seed";
@@ -7,6 +7,10 @@ import { ask, confirmAction } from "@/autopilot/chat";
 import { saveEconomics } from "@/autopilot/economics";
 import { getSettings, saveSettings } from "@/autopilot/settings";
 import { enableCycle, saveCycleAuthorization } from "@/cycle/authorization";
+import { numberFacts } from "@/autopilot/chat";
+import { amount } from "@/cycle/format";
+import { ownerNumbers } from "@/cycle/numbers";
+import { at, cycleSeed, setNow, stampSync } from "./cycle-helpers";
 
 /** Chat answers in the request here (the agent runtime), not on the Mac. */
 const useApiChat = () => { process.env.CHAT_PROVIDER = "api"; resetEnvCache(); };
@@ -202,5 +206,76 @@ describe("Ask Ads Pilot", () => {
     expect(t.actions[0].statusReason).toBe("Tests start from tonight's plan. Approve the launch actions there.");
     const after = await db()<{ n: number }[]>`select count(*)::int as n from discovery_tests where brand_id = ${brand}`;
     expect(after[0].n).toBe(before[0].n);
+  });
+
+  describe("the same figures as the screens (D22)", () => {
+    const ACCT = "act_demo_ph";
+    const NOW = at("2026-12-10", "19:00");
+    const YESTERDAY = { since: "2026-12-09", until: "2026-12-09", label: "Yesterday" };
+    /** The request the model gets: trusted facts and the untrusted names block, as sent. */
+    const capture = async (text: string, context: Record<string, unknown>, user: { id: string; role: "owner" | "operator" | "approver" | "viewer" } = owner) => {
+      let req: { facts?: Record<string, unknown>; untrusted?: unknown } = {};
+      setAgentProvider({ name: "anthropic", run: async <T,>(r: typeof req) => { req = r; return { reply: "ok", question: null, actions: [] } as T; } });
+      await ask(brand, user, { threadId: null, clientId: `d22-${++n}-xxxxxxxx`, text, context });
+      return req;
+    };
+
+    beforeAll(async () => {
+      await setNow(NOW);
+      const seed = cycleSeed(brand, ACCT, ids, at("2026-12-10", "07:00"));
+      await seed.adset("demo_d22_a", "demo_d22_ca", "Chat figures winner", PHP(1200));
+      // yesterday: PHP 4,000 and 12 purchases (the PHP 500 hold's after-window figures, as one day)
+      await seed.insight("demo_d22_a", "2026-12-09", PHP(4000), 12);
+      await stampSync(brand, ACCT, at("2026-12-10", "18:02"));
+    });
+    afterAll(async () => { await setNow(new Date()); });
+
+    it("chat figures match the owner numbers and name their source", async () => {
+      const req = await capture("How did my ads do yesterday?", { account: ACCT, range: YESTERDAY });
+      const f = req.facts as { owner_numbers: Array<Record<string, unknown>>; data_source: string };
+      const n = await sys((tx) => ownerNumbers(tx, brand, ACCT, { from: "2026-12-09", to: "2026-12-09" }, NOW));
+      const fact = f.owner_numbers.find((x) => x.account_id === ACCT && x.period === "selected dates")!;
+      expect(fact.spend).toBe(amount(n.spendMinor!, "PHP"));
+      expect(fact.purchases).toBe(n.purchases);
+      expect(n.est.kind === "estimate" && n.est.minor !== null).toBe(true);
+      expect((fact.estimated_profit as { value: string }).value).toBe(amount((n.est as { minor: bigint }).minor, "PHP"));
+      // the whole fact is the reader's, word for word as Home prints it (never a second computation)
+      expect(fact).toEqual({ account_id: ACCT, ...numberFacts(n, true), period: "selected dates" });
+      expect(JSON.stringify(f)).toContain("Meta, synced 6:02 PM");
+      expect(f.data_source).toBe("Meta, synced 6:02 PM");
+      expect(fact.source).toBe("Meta, synced 6:02 PM");
+    });
+
+    it("an absent figure is named with its reason, never 0", async () => {
+      const range = { since: "2026-11-01", until: "2026-11-01", label: "Nov 1" };
+      const req = await capture("How did Nov 1 go?", { account: ACCT, range });
+      const n = await sys((tx) => ownerNumbers(tx, brand, ACCT, { from: "2026-11-01", to: "2026-11-01" }, NOW));
+      expect(n.spendMinor).toBeNull();
+      const fact = (req.facts as { owner_numbers: Array<Record<string, unknown>> }).owner_numbers.find((x) => x.period === "selected dates")!;
+      expect(fact).toEqual({ account_id: ACCT, ...numberFacts(n, true), period: "selected dates" });
+      expect(fact.spend).toBe(`unknown: ${n.noData}`);
+      expect(fact.purchases).not.toBe(0);
+    });
+
+    it("no chat fact carries a web address, a token or a picture address", async () => {
+      await db()`update library_assets set thumbnail_url = 'https://scontent.xx.fbcdn.net/v/demo-d22.jpg' where brand_id = ${brand}`;
+      const req = await capture("How are my ads doing, and what will run tonight?", { account: ACCT, range: YESTERDAY });
+      const facts = JSON.stringify(req.facts);
+      expect(facts).not.toMatch(/https?:\/\//);
+      const all = JSON.stringify(req);
+      expect(all).not.toMatch(/fbcdn|cdninstagram|access_token|token_ciphertext/);
+      const [c] = await db()<{ t: string | null }[]>`select token_ciphertext as t from meta_connections where token_ciphertext is not null limit 1`;
+      if (c?.t) expect(all).not.toContain(c.t);
+    });
+
+    it("a member is told only what Home shows them", async () => {
+      const req = await capture("How did my ads do yesterday?", { account: ACCT, range: YESTERDAY }, { id: ids.users.operator, role: "operator" });
+      const f = req.facts as { owner_numbers: Array<Record<string, unknown>>; verified_profit: unknown; held_today: unknown };
+      const fact = f.owner_numbers.find((x) => x.period === "selected dates")!;
+      expect(fact.spend).toBeTruthy();
+      for (const k of ["estimated_profit", "last_change", "room_left_today", "left_out"]) expect(fact).not.toHaveProperty(k);
+      expect(f.verified_profit).toBe("shown to the owner only");
+      expect(f.held_today).toBe("shown to the owner only");
+    });
   });
 });
