@@ -1338,6 +1338,18 @@ describe("freshness at the cutoff (finish-core)", () => {
     expect(await syncedAt("insights")).toEqual(at(D, "18:00"));
   });
 
+  it("with under a minute left the cutoff starts no refresh: the pause runs and the increase waits", async () => {
+    await published([moveOf("pause", LOSER), moveOf("budget_increase", READY)]);
+    await stampSync(brand, acct, at(D, "18:00")); await setNow(TEN);
+    const c = countingFactory(); const start = 1_000_000;
+    await runCutoff(brand, TEN, { caller: "test", factory: c.factory, startedAtMs: start, wallNow: () => start + CUTOFF_DEADLINE_MS - 50_000 }); // 50 s left, less than the 60 s kept for sending
+    expect(c.reads.some((r) => r.startsWith("listObjects:"))).toBe(false);
+    expect(byMove(await actionsNow(), moveOf("pause", LOSER)).execStatus).toBe("executed");
+    const inc = byMove(await actionsNow(), moveOf("budget_increase", READY));
+    expect(inc.execStatus).toBe("deferred");
+    expect(inc.skipReason).toMatch(/and the refresh ran out of time\. Pauses and decreases still ran\./);
+  });
+
   it("I1: a call after one whose refresh ran out of time starts its own refresh and gets fresh data", async () => {
     await staleDay();
     await setNow(TEN);

@@ -687,6 +687,12 @@ async function afterImminentClose(plans: PlanRow[], now: Date): Promise<Date> {
  */
 export const CUTOFF_DEADLINE_MS = 250_000;
 
+/**
+ * The time before the limit the cutoff's own refresh never uses: kept for sending, so a slow read (a long wait for review
+ * to close, a second account) cannot leave no time for the pauses and decreases, which run whether or not the data is fresh.
+ */
+export const CUTOFF_DISPATCH_RESERVE_MS = 60_000;
+
 export interface CutoffOptions {
   caller: Caller;
   factory?: AdapterFactory;
@@ -699,6 +705,8 @@ export interface CutoffOptions {
   deadlineMs?: number;
   /** How long the cutoff's own refresh of stale data may take, per plan. Defaults to CUTOFF_SYNC_BUDGET_MS. */
   syncBudgetMs?: number;
+  /** The time kept for sending, for tests. Defaults to CUTOFF_DISPATCH_RESERVE_MS. */
+  dispatchReserveMs?: number;
 }
 
 const stoppedText = (n: number) =>
@@ -738,10 +746,12 @@ export async function runCutoff(brandId: string, calledAt: Date, opts: CutoffOpt
         result = ["published", "review_closed", "executing"].includes(p.status) ? "Not started before the time limit" : await withSystem((tx) => terminalResult(tx, p));
       } else {
         // once review has closed and something that adds spend is still to send: stale data is refreshed first, read-only and
-        // bounded (never past the run's own time limit). What it could not make fresh holds back added exposure (step 6).
+        // bounded (never past the run's own time limit less the time kept for sending: with less left than that, no refresh
+        // starts). What it could not make fresh holds back added exposure (step 6); pauses and decreases still run.
         let staleReason: string | null = null;
         if (await needsFreshData(brandId, p.id, now)) {
-          const budget = Math.min(opts.syncBudgetMs ?? CUTOFF_SYNC_BUDGET_MS, limit - (wallNow() - startedAt));
+          const reserve = opts.dispatchReserveMs ?? CUTOFF_DISPATCH_RESERVE_MS;
+          const budget = Math.max(0, Math.min(opts.syncBudgetMs ?? CUTOFF_SYNC_BUDGET_MS, limit - (wallNow() - startedAt) - reserve));
           const f = await ensureFresh(brandId, p.adAccountMetaId, now, { factory, planId: p.id, budgetMs: budget });
           if (!f.fresh) staleReason = staleData(f, now);
         }
