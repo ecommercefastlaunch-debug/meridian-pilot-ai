@@ -660,6 +660,38 @@ describe("a Manila day", () => {
   });
 });
 
+describe("several Manila days", () => {
+  // never seeds a discovery test: the launched test exists only because Duet's routines made it
+  it.fails("an eligible creative is launched and followed with no seeded test row", async () => {
+    countMeta();
+    // the finished test was already switched off on Meta (the next case's resetMeta turns it back on), so the account has room for a new test
+    await DemoAdapter.humanEdit(db(), TEST, { status: "PAUSED" });
+    // day 1: the refreshes, a noon plan with only the new test, the evening review and the 10 PM cutoff
+    for (const hhmm of ["00:00", "06:00", "12:00"]) await routine(hhmm, "refresh_data");
+    let launch = "";
+    await noonPlan((e) => [(launch = launchMoveOf(e))]);
+    await routine("18:00", "refresh_data");
+    await routine("20:00", "publish_evening_review");
+    // fresh data for the cutoff, as the day above does (the 18:00 data alone is too old at 10 PM: finding B)
+    await setNow(at(D, "21:59"));
+    await syncStructure(brand, acct); await syncInsights(brand, acct);
+    await routine("22:00", "run_cutoff");
+    const [plan] = await plans();
+    expect(plan.actions.map((a) => a.moveId)).toEqual([launch]);
+    const a = byMove(plan.actions, launch);
+    expect(a).toMatchObject({ execStatus: "executed", skipReason: null });
+    const receipt = a.receipt as { test_id: string; adset: string };
+    expect(receipt.adset).toBeTruthy();
+
+    // day 2: the night and morning refreshes follow the test up
+    await routine("00:00", "refresh_data", {}, NEXT);
+    await routine("06:00", "refresh_data", {}, NEXT);
+    const [t] = await db()<{ state: string; adset_meta_id: string | null; started_at: Date | null }[]>`
+      select state, adset_meta_id, started_at from discovery_tests where created_by = 'agent:cycle' and id = ${receipt.test_id}`;
+    expect({ state: t.state, linked: t.adset_meta_id !== null, started: t.started_at !== null }).toEqual({ state: "testing", linked: true, started: true }); // fails until Task 7 follows a cycle-launched test up
+  });
+});
+
 async function until(what: string, check: () => Promise<boolean>, ms = 15_000): Promise<void> {
   const end = Date.now() + ms;
   while (Date.now() < end) {

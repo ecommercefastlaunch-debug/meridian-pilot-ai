@@ -1010,3 +1010,92 @@ describe("fix wave (R31)", () => {
     expect(same).toEqual({ version: b.version, status: b.status, proposal_id: b.proposal_id });
   });
 });
+
+describe("audit reproductions (finish-core step 1)", () => {
+  describe("a launch from an existing Page post", () => {
+    const POST = "demo_page_rd_555";
+    const LAUNCH_POST = `launch_test:${POST}`;
+    let postAsset: string;
+    beforeEach(async () => {
+      postAsset = await cycleSeed(brand, acct, ids, at(D, "11:30")).postCandidate("Post only", 99, POST);
+      // the finished test is already off (the next case's resetMeta turns it back on), so the account has room for a new test without a pause in the plan
+      await db()`update demo_meta_state set data = data || '{"status":"PAUSED"}'::jsonb where meta_id = ${TEST}`;
+      await db()`update meta_objects set status = 'PAUSED', effective_status = 'PAUSED' where meta_id = ${TEST}`;
+    });
+    const dropPost = async () => {
+      await db()`delete from discovery_candidates where brand_id = ${brand} and post_id = ${POST}`;
+      await db()`delete from library_assets where id = ${postAsset}`;
+    };
+
+    it("a post-only launch move is skipped at the cutoff and writes nothing", async () => {
+      try {
+        await published([LAUNCH_POST]);
+        const c = countingFactory();
+        await cutoff(TEN, c.factory);
+        expect(byMove(await actionsNow(), LAUNCH_POST)).toMatchObject({ execStatus: "skipped", skipReason: "This creative is not ready to test" });
+        expect(c.writes).toEqual([]);
+      } finally { await dropPost(); }
+    });
+
+    it.fails("a post-only launch move reaches the launch with its asset", async () => {
+      try {
+        await published([LAUNCH_POST]);
+        await cutoff(TEN, countingFactory().factory);
+        expect(byMove(await actionsNow(), LAUNCH_POST).execStatus).toBe("executed"); // fails until Part 2 (brief step 7) keeps the asset id on the post-only path
+      } finally { await dropPost(); }
+    });
+  });
+
+  it.fails("a launched test is linked to its Meta ids and leaves launching", async () => {
+    const launch = await launchMove();
+    await published([moveOf("pause", TEST), launch]);
+    await cutoff(TEN, countingFactory().factory);
+    const a = byMove(await actionsNow(), launch);
+    expect(a.execStatus).toBe("executed");
+    const r = a.receipt as { test_id: string; adset: string };
+    expect(r.adset).toBeTruthy();
+    await setNow(at(NEXT, "06:00"));
+    await refreshData(brand, at(NEXT, "06:00"), { caller: "test", factory: countingFactory().factory });
+    const [t] = await db()<{ adset_meta_id: string | null; state: string }[]>`select adset_meta_id, state from discovery_tests where id = ${r.test_id}`;
+    expect(t).toMatchObject({ adset_meta_id: r.adset, state: expect.stringMatching(/^(scheduled|testing)$/) }); // fails until Task 7 links the launched test and moves it out of launching
+  });
+
+  describe("the 22:00 run on 18:00 data", () => {
+    const plan = () => published([moveOf("pause", TEST), moveOf("pause", LOSER), moveOf("budget_increase", READY)]);
+
+    it("data from the 18:00 refresh is 240 minutes old at 22:00: the increase is blocked as stale, the pauses still run", async () => {
+      await plan();
+      await stampSync(brand, acct, at(D, "18:00"));
+      const c = countingFactory();
+      await cutoff(TEN, c.factory);
+      const rows = await actionsNow();
+      expect(byMove(rows, moveOf("pause", TEST)).execStatus).toBe("executed");
+      expect(byMove(rows, moveOf("pause", LOSER)).execStatus).toBe("executed");
+      const inc = byMove(rows, moveOf("budget_increase", READY));
+      expect(inc.execStatus).toBe("skipped");
+      expect(inc.skipReason).toMatch(/Stale structure data \(last good sync 240 min ago, limit 180 min\)/);
+      expect(c.writes.filter((w) => w.endsWith(`:${READY}`))).toEqual([]);
+    });
+
+    it.fails("the cutoff refreshes 240-minute-old data itself, then the increase runs", async () => {
+      await plan();
+      await stampSync(brand, acct, at(D, "18:00"));
+      await cutoff(TEN, countingFactory().factory);
+      expect(byMove(await actionsNow(), moveOf("budget_increase", READY)).execStatus).toBe("executed"); // fails until Task 13 refreshes stale data inside the cutoff
+    });
+  });
+
+  it.fails("an unchanged ad set with worse purchases since noon is not raised at 22:00", async () => {
+    await published([moveOf("pause", LOSER), moveOf("budget_increase", READY)]);
+    // after the plan was published, the ad set's purchases fall to nothing; the ad set itself is unchanged on Meta
+    await db()`update insights_daily set actions = '{"purchase":0}' where object_meta_id = ${READY}`;
+    try {
+      const c = countingFactory();
+      await cutoff(TEN, c.factory);
+      const inc = byMove(await actionsNow(), moveOf("budget_increase", READY));
+      expect({ execStatus: inc.execStatus, raised: c.writes.includes(`setDailyBudget:${READY}`) }).toEqual({ execStatus: expect.not.stringMatching(/^executed$/), raised: false }); // fails until Task 12 re-checks the profit maths at the cutoff
+    } finally {
+      await db()`update insights_daily set actions = '{"purchase":2}' where object_meta_id = ${READY}`;
+    }
+  });
+});

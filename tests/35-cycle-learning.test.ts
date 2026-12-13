@@ -4,7 +4,8 @@ import { at, cycleBrand, cycleSeed, setNow } from "./cycle-helpers";
 import { queueNotion } from "@/autopilot/notion-outbox";
 import { recordDecision } from "@/autopilot/decisions";
 import { COLLECTIONS, linkNotion, NotionHttpError, syncNotion, type NotionApi } from "@/autopilot/notion-sync";
-import { decisionEvidence } from "@/cycle/evidence";
+import { decisionEvidence, movesInputFor } from "@/cycle/evidence";
+import { allowedMoves } from "@/cycle/moves";
 import { publishMorningSummary } from "@/cycle/summary";
 import { runDailyLearning } from "@/cycle/learning";
 import type { DemoIds } from "@/demo/seed";
@@ -253,6 +254,33 @@ describe("daily learning", () => {
     expect(fake.pages.size).toBe(keys); // one page per stable key
     const stored = [...fake.pages.values()].map((p) => richText(p.props, "Key"));
     expect(new Set(stored).size).toBe(stored.length);
+  });
+
+  it.fails("planner and learning give the same verdict for PHP 4,000 and 12 purchases", async () => {
+    // the same change as the acceptance case, but Dec 9 brings 4 purchases: after Dec 7-9 is PHP 4,000 for 12 (before Dec 3-5: PHP 3,000 for 10).
+    // +PHP 1,000 for +2 purchases: PHP 500.00 per extra purchase, above the PHP 400.00 limit, yet it still earns contribution
+    const [prop] = await db()<{ id: string }[]>`
+      insert into proposals (brand_id, action, target_level, target_meta_id, params, rationale, rule_ref, proposed_by, input_hash, idempotency_key, status, executed_at)
+      values (${brand}, 'change_budget', 'adset', ${SCALE}, ${db().json({ new_daily_budget_minor: String(PHP(1200)) })}, 'Raise the winner', 'cycle:budget_increase', 'agent:cycle', 'h-lr-agree', 'lr:agree', 'executed', ${at("2026-12-06", "10:00")})
+      returning id`;
+    await db()`update insights_daily set actions = '{"purchase":4}' where brand_id = ${brand} and object_meta_id = ${SCALE} and date = '2026-12-09'`;
+    try {
+      // the planner (data synced at 07:30, fresh at 08:00): holds on the incremental cost per purchase
+      const planner = allowedMoves(await sys((tx) => movesInputFor(tx, brand, acct, at(D, "08:00"))));
+      expect(planner.holds.find((h) => h.subject === "Masterclass winner")?.reason).toMatch(/incremental cost per purchase PHP 500\.00 is above PHP 400\.00/);
+      expect(planner.moves.filter((m) => m.metaId === SCALE && m.kind === "budget_increase")).toEqual([]);
+
+      // learning, on the same change and the same windows
+      const d = await increase("cycle:agree", at("2026-12-06", "10:00"), at("2026-12-09", "10:00"));
+      await setNow(at(D, "23:00"));
+      await runDailyLearning(brand, at(D, "23:00"), { caller: "test" });
+      const row = await decisionRow(d.id);
+      expect(row.outcome).toMatchObject({ before: { purchases: 10 }, after: { spend: "PHP 4,000.00", purchases: 12 } });
+      expect(row.outcome_label).not.toBe("supported"); // fails until Task 11 gives learning the planner's verdict
+    } finally {
+      await db()`update insights_daily set actions = '{"purchase":3}' where brand_id = ${brand} and object_meta_id = ${SCALE} and date = '2026-12-09'`;
+      await db()`delete from proposals where id = ${prop.id}`;
+    }
   });
 
   it("a later plan sees the earlier lesson", async () => {

@@ -208,6 +208,24 @@ describe("evidence", () => {
     });
   });
 
+  it.fails("a structured previous budget written by the cycle is read back", async () => {
+    // the cycle itself raised the scaling ad set PHP 1,000 -> PHP 1,200 on Dec 10 and recorded the budgets as { dailyBudgetMinor }
+    const [prop] = await db()<{ id: string }[]>`
+      insert into proposals (brand_id, action, target_level, target_meta_id, params, rationale, rule_ref, proposed_by, input_hash, idempotency_key, status, executed_at)
+      values (${brand}, 'change_budget', 'adset', ${SCALE}, ${db().json({ new_daily_budget_minor: String(PHP(1200)) })}, 'Raise the winner', 'cycle:budget_increase', 'agent:cycle', 'h-ev-x', 'ev:cycle-x', 'executed', ${at("2026-12-10", "22:00")})
+      returning id`;
+    try {
+      await sys((tx) => recordDecision(tx, { brandId: brand, key: "cycle:x", kind: "increase", adAccountId: acct, adsetMetaId: SCALE, rationale: "Raise the winner",
+        oldValue: { dailyBudgetMinor: "100000" }, newValue: { dailyBudgetMinor: "120000" }, currency: "PHP", ruleRef: "cycle:budget_increase", status: "executed", proposalId: prop.id }));
+      const input = await sys((tx) => movesInputFor(tx, brand, acct, NOW));
+      expect(input.scaling.map((l) => l.adsetMetaId)).toEqual([SCALE]);
+      expect(input.scaling[0].previousBudgetMinor).toBe(100000n); // fails until Task 10 reads the structured { dailyBudgetMinor } shape
+    } finally {
+      await db()`delete from autopilot_decisions where brand_id = ${brand} and key = 'cycle:x'`;
+      await db()`delete from proposals where id = ${prop.id}`;
+    }
+  });
+
   it("without an authorization the bundle still returns, with holds only", async () => {
     await db()`update cycle_authorizations set revoked_at = now() where brand_id = ${brand} and revoked_at is null`;
     const e = await sys((tx) => decisionEvidence(tx, brand, acct, NOW));

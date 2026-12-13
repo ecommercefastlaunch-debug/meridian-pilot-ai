@@ -105,5 +105,18 @@ export function cycleSeed(brand: string, acct: string, ids: DemoIds, fetchedAt: 
       values (${brand}, ${`cand:${a.id}`}, 'drive', ${a.id}, ${ids.offers.masterclass}, ${acct}, ${name}, ${rank}, ${db().json(["Strong hook"])}, 'eligible')`;
     return a.id;
   };
-  return { insight, adset, discoveryTest, candidate };
+  /** An existing Page post ranked for the next test (source 'post'): a library asset plus the candidate that points at both. Returns the library asset id. */
+  const postCandidate = async (name: string, rank: number, postId: string) => {
+    const [a] = await db()<{ id: string }[]>`insert into library_assets (brand_id, kind, source, name, ad_account_meta_id) values (${brand}, 'post', 'page_post', ${name}, ${acct}) returning id`;
+    await db()`insert into discovery_candidates (brand_id, key, source, asset_id, post_id, offer_id, ad_account_meta_id, hook, rank, reasons, status)
+      values (${brand}, ${`post:${postId}`}, 'post', ${a.id}, ${postId}, ${ids.offers.masterclass}, ${acct}, ${name}, ${rank}, ${db().json(["Strong hook"])}, 'eligible')`;
+    return a.id;
+  };
+  return { insight, adset, discoveryTest, candidate, postCandidate };
+}
+
+/** Moves the demo ad account act_demo_ash (PHP, Asia/Manila) to this brand: an ad account maps to one brand only. */
+export async function secondAccount(brand: string): Promise<"act_demo_ash"> {
+  await db()`update asset_grants set brand_id = ${brand}, verification_status = 'verified' where kind = 'ad_account' and meta_id = 'act_demo_ash'`;
+  return "act_demo_ash";
 }
