@@ -11,7 +11,7 @@ import { applySnapshot, getStoredObject, stateHash } from "@/domain/objects";
 import { effectivePolicy, type Action } from "@/domain/policy";
 import { ApprovalError, createProposal, decideProposal, getProposal, type ProposalRow } from "@/domain/proposals";
 import { localTime } from "@/domain/slots";
-import { DiscoveryError, reconcileTests, testCreative } from "@/autopilot/discovery";
+import { candidateByKey, DiscoveryError, offeredCandidate, reconcileTests, testCreative } from "@/autopilot/discovery";
 import { recordDecision, type DecisionInput } from "@/autopilot/decisions";
 import { getSettings } from "@/autopilot/settings";
 import { LaunchError, requireStandingOwner, type StandingApproval } from "@/launch/batch";
@@ -19,7 +19,8 @@ import { executeFolderBatch } from "@/launch/publish";
 import { adapterForConnection } from "@/meta";
 import { MetaApiError } from "@/meta/errors";
 import { LaneDeferred } from "@/meta/lanes";
-import type { ObjectLevel } from "@/meta/types";
+import type { ObjectLevel, PagePost, PostGone } from "@/meta/types";
+import { postSource } from "@/reuse/post";
 import { activeAuthorization, cycleState, type CycleAuthorization } from "./authorization";
 import { MANILA, manilaAt, nextPlanLabel, slotFor } from "./clock";
 import { batchFootprint, expiredReason, FUNDING_DID_NOT_RUN, NOT_RUN_BY_CUTOFF, recoverDispatched, UNCONFIRMED_TITLE, withdrawAction, type ActionRef } from "./expire";
@@ -62,6 +63,7 @@ export const TESTS_STOPPED = "New tests are stopped";
 export { FUNDING_DID_NOT_RUN };
 export const NO_ROOM = "Not enough room in today's budget";
 export const CHANGED_ON_META = "Changed on Meta since the plan was made";
+export const LEGACY_ACTION = "This plan was made before creatives were tracked one by one; it will be offered again in the next plan";
 const AUTH_CHANGED = "This account's standing authorization changed or ended";
 
 const RUNNABLE = ["not_dispatched", "deferred"];
@@ -438,14 +440,50 @@ function receiptOf(c: RunCtx, a: PlanActionRow, p: ProposalRow, outcome: string,
   return { proposal_id: p.id, outcome, detail, meta_id: a.metaId, level: a.level, readback: p.result ?? null, at: c.now.toISOString() };
 }
 
+/**
+ * The candidate a launch action runs: its stored key, or for an action stored before keys existed, the key of the only
+ * candidate row of its post (a post) or asset (a Drive creative), when that row is offered. Anything else is null: an
+ * ambiguous action never picks "a candidate of that asset".
+ */
+export async function resolveCandidateKey(tx: Db, a: Pick<PlanActionRow, "brandId" | "candidateKey" | "assetId" | "postId" | "proposed">): Promise<string | null> {
+  if (a.candidateKey) return a.candidateKey;
+  const p = a.proposed ?? {};
+  const postId = a.postId ?? (typeof p.postId === "string" ? p.postId : null);
+  const assetId = a.assetId ?? (typeof p.assetId === "string" ? p.assetId : null);
+  const rows = postId
+    ? await tx<{ key: string; status: string }[]>`select key, status from discovery_candidates where brand_id = ${a.brandId} and source = 'post' and post_id = ${postId}`
+    : assetId
+      ? await tx<{ key: string; status: string }[]>`select key, status from discovery_candidates where brand_id = ${a.brandId} and source = 'drive' and asset_id = ${assetId}`
+      : [];
+  return rows.length === 1 && offeredCandidate(rows[0]) ? rows[0].key : null;
+}
+
 async function runLaunch(c: RunCtx, a: PlanActionRow, markSent: () => void): Promise<void> {
-  const assetId = a.assetId ?? ((a.proposed ?? {}).assetId as string | undefined) ?? null;
   const daily = minor((a.proposed ?? {}).dailyBudgetMinor) ?? a.spendImpactMinor;
-  if (!assetId) return settle(a, { status: "skipped", reason: "This creative is not ready to test" });
+  const key = await withSystem((tx) => resolveCandidateKey(tx, a));
+  if (!key) return settle(a, { status: "skipped", reason: LEGACY_ACTION });
+  // a post is read once with Meta before anything is made (a read, never a write), and the test is judged on that answer
+  let livePost: PagePost | PostGone | undefined;
+  const src = await withSystem(async (tx) => {
+    const cand = await candidateByKey(tx, c.brandId, key);
+    if (cand?.source !== "post" || !cand.asset_id || !cand.post_id) return null;
+    const post = await postSource(tx, c.brandId, cand.asset_id, cand.post_id);
+    const ctx = await accountContext(tx, c.brandId, c.plan.adAccountMetaId);
+    return post && ctx ? { pageId: post.pageId, postId: post.postId, connectionId: ctx.connectionId } : null;
+  });
+  if (src) {
+    try {
+      const adapter = await c.factory(src.connectionId, "read");
+      livePost = await adapter.getPost(src.pageId, src.postId);
+    } catch (e) {
+      if (e instanceof LaneDeferred || (e instanceof MetaApiError && (e.errorClass === "throttled" || e.errorClass === "transient"))) return settle(a, { status: "deferred", reason: (e as Error).message });
+      return settle(a, { status: "skipped", reason: `The post could not be checked with Meta: ${(e as Error).message}` });
+    }
+  }
   const standing: StandingApproval = { authorizationId: c.auth.id, adAccountId: c.plan.adAccountMetaId, approvedBy: c.auth.approved_by!, note: c.note, ruleRef: `cycle:${a.id}` };
   let made;
   try {
-    made = await withSystem((tx) => testCreative(tx, c.brandId, { assetId, dailyMinor: daily, key: a.idempotencyKey ?? `plan:${a.id}:v${c.plan.version}`, actor: "agent:cycle", startAt: a.startAt, standing }));
+    made = await withSystem((tx) => testCreative(tx, c.brandId, { candidateKey: key, dailyMinor: daily, key: a.idempotencyKey ?? `plan:${a.id}:v${c.plan.version}`, actor: "agent:cycle", startAt: a.startAt, standing, livePost }));
   } catch (e) {
     if (e instanceof DiscoveryError || e instanceof UserError) return settle(a, { status: "skipped", reason: e.message });
     throw e;

@@ -193,8 +193,7 @@ export async function submitPlan(tx: Db, brandId: string, input: PlanSubmission,
     const move = allowed.get(a.move_id);
     if (!move) { rejected.push({ move_id: a.move_id, reason: NOT_ALLOWED }); continue; }
     if (kept.has(a.move_id)) { rejected.push({ move_id: a.move_id, reason: "Listed twice" }); continue; }
-    const object = move.metaId ?? move.candidateKey;
-    if (object && (await disapprovedToday(tx, brandId, acct, object, move.kind, cycleDate))) { rejected.push({ move_id: a.move_id, reason: DISAPPROVED_TODAY }); continue; }
+    if (await moveDisapprovedToday(tx, brandId, acct, move, cycleDate)) { rejected.push({ move_id: a.move_id, reason: DISAPPROVED_TODAY }); continue; }
     kept.set(a.move_id, { move, note: a.note ?? null });
   }
   // drop moves whose funding is missing, until nothing changes (a dropped funder can strand another move)
@@ -512,6 +511,17 @@ const KIND_GROUP: Record<string, string[]> = {
   launch_test: ["launch_test", "schedule_test"],
   schedule_test: ["launch_test", "schedule_test"],
 };
+
+/**
+ * True when RD disapproved this move's object today (disapprovedToday). A launch is refused when its own candidate key or
+ * the asset or post under it was disapproved: a sibling candidate (another copy variant or offer of the same creative) or
+ * an action stored under the old id form (launch_test:<asset or post>) cannot bring a disapproved creative back.
+ */
+export async function moveDisapprovedToday(tx: Db, brandId: string, account: string, move: Pick<EvidenceMove, "kind" | "metaId" | "candidateKey" | "assetId" | "postId">, cycleDate: string): Promise<boolean> {
+  const objects = move.kind === "launch_test" ? [move.candidateKey, move.assetId, move.postId] : [move.metaId];
+  for (const object of objects) if (object && (await disapprovedToday(tx, brandId, account, object, move.kind, cycleDate))) return true;
+  return false;
+}
 
 /**
  * True when RD's latest choice on this object (an ad set or campaign id, a candidate key, or a creative's asset or post id) for

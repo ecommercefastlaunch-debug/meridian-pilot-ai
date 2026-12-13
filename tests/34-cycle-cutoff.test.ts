@@ -65,6 +65,12 @@ async function resetMeta() {
   await stampSync(brand, acct, at(D, "21:30"));
 }
 
+/** The key of launchAsset's top eligible candidate (the one the direct testCreative calls launch). */
+async function launchKey(): Promise<string> {
+  const [k] = await db()<{ key: string }[]>`select key from discovery_candidates where brand_id = ${brand} and asset_id = ${launchAsset} order by (status = 'eligible') desc, rank desc limit 1`;
+  return k.key;
+}
+
 const plans = () => sys((tx) => currentPlans(tx, brand, D));
 const moveOf = (kind: string, metaId?: string) => `${kind}:${metaId ?? ""}`;
 
@@ -737,7 +743,8 @@ describe("new tests at the cutoff", () => {
       expect(n).toEqual({ proposals: 0, approvals: 0, tests: 0 });
       // the launch path's own approval refuses too, not only the cutoff's check before it
       const [auth] = await db()<{ id: string; approved_by: string }[]>`select id, approved_by from cycle_authorizations where brand_id = ${brand} and revoked_at is null`;
-      await expect(sys((tx) => testCreative(tx, brand, { assetId: launchAsset, dailyMinor: PHP(300), key: "direct:owner-gone", actor: "agent:cycle",
+      const candidateKey = await launchKey();
+      await expect(sys((tx) => testCreative(tx, brand, { candidateKey, dailyMinor: PHP(300), key: "direct:owner-gone", actor: "agent:cycle",
         standing: { authorizationId: auth.id, adAccountId: acct, approvedBy: auth.approved_by, note: "n", ruleRef: "cycle:direct" } })))
         .rejects.toThrow("The owner who gave the standing authorization is no longer the owner");
       expect((await db()<{ n: number }[]>`select count(*)::int as n from discovery_tests where idempotency_key = 'direct:owner-gone'`)[0].n).toBe(0);
@@ -766,6 +773,51 @@ describe("new tests at the cutoff", () => {
       expect(n).toEqual({ tests: 0, approved: 0 });
     } finally {
       await db()`update variants set internal_screening = 'passed' where video_id = ${cand.video_id}`;
+    }
+  });
+
+  it("two candidates of one creative in one plan: only the approved one runs, with its own copy", async () => {
+    // a second passed copy variant of the same video and offer, newer than the first: two candidates of one library row
+    const [first] = await db()<{ key: string; video_id: string; variant_id: string; offer_id: string }[]>`
+      select key, video_id, variant_id, offer_id from discovery_candidates where brand_id = ${brand} and asset_id = ${launchAsset} and status = 'eligible' order by rank desc limit 1`;
+    const [second] = await db()<{ id: string; primary_text: string }[]>`
+      insert into variants (brand_id, video_id, offer_id, label, primary_text, headline, description, cta_type, language, claim_ids, internal_screening, screening, created_by)
+      select brand_id, video_id, offer_id, 'Sibling', 'A different opening line for the same video', headline, description, cta_type, language, claim_ids, 'passed', screening, 'test'
+      from variants where id = ${first.variant_id} returning id, primary_text`;
+    const [own] = await db()<{ primary_text: string }[]>`select primary_text from variants where id = ${first.variant_id}`;
+    const siblingKey = `drive:${first.video_id}:${second.id}:${first.offer_id}`;
+    // room for two new tests: the ready winner's slot is not funded today (the next case's beforeEach puts it back)
+    await db()`update discovery_tests set state = 'awaiting_attribution' where brand_id = ${brand} and idempotency_key = 'co:ready'`;
+    try {
+      await sys((tx) => refreshCandidates(tx, brand));
+      // the two siblings rank first today (earlier cases' launches moved the ranks of the other creatives)
+      await db()`update discovery_candidates set rank = 999 where brand_id = ${brand} and key in (${first.key}, ${siblingKey})`;
+      const ev = await sys((tx) => decisionEvidence(tx, brand, acct, NOON));
+      expect(ev.allowedMoves.map((m) => m.moveId)).toEqual(expect.arrayContaining([launchMoveId(first.key), launchMoveId(siblingKey)]));
+      const p = await published([moveOf("pause", TEST), moveOf("pause", LOSER), launchMoveId(first.key), launchMoveId(siblingKey)]);
+      await review(byMove(p.actions, launchMoveId(first.key)), "approve");
+      await review(byMove(p.actions, launchMoveId(siblingKey)), "disapprove");
+      const c = countingFactory();
+      await cutoff(TEN, c.factory);
+      const rows = await actionsNow();
+      const a = byMove(rows, launchMoveId(first.key));
+      expect(a.execStatus).toBe("executed");
+      expect(byMove(rows, launchMoveId(siblingKey)).execStatus).not.toBe("executed");
+      const r = a.receipt as { test_id: string; batch_id: string; ad: string };
+      const [t] = await db()<{ key: string; offer_id: string }[]>`select c.key, t.offer_id from discovery_tests t join discovery_candidates c on c.id = t.candidate_id where t.id = ${r.test_id}`;
+      expect(t).toEqual({ key: first.key, offer_id: first.offer_id });
+      const [it] = await db()<{ variant_id: string }[]>`select variant_id from schedule_items where batch_id = ${r.batch_id}`;
+      expect(it.variant_id).toBe(first.variant_id);
+      // the creative Meta got carries the approved candidate's own copy, never the newer sibling's
+      const creatives = await db()<{ message: string }[]>`select data->>'message' as message from demo_meta_state where kind = 'creative' and account_meta_id = ${acct}`;
+      expect(creatives.map((x) => x.message)).toContain(own.primary_text);
+      expect(creatives.map((x) => x.message)).not.toContain(second.primary_text);
+      const [n] = await db()<{ n: number }[]>`select count(*)::int as n from discovery_tests t join discovery_candidates c on c.id = t.candidate_id where c.key = ${siblingKey}`;
+      expect(n.n).toBe(0);
+    } finally {
+      await db()`delete from discovery_candidates where brand_id = ${brand} and key = ${siblingKey}`;
+      await db()`update variants set superseded_by = ${first.variant_id} where id = ${second.id}`;
+      await sys((tx) => refreshCandidates(tx, brand)); // the ranks as the rules give them
     }
   });
 });
@@ -897,9 +949,10 @@ describe("one sender, one clock (review fix round 1)", () => {
     const standing = { authorizationId: auth.id, adAccountId: acct, approvedBy: auth.approved_by, note: "n", ruleRef: "cycle:direct" };
     await setNow(TEN);
     const ROLLBACK = "rolled back on purpose";
+    const candidateKey = await launchKey();
     await expect(sys(async (tx) => {
       await tx`update meta_objects set status = 'PAUSED' where meta_id = ${TEST}`; // room for one more test
-      const { test } = await testCreative(tx, brand, { assetId: launchAsset, dailyMinor: PHP(300), key: "direct:standing-checks", actor: "agent:cycle", standing });
+      const { test } = await testCreative(tx, brand, { candidateKey, dailyMinor: PHP(300), key: "direct:standing-checks", actor: "agent:cycle", standing });
       // the batch goes back to waiting for approval, as before the cycle approved it
       const [b] = await tx<{ proposal_id: string }[]>`select proposal_id from schedule_batches where id = ${test.batch_id}`;
       await tx`update proposals set status = 'cancelled' where id = ${b.proposal_id}`;
@@ -1127,9 +1180,11 @@ describe("audit reproductions (finish-core step 1)", () => {
     const POST = "demo_page_rd_555";
     let LAUNCH_POST: string; // set once the brand exists
     let postAsset: string;
-    beforeEach(async () => {
+    beforeEach(async (ctx) => {
       LAUNCH_POST = launchMoveId(`post:${POST}:${ids.offers.masterclass}`);
-      postAsset = await cycleSeed(brand, acct, ids, at(D, "11:30")).postCandidate("Post only", 99, POST);
+      // the first case's post is gone on Meta (the library still lists it, as a sync before the deletion left it)
+      const unavailable = ctx.task.name.includes("Meta no longer returns");
+      postAsset = await cycleSeed(brand, acct, ids, at(D, "11:30")).postCandidate("Post only", 99, POST, { unavailable });
       // the finished test is already off (the next case's resetMeta turns it back on), so the account has room for a new test without a pause in the plan
       await db()`update demo_meta_state set data = data || '{"status":"PAUSED"}'::jsonb where meta_id = ${TEST}`;
       await db()`update meta_objects set status = 'PAUSED', effective_status = 'PAUSED' where meta_id = ${TEST}`;
@@ -1139,21 +1194,30 @@ describe("audit reproductions (finish-core step 1)", () => {
       await db()`delete from library_assets where id = ${postAsset}`;
     };
 
-    it("a post-only launch move is skipped at the cutoff and writes nothing", async () => {
+    it("a post Meta no longer returns is skipped at the cutoff and writes nothing", async () => {
       try {
         await published([LAUNCH_POST]);
         const c = countingFactory();
         await cutoff(TEN, c.factory);
-        expect(byMove(await actionsNow(), LAUNCH_POST)).toMatchObject({ execStatus: "skipped", skipReason: "This creative is not ready to test" });
+        const a = byMove(await actionsNow(), LAUNCH_POST);
+        expect(a.execStatus).toBe("skipped");
+        expect(a.skipReason).toContain("Meta no longer returns this post");
         expect(c.writes).toEqual([]);
       } finally { await dropPost(); }
     });
 
-    it.fails("a post-only launch move reaches the launch with its asset", async () => {
+    it("a post-only launch move reaches the launch with its asset", async () => {
       try {
         await published([LAUNCH_POST]);
-        await cutoff(TEN, countingFactory().factory);
-        expect(byMove(await actionsNow(), LAUNCH_POST).execStatus).toBe("executed"); // fails until Part 2 (brief step 7) keeps the asset id on the post-only path
+        const c = countingFactory();
+        await cutoff(TEN, c.factory);
+        const a = byMove(await actionsNow(), LAUNCH_POST);
+        expect(a.execStatus).toBe("executed");
+        const r = a.receipt as { test_id: string; ad: string };
+        const [t] = await db()`select source, source_ref from discovery_tests where id = ${r.test_id}`;
+        expect(t).toEqual({ source: "post", source_ref: POST });
+        expect(c.writes.filter((w) => w.startsWith("createCreative:"))).toHaveLength(1);
+        expect(c.writes.some((w) => w.startsWith("uploadVideo:") || w.startsWith("uploadImage:"))).toBe(false);
       } finally { await dropPost(); }
     });
   });

@@ -43,16 +43,26 @@ export interface Eligibility {
   variationSuggested: boolean;
 }
 
-/** The post behind a library row: the post itself, or the post a creative or ad shows. */
-export async function postSource(tx: Db, brandId: string, assetId: string): Promise<PostSource | null> {
+/**
+ * The post behind a library row: the post itself, or the post a creative or ad shows. With `wanted` (a candidate's own
+ * post id) that exact story is the post, and only when it is a story key of the row or a story one of its creatives
+ * shows; otherwise null, never another story of the same row.
+ */
+export async function postSource(tx: Db, brandId: string, assetId: string, wanted?: string | null): Promise<PostSource | null> {
   const [a] = await tx<{ id: string; kind: string; page_meta_id: string | null; details: Record<string, unknown>; thumbnail_url: string | null; thumbnail_key: string | null; name: string | null }[]>`
     select id, kind, page_meta_id, details, thumbnail_url, thumbnail_key, name from library_assets where id = ${assetId} and brand_id = ${brandId}`;
   if (!a) return null;
   const keys = await tx<{ key_kind: string; key_value: string }[]>`select key_kind, meta_key as key_value from library_asset_keys where asset_id = ${assetId}`.catch(() => []);
-  let postId = keys.find((k) => k.key_kind === "story")?.key_value ?? null;
   const creatives = await tx<{ creative_meta_id: string; ad_account_meta_id: string; effective_object_story_id: string | null; object_story_id: string | null }[]>`
     select creative_meta_id, ad_account_meta_id, effective_object_story_id, object_story_id from library_creatives where asset_id = ${assetId} and brand_id = ${brandId}`.catch(() => []);
-  postId = postId ?? creatives.find((c) => c.effective_object_story_id)?.effective_object_story_id ?? creatives.find((c) => c.object_story_id)?.object_story_id ?? null;
+  let postId: string | null;
+  if (wanted) {
+    const own = keys.some((k) => k.key_kind === "story" && k.key_value === wanted) || creatives.some((c) => c.effective_object_story_id === wanted || c.object_story_id === wanted);
+    postId = own ? wanted : null;
+  } else {
+    postId = keys.find((k) => k.key_kind === "story")?.key_value ?? null;
+    postId = postId ?? creatives.find((c) => c.effective_object_story_id)?.effective_object_story_id ?? creatives.find((c) => c.object_story_id)?.object_story_id ?? null;
+  }
   if (!postId) return null;
   // every creative in the brand that shows this post (an ad's creative can be reused in a new ad set)
   const same = await tx<{ creative_meta_id: string; ad_account_meta_id: string }[]>`
@@ -86,7 +96,7 @@ export async function checkEligibility(
   brandId: string,
   src: PostSource,
   s: { adAccountId: string; pageId: string; destinationUrl: string; optimizationGoal: string; placements: unknown; igId: string | null; specialAdCategory: string },
-  adapter: MetaAdapter | null,
+  adapter: Pick<MetaAdapter, "getPost"> | null,
 ): Promise<Eligibility> {
   const reasons: string[] = [];
   const notes: string[] = [];
@@ -151,16 +161,16 @@ export async function createReuseBatch(tx: Db, i: { brandId: string; userId: str
   return b.id;
 }
 
-/** Re-check every post row of a batch against its saved settings (after settings change, and before sending). */
-export async function recheckPosts(tx: Db, brandId: string, batchId: string, adapter: MetaAdapter | null): Promise<Eligibility[]> {
+/** Re-check every post row of a batch against its saved settings (after settings change, and before sending). Each row is its own post. */
+export async function recheckPosts(tx: Db, brandId: string, batchId: string, adapter: Pick<MetaAdapter, "getPost"> | null): Promise<Eligibility[]> {
   const [b] = await tx<{ template_id: string | null; source_asset_id: string | null; offer_id: string }[]>`select template_id, source_asset_id, offer_id from schedule_batches where id = ${batchId}`;
   if (!b?.template_id || !b.source_asset_id) return [];
   const [t] = await tx<{ ad_account_meta_id: string; page_meta_id: string; destination_url: string; optimization_goal: string; placements: unknown; ig_meta_id: string | null }[]>`select * from launch_templates where id = ${b.template_id}`;
   const [o] = await tx<{ special_ad_category: string }[]>`select special_ad_category from offers where id = ${b.offer_id}`;
-  const src = await postSource(tx, brandId, b.source_asset_id);
-  const items = await tx<{ id: string; status: string }[]>`select id, status from schedule_items where batch_id = ${batchId} and source_post_id is not null`;
+  const items = await tx<{ id: string; status: string; source_post_id: string }[]>`select id, status, source_post_id from schedule_items where batch_id = ${batchId} and source_post_id is not null`;
   const out: Eligibility[] = [];
   for (const it of items) {
+    const src = await postSource(tx, brandId, b.source_asset_id, it.source_post_id);
     if (!src) continue;
     const e = await checkEligibility(tx, brandId, src, { adAccountId: t.ad_account_meta_id, pageId: t.page_meta_id, destinationUrl: t.destination_url, optimizationGoal: t.optimization_goal, placements: t.placements, igId: t.ig_meta_id, specialAdCategory: o.special_ad_category }, adapter);
     await tx`update schedule_items set eligibility = ${tx.json(e as never)}, source_creative_id = ${e.reuseCreativeId} where id = ${it.id}`;

@@ -12,7 +12,8 @@ import { EVENT_ACTION_TYPE } from "@/domain/measurement";
 import { approvalSummary, approveDiscoveryBatch, approveStandingBatch, getFolderBatch, prepareItem, refreshReadiness, requireStandingOwner, saveFolderSettings, LaunchError, type StandingApproval } from "@/launch/batch";
 import { activeAuthorization, cycleState, type CycleAuthorization } from "@/cycle/authorization";
 import { CONFIRM_TEST_AMOUNT, TEST_ALLOCATION_PCT } from "@/cycle/moves";
-import { postSource } from "@/reuse/post";
+import { postSource, recheckPosts } from "@/reuse/post";
+import type { PagePost, PostGone } from "@/meta/types";
 import { currentEconomics, performance, thresholds, type Thresholds } from "./economics";
 import { getSettings, type AutopilotSettings } from "./settings";
 import { proposeChange } from "./act";
@@ -228,6 +229,8 @@ export function postFingerprint(p: { ctaType: string | null; ctaLink: string | n
  * plus the copy variant, for a Drive file without a video its library row's bytes (or id), for a Page post the
  * fingerprint of the synced post. Null when the source is not usable now (the video is not ready, the variant was
  * replaced or did not pass screening, the library row or the post is missing or unavailable): such a candidate is not offered.
+ * A Drive file without a video and without a content hash falls back to its library row id, which never changes, so such
+ * a version cannot show that the file was replaced.
  */
 export async function candidateVersion(tx: Db, brandId: string, c: Pick<Candidate, "source" | "asset_id" | "video_id" | "variant_id" | "post_id">): Promise<string | null> {
   if (c.source === "drive") {
@@ -297,6 +300,9 @@ export interface StartResult {
 }
 
 export class DiscoveryError extends Error {}
+
+/** The planned candidate's copy variant was replaced or no longer passes the claims check. */
+export const CREATIVE_CHANGED = "The creative changed after the plan";
 
 /**
  * Start up to `count` tests (null: fill every open slot). Must run inside a transaction: it takes a
@@ -387,7 +393,8 @@ export interface OneTestResult { test: TestRow; funded: boolean; constraint: str
  * budget has no room for it the test is queued with the reason, never funded beyond the allocation.
  */
 export async function testCreative(tx: Db, brandId: string, req: {
-  assetId: string; dailyMinor: bigint; key: string; actor: string;
+  /** The one candidate (discovery_candidates.key) the plan chose: never another candidate of the same asset. */
+  candidateKey: string; dailyMinor: bigint; key: string; actor: string;
   /** A future start chosen in the plan; the ad set's start_time on Meta. Null: 30 minutes from now. */
   startAt?: Date | null;
   /**
@@ -395,6 +402,8 @@ export async function testCreative(tx: Db, brandId: string, req: {
    * transaction or not created at all (no queueing, no waiting), and is approved by the owner who gave the authorization.
    */
   standing?: StandingApproval;
+  /** A post candidate's post as Meta returned it just before (the cutoff reads it once); a cycle post test is judged on it. */
+  livePost?: PagePost | PostGone;
 }): Promise<OneTestResult> {
   await tx`select pg_advisory_xact_lock(hashtextextended(${`autopilot:tests:${brandId}`}, 0))`;
   const s = await getSettings(tx, brandId);
@@ -419,21 +428,20 @@ export async function testCreative(tx: Db, brandId: string, req: {
     room = { ...(await slotView(tx, s)), currency: s.currency };
   }
   await refreshCandidates(tx, brandId, s);
-  const [c] = await tx<Candidate[]>`select id, key, source, asset_id, video_id, variant_id, post_id, offer_id, hook, rank::float as rank, reasons, status, blocked_reason
-    from discovery_candidates where brand_id = ${brandId} and asset_id = ${req.assetId} order by (status = 'eligible') desc limit 1`;
+  const c = await candidateByKey(tx, brandId, req.candidateKey);
   if (!c) throw new DiscoveryError("This creative is not ready to test: it needs an approved file or post and copy for an offer Autopilot may advertise");
   if (c.status === "testing") throw new DiscoveryError("This creative is already being tested");
   if (c.status === "blocked") throw new DiscoveryError(c.blocked_reason ?? "This creative is blocked from testing");
   if (c.status === "excluded") throw new DiscoveryError("You excluded this creative from testing");
   const fund = room.allocationMinor - room.committedMinor >= req.dailyMinor;
   if (req.standing && !fund) throw new DiscoveryError("Not enough room in today's budget");
-  const t = await createTest(tx, s, c, { key: req.key, actor: req.actor, launch: fund, policyKey: policy.versionKey, now, dailyMinor: req.dailyMinor, startAt: req.startAt ?? null, standing: req.standing });
+  const t = await createTest(tx, s, c, { key: req.key, actor: req.actor, launch: fund, policyKey: policy.versionKey, now, dailyMinor: req.dailyMinor, startAt: req.startAt ?? null, standing: req.standing, livePost: req.livePost });
   const constraint = fund ? null : `Queued: ${formatMoney(room.committedMinor, room.currency)} of the ${formatMoney(room.allocationMinor, room.currency)} testing budget is already committed, so it starts when a slot frees up`;
-  await audit(tx, { brandId, actor: req.actor, action: "autopilot.creative_test", target: t.id, detail: { asset: req.assetId, funded: fund, daily: req.dailyMinor.toString(), key: req.key } });
+  await audit(tx, { brandId, actor: req.actor, action: "autopilot.creative_test", target: t.id, detail: { candidate: c.key, asset: c.asset_id, post: c.post_id, funded: fund, daily: req.dailyMinor.toString(), key: req.key } });
   return { test: t, funded: fund, constraint, duplicate: false };
 }
 
-interface LaunchOpts { startAt?: Date | null; standing?: StandingApproval }
+interface LaunchOpts { startAt?: Date | null; standing?: StandingApproval; livePost?: PagePost | PostGone }
 
 async function createTest(tx: Db, s: AutopilotSettings, c: Candidate, o: { key: string; actor: string; launch: boolean; policyKey: string; now: Date; dailyMinor?: bigint } & LaunchOpts): Promise<TestRow> {
   if (!c.offer_id) throw new DiscoveryError("No in-scope offer for this creative");
@@ -449,7 +457,7 @@ async function createTest(tx: Db, s: AutopilotSettings, c: Candidate, o: { key: 
   let sourceRef = c.video_id ?? "";
   let hypothesis = "";
   if (c.source === "post") {
-    const src = await postSource(tx, s.brandId, c.asset_id!);
+    const src = c.asset_id && c.post_id ? await postSource(tx, s.brandId, c.asset_id, c.post_id) : null;
     if (!src) throw new DiscoveryError("The post behind this creative can no longer be found");
     pageId = src.pageId;
     destination = offer.approved_urls.find((u) => norm(u) === norm(src.ctaLink)) ?? null;
@@ -479,7 +487,7 @@ async function createTest(tx: Db, s: AutopilotSettings, c: Candidate, o: { key: 
       ${o.launch ? "launching" : "queued"}, ${o.launch ? "Creating the campaign, ad set and ad (paused until scheduled)" : "Waiting for a free test slot"}, ${o.key}, ${o.actor})
     returning *`;
   await tx`update discovery_candidates set status = 'testing' where id = ${c.id}`;
-  if (o.launch) await launchTest(tx, s, t, { pageId, igId: offer.default_ig_meta_id, destination, markets, policyKey: o.policyKey, now: o.now, startAt: o.startAt, standing: o.standing });
+  if (o.launch) await launchTest(tx, s, t, { pageId, igId: offer.default_ig_meta_id, destination, markets, policyKey: o.policyKey, now: o.now, startAt: o.startAt, standing: o.standing, livePost: o.livePost });
   return (await tx<TestRow[]>`select * from discovery_tests where id = ${t.id}`)[0];
 }
 
@@ -490,20 +498,39 @@ async function launchTest(tx: Db, s: AutopilotSettings, t: TestRow, o: { pageId:
   const requestedBy = o.standing ? "agent:cycle" : "agent:autopilot";
   let batchId: string;
   if (t.source === "post") {
-    const src = await postSource(tx, s.brandId, cand.asset_id!);
+    // the candidate's own post: the ad shows that exact story, never another story of the same library row
+    const src = cand.asset_id && cand.post_id ? await postSource(tx, s.brandId, cand.asset_id, cand.post_id) : null;
+    if (!src) throw new DiscoveryError("The post behind this creative can no longer be found");
     const [b] = await tx<{ id: string }[]>`insert into schedule_batches (brand_id, kind, source, requested_by, idempotency_key, name, offer_id, status, source_asset_id, purpose)
       values (${s.brandId}, 'reuse', 'folder', ${requestedBy}, ${`discovery:${t.id}`}, ${label}, ${t.offer_id}, 'awaiting_approval', ${cand.asset_id}, 'discovery') returning id`;
     batchId = b.id;
     await tx`insert into schedule_items (batch_id, brand_id, template_id, video_id, timezone, daily_budget_minor, currency, max_commitment_minor, status, status_reason, source_post_id, source_creative_id)
-      values (${b.id}, ${s.brandId}, null, null, 'UTC', 0, '', 0, 'draft', 'Checking the post', ${src!.postId}, ${src!.creatives.find((x) => x.adAccountId === t.ad_account_meta_id)?.creativeId ?? null})`;
+      values (${b.id}, ${s.brandId}, null, null, 'UTC', 0, '', 0, 'draft', 'Checking the post', ${src.postId}, ${src.creatives.find((x) => x.adAccountId === t.ad_account_meta_id)?.creativeId ?? null})`;
   } else {
     const [b] = await tx<{ id: string }[]>`insert into schedule_batches (brand_id, kind, template_id, template_version, source, requested_by, idempotency_key, name, offer_id, status, purpose)
       values (${s.brandId}, 'folder', null, null, 'folder', ${requestedBy}, ${`discovery:${t.id}`}, ${label}, ${t.offer_id}, 'awaiting_approval', 'discovery') returning id`;
     batchId = b.id;
-    await prepareItem(tx, b.id, cand.video_id!, "Autopilot discovery test");
+    // the candidate's own copy variant: checked first, so a changed one never sends the launch to the copywriter. Copy the
+    // claims check now gives to a person is pinned as it is: the approval refuses it with that more precise reason
+    if (cand.variant_id) {
+      const [v] = await tx<{ id: string }[]>`select id from variants where id = ${cand.variant_id} and video_id = ${cand.video_id} and superseded_by is null
+        and internal_screening in ('passed', 'needs_review')`;
+      if (!v) throw new DiscoveryError(CREATIVE_CHANGED);
+    }
+    const itemId = await prepareItem(tx, b.id, cand.video_id!, "Autopilot discovery test");
+    if (cand.variant_id && itemId) {
+      await tx`update schedule_items set variant_id = ${cand.variant_id} where id = ${itemId}`;
+      await refreshReadiness(tx, itemId);
+    }
   }
   await tx`update discovery_tests set batch_id = ${batchId}, updated_at = now() where id = ${t.id}`;
   await saveTestSettings(tx, s, t, batchId, { ...o, approvedBy: o.standing?.approvedBy });
+  if (o.standing && t.source === "post") {
+    // a cycle test is approved in this transaction, so the post is judged now on what Meta returned just before (a read)
+    if (!o.livePost) throw new DiscoveryError("The post could not be checked with Meta");
+    const live = o.livePost;
+    await recheckPosts(tx, s.brandId, batchId, { getPost: async () => live });
+  }
   const r = await tryApprove(tx, s, t.id, o.policyKey, { standing: o.standing, startAt: o.startAt });
   if (o.standing && r !== "approved") {
     // a cycle test is approved now or not at all: the caller's transaction rolls back and nothing is kept
@@ -1007,7 +1034,7 @@ export async function advanceTests(tx: Db, brandId: string): Promise<{ approved:
         let dest = offer.approved_urls[0];
         if (q.source === "post") {
           const [cand] = await tx<Candidate[]>`select * from discovery_candidates where id = ${q.candidate_id}`;
-          const src = await postSource(tx, brandId, cand.asset_id!);
+          const src = await postSource(tx, brandId, cand.asset_id!, cand.post_id);
           pageId = src!.pageId;
           dest = offer.approved_urls.find((u) => norm(u) === norm(src!.ctaLink)) ?? dest;
         }
