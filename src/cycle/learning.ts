@@ -37,7 +37,7 @@ const DAY_MS = 24 * 3_600_000;
 const BEFORE_DAYS = 3;
 /** Decisions that spent more: their label is the verdict stored on their increase record (increases.ts), never recomputed here. */
 const SCALING_KINDS = new Set(["increase", "promote"]);
-/** The record's status decides the label; only passed, held and reversed records carry a measured verdict. */
+/** The record's status decides the label; only passed, held and reversed records carry a measured verdict (a held record without one is inconclusive). */
 const RECORD_LABEL: Record<IncreaseStatus, Label> = { unresolved: "pending", passed: "supported", held: "contradicted", reversed: "contradicted", expired: "inconclusive" };
 export const UNCERTAINTY = "Observational comparison of the days before and after one change, with no control group. Other changes, seasonality and late conversions can move these numbers, so treat it as evidence, not proof.";
 
@@ -186,7 +186,8 @@ async function fromRecord(tx: Db, r: IncreaseRecord, s: AutopilotSettings, base:
   const c = r.currency;
   const fmt = (v: bigint | null) => (v === null ? null : formatMoney(v, c));
   const th = await recordThresholds(tx, r);
-  const label = RECORD_LABEL[r.status];
+  // held without an assessment (an outside edit, a missing baseline, a changed purchase event): nothing was measured
+  const label: Label = r.status === "held" && !r.assessment ? "inconclusive" : RECORD_LABEL[r.status];
   const windows: Record<string, unknown> = { changed_on: localDate(r.accountTimezone, r.effectiveAt), contribution_note: CONTRIBUTION_NOTE };
   let after: WindowFigures | null = null;
   if (r.baselineFrom && r.baselineTo && r.baselineSpendMinor !== null && r.baselinePurchases !== null) {

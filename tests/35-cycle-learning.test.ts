@@ -288,6 +288,23 @@ describe("daily learning", () => {
     expect(new Set(stored).size).toBe(stored.length);
   });
 
+  it("I9: an increase held without a measurement (its budget was changed afterwards) is labelled inconclusive, not contradicted", async () => {
+    const d = await increase("cycle:outside-edit", at("2026-12-06", "10:00"), at("2026-12-09", "10:00"));
+    // the budget is no longer what the increase set: the review holds it with no assessment
+    await db()`update meta_objects set daily_budget_minor = ${PHP(1500)} where meta_id = ${SCALE}`;
+    try {
+      await setNow(at(D, "23:00"));
+      await runDailyLearning(brand, at(D, "23:00"), { caller: "test" });
+      const [rec] = await db()<{ status: string; assessment: unknown }[]>`select status, assessment from increase_records where id = ${d.recordId}`;
+      expect(rec).toEqual({ status: "held", assessment: null });
+      const row = await decisionRow(d.id);
+      expect(row.outcome_label).toBe("inconclusive");
+      expect(row.outcome).toMatchObject({ increase_status: "held", verdict: null });
+    } finally {
+      await db()`update meta_objects set daily_budget_minor = ${PHP(1200)} where meta_id = ${SCALE}`;
+    }
+  });
+
   it("planner and learning give the same verdict for PHP 4,000 and 12 purchases", async () => {
     // the same change as the acceptance case, but Dec 9 brings 4 purchases: after Dec 7-9 is PHP 4,000 for 12 (before Dec 3-5: PHP 3,000 for 10).
     // +PHP 1,000 for +2 purchases: PHP 500.00 per extra purchase, above the PHP 400.00 limit, yet it still earns contribution
