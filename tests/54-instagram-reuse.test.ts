@@ -320,6 +320,7 @@ describe("more Instagram cases (J2 review)", () => {
     await runCutoff(brand, at(NEXT7, "22:00"), { caller: "test", factory: counting.factory });
     const a = await actionOf(p.id);
     expect(a).toMatchObject({ execStatus: "skipped", skipReason: IG_NOT_CHECKED });
+    expect(IG_NOT_CHECKED).toBe("The Instagram post could not be checked with Meta, so it was not sent. The next plan can offer it again.");
     expect(a.receipt).toMatchObject({ outcome: "skipped", detail: expect.stringContaining("Raw Meta text") });
     expect(counting.writes).toEqual([]);
   });

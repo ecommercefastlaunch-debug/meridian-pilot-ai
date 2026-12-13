@@ -36,7 +36,23 @@ import { beginRun, finishRun, type Caller } from "./runs";
 import { calendarFrom, earliestStart, maxCommitment, MIN_START_LEAD_MINUTES, START_PASSED } from "./calendar";
 
 /** Meta could not be asked about the post (not a throttle): the owner reads this; Meta's own text stays in the receipt. */
-export const POST_NOT_CHECKED = "The post could not be checked with Meta. It will be tried again.";
+export const POST_NOT_CHECKED = "The post could not be checked with Meta, so it was not sent. The next plan can offer it again.";
+/** Meta asked to wait, or was briefly unavailable (a throttle or a transient answer): the action is deferred; Meta's text stays in the receipt. */
+export const META_WAIT = "Meta asked Ads Pilot to wait, or was briefly unavailable, so this was not sent yet. A later run before 11:59 PM can still send it.";
+/** The object a change was planned on could not be read on Meta (not a throttle): nothing is sent; Meta's text stays in the receipt. */
+export const NOT_READ = "This could not be read on Meta, so nothing was sent. The next plan can offer it again.";
+/** A Meta error ended a claimed action before any write was sent; Meta's text stays in the receipt. */
+export const META_REFUSED = "Meta refused a step of this action before anything was changed, so it was not sent. Meta's answer is in the receipt.";
+/** A Meta error after a write may have started: the change may have applied; Meta's text stays in the receipt. */
+export const META_UNCONFIRMED = "Meta did not confirm this change. It may have applied, so it will not be sent again. Check it in Ads Manager.";
+/** Meta's answer kept for the receipt: bounded, control characters removed (said). */
+const metaReceipt = (e: unknown, outcome: string, now: Date) => ({ outcome, detail: said(e instanceof Error ? e.message : String(e)), at: now.toISOString() });
+/** A wait (throttle, transient answer or our own lane) that defers an action. */
+const isWait = (e: unknown) => e instanceof LaneDeferred || (e instanceof MetaApiError && (e.errorClass === "throttled" || e.errorClass === "transient"));
+/** Deferred with the fixed sentence when Meta asked to wait (its words in the receipt); our own lane's message is ours and shown as is. */
+const deferredBy = (e: unknown, now: Date): Finish => e instanceof MetaApiError
+  ? { status: "deferred", reason: META_WAIT, receipt: metaReceipt(e, "deferred", now) }
+  : { status: "deferred", reason: (e as Error).message };
 
 export { expireStalePlans } from "./expire";
 
@@ -365,8 +381,12 @@ async function runActionAt(run: RunCtx, a: PlanActionRow): Promise<void> {
   } catch (e) {
     const msg = e instanceof Error ? e.message : String(e);
     if (e instanceof LaneDeferred) return settle(action, { status: "deferred", reason: msg });
-    // after a write may have started, the outcome is unknown: never send it again
-    const f: Finish = sent ? { status: "ambiguous", reason: `Outcome unknown: ${msg}` } : { status: "failed", reason: msg };
+    // after a write may have started, the outcome is unknown: never send it again. Meta's own words stay in the receipt; an
+    // error of ours is shown as it is (no Meta text in it)
+    const meta = e instanceof MetaApiError;
+    const f: Finish = sent
+      ? { status: "ambiguous", reason: meta ? META_UNCONFIRMED : `Outcome unknown: ${msg}`, ...(meta ? { receipt: metaReceipt(e, "ambiguous", c.now) } : {}) }
+      : { status: "failed", reason: meta ? META_REFUSED : msg, ...(meta ? { receipt: metaReceipt(e, "failed", c.now) } : {}) };
     await settle(action, f);
     if (action.kind === "launch_test" && action.idempotencyKey) await follow(c.brandId, c.now, { key: action.idempotencyKey }, f.status);
   }
@@ -399,7 +419,9 @@ async function liveCheck(c: RunCtx, a: PlanActionRow): Promise<Finish | null> {
     live = await adapter.getObject(stored.level as ObjectLevel, stored.meta_id);
   } catch (e) {
     if (e instanceof MetaApiError && e.errorClass === "not_found") return { status: "skipped", reason: gone(a.level), invalidate: true };
-    if (e instanceof LaneDeferred || (e instanceof MetaApiError && (e.errorClass === "throttled" || e.errorClass === "transient"))) return { status: "deferred", reason: (e as Error).message };
+    if (isWait(e)) return deferredBy(e, c.now);
+    // Meta's own words stay in the receipt's bounded detail, never in the reason the owner reads
+    if (e instanceof MetaApiError) return { status: "skipped", reason: NOT_READ, receipt: metaReceipt(e, "skipped", c.now) };
     return { status: "skipped", reason: (e as Error).message };
   }
   if (live.status === "ARCHIVED" || live.status === "DELETED") {
@@ -518,13 +540,32 @@ async function runLaunch(c: RunCtx, a: PlanActionRow, markSent: () => void): Pro
     const [made] = await tx<{ batch_id: string | null; status: string | null }[]>`select t.batch_id, b.status from discovery_tests t left join schedule_batches b on b.id = t.batch_id
       where t.brand_id = ${c.brandId} and t.idempotency_key = ${testKey}`;
     let sent = false;
+    let footprint: { ids: string[]; unsure: string[] } | null = null;
     if (made) {
       const f = made.batch_id && ["awaiting_approval", "approved"].includes(made.status ?? "") ? await batchFootprint(tx, made.batch_id) : null;
       sent = !f || f.ids.length > 0 || f.unsure.length > 0;
+      footprint = f ?? (made.batch_id ? await batchFootprint(tx, made.batch_id) : null);
     }
     const why = cand && !sent ? await sourceCheck(tx, c.brandId, cand, a.assetVersion) : null;
-    return { cand, sent, why };
+    return { cand, sent, why, footprint };
   });
+  /**
+   * Meta refused the 10 PM read (not a throttle). Nothing of the test on Meta: skipped with the fixed sentence. Part of it already
+   * on Meta (an earlier attempt): never "skipped"; settled as unconfirmed (the ambiguous outcome), so the test is followed and
+   * its money stays held (M11). Meta's own words stay in the receipt.
+   */
+  const readRefused = async (e: MetaApiError, what: string, fixed: string) => {
+    if (!pre.sent) return settle(a, { status: "skipped", reason: fixed, receipt: metaReceipt(e, "skipped", c.now) });
+    const named = pre.footprint ? [...pre.footprint.ids, ...pre.footprint.unsure.map((k) => `${k} (unknown)`)].join(", ") : "";
+    const reason = `${what} could not be checked with Meta after part of this test was created${named ? ` (${named})` : ""}; it will not be sent again. Check it in Ads Manager.`;
+    await settle(a, { status: "ambiguous", reason, receipt: metaReceipt(e, "ambiguous", c.now) });
+    await follow(c.brandId, c.now, { key: testKey }, "ambiguous");
+    await withSystem((tx) => raiseAlert(tx, {
+      brandId: c.brandId, severity: "warning", kind: "cycle_unconfirmed", title: UNCONFIRMED_TITLE,
+      body: `Tonight's test launch was not finished: ${what.toLowerCase()} could not be checked with Meta after part of the test was created. Ads Pilot will not send it again or remove it. Check it in Ads Manager.`,
+      dedupeKey: `cycle_unconfirmed:${a.id}`, adAccountMetaId: c.plan.adAccountMetaId, link: "/autopilot", evidence: { planId: c.plan.id, actionId: a.id, created: pre.footprint?.ids ?? [], unsure: pre.footprint?.unsure ?? [] },
+    }));
+  };
   if (pre.why) return settle(a, { status: "skipped", reason: pre.why });
   // a post is read once with Meta before anything is made (a read, never a write), and the test is judged on that answer
   let livePost: PagePost | PostGone | undefined;
@@ -540,9 +581,9 @@ async function runLaunch(c: RunCtx, a: PlanActionRow, markSent: () => void): Pro
       const adapter = await c.factory(src.connectionId, "read");
       livePost = await adapter.getPost(src.pageId, src.postId);
     } catch (e) {
-      if (e instanceof LaneDeferred || (e instanceof MetaApiError && (e.errorClass === "throttled" || e.errorClass === "transient"))) return settle(a, { status: "deferred", reason: (e as Error).message });
+      if (isWait(e)) return settle(a, deferredBy(e, c.now));
       // Meta's own words stay in the receipt's bounded detail, never in the reason the owner reads
-      if (e instanceof MetaApiError) return settle(a, { status: "skipped", reason: POST_NOT_CHECKED, receipt: { outcome: "skipped", detail: said(e.message), at: c.now.toISOString() } });
+      if (e instanceof MetaApiError) return readRefused(e, "The post", POST_NOT_CHECKED);
       throw e; // not Meta's answer: a fault of ours, surfaced as one
     }
     if (!pre.sent) {
@@ -572,8 +613,8 @@ async function runLaunch(c: RunCtx, a: PlanActionRow, markSent: () => void): Pro
       const adapter = await c.factory(ig.connectionId, "read");
       liveMedia = await adapter.getInstagramMedia(ig.media.igUserId, ig.media.pageId, ig.media.mediaId);
     } catch (e) {
-      if (e instanceof LaneDeferred || (e instanceof MetaApiError && (e.errorClass === "throttled" || e.errorClass === "transient"))) return settle(a, { status: "deferred", reason: (e as Error).message });
-      if (e instanceof MetaApiError) return settle(a, { status: "skipped", reason: IG_NOT_CHECKED, receipt: { outcome: "skipped", detail: said(e.message), at: c.now.toISOString() } });
+      if (isWait(e)) return settle(a, deferredBy(e, c.now));
+      if (e instanceof MetaApiError) return readRefused(e, "The Instagram post", IG_NOT_CHECKED);
       throw e;
     }
     if (!pre.sent) {
@@ -639,7 +680,7 @@ async function runLaunch(c: RunCtx, a: PlanActionRow, markSent: () => void): Pro
       if (made.ids.length || made.unsure.length) return unconfirmed(made, (e as Error).message);
       // nothing reached Meta: executeFolderBatch put the batch back to approved. No job sends it: only a later cutoff
       // call, under the same key, before 11:59 PM; at expiry the test and its batch are withdrawn.
-      return settle(a, { status: "deferred", reason: (e as Error).message, proposalId: b.proposal_id });
+      return settle(a, { ...deferredBy(e, c.now), proposalId: b.proposal_id });
     }
     throw e;
   }
@@ -653,7 +694,8 @@ async function runLaunch(c: RunCtx, a: PlanActionRow, markSent: () => void): Pro
     const made = await withSystem((tx) => batchFootprint(tx, b.id));
     if (made.ids.length) return unconfirmed(made, out.detail, out.stillOn);
   }
-  if (out.status === "failed") return settleLaunch({ status: "failed", reason: out.detail, proposalId: b.proposal_id, receipt: await receipt(out.status, out.detail) });
+  // the owner reads a fixed sentence when the failure carries Meta's own words (out.owner); the full detail is in the receipt
+  if (out.status === "failed") return settleLaunch({ status: "failed", reason: out.owner ?? out.detail, proposalId: b.proposal_id, receipt: await receipt(out.status, out.detail) });
   // held, stale or missed: nothing reached Meta; settle withdraws the test so nothing else sends it later
   return settle(a, { status: "skipped", reason: out.detail, proposalId: b.proposal_id });
 }

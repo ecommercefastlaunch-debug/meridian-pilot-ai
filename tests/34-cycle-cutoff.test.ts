@@ -20,7 +20,8 @@ import { CYCLE_ACTIONS, saveCycleAuthorization, type CycleAuthorization } from "
 import { decisionEvidence } from "@/cycle/evidence";
 import { currentPlans, editAction, publishPlans, reviewAction, submitPlan, type PlanActionRow } from "@/cycle/plans";
 import { refreshData } from "@/cycle/refresh";
-import { CUTOFF_DEADLINE_MS, eligibleActions, expireStalePlans, runApprovedNow, runCutoff } from "@/cycle/cutoff";
+import { CUTOFF_DEADLINE_MS, eligibleActions, expireStalePlans, META_WAIT, NOT_READ, runApprovedNow, runCutoff } from "@/cycle/cutoff";
+import { CYCLE_MISSED_START, executeFolderBatch, LAUNCH_AD_REFUSED } from "@/launch/publish";
 import { cutoffSyncFactory, ensureFresh, SyncWriteRefused } from "@/cycle/freshness";
 import { withdrawAction } from "@/cycle/expire";
 import { reconcileUnknownWrites } from "@/cycle/unknown-writes";
@@ -431,6 +432,9 @@ describe("the 10 PM cutoff", () => {
     await cutoff(TEN, busy.factory);
     let rows = await actionsNow();
     expect(byMove(rows, moveOf("pause", LOSER)).execStatus).toBe("deferred");
+    // Part 2 final M5: a fixed sentence; Meta's own words only in the receipt
+    expect(byMove(rows, moveOf("pause", LOSER))).toMatchObject({ skipReason: META_WAIT, receipt: { outcome: "deferred", detail: "Meta asked us to slow down" } });
+    expect(META_WAIT).toBe("Meta asked Ads Pilot to wait, or was briefly unavailable, so this was not sent yet. A later run before 11:59 PM can still send it.");
     expect(byMove(rows, moveOf("budget_increase", READY))).toMatchObject({ execStatus: "not_dispatched", skipReason: null });
     expect(busy.writes).toEqual([]);
     const [run] = await db()<{ status: string }[]>`select status from cycle_runs where brand_id = ${brand} and routine = 'cutoff'`;
@@ -616,6 +620,33 @@ describe("the 10 PM cutoff", () => {
     } finally {
       await sys((tx) => resumeAutomation(tx, brand, owner.id));
     }
+  });
+
+  it("Part 2 final M5: an object Meta refuses to read is skipped with a fixed sentence; Meta's own words only in the receipt", async () => {
+    await published([moveOf("pause", LOSER)]);
+    const raw = "(#10) Raw Meta text https://graph.example/x access_token=abc";
+    const h = hookFactory((prop, args) => { if (prop === "getObject" && args[1] === LOSER) throw new MetaApiError("permission", raw, { code: 10 }); });
+    await cutoff(TEN, h.factory);
+    const a = byMove(await actionsNow(), moveOf("pause", LOSER));
+    expect(a).toMatchObject({ execStatus: "skipped", skipReason: NOT_READ, receipt: { outcome: "skipped", detail: expect.stringContaining("Raw Meta text") } });
+    expect(NOT_READ).toBe("This could not be read on Meta, so nothing was sent. The next plan can offer it again.");
+    expect(h.writes).toEqual([]);
+  });
+
+  it("Part 2 final M5: a daily-cycle launch that reaches its start too late never asks for a new start time", async () => {
+    const launch = await launchMove();
+    await published([moveOf("pause", TEST), launch]);
+    // the first attempt is deferred after its test and batch were prepared (nothing on Meta)
+    const lane = countingFactory({ fail: { [acct]: () => new LaneDeferred(`meta:${acct}`, Date.now() + 60_000, "Meta asked us to wait") } });
+    await cutoff(TEN, lane.factory);
+    const a = byMove(await actionsNow(), launch);
+    expect(a.execStatus).toBe("deferred");
+    const [b] = await db()<{ id: string; version: number }[]>`select b.id, b.version from discovery_tests t join schedule_batches b on b.id = t.batch_id where t.brand_id = ${brand} and t.idempotency_key = ${a.idempotencyKey}`;
+    // its 10:30 PM start is 5 minutes away when the batch is about to be sent
+    await setNow(at(D, "22:25"));
+    const out = await executeFolderBatch(b.id, b.version, countingFactory().factory);
+    expect(out).toMatchObject({ status: "missed", detail: CYCLE_MISSED_START });
+    expect(out.detail).not.toMatch(/Choose a new start time/);
   });
 
   it("a plan not run by 23:59 expires", async () => {
@@ -1617,7 +1648,13 @@ describe("test lifecycle (finish-core)", () => {
 
   it("a failed second object: the test fails, frees its slot once, and is never sent again", async () => {
     await DemoAdapter.injectFault(db(), "adset", { type: "write_invalid", op: "createAdSet", times: 1, message: "Invalid targeting" });
-    await published([moveOf("pause", TEST), await launchMove()]); const c = countingFactory(); await cutoff(TEN, c.factory);
+    const move = await launchMove();
+    await published([moveOf("pause", TEST), move]); const c = countingFactory(); await cutoff(TEN, c.factory);
+    // Part 2 final M5: the owner reads a fixed sentence; Meta's own words are in the receipt only
+    const failed = byMove(await actionsNow(), move);
+    expect(failed).toMatchObject({ execStatus: "failed", skipReason: LAUNCH_AD_REFUSED });
+    expect(failed.skipReason).not.toContain("Invalid targeting");
+    expect((failed.receipt as { detail: string }).detail).toContain("Invalid targeting");
     const [t] = await db()`select id, state from discovery_tests where brand_id = ${brand} and created_by = 'agent:cycle' order by created_at desc limit 1`;
     expect(t.state).toBe("failed");
     const [auth] = await db()<CycleAuthorization[]>`select * from cycle_authorizations where brand_id = ${brand} and revoked_at is null`;

@@ -11,6 +11,7 @@ import { revalidatePlans } from "@/cycle/revalidate";
 import { DemoAdapter } from "@/meta/demo-adapter";
 import type { AdapterFactory } from "@/domain/executor";
 import { LaneDeferred } from "@/meta/lanes";
+import { MetaApiError } from "@/meta/errors";
 import { advanceTests } from "@/autopilot/discovery";
 
 /**
@@ -269,6 +270,30 @@ describe("a changed or missing source removes the launch", () => {
     expect((await db()`select count(*)::int as n from budget_reservations r join schedule_batches b on b.proposal_id = r.proposal_id
       where b.id = ${t.batch_id} and r.status = 'held'`)[0].n).toBe(0);
     expect(c.writes).toEqual([]);
+  });
+
+  it("Part 2 final M11: a refused post read on a retry whose test is partly on Meta settles as unconfirmed, never skipped", async () => {
+    const lane = () => countingFactory({ fail: { [acct]: () => new LaneDeferred(`meta:${acct}`, Date.now() + 60_000, "Meta asked us to wait") } });
+    const DAY = "2026-12-31";
+    const a = await planned("demo_page_rd_931", DAY);
+    await cutoff(at(DAY, "22:00"), lane().factory);
+    expect((await actionOf(a.id)).execStatus).toBe("deferred");
+    const [u] = await db()<{ id: string; batch_id: string; proposal_id: string; launch_id: string; tenant_id: string }[]>`
+      select t.id, t.batch_id, b.proposal_id, b.launch_id, br.tenant_id from discovery_tests t join schedule_batches b on b.id = t.batch_id join brands br on br.id = b.brand_id
+      where t.brand_id = ${brand} and t.idempotency_key = ${a.idempotencyKey}`;
+    // an earlier attempt's campaign is on Meta, recorded with its money
+    await db()`insert into launch_steps (launch_id, brand_id, step_key, status, meta_id, client_ref) values (${u.launch_id}, ${brand}, 'campaign', 'done', 'demo_c_m11', 'seed')`;
+    await db()`insert into budget_reservations (brand_id, tenant_id, proposal_id, ad_account_meta_id, currency, daily_delta_minor, account_date, status)
+      values (${brand}, ${u.tenant_id}, ${u.proposal_id}, ${acct}, 'PHP', ${PHP(300)}, ${DAY}, 'held')`;
+    const refused = countingFactory({ fail: { demo_page_rd: () => new MetaApiError("permission", "(#10) Raw Meta text", { code: 10 }) } });
+    await cutoff(at(DAY, "22:05"), refused.factory);
+    const after = await actionOf(a.id);
+    expect(after).toMatchObject({ execStatus: "ambiguous", skipReason: "The post could not be checked with Meta after part of this test was created (demo_c_m11); it will not be sent again. Check it in Ads Manager." });
+    expect(after.receipt).toMatchObject({ outcome: "ambiguous", detail: expect.stringContaining("Raw Meta text") });
+    const [t] = await db()<{ state: string }[]>`select state from discovery_tests where id = ${u.id}`;
+    expect(t.state).not.toBe("cancelled");
+    expect((await db()`select count(*)::int as n from budget_reservations where proposal_id = ${u.proposal_id} and status = 'held'`)[0].n).toBe(1);
+    expect(refused.writes).toEqual([]);
   });
 
   it("a launch that fails on its retry with nothing on Meta has its prepared test withdrawn; with something on Meta it is kept and its money held", async () => {

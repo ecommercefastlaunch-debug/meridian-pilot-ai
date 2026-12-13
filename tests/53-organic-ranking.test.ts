@@ -385,7 +385,7 @@ describe("the exploration route is for published content with no ranking yet", (
     expect(counting.reads).toContain("getPost:demo_page_rd");
     const after = toAction((await db()`select * from plan_actions where id = ${a.id}`)[0] as never);
     expect(after).toMatchObject({ execStatus: "skipped", skipReason: POST_NOT_CHECKED });
-    expect(POST_NOT_CHECKED).toBe("The post could not be checked with Meta. It will be tried again.");
+    expect(POST_NOT_CHECKED).toBe("The post could not be checked with Meta, so it was not sent. The next plan can offer it again.");
     expect(after.skipReason).not.toContain("Raw Meta text");
     expect(after.receipt).toMatchObject({ outcome: "skipped", detail: expect.stringContaining("Raw Meta text") });
     expect(counting.writes).toEqual([]);

@@ -37,7 +37,7 @@ export const igNotMapped = (who: string) => `This Instagram post belongs to ${wh
 /** The account is the brand's, but not the one linked to the Page the ad runs under. */
 export const igNotLinked = (who: string) => `This Instagram post belongs to ${who}, which is not linked to the Page this ad runs under`;
 /** Meta could not be asked about the media (not a throttle): the owner reads this; Meta's own text stays in the receipt. */
-export const IG_NOT_CHECKED = "The Instagram post could not be checked with Meta. It will be tried again.";
+export const IG_NOT_CHECKED = "The Instagram post could not be checked with Meta, so it was not sent. The next plan can offer it again.";
 
 export interface InstagramSource {
   /** organic_posts.id */

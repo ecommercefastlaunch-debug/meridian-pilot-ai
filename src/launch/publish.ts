@@ -47,7 +47,20 @@ export interface FolderPlan extends LaunchPlan {
  * `ambiguous`: the failure was a lost answer (MetaApiError class ambiguous), or pausing back a launch that was switched on
  * failed, so something may be live. `stillOn` names the objects a failed pause-back may have left on.
  */
-type Outcome = { status: string; detail: string; ambiguous?: boolean; stillOn?: string[] };
+type Outcome = { status: string; detail: string; ambiguous?: boolean; stillOn?: string[]; owner?: string };
+
+/**
+ * Fixed sentences the daily cycle shows the owner when a failure's detail carries Meta's own words (Part 2 final M5); the
+ * detail itself goes to the receipt.
+ */
+export const LAUNCH_CHECKS_FAILED = "The pre-launch checks did not pass, so nothing was sent to Meta. The receipt says which.";
+export const LAUNCH_AD_REFUSED = "Meta did not accept the ad, so nothing was switched on. Meta's answer is in the receipt.";
+export const LAUNCH_PART_REFUSED = "Not everything was created on Meta as approved, so nothing was switched on. Meta's answer is in the receipt.";
+export const LAUNCH_STEP_REFUSED = "Meta refused a step of this launch, so nothing was switched on. Meta's answer is in the receipt.";
+export const LAUNCH_SWITCH_REFUSED = "Meta refused a step of the switch-on, so everything was paused again. Meta's answer is in the receipt.";
+/** A daily-cycle launch whose start came within 10 minutes before it reached Meta: never "choose a new start time" (the plan set it). */
+export const CYCLE_MISSED_START = "Its start time was less than 10 minutes away when it was about to be sent, so nothing was sent. The next plan can offer it again.";
+const owned = (o: Outcome, owner: string): Outcome => ({ ...o, owner });
 
 /** Why a launch that is not the daily cycle's failed when Meta's answer to switching it on was lost. */
 export const LOST_SWITCH_ON = "Meta did not confirm the switch-on. It may be live: check it in Ads Manager.";
@@ -138,7 +151,9 @@ export async function executeFolderBatch(batchId: string, version: number, facto
 
     // never activate late: a start that passed while the Mac was offline asks for a new time
     if (t.start_at.getTime() - now.getTime() < 10 * 60_000 && p.status === "approved") {
-      const reason = `The start time (${t.start_at.toISOString()}) passed before the ads reached Meta, for example while the Mac was asleep. Nothing was sent. Choose a new start time and approve again.`;
+      // a daily-cycle launch's start is the reviewed one (never chosen again here): the next plan offers the creative again
+      const reason = batch.requested_by === "agent:cycle" ? CYCLE_MISSED_START
+        : `The start time (${t.start_at.toISOString()}) passed before the ads reached Meta, for example while the Mac was asleep. Nothing was sent. Choose a new start time and approve again.`;
       for (const it of items) await itemTo(tx, it.id, batch.brand_id, "review_pending", reason);
       await tx`update proposals set status = 'cancelled', status_reason = 'Missed start' where id = ${p.id}`;
       await tx`update schedule_batches set status = 'awaiting_approval', proposal_id = null, version = version + 1, updated_at = now() where id = ${batchId}`;
@@ -174,18 +189,23 @@ export async function executeFolderBatch(batchId: string, version: number, facto
     const checked = await prepareLaunch(launchId, factory);
     if (checked.status !== "ready") {
       const why = checked.missing ?? checked.checks.filter((c) => !c.ok).map((c) => c.detail).join("; ");
-      return await failBatch(batch, p, items, `Pre-launch checks failed: ${why}`, false);
+      return owned(await failBatch(batch, p, items, `Pre-launch checks failed: ${why}`, false), LAUNCH_CHECKS_FAILED);
     }
     const res = await createSharedLaunch(launchId, adapter);
     created = res;
     const okAds = Object.entries(res.ads).filter(([, r]) => r.ok);
-    if (!okAds.length) return await failBatch(batch, p, items, `Meta accepted none of the ads: ${Object.values(res.ads).map((r) => r.error).filter(Boolean).join("; ") || res.problems.join("; ")}`, false, res, adapter);
+    if (!okAds.length) return owned(await failBatch(batch, p, items, `Meta accepted none of the ads: ${Object.values(res.ads).map((r) => r.error).filter(Boolean).join("; ") || res.problems.join("; ")}`, false, res, adapter), LAUNCH_AD_REFUSED);
 
     let activated = false;
     const problems = [...res.problems];
     // part of the batch was not created, or the paused read-back (budget, start, end, status, targeting) did not match what was
     // approved: nothing is switched on, and the batch fails saying which, never reported as scheduled (the drafts stay paused)
-    if (activationEnabled() && problems.length) return await failBatch(batch, p, items, `${notSwitchedOn(problems, res)} Nothing was switched on.`, false, res, adapter);
+    if (activationEnabled() && problems.length) {
+      const out = await failBatch(batch, p, items, `${notSwitchedOn(problems, res)} Nothing was switched on.`, false, res, adapter);
+      // Meta's own words (a refused ad or ad set) go to the receipt; a read-back difference is our own sentence and is shown
+      const metaWords = problems.some((x) => x.startsWith(NOT_CREATED)) || Object.values(res.ads).some((r) => !r.ok && r.error);
+      return metaWords ? owned(out, LAUNCH_PART_REFUSED) : out;
+    }
     if (activationEnabled() && problems.length === 0) {
       // a stop pressed while the launch was being created wins: everything stays paused and the batch fails saying why (I2)
       const stop = await switchOnStop(batch.brand_id, t.ad_account_meta_id, { requestedBy: batch.requested_by, approvedBy: batch.approved_by, authorizationId: opts.authorizationId });
@@ -266,7 +286,8 @@ export async function executeFolderBatch(batchId: string, version: number, facto
       // Meta refused a step of the switch-on (or its read-back): what was already switched on is paused again, and only
       // what Meta confirms paused is reported so
       const stillOn = await pauseBack(adapter, created, t.existing_adset_meta_id);
-      return pausedBackFail(batch, p, items, `Switching on failed: ${(err as Error).message.slice(0, 300)}.`, stillOn, launchId);
+      const out = await pausedBackFail(batch, p, items, `Switching on failed: ${(err as Error).message.slice(0, 300)}.`, stillOn, launchId);
+      return stillOn.length ? out : owned(out, LAUNCH_SWITCH_REFUSED);
     }
     // a lost answer keeps the money counted only where something follows it up: a launch made by the daily cycle
     // (followUnknownLaunches / reconcileTests). Any other launch fails and releases it, saying what may have happened.
@@ -274,7 +295,8 @@ export async function executeFolderBatch(batchId: string, version: number, facto
     const message = ambiguous && !followed && switchingOn
       ? LOST_SWITCH_ON
       : `${(err as Error).message}${ambiguous ? ". The outcome of the last step is unknown: check Ads Manager before launching again." : ""}`;
-    return failBatch(batch, p, items, message, !ambiguous, undefined, undefined, followed ? { ambiguous: true, launchId } : undefined);
+    const out = await failBatch(batch, p, items, message, !ambiguous, undefined, undefined, followed ? { ambiguous: true, launchId } : undefined);
+    return err instanceof MetaApiError && !ambiguous ? owned(out, LAUNCH_STEP_REFUSED) : out;
   }
 }
 
