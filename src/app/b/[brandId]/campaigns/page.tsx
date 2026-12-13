@@ -12,6 +12,10 @@ import { SortHeader } from "@/ui/sort-header";
 import { FIRST_DIR, loadCampaigns, resultOf, SORT_KEYS, sortCampaigns, statusOf, type CampaignRow, type SortDir, type SortKey, type StatusKey } from "@/ui/campaign-data";
 import { readScope } from "@/ui/scope";
 import { money, num, pct, when } from "@/ui/format";
+import { appNow } from "@/lib/clock";
+import type { Db } from "@/lib/db";
+import { sourceLine } from "@/cycle/numbers";
+import { campaignLines, SEE_EVIDENCE, type CampaignLine } from "@/ui/campaign-decisions";
 
 const EXTRA = {
   budget: "Daily budget",
@@ -40,8 +44,10 @@ export default async function Campaigns({ params, searchParams }: { params: Prom
   const status = (["active", "paused", "issues"] as const).find((s) => s === sp.status) ?? null;
   const cols = new Set((Array.isArray(sp.col) ? sp.col : sp.col ? sp.col.split(",") : []).filter((c): c is Extra => c in EXTRA));
 
-  const { rows, launches, refresh, from } = await brandRead(brandId, async (tx) => ({
+  const { rows, launches, refresh, from, lines, source } = await brandRead(brandId, async (tx) => ({
     from: await historyFrom(tx, brandId, scope.accountIds),
+    // each campaign's last increase and its stored result (read only), and where the figures come from
+    ...(await increaseLines(tx, brandId, scope.accountIds)),
     rows: await loadCampaigns(tx, brandId, scope.accountIds, scope.w.since, scope.w.until),
     refresh: await refreshState(tx, scope.accountIds),
     launches: await tx<{ id: string; status: string; missing_input: string | null; daily_budget_minor: bigint | null; currency: string | null; created_at: Date; name: string | null; proposal_id: string | null; proposal_status: string | null }[]>`
@@ -77,6 +83,7 @@ export default async function Campaigns({ params, searchParams }: { params: Prom
           <p className="mt-1 text-[14px] text-ink-soft">
             {scope.rangeLabel} · {scope.tz ?? "UTC"} · stored data, Meta-attributed. Imported campaigns stay monitor-only until an owner opts them in.
           </p>
+          <p className="mt-1 text-[13px] text-ink-soft">{source}</p>
           <HistoryNote from={from} since={scope.w.since} />
         </div>
         <div className="flex flex-wrap items-center gap-3">
@@ -169,7 +176,8 @@ export default async function Campaigns({ params, searchParams }: { params: Prom
           </div>
           <ul>
             {shown.map((c) => (
-              <Row key={c.meta_id} c={c} preset={preset} cols={cols} href={`${base}/${encodeURIComponent(c.meta_id)}${listQs}`} reviewHref={`${base}/${encodeURIComponent(c.meta_id)}${listQs}#review`} />
+              <Row key={c.meta_id} c={c} preset={preset} cols={cols} href={`${base}/${encodeURIComponent(c.meta_id)}${listQs}`} reviewHref={`${base}/${encodeURIComponent(c.meta_id)}${listQs}#review`}
+                line={lines.get(c.meta_id) ?? null} evidenceHref={`${base}/${encodeURIComponent(c.meta_id)}${listQs}#evidence`} />
             ))}
           </ul>
         </div>
@@ -179,11 +187,16 @@ export default async function Campaigns({ params, searchParams }: { params: Prom
   );
 }
 
+async function increaseLines(tx: Db, brandId: string, accountIds: string[]) {
+  const now = await appNow(tx);
+  return { lines: await campaignLines(tx, brandId, accountIds, now), source: await sourceLine(tx, brandId, accountIds, now) };
+}
+
 function gridCols(cols: Set<string>) {
   return `minmax(0,2.4fr) minmax(7rem,0.9fr) repeat(${3 + cols.size}, minmax(6.5rem,1fr)) 6.5rem`;
 }
 
-function Row({ c, preset, cols, href, reviewHref }: { c: CampaignRow; preset: Preset; cols: Set<Extra>; href: string; reviewHref: string }) {
+function Row({ c, preset, cols, href, reviewHref, line, evidenceHref }: { c: CampaignRow; preset: Preset; cols: Set<Extra>; href: string; reviewHref: string; line: CampaignLine | null; evidenceHref: string }) {
   const st = statusOf(c);
   const r = resultOf(c, preset);
   const cpr = r.count !== null && r.count > 0n && c.spend ? c.spend / r.count : null;
@@ -209,7 +222,26 @@ function Row({ c, preset, cols, href, reviewHref }: { c: CampaignRow; preset: Pr
       <div className="text-[14px] md:text-right">
         {c.reviews ? <Link href={reviewHref} className="inline-flex min-h-11 items-center rounded-[10px] border border-steel/60 px-3 font-medium hover:bg-steel/15">{c.reviews} to review</Link> : <span className="text-ink-soft"><span className="md:hidden">Review: </span>—</span>}
       </div>
+      {line ? <IncreaseLine line={line} href={evidenceHref} /> : null}
     </li>
+  );
+}
+
+/**
+ * The campaign's last increase and its stored result, under the row and across its full width (D19); a link to the evidence on
+ * the campaign page. On a phone the label sits above the text, like the row's other pairs; it wraps and never scrolls sideways.
+ */
+function IncreaseLine({ line, href }: { line: CampaignLine; href: string }) {
+  return (
+    <div className="min-w-0 text-[13px] md:col-span-full">
+      <p className="flex flex-col gap-0.5 md:block">
+        {line.managed ? <span className="text-ink-soft md:mr-1.5">Last increase</span> : null}
+        <span className={`break-words ${line.managed ? "" : "text-ink-soft"}`}>{line.text}</span>
+      </p>
+      {line.evidenceHref ? (
+        <Link href={href} className="inline-flex min-h-11 items-center text-[14px] text-steel underline-offset-2 hover:underline md:min-h-0 md:pt-1">{SEE_EVIDENCE}</Link>
+      ) : null}
+    </div>
   );
 }
 
