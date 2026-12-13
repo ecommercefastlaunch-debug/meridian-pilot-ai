@@ -17,6 +17,8 @@ import { putObject } from "@/media/storage";
 import { syncInsights, syncStructure } from "@/domain/sync";
 import type { AdapterFactory } from "@/domain/executor";
 import { adapterForConnection } from "@/meta";
+import { followUnknownLaunches } from "@/cycle/unknown-writes";
+import { MONEY_STAYS } from "@/launch/publish";
 import type { MetaAdapter } from "@/meta/types";
 
 /**
@@ -45,6 +47,16 @@ const items = (batchId: string) => db()<{ id: string; status: string; status_rea
   select i.id, i.status, i.status_reason, i.variant_id, i.cover_key, i.cover_kind, i.version, i.ad_meta_id, i.adset_meta_id, i.result, v.original_filename as name, v.media_kind
   from schedule_items i join videos v on v.id = i.video_id where i.batch_id = ${batchId} order by v.original_filename`;
 const batch = async (id: string) => (await db()<{ status: string; version: number; scan: { found: number; skipped: Array<{ name: string; reason: string }>; errors: Array<{ detail: string }>; reused: number } }[]>`select status, version, scan from schedule_batches where id = ${id}`)[0];
+/** The status of each reservation the batch's approval holds. */
+const reservationOf = async (batchId: string) => (await db()<{ status: string }[]>`
+  select br.status from budget_reservations br join schedule_batches b on b.proposal_id = br.proposal_id where b.id = ${batchId}`).map((r) => r.status);
+/** A structure read-back of the account, then the follow-up of launches that may be live (database only). */
+const readBack = async () => {
+  await syncStructure(ids.brands.masterclass, "act_demo_ph");
+  await followUnknownLaunches(ids.brands.masterclass, new Date());
+};
+/** Status and budget writes the simulated Meta has seen (its objects' updated times). */
+const metaWrites = async () => (await db()<{ n: string }[]>`select md5(string_agg(meta_id || coalesce(data->>'status', '') || coalesce(data->>'updated_time', ''), ',' order by meta_id)) as n from demo_meta_state where kind in ('campaign', 'adset', 'ad')`)[0].n;
 const demoObjs = (level: string) => db()<{ meta_id: string; data: Record<string, unknown> }[]>`select meta_id, data from demo_meta_state where kind = ${level} order by meta_id`;
 
 async function settings(over: Partial<FolderSettings> = {}): Promise<FolderSettings> {
@@ -231,6 +243,7 @@ describe("recovery", () => {
     await db()`update budget_reservations set status = 'released' where status in ('held','committed')`;
     await db()`update meta_objects set end_time = now() - interval '1 day' where level = 'adset'`;
     await db()`update schedule_items set status = 'completed' where status in ('meta_scheduled','eligible','delivering')`;
+    await db()`delete from meta_calls`; // each case starts with Meta's hourly call budget unused (the read-backs add calls)
   });
 
   it("a timeout after Meta created the ad is reconciled, not duplicated; an outage retries without duplicates", async () => {
@@ -253,7 +266,7 @@ describe("recovery", () => {
     expect(ads).toHaveLength(2);
   });
 
-  it("a lost answer while switching a folder launch on: the batch fails, its money is released as before, and the reason says it may be live", async () => {
+  it("a lost answer while switching a folder launch on: the batch fails, its money stays counted, and the reason says it may be live", async () => {
     const batchId = await newBatch(["https://drive.google.com/drive/folders/fld_launch"]);
     await sys(async (tx) => saveFolderSettings(tx, ids.brands.masterclass, batchId, await settings(), operatorId));
     const b = await batch(batchId);
@@ -266,8 +279,102 @@ describe("recovery", () => {
     const rows = await items(batchId);
     expect(rows.every((r) => r.status === "failed")).toBe(true);
     expect(rows[0].status_reason).toBe("Meta did not confirm the switch-on. It may be live: check it in Ads Manager. The draft is kept; correct it and approve again.");
-    const res = await db()<{ status: string }[]>`select br.status from budget_reservations br join schedule_batches b on b.proposal_id = br.proposal_id where b.id = ${batchId}`;
-    expect(res.map((r) => r.status)).toEqual(["released"]);
+    // X1 (controller ruling): the ad may be live, so its money stays counted (held) until a later read-back settles it
+    expect(await reservationOf(batchId)).toEqual(["held"]);
+    const [alert] = await db()<{ body: string }[]>`select body from alerts where kind = 'launch_failed' and dedupe_key like ${`launch_failed:${batchId}:%`} order by created_at desc limit 1`;
+    expect(alert.body).toBe(`Meta did not confirm the switch-on. It may be live: check it in Ads Manager. ${MONEY_STAYS}`);
+    // only the ad was switched on before the answer was lost: its ad set and campaign read back PAUSED, so nothing can spend
+    await readBack();
+    expect(await reservationOf(batchId)).toEqual(["released"]);
+  });
+
+  it("X1: a manual launch whose last switch-on answer was lost and that reads back ACTIVE is settled as live", async () => {
+    const batchId = await newBatch(["https://drive.google.com/drive/folders/fld_launch"]);
+    await sys(async (tx) => saveFolderSettings(tx, ids.brands.masterclass, batchId, await settings(), operatorId));
+    const b = await batch(batchId);
+    await sys((tx) => approveFolderBatch(tx, ids.brands.masterclass, batchId, b.version, owner));
+    // every switch-on reaches Meta; the answer to the last one (the campaign) is lost
+    const factory: AdapterFactory = async (connectionId, priority) => {
+      const inner = await adapterForConnection(connectionId, priority);
+      return new Proxy(inner, {
+        get(target, prop, receiver) {
+          const v = Reflect.get(target, prop, receiver);
+          if (prop !== "setStatus" || typeof v !== "function") return v;
+          return async (...args: unknown[]) => {
+            if (args[0] === "campaign" && args[2] === "ACTIVE") await DemoAdapter.injectFault(db(), "lost_campaign_on", { type: "write_timeout_after_apply", op: "setStatus:ACTIVE", times: 1 });
+            return v.apply(target, args);
+          };
+        },
+      }) as MetaAdapter;
+    };
+    await drain(factory, 10, ["launch_batch_execute"]);
+    await db()`delete from demo_meta_state where kind = 'fault' and meta_id = 'lost_campaign_on'`;
+    expect((await batch(batchId)).status).toBe("failed");
+    expect(await reservationOf(batchId)).toEqual(["held"]);
+    // nothing settles before a structure sync that started after the failure
+    await followUnknownLaunches(ids.brands.masterclass, new Date());
+    expect(await reservationOf(batchId)).toEqual(["held"]);
+    const writes = await metaWrites();
+    await readBack();
+    expect(await reservationOf(batchId)).toEqual(["committed"]);
+    expect(await metaWrites()).toBe(writes); // the follow-up never writes to Meta
+  });
+
+  it("X1: a manual pause-back that fails keeps the money counted, and a read-back that finds the launch paused releases it", async () => {
+    const batchId = await newBatch(["https://drive.google.com/drive/folders/fld_launch"]);
+    await sys(async (tx) => saveFolderSettings(tx, ids.brands.masterclass, batchId, await settings(), operatorId));
+    const b = await batch(batchId);
+    await sys((tx) => approveFolderBatch(tx, ids.brands.masterclass, batchId, b.version, owner));
+    // after the switch-on, a person moves the ad set's end on Meta (the read-back differs) and pausing that ad set again fails
+    let activated = false;
+    let edited: string | null = null;
+    const factory: AdapterFactory = async (connectionId, priority) => {
+      const inner = await adapterForConnection(connectionId, priority);
+      return new Proxy(inner, {
+        get(target, prop, receiver) {
+          const v = Reflect.get(target, prop, receiver);
+          if (typeof prop !== "string" || typeof v !== "function") return v;
+          return async (...args: unknown[]) => {
+            if (prop === "setStatus" && args[2] === "ACTIVE") activated = true;
+            if (prop === "getObject" && args[0] === "adset" && activated && !edited) {
+              edited = String(args[1]);
+              const [row] = await db()<{ end: string }[]>`select data->>'end_time' as end from demo_meta_state where meta_id = ${edited} and kind <> 'fault'`;
+              await DemoAdapter.humanEdit(db(), edited, { end_time: new Date(Date.parse(row.end) + 3_600_000).toISOString() });
+              await DemoAdapter.injectFault(db(), `pause_fail:${edited}`, { type: "pause_fail", metaId: edited });
+            }
+            return v.apply(target, args);
+          };
+        },
+      }) as MetaAdapter;
+    };
+    try {
+      await drain(factory, 10, ["launch_batch_execute"]);
+      expect(edited).not.toBeNull();
+      expect((await batch(batchId)).status).toBe("failed");
+      const rows = (await items(batchId)).filter((x) => x.status !== "excluded");
+      expect(rows[0].status_reason).toContain(`Pausing it again failed for ad set ${edited}, which may still be on`);
+      expect(await reservationOf(batchId)).toEqual(["held"]);
+      const [alert] = await db()<{ severity: string; body: string }[]>`select severity, body from alerts where kind = 'launch_failed' and dedupe_key like ${`launch_failed:${batchId}:%`} order by created_at desc limit 1`;
+      expect(alert.severity).toBe("critical");
+      expect(alert.body.endsWith(MONEY_STAYS)).toBe(true);
+    } finally {
+      await db()`delete from demo_meta_state where kind = 'fault' and data->>'type' = 'pause_fail'`;
+    }
+    // the ads and the campaign were paused again, so nothing of it can spend: the read-back releases the money
+    await readBack();
+    expect(await reservationOf(batchId)).toEqual(["released"]);
+  });
+
+  it("X1: a clean failure before anything was switched on still releases the money at once", async () => {
+    const batchId = await newBatch(["https://drive.google.com/drive/folders/fld_launch"]);
+    await sys(async (tx) => saveFolderSettings(tx, ids.brands.masterclass, batchId, await settings(), operatorId));
+    await DemoAdapter.injectFault(db(), "bad_adset", { type: "write_invalid", op: "createAdSet", times: 1, message: "Invalid targeting" });
+    const b = await batch(batchId);
+    await sys((tx) => approveFolderBatch(tx, ids.brands.masterclass, batchId, b.version, owner));
+    await drain(undefined, 10, ["launch_batch_execute"]);
+    await db()`delete from demo_meta_state where kind = 'fault' and meta_id = 'bad_adset'`;
+    expect((await batch(batchId)).status).toBe("failed");
+    expect(await reservationOf(batchId)).toEqual(["released"]);
   });
 
   it("C1: a sign-in that expires during the switch-on is never 'nothing was sent': the money stays counted and the reason names what may be on", async () => {
@@ -298,14 +405,18 @@ describe("recovery", () => {
       expect(rows.every((r) => r.status === "failed")).toBe(true);
       expect(rows[0].status_reason).not.toContain("nothing was sent");
       expect(rows[0].status_reason).toMatch(/^Meta sign-in expired or was revoked while the launch was being switched on, so it could not be paused again: .+ may be on\. Reconnect Meta in Connections and check Ads Manager now\./);
-      const res = await db()<{ status: string }[]>`select br.status from budget_reservations br join schedule_batches b on b.proposal_id = br.proposal_id where b.id = ${batchId}`;
-      expect(res.map((r) => r.status)).toEqual(["committed"]);
-      const [alert] = await db()<{ severity: string }[]>`select severity from alerts where kind = 'launch_failed' and dedupe_key like ${`launch_failed:${batchId}:%`} order by created_at desc limit 1`;
+      // X1 (controller ruling): held, counted by every limit, until a read-back settles it (it was "committed", which no limit counts)
+      expect(await reservationOf(batchId)).toEqual(["held"]);
+      const [alert] = await db()<{ severity: string; body: string }[]>`select severity, body from alerts where kind = 'launch_failed' and dedupe_key like ${`launch_failed:${batchId}:%`} order by created_at desc limit 1`;
       expect(alert.severity).toBe("critical");
+      expect(alert.body.endsWith(MONEY_STAYS)).toBe(true);
     } finally {
       await db()`delete from demo_meta_state where kind = 'fault' and data->>'type' = 'token_revoked'`;
       await db()`update meta_connections set status = 'active', status_detail = null where status = 'expired'`;
     }
+    // once reconnected, the next read-back finds the ad and ad set on but the campaign never switched on: nothing can spend
+    await readBack();
+    expect(await reservationOf(batchId)).toEqual(["released"]);
   });
 
   it("expired Meta sign-in: nothing is created, the batch fails with a reason and keeps its drafts", async () => {

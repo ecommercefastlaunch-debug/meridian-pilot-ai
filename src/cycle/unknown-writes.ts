@@ -10,6 +10,7 @@ import type { ProposalRow } from "@/domain/proposals";
 import { MetaApiError } from "@/meta/errors";
 import type { MetaObjectSnapshot, ObjectLevel } from "@/meta/types";
 import { batchFootprint } from "./expire";
+import { launchFootprint } from "@/launch/publish";
 import { toAction, type PlanActionRow } from "./plans";
 import { recordAfterExecuted } from "./record-after";
 
@@ -260,7 +261,48 @@ export async function followUnknownLaunches(brandId: string, now: Date): Promise
       await audit(tx, { brandId, actor: "system:reconcile", action: "cycle.launch_read_back", target: `test:${t.id}`, detail: { batch: t.batch_id, adset, ads } });
       followed.push(t.id);
     }
+    await settleManualLaunches(tx, brandId, now);
     return followed;
   });
+}
+
+/**
+ * A launch that is not the daily cycle's and may be live on Meta (a lost switch-on answer, a sign-in that ended during the
+ * switch-on, a pause-back that failed) kept its reservation held and stamped on its proposal when (X1). Once a complete
+ * structure sync that started after that stamp has read the account, its money is settled from what the sync saw of the
+ * objects the launch created: something of it can spend (its campaign, an ad set and an ad all ACTIVE) and the money is
+ * committed, as for a launched ad; nothing can spend (paused, archived, deleted or not listed) and it is released. Database
+ * only: it never calls or writes to Meta, and each settlement is guarded by the reservation still being held.
+ */
+async function settleManualLaunches(tx: Db, brandId: string, now: Date): Promise<void> {
+  // from the proposal itself, never through its batch: a batch approved again points at a newer proposal
+  const open = await tx<{ batch_id: string | null; proposal_id: string; launch_id: string; account: string; since: Date }[]>`
+    select p.result->'may_be_live'->>'batch_id' as batch_id, p.id as proposal_id, l.id as launch_id, l.ad_account_meta_id as account,
+      (p.result->'may_be_live'->>'since')::timestamptz as since
+    from proposals p join launches l on l.id = (p.result->'may_be_live'->>'launch_id')::uuid and l.brand_id = p.brand_id
+    where p.brand_id = ${brandId} and p.status = 'failed' and p.result ? 'may_be_live'
+      and exists (select 1 from budget_reservations r where r.proposal_id = p.id and r.status = 'held')
+    order by p.created_at, p.id`;
+  for (const o of open) {
+    const made = await launchFootprint(tx, o.launch_id);
+    if (made.unsure.length) continue; // a step whose outcome is unknown: left held for a person
+    const [ss] = await tx<{ attempt: Date }[]>`select last_attempt_at as attempt from sync_state
+      where brand_id = ${brandId} and ad_account_meta_id = ${o.account} and kind = 'structure'
+        and last_success_at >= last_attempt_at and last_attempt_at > ${o.since}`;
+    if (!ss) continue;
+    const steps = await tx<{ step_key: string; meta_id: string }[]>`select step_key, meta_id from launch_steps where launch_id = ${o.launch_id} and meta_id is not null
+      and (step_key in ('campaign', 'adset') or step_key like 'adset:%' or step_key like 'ad:%')`;
+    const seen = new Map((await tx<{ meta_id: string; status: string | null }[]>`select meta_id, status from meta_objects
+      where brand_id = ${brandId} and meta_id = any(${steps.map((x) => x.meta_id)}) and last_synced_at >= ${ss.attempt}`).map((r) => [r.meta_id, r.status]));
+    const on = (k: (key: string) => boolean) => steps.filter((x) => k(x.step_key)).map((x) => seen.get(x.meta_id) === "ACTIVE");
+    const campaign = on((k) => k === "campaign");
+    const adsets = on((k) => k === "adset" || k.startsWith("adset:"));
+    const ads = on((k) => k.startsWith("ad:"));
+    const canSpend = campaign.every(Boolean) && (adsets.length === 0 || adsets.some(Boolean)) && ads.some(Boolean);
+    const outcome = canSpend ? "committed" : "released";
+    await settleReservation(tx, o.proposal_id, outcome);
+    await audit(tx, { brandId, actor: "system:reconcile", action: "launch.read_back_settled", target: `batch:${o.batch_id ?? "unknown"}`, proposalId: o.proposal_id,
+      detail: { outcome, synced: ss.attempt, at: now.toISOString(), objects: steps.map((x) => ({ step: x.step_key, id: x.meta_id, status: seen.get(x.meta_id) ?? null })) } });
+  }
 }
 

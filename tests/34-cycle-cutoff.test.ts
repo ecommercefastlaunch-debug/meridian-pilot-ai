@@ -2055,6 +2055,34 @@ describe("test lifecycle (finish-core)", () => {
     }
   });
 
+  it("X2: a sign-in that expires during the switch-on says so on the card, in our own words, and the test is still followed", async () => {
+    const launch = await launchMove();
+    await published([moveOf("pause", TEST), launch]);
+    let switched = 0;
+    const h = hookFactory(async (prop, args) => {
+      if (prop === "setStatus" && args[2] === "ACTIVE" && ++switched === 2) await DemoAdapter.injectFault(db(), "revoked_mid_switch_on", { type: "token_revoked" });
+    });
+    try {
+      await cutoff(TEN, h.factory);
+      const a = byMove(await actionsNow(), launch);
+      const t = await cycleTest();
+      const made = await createdBy(t.batch_id);
+      // unchanged behaviour: unconfirmed, the test unknown, the money held
+      expect(a.execStatus).toBe("ambiguous");
+      expect(t.state).toBe("unknown");
+      const [res] = await db()<{ status: string }[]>`select r.status from budget_reservations r join schedule_batches b on b.proposal_id = r.proposal_id where b.id = ${t.batch_id}`;
+      expect(res.status).toBe("held");
+      // the card says what happened, from the alert's fixed sentence: never "Meta stopped answering", never Meta's own words
+      expect(a.skipReason).toMatch(/^Meta sign-in expired or was revoked while the launch was being switched on, so it could not be paused again: .+ may be on, and it will not be sent again\. Reconnect Meta in Connections and check it in Ads Manager\.$/);
+      expect(a.skipReason).not.toContain("stopped answering");
+      expect(a.skipReason).not.toContain("Error validating access token");
+      for (const m of made) expect(a.skipReason).toContain(m.meta_id);
+    } finally {
+      await DemoAdapter.clearFaults(db());
+      await db()`update meta_connections set status = 'active', status_detail = null where status = 'expired'`;
+    }
+  });
+
   /**
    * Final wave C2: a test the cycle paused at its spend limit, a refresh (the schedule monitor sees its paused ad set), then
    * judged ready; the next night's plan holds one resume carrying the end date at the test budget. `run` continues into

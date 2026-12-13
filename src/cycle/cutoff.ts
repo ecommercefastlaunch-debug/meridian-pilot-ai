@@ -15,7 +15,7 @@ import { candidateByKey, DiscoveryError, offeredCandidate, postFingerprint, reco
 import { recordDecision, type DecisionInput } from "@/autopilot/decisions";
 import { getSettings } from "@/autopilot/settings";
 import { LaunchError, requireStandingOwner, type StandingApproval } from "@/launch/batch";
-import { executeFolderBatch } from "@/launch/publish";
+import { executeFolderBatch, SIGN_IN_LOST_SWITCH_ON } from "@/launch/publish";
 import { adapterForConnection } from "@/meta";
 import { MetaApiError } from "@/meta/errors";
 import { LaneDeferred } from "@/meta/lanes";
@@ -659,9 +659,12 @@ async function runLaunch(c: RunCtx, a: PlanActionRow, markSent: () => void): Pro
   if (stop) return settle(a, { status: "cancelled", reason: stop, proposalId: b.proposal_id }); // settle withdraws the test
   markSent();
   /** Part of the test is already on Meta (it may even be active): never sent again, never withdrawn; the owner checks it (C1). */
-  const unconfirmed = async (made: { ids: string[]; unsure: string[] }, detail: string, stillOn?: string[]) => {
+  const unconfirmed = async (made: { ids: string[]; unsure: string[] }, detail: string, stillOn?: string[], signInLost?: string[]) => {
     const named = [...made.ids, ...made.unsure.map((k) => `${k} (unknown)`)].join(", ");
-    const reason = stillOn?.length
+    // the sign-in ended during the switch-on: said in the alert's own fixed words, never as Meta having stopped answering (X2)
+    const reason = signInLost?.length
+      ? `${SIGN_IN_LOST_SWITCH_ON}: ${signInLost.join(", ")} may be on, and it will not be sent again. Reconnect Meta in Connections and check it in Ads Manager.`
+      : stillOn?.length
       ? `This test was switched on, did not read back as approved, and pausing it again failed for ${stillOn.join(", ")}; it may be live and will not be sent again. Check it in Ads Manager.`
       : `Meta stopped answering after part of this test was created (${named}); it will not be sent again. Check it in Ads Manager.`;
     await settleLaunch({ status: "ambiguous", reason, proposalId: b.proposal_id, receipt: await receipt("ambiguous", detail) });
@@ -692,7 +695,7 @@ async function runLaunch(c: RunCtx, a: PlanActionRow, markSent: () => void): Pro
   if (out.status === "failed" && out.ambiguous) {
     // the last write's answer was lost (a timeout or a 5xx on the switch-on): it may have applied, so the test may be live
     const made = await withSystem((tx) => batchFootprint(tx, b.id));
-    if (made.ids.length) return unconfirmed(made, out.detail, out.stillOn);
+    if (made.ids.length) return unconfirmed(made, out.detail, out.stillOn, out.signInLost);
   }
   // the owner reads a fixed sentence when the failure carries Meta's own words (out.owner); the full detail is in the receipt
   // a creative Meta refused is marked on the receipt: the next candidate refresh sets that version of it aside (M6)
