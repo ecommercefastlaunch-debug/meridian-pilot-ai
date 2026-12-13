@@ -598,6 +598,16 @@ describe("the reviewed card states one calendar", () => {
     expect(audienceName("https://only.example")).toBe("an approved audience");
   });
 
+  it("C3: a bare word with a dot is a link only with a real-looking ending or a path: real words stay", () => {
+    for (const kept of ["Dr.Wells Liver Cleanse", "Vol.2", "1.5 kg", "St.Louis"]) expect(untrustedText(kept, 200)).toBe(kept);
+    expect(untrustedText("Buy at shop.example.com/buy now", 200)).toBe("Buy at now");
+    expect(untrustedText("Short bit.ly/abc link", 200)).toBe("Short link");
+    expect(untrustedText("Visit example.ph today", 200)).toBe("Visit today");
+    expect(untrustedText("See example.com.ph and sample.co.uk", 200)).toBe("See and");
+    expect(untrustedText("Read evah.test/buy first", 200)).toBe("Read first");
+    expect(untrustedText("Anything at https://Dr.Wells or www.wells", 200)).toBe("Anything at or");
+  });
+
   it("the hypothesis names the creative by its name, never by an internal id; a name is untrusted text", () => {
     const drive = hypothesisFor({ source: "drive", name: null, hook: "Hook", offerName: "Offer", audienceName: "a broad audience" });
     expect(drive).toBe(`A Drive creative with the hook "Hook" can sell Offer at or below the cost per purchase limit when run on its own to a broad audience.`);
