@@ -527,6 +527,23 @@ describe("recovery", () => {
     expect(await openLaunchAlert(held)).toBeUndefined();
   });
 
+  it("A2 review 4: a lost step's object renamed in Ads Manager still keeps the money held while it is ACTIVE under the launch's campaign", async () => {
+    const held = await lostSwitchOn();
+    const steps = await launchSteps(held);
+    const on = new Set((await db()<{ meta_id: string }[]>`select meta_id from demo_meta_state where kind = 'ad' and data->>'status' = 'ACTIVE'`).map((r) => r.meta_id));
+    const ad = steps.find((s) => s.step_key.startsWith("ad:") && on.has(s.meta_id!))!;
+    expect(ad, "the ad switched on before the answer was lost").toBeTruthy();
+    await db()`update launch_steps set meta_id = null, status = 'ambiguous' where launch_id = ${ad.launch_id} and step_key = ${ad.step_key}`;
+    // renamed: the client reference is gone from its name, so only its campaign ties it to the launch
+    await DemoAdapter.humanEdit(db(), ad.meta_id!, { name: "Renamed by hand" });
+    await readBack();
+    expect(await reservationOf(held)).toEqual(["held"]);
+    // paused: nothing of the launch is on, so the next complete sync releases it
+    for (const s of steps) if (s.step_key.startsWith("ad:")) await DemoAdapter.humanEdit(db(), s.meta_id!, { status: "PAUSED" });
+    await readBack();
+    expect(await reservationOf(held)).toEqual(["released"]);
+  });
+
   it("A1 review 7: a manual launch whose answer is lost while creating (before any switch-on) releases its money at once", async () => {
     const batchId = await newBatch(["https://drive.google.com/drive/folders/fld_launch"]);
     await sys(async (tx) => saveFolderSettings(tx, ids.brands.masterclass, batchId, await settings(), operatorId));

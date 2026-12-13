@@ -37,11 +37,19 @@ const BARE_DOMAIN = new RegExp(
  * does not save it. A mixed-case host ("now.Shop" in "Buy now.Shop today", "Dr.Me", "Mr.Co") is two words glued by a dot or
  * a name, and is kept; so is a Title-case address ("Example.com"), which reads as a name.
  */
-const HOST = /[\p{L}\p{N}]+(?:\.[\p{L}\p{N}]+)+/u;
+const HOST = /[\p{L}\p{N}]+(?:\.[\p{L}\p{N}]+)+/gu;
+const ENDING = new RegExp(`\\.(?:${TLD})(?:\\.[a-z]{2})?$`, "i");
+/**
+ * Every dotted run of the token whose ending is on the list is judged ("Mr.Smith-evah.ph" judges "evah.ph", not "Mr.Smith"):
+ * the token is a link when any of them is written in one case. With no such run, the first dotted run is judged.
+ */
 function bareLink(token: string): boolean {
   if (token.includes("/")) return true;
-  const host = token.match(HOST)?.[0] ?? token;
-  return host === host.toLowerCase() || host === host.toUpperCase();
+  const runs = token.match(HOST) ?? [];
+  const listed = runs.filter((r) => ENDING.test(r));
+  const oneCase = (h: string) => h === h.toLowerCase() || h === h.toUpperCase();
+  if (listed.length) return listed.some(oneCase);
+  return oneCase(runs[0] ?? token);
 }
 /** Seven or more digits, with an optional + and spaces, dots, dashes or brackets between groups (never an amount like 1,500.00). */
 const PHONE = /(?<![\w,.])(?!\d{4}-\d{2}-\d{2})\+?\(?\d{1,4}\)?(?:[\s.-]\(?\d{2,4}\)?){2,3}(?![\w,])|(?<![\w,.])\+?\d{7,15}(?![\w,.])/g;

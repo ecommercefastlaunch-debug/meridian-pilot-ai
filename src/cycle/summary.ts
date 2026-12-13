@@ -11,7 +11,7 @@ import { missedSlots } from "./runs";
 import { finishedOutcome } from "./outcome";
 import { recentIncreases, type IncreaseStatus } from "./increases";
 import { MEASURED } from "./moves";
-import { keys as recordKeys, OBSERVED_LABEL, readDaySheet, recordNoPlanDay, safely, writeDaySheet } from "./records";
+import { keys as recordKeys, noPlanReason, OBSERVED_LABEL, readDaySheet, recordNoPlanDay, safely, writeDaySheet } from "./records";
 import { ownerNumbers, untiedLine } from "./numbers";
 
 /**
@@ -168,9 +168,11 @@ export async function publishMorningSummary(tx: Db, brandId: string, now: Date):
   const [cs] = await tx<{ enabled: boolean; enabled_at: Date | null }[]>`select enabled, enabled_at from cycle_settings where brand_id = ${brandId}`;
   if (cs?.enabled && cs.enabled_at && cs.enabled_at <= manilaAt(yesterdayManila, "12:00") && plans.length === 0) exceptions.unshift("No plan was made yesterday");
   // a day on which the noon call never came gets one record per account and yesterday's day sheet (D3); records only
-  if (cs?.enabled) {
+  // the reason follows when automation was switched on: before noon the call was due; later that day no plan was due
+  const reason = noPlanReason(cs, yesterdayManila);
+  if (reason) {
     const missing = s.accountIds.filter((acct) => !plans.some((p) => p.ad_account_meta_id === acct));
-    for (const acct of missing) await safely(tx, brandId, recordKeys.day(acct, yesterdayManila), (sp) => recordNoPlanDay(sp, brandId, acct, yesterdayManila, now));
+    for (const acct of missing) await safely(tx, brandId, recordKeys.day(acct, yesterdayManila), (sp) => recordNoPlanDay(sp, brandId, acct, yesterdayManila, now, reason));
     if (missing.length || !(await readDaySheet(tx, brandId, yesterdayManila))) {
       await safely(tx, brandId, `sheet:${yesterdayManila}`, async (sp) => { await writeDaySheet(sp, brandId, yesterdayManila, now); });
     }
