@@ -250,6 +250,23 @@ describe("recovery", () => {
     expect(ads).toHaveLength(2);
   });
 
+  it("a lost answer while switching a folder launch on: the batch fails, its money is released as before, and the reason says it may be live", async () => {
+    const batchId = await newBatch(["https://drive.google.com/drive/folders/fld_launch"]);
+    await sys(async (tx) => saveFolderSettings(tx, ids.brands.masterclass, batchId, await settings(), operatorId));
+    const b = await batch(batchId);
+    await sys((tx) => approveFolderBatch(tx, ids.brands.masterclass, batchId, b.version, owner));
+    // the first switch-on reaches Meta, then its answer is lost
+    await DemoAdapter.injectFault(db(), "lost_switch_on", { type: "write_timeout_after_apply", op: "setStatus:ACTIVE", times: 1 });
+    await drain(undefined, 10, ["launch_batch_execute"]);
+    await db()`delete from demo_meta_state where kind = 'fault' and meta_id = 'lost_switch_on'`;
+    expect((await batch(batchId)).status).toBe("failed");
+    const rows = await items(batchId);
+    expect(rows.every((r) => r.status === "failed")).toBe(true);
+    expect(rows[0].status_reason).toBe("Meta did not confirm the switch-on. It may be live: check it in Ads Manager. The draft is kept; correct it and approve again.");
+    const res = await db()<{ status: string }[]>`select br.status from budget_reservations br join schedule_batches b on b.proposal_id = br.proposal_id where b.id = ${batchId}`;
+    expect(res.map((r) => r.status)).toEqual(["released"]);
+  });
+
   it("expired Meta sign-in: nothing is created, the batch fails with a reason and keeps its drafts", async () => {
     const batchId = await newBatch(["https://drive.google.com/drive/folders/fld_launch"]);
     await sys(async (tx) => saveFolderSettings(tx, ids.brands.masterclass, batchId, await settings(), operatorId));

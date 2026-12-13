@@ -45,8 +45,11 @@ export interface FolderPlan extends LaunchPlan {
 /** `ambiguous`: the failure was a lost answer (MetaApiError class ambiguous), so the last write may have applied. */
 type Outcome = { status: string; detail: string; ambiguous?: boolean };
 
+/** Why a launch that is not the daily cycle's failed when Meta's answer to switching it on was lost. */
+export const LOST_SWITCH_ON = "Meta did not confirm the switch-on. It may be live: check it in Ads Manager.";
+
 interface BatchCtx {
-  batch: { id: string; brand_id: string; name: string | null; version: number; template_id: string; proposal_id: string; offer_id: string; purpose: string | null };
+  batch: { id: string; brand_id: string; name: string | null; version: number; template_id: string; proposal_id: string; offer_id: string; purpose: string | null; requested_by: string | null };
   t: { id: string; version: number; ad_account_meta_id: string; page_meta_id: string; ig_meta_id: string | null; dataset_meta_id: string | null; conversion_event: string; destination_url: string;
     objective: string; optimization_goal: string; custom_event_type: string; countries: string[]; age_min: number; age_max: number; placements: LaunchPlan["placements"]; naming_pattern: string;
     test_daily_budget_minor: bigint; lifetime_budget_minor: bigint | null; budget_basis: "daily" | "lifetime"; currency: string; timezone: string; start_at: Date; end_at: Date;
@@ -135,6 +138,7 @@ export async function executeFolderBatch(batchId: string, version: number, facto
   });
   if ("done" in prep) return prep.done;
   const { batch, t, p, launchId, items } = prep;
+  let switchingOn = false; // the creates are done and the launch has started switching things on
 
   try {
     // one cheap read first: an expired sign-in must show as such, not as a failed pre-launch check
@@ -152,6 +156,7 @@ export async function executeFolderBatch(batchId: string, version: number, facto
     let activated = false;
     const problems = [...res.problems];
     if (activationEnabled() && problems.length === 0) {
+      switchingOn = true;
       // ads first, then the ad set and campaign we created. Meta holds delivery until the start time.
       for (const [, r] of okAds) await adapter.setStatus("ad", r.adId!, "ACTIVE");
       if (!t.existing_adset_meta_id) for (const id of Object.values(res.adsets)) await adapter.setStatus("adset", id, "ACTIVE");
@@ -223,8 +228,13 @@ export async function executeFolderBatch(batchId: string, version: number, facto
       return failBatch(batch, p, items, "Meta sign-in expired or was revoked, so nothing was sent. Reconnect Meta in Connections.", false);
     }
     const ambiguous = err instanceof MetaApiError && err.errorClass === "ambiguous";
-    return failBatch(batch, p, items, `${(err as Error).message}${ambiguous ? ". The outcome of the last step is unknown: check Ads Manager before launching again." : ""}`, !ambiguous,
-      undefined, undefined, ambiguous ? { ambiguous: true, launchId } : undefined);
+    // a lost answer keeps the money counted only where something follows it up: a launch made by the daily cycle
+    // (followUnknownLaunches / reconcileTests). Any other launch fails and releases it, saying what may have happened.
+    const followed = ambiguous && batch.requested_by === "agent:cycle";
+    const message = ambiguous && !followed && switchingOn
+      ? LOST_SWITCH_ON
+      : `${(err as Error).message}${ambiguous ? ". The outcome of the last step is unknown: check Ads Manager before launching again." : ""}`;
+    return failBatch(batch, p, items, message, !ambiguous, undefined, undefined, followed ? { ambiguous: true, launchId } : undefined);
   }
 }
 
