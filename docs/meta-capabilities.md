@@ -206,6 +206,7 @@ The internal checklist (`src/domain/compliance.ts`) links each check to the rele
   - That the Instagram account must be the one linked to the Page named in `object_id` (the app refuses any other before sending).
   - That a media whose `boost_eligibility_info` says not eligible is refused by Meta, and with which error (the app never sends one).
   - Which product types can be reused (the app refuses stories and anything not an image, video/reel or carousel).
+  - Ownership at 10 PM: the read of the media just before launch does not ask Meta for the media's owner. Whether the Instagram account is the brand's (and the one linked to the ad's Page) is judged from the app's stored record of the media (`organic_posts.owner_meta_id`), taken from the account listing it was imported from.
 
 
 ## Scheduling
