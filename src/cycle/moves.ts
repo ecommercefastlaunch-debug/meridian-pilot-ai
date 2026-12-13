@@ -147,9 +147,15 @@ export interface TestLine {
   baseline: BaselineWindow | null;
 }
 
-/** The move id of a launch of this exact candidate (its discovery_candidates key). */
-export function launchMoveId(key: string): string {
-  return `launch_test:${key}`;
+/** The most characters a move id may have (the plan submission's limit): a longer one is held, never truncated. */
+export const MOVE_ID_MAX = 240;
+
+/**
+ * The move id of a launch of this exact candidate (its discovery_candidates key) to this audience: launch_test:<key> for the
+ * broad audience (as every launch before audiences), launch_test:<key>@<audience ref> for an approved one.
+ */
+export function launchMoveId(key: string, audienceRef = "broad"): string {
+  return audienceRef === "broad" ? `launch_test:${key}` : `launch_test:${key}@${audienceRef}`;
 }
 
 /** A ranked candidate from the queue (approved Drive creative or reusable post). */
@@ -174,6 +180,12 @@ export interface CandidateLine {
   why: string;
   /** What the test would show, built by the server from the candidate's own fields (hypothesisFor); shown as text only. */
   hypothesis: string;
+  /** The audience the test runs to: "broad", or "<strategy>:<key>" of an approved audience (cycle/audiences.ts). One variable per test. */
+  audienceRef: string;
+  /** The audience's name, cleaned and bounded (untrusted text, shown only). */
+  audienceName: string;
+  /** Prospecting or retargeting, never counted as one. */
+  funnel: "prospecting" | "retargeting";
   /**
    * Revalidation only: the start the stored action holds (an owner may have moved it), so the action is re-derived on its own
    * calendar. Never set from evidence: a noon move always starts at the earliest slot.
@@ -331,8 +343,10 @@ export function allowedMoves(i: MovesInput): { moves: AllowedMove[]; holds: Hold
   const authorized = new Set<string>(i.authorized);
 
   /** Adds the move if its kind is authorized; otherwise records why it is held. */
-  const offer = (mv: Omit<AllowedMove, "moveId" | "priority" | "candidateKey"> & { priority?: number; candidateKey?: string | null }, subject: string): AllowedMove | null => {
-    const moveId = mv.kind === "launch_test" && mv.candidateKey ? launchMoveId(mv.candidateKey) : `${mv.kind}:${mv.metaId ?? mv.assetId ?? mv.postId}`;
+  const offer = (mv: Omit<AllowedMove, "moveId" | "priority" | "candidateKey"> & { priority?: number; candidateKey?: string | null; audienceRef?: string }, subject: string): AllowedMove | null => {
+    const { audienceRef, ...rest } = mv;
+    mv = rest;
+    const moveId = mv.kind === "launch_test" && mv.candidateKey ? launchMoveId(mv.candidateKey, audienceRef) : `${mv.kind}:${mv.metaId ?? mv.assetId ?? mv.postId}`;
     if (moves.some((x) => x.moveId === moveId)) return null; // one move per kind and object (a launch: per candidate)
     if (!authorized.has(mv.kind)) {
       holds.push({ subject, category: "authority", reason: `Not in your standing authorization: ${KIND_WORDS[mv.kind]} is not allowed. ${mv.reason}`, ...(Object.keys(mv.metrics).length ? { metrics: mv.metrics } : {}) });
@@ -778,28 +792,36 @@ export function allowedMoves(i: MovesInput): { moves: AllowedMove[]; holds: Hold
         if (authorized.has("launch_test") && !calendarHeld.has(cal.blocked)) { calendarHeld.add(cal.blocked); hold("Testing", "authority", cal.blocked); }
         continue;
       }
+      // an input read from JSON (the skill's decision scenarios) has no audience: the broad one, as every launch before audiences
+      const audienceRef = cd.audienceRef ?? "broad";
+      const broad = audienceRef === "broad";
+      // an approved audience's move id must read as exactly one (candidate, audience) pair and fit the plan's limit: otherwise held, never cut
+      if (!broad && (/[@\s]/.test(cd.key) || !/^[a-z]+:[A-Za-z0-9_-]+$/.test(audienceRef) || launchMoveId(cd.key, audienceRef).length > MOVE_ID_MAX)) {
+        if (authorized.has("launch_test")) hold(cd.name, "authority", `Test ${cd.name} to ${cd.audienceName} is not offered: its identifier cannot be used safely.`);
+        continue;
+      }
       const overCash = authorized.has("launch_test") ? cashProblem(testDaily, testDays) : null;
       if (overCash) { hold(cd.name, cashCategory, `${overCash}. Test ${cd.name} at ${fmt(testDaily)} a day waits.`); continue; }
       const launched = offer({
-        kind: "launch_test", level: null, metaId: null, assetId: cd.assetId, postId: cd.postId, candidateKey: cd.key,
+        kind: "launch_test", level: null, metaId: null, assetId: cd.assetId, postId: cd.postId, candidateKey: cd.key, audienceRef,
         previous: {},
         proposed: {
           dailyBudgetMinor: testDaily.toString(), assetId: cd.assetId, postId: cd.postId, name: cd.name, candidateKey: cd.key, sourceType: cd.sourceType, sourceRef: cd.sourceRef, assetVersion: cd.assetVersion, offerId: cd.offerId,
           startAt: cal.startAt.toISOString(), endAt: cal.endAt.toISOString(), nextCheckAt: cal.nextCheckAt.toISOString(), maxCommitmentMinor: cal.maxCommitmentMinor.toString(),
-          hypothesis: cd.hypothesis, audienceRef: "broad",
+          hypothesis: cd.hypothesis, audienceRef, ...(broad ? {} : { audienceName: cd.audienceName, funnel: cd.funnel }),
         },
         spendImpactMinor: testDaily, fundedBy: [],
         priority: PRIORITY.launch_test + cd.rank,
-        reason: launchReason({ name: cd.name, dailyMinor: testDaily, rank: cd.rank, why: cd.why }, cal, c),
-        // name, rank and why are kept so an owner's edit rebuilds the whole reason with the same builder
-        metrics: { rule: "test_slots", rank: cd.rank, why: cd.why, ...ledger, days: cal.days, startReason: START_REASON },
+        reason: launchReason({ name: cd.name, dailyMinor: testDaily, rank: cd.rank, why: cd.why, audienceName: broad ? null : cd.audienceName }, cal, c),
+        // name, rank, why and the audience are kept so an owner's edit rebuilds the whole reason with the same builder
+        metrics: { rule: "test_slots", rank: cd.rank, why: cd.why, ...(broad ? {} : { audienceName: cd.audienceName, funnel: cd.funnel }), ...ledger, days: cal.days, startReason: START_REASON },
       }, cd.name);
       if (launched) { chargeCash(testDaily, testDays); offered++; }
     }
     // the next ranked candidates, for tomorrow's earliest slot: listed only, no action and no reservation (decision 16). A
     // calendar blocked by the authorization (today's slot, or a picked candidate's own start) blocks tomorrow's the same way
     const tomorrow = earliestStart(addDaysLocal(cycleDate, 1)).toISOString();
-    if (!blocked && calendarHeld.size === 0) for (const cd of ranked.slice(picked.length, picked.length + NEXT_UP_MAX)) nextUp.push({ candidateKey: cd.key, name: cd.name, rank: cd.rank, earliestStartAt: tomorrow });
+    if (!blocked && calendarHeld.size === 0) for (const cd of ranked.slice(picked.length).filter((x) => (x.audienceRef ?? "broad") === "broad").slice(0, NEXT_UP_MAX)) nextUp.push({ candidateKey: cd.key, name: cd.name, rank: cd.rank, earliestStartAt: tomorrow });
     if (ranked.length > picked.length) {
       hold("Testing", "capacity", `${ranked.length - picked.length} more candidate(s) wait for a funded test slot: ${fmt(i.committedTestMinor)} of the ${fmt(allocation)} testing budget is committed${offered ? ` and ${offered} new test(s) are offered` : ""}; ${fmt(unassigned)} is left, less than one ${fmt(testDaily)} test.`);
     }

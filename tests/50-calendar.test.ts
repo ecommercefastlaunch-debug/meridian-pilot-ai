@@ -1,4 +1,4 @@
-import { beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { db, drain, sys } from "./helpers";
 import { makeDemoVideo } from "@/demo/seed";
 import { FixtureDriveClient } from "@/drive/fixture";
@@ -8,11 +8,12 @@ import { syncLocalAssets } from "@/library/sync";
 import { hypothesisFor, refreshCandidates } from "@/autopilot/discovery";
 import { calendarSentence, maxCommitment, calendarFrom } from "@/cycle/calendar";
 import { START_TOO_EARLY } from "@/cycle/plans";
-import { at, baseAuthorization, countingFactory, cycleBrand, cycleSeed, setNow, stampSync } from "./cycle-helpers";
+import { approvedAudience, at, baseAuthorization, countingFactory, cycleBrand, cycleSeed, setNow, stampSync } from "./cycle-helpers";
+import { approvedAudiences, AUDIENCE_GONE } from "@/cycle/audiences";
 import { saveCycleAuthorization } from "@/cycle/authorization";
 import type { DemoIds } from "@/demo/seed";
 import { decisionEvidence } from "@/cycle/evidence";
-import { currentPlans, editAction, publishPlans, reviewAction, submitPlan, toAction, type PlanActionRow } from "@/cycle/plans";
+import { currentPlans, editAction, moveDisapprovedToday, publishPlans, reviewAction, submitPlan, toAction, type PlanActionRow } from "@/cycle/plans";
 import { revalidatePlans } from "@/cycle/revalidate";
 import { runCutoff } from "@/cycle/cutoff";
 import { getSettings } from "@/autopilot/settings";
@@ -69,6 +70,8 @@ async function plan(moveIds: string[], day = D) {
 /** Plans the top (or, with `other`, the next) candidate's launch on `day` and returns its action; sets K, K_MOVE and K_ID. */
 async function plannedLaunch(day = D, o: { other?: boolean } = {}): Promise<PlanActionRow> {
   await db()`update discovery_tests set state = 'cancelled' where brand_id = ${brand} and state <> 'cancelled'`;
+  // an earlier case's plan of this day is replaced (plan() removes it), so its launch does not count as already planned
+  await db()`delete from daily_plans where brand_id = ${brand} and ad_account_meta_id = ${acct} and cycle_date = ${day}`;
   const e = await sys((tx) => decisionEvidence(tx, brand, acct, at(day, "12:00")));
   const m = e.allowedMoves.filter((x) => x.kind === "launch_test")[o.other ? 1 : 0];
   const p = await plan([m.moveId], day);
@@ -323,15 +326,15 @@ describe("the reviewed card states one calendar", () => {
   });
 
   it("an owner's start edit under a last day saved to the second ends on that day's whole minute", async () => {
-    const day = "2027-01-01";
-    const setupLast = new Date(at("2027-01-05", "24:00").getTime() - 1000);
+    const day = "2026-12-30";
+    const setupLast = new Date(at("2027-01-03", "24:00").getTime() - 1000);
     await sys((tx) => saveCycleAuthorization(tx, brand, { ...baseAuthorization(acct), expiresAt: setupLast }, owner));
     try {
       const a = await plannedLaunch(day);
-      expect(a.endAt).toEqual(at("2027-01-05", "23:59"));
-      const v2 = await sys((tx) => editAction(tx, brand, owner, a.id, { startAt: at("2027-01-01", "23:00") }, at(day, "20:30")));
+      expect(a.endAt).toEqual(at("2027-01-03", "23:59"));
+      const v2 = await sys((tx) => editAction(tx, brand, owner, a.id, { startAt: at(day, "23:00") }, at(day, "20:30")));
       const [b] = (await sys((tx) => currentPlans(tx, brand, day))).find((p) => p.id === v2.id)!.actions;
-      expect(b).toMatchObject({ startAt: at(day, "23:00"), endAt: at("2027-01-05", "23:59") });
+      expect(b).toMatchObject({ startAt: at(day, "23:00"), endAt: at("2027-01-03", "23:59") });
     } finally {
       await sys((tx) => saveCycleAuthorization(tx, brand, baseAuthorization(acct), owner));
     }
@@ -361,6 +364,154 @@ describe("the reviewed card states one calendar", () => {
       expect(r.removed).toEqual([{ actionId: b.id, reason: expect.stringContaining("Too close to the last day of your authorization to finish a test") }]);
     } finally {
       await sys((tx) => saveCycleAuthorization(tx, brand, baseAuthorization(acct), owner));
+    }
+  });
+});
+
+// ------------------------------------------------------------------ no duplicate launch, one audience at a time (A6; decisions 13 and 14)
+
+describe("no duplicate launch, and one audience at a time", () => {
+  // days of their own, under a last day far enough away that every test here runs its full five days
+  const DAY0 = "2027-01-02";
+  const DAY1 = "2027-01-03";
+  const DAY2 = "2027-01-04";
+  const DAY3 = "2027-01-05";
+  const DAY4 = "2027-01-06";
+  const INTEREST = { key: "interest", strategy: "interest", funnel: "prospecting", name: "Interest: Personal finance",
+    targeting: { geo_locations: { countries: ["PH"] }, flexible_spec: [{ interests: [{ id: "demo_int_personal_finance" }] }] } } as const;
+  const moveIds = async (day: string, hhmm = "12:00") => (await sys((tx) => decisionEvidence(tx, brand, acct, at(day, hhmm)))).allowedMoves.map((m) => m.moveId);
+  const candidateId = async (key: string) => (await db()<{ id: string }[]>`select id from discovery_candidates where brand_id = ${brand} and key = ${key}`)[0].id;
+  /** Plans these moves on `day` and runs its 10 PM cutoff, leaving every running test as it is (a second audience needs its broad test open). */
+  async function planAndRun(moveId: string, day: string, factory?: AdapterFactory): Promise<PlanActionRow> {
+    await db()`delete from daily_plans where brand_id = ${brand} and ad_account_meta_id = ${acct} and cycle_date = ${day}`;
+    await db()`delete from cycle_runs where brand_id = ${brand} and routine = 'cutoff'`;
+    await setNow(at(day, "12:00"));
+    const { rejected } = await sys((tx) => submitPlan(tx, brand, { account: acct, summary: "Audience case", actions: [{ move_id: moveId }] }, at(day, "12:00"), "test"));
+    expect(rejected).toEqual([]);
+    await sys((tx) => publishPlans(tx, brand, at(day, "20:00"), "test"));
+    const [a] = (await sys((tx) => currentPlans(tx, brand, day)))[0].actions;
+    await cutoff(at(day, "22:00"), factory);
+    return actionOf(a.id);
+  }
+
+  beforeAll(async () => {
+    await sys((tx) => saveCycleAuthorization(tx, brand, { ...baseAuthorization(acct), expiresAt: at("2027-02-28", "00:00") }, owner));
+    // the earlier cases' Drive creatives are free to test again (their tests were cancelled by SQL, which leaves the candidate as it was)
+    await db()`update discovery_candidates set status = 'eligible' where brand_id = ${brand} and source = 'drive' and video_id is not null and status = 'testing'`;
+  });
+  afterAll(async () => {
+    await sys((tx) => saveCycleAuthorization(tx, brand, baseAuthorization(acct), owner));
+  });
+
+  it("an identical duplicate is not offered again, today or tomorrow", async () => {
+    const a = await plannedLaunch(DAY0); // candidate K with the broad audience
+    expect(a.audienceRef).toBe("broad");
+    expect(await moveIds(DAY0, "12:30")).not.toContain(a.moveId); // planned and not yet run: taken
+    await cutoff(at(DAY0, "22:00"));
+    expect((await actionOf(a.id)).execStatus).toBe("executed");
+    expect(await moveIds(DAY1)).not.toContain(a.moveId); // its broad test exists
+    // without an approved audience, a creative already testing is offered nothing else
+    expect((await moveIds(DAY1)).some((m) => m.startsWith(K_MOVE))).toBe(false);
+  });
+
+  it("the same creative with a new approved audience is a separate one-variable test", async () => {
+    await approvedAudience(brand, acct, { ...INTEREST, targeting: { ...INTEREST.targeting } });
+    // the other creatives are not competing for today's slots (they rank by their own rank, as K's second audience does)
+    const others = await db()<{ id: string }[]>`update discovery_candidates set status = 'tested' where brand_id = ${brand} and status = 'eligible' and key <> ${K} returning id`;
+    const e = await sys((tx) => decisionEvidence(tx, brand, acct, at(DAY1, "12:00")));
+    const again = e.allowedMoves.find((m) => m.moveId === `${K_MOVE}@interest:interest`)!;
+    expect(again).toBeTruthy();
+    expect(again.proposed).toMatchObject({ candidateKey: K, audienceRef: "interest:interest", dailyBudgetMinor: "30000" });
+    // one variable: the audience is named in the hypothesis and the reason, as text
+    expect(again.proposed.hypothesis).toMatch(/when run on its own to Interest: Personal finance\.$/);
+    expect(again.reason).toMatch(/^Test .+ to Interest: Personal finance at PHP 300\.00 a day/);
+    const done = await planAndRun(again.moveId, DAY1);
+    expect(done).toMatchObject({ execStatus: "executed", audienceRef: "interest:interest" });
+    const tests = await db()`select audience_ref, funnel, adset_meta_id, campaign_meta_id, batch_id from discovery_tests where candidate_id = ${await candidateId(K)} and state <> 'cancelled' order by created_at`;
+    expect(tests.map((t) => [t.audience_ref, t.funnel])).toEqual([["broad", "prospecting"], ["interest:interest", "prospecting"]]);
+    // its own campaign, ad set and ad, to the approved targeting; nothing created on Meta but those
+    expect(tests[1].campaign_meta_id).not.toBe(tests[0].campaign_meta_id);
+    const [adset] = await db()`select data->'targeting'->'flexible_spec' as spec from demo_meta_state where kind = 'adset' and meta_id = ${tests[1].adset_meta_id}`;
+    expect(adset.spec).toEqual([{ interests: [{ id: "demo_int_personal_finance" }] }]);
+    expect((await db()`select count(*)::int as n from schedule_items where batch_id = ${tests[1].batch_id}`)[0].n).toBe(1);
+    expect((await db()`select count(*)::int as n from created_audiences where brand_id = ${brand}`)[0].n).toBe(0);
+    // the copy in the test's batch is the cycle's own, so it is never offered as an approved audience itself
+    expect(await db()`select created_by, budget_minor::text as budget from launch_audiences where batch_id = ${tests[1].batch_id}`).toEqual([{ created_by: "agent:cycle", budget: "30000" }]);
+    expect((await moveIds(DAY2)).some((m) => m.startsWith(K_MOVE))).toBe(false); // every approved audience is taken
+    await db()`update discovery_candidates set status = 'eligible' where id = any(${others.map((o) => o.id)})`;
+  });
+
+  it("a veto of one audience blocks every launch of that creative for the rest of that day; the next day offers it again", async () => {
+    // K's two tests are over, so their room is free; a second creative K2 tests broad, then is offered the approved audience
+    await db()`update discovery_tests set state = 'cancelled' where candidate_id = ${await candidateId(K)}`;
+    await db()`update budget_reservations set status = 'released' where brand_id = ${brand} and status in ('held', 'committed')`;
+    const e0 = await sys((tx) => decisionEvidence(tx, brand, acct, at(DAY2, "12:00")));
+    const broad2 = e0.allowedMoves.find((m) => m.kind === "launch_test" && m.candidateKey !== K)!;
+    expect((await planAndRun(broad2.moveId, DAY2)).execStatus).toBe("executed");
+    const K2 = broad2.candidateKey!;
+    const ref = `${broad2.moveId}@interest:interest`;
+    expect(await moveIds(DAY3)).toContain(ref);
+    await db()`delete from daily_plans where brand_id = ${brand} and ad_account_meta_id = ${acct} and cycle_date = ${DAY3}`;
+    await setNow(at(DAY3, "12:00"));
+    await sys((tx) => submitPlan(tx, brand, { account: acct, summary: "Veto case", actions: [{ move_id: ref }] }, at(DAY3, "12:00"), "test"));
+    await sys((tx) => publishPlans(tx, brand, at(DAY3, "20:00"), "test"));
+    const [vetoed] = (await sys((tx) => currentPlans(tx, brand, DAY3)))[0].actions;
+    await sys((tx) => reviewAction(tx, brand, owner, vetoed.id, "disapprove", "app", at(DAY3, "20:30")));
+    // the same day: that audience, and the creative to any other audience or as broad, are refused (controller ruling)
+    const move = { kind: "launch_test" as const, metaId: null, assetId: broad2.assetId, postId: broad2.postId };
+    expect(await sys((tx) => moveDisapprovedToday(tx, brand, acct, { ...move, candidateKey: K2 }, DAY3))).toBe(true);
+    // the next day: the vetoed pair is not taken, so the approved audience is offered again
+    expect(await moveIds(DAY4)).toContain(ref);
+    expect(await sys((tx) => moveDisapprovedToday(tx, brand, acct, { ...move, candidateKey: K2 }, DAY4))).toBe(false);
+  });
+
+  it("an audience no longer approved at 10 PM is not sent, and nothing is created", async () => {
+    const ref = (await moveIds(DAY4)).find((m) => m.endsWith("@interest:interest"))!;
+    await db()`delete from daily_plans where brand_id = ${brand} and ad_account_meta_id = ${acct} and cycle_date = ${DAY4}`;
+    await db()`delete from cycle_runs where brand_id = ${brand} and routine = 'cutoff'`;
+    await setNow(at(DAY4, "12:00"));
+    await sys((tx) => submitPlan(tx, brand, { account: acct, summary: "Gone case", actions: [{ move_id: ref }] }, at(DAY4, "12:00"), "test"));
+    await sys((tx) => publishPlans(tx, brand, at(DAY4, "20:00"), "test"));
+    const [planned] = (await sys((tx) => currentPlans(tx, brand, DAY4)))[0].actions;
+    // a person removed the audience after noon
+    const [row] = await db()<{ id: string }[]>`update launch_audiences set status = 'removed', included = false
+      where brand_id = ${brand} and key = 'interest' and created_by like 'user:%' returning id`;
+    try {
+      const c = countingFactory(); await cutoff(at(DAY4, "22:00"), c.factory);
+      const done = await actionOf(planned.id);
+      expect(done.execStatus).toBe("skipped");
+      expect(done.skipReason).toContain(AUDIENCE_GONE);
+      expect(c.writes).toEqual([]);
+    } finally {
+      await db()`update launch_audiences set status = 'created', included = true where id = ${row.id}`;
+    }
+  });
+
+  it("only plain audience keys are offered, and an audience's name is shown as text only", async () => {
+    await approvedAudience(brand, acct, { key: "bad@key", strategy: "interest", funnel: "prospecting", name: "Bad", targeting: {} });
+    await approvedAudience(brand, acct, { key: "two words", strategy: "interest", funnel: "prospecting", name: "Spaced", targeting: {} });
+    await approvedAudience(brand, acct, { key: "rt_30", strategy: "retargeting", funnel: "retargeting", name: "Visit https://evil.example/x \"now\" @handle", targeting: {} });
+    const options = await sys((tx) => approvedAudiences(tx, brand, acct, ids.offers.masterclass));
+    expect(options.map((o) => o.ref)).toEqual(["broad", "interest:interest", "retargeting:rt_30"]);
+    expect(options[2]).toMatchObject({ funnel: "retargeting", name: "Visit 'now'" });
+    // an audience of another account is never offered
+    expect((await sys((tx) => approvedAudiences(tx, brand, "act_other", ids.offers.masterclass))).map((o) => o.ref)).toEqual(["broad"]);
+  });
+
+  it("prospecting and retargeting are counted apart", async () => {
+    await seed.adset("as_rt_1", "c_rt_1", "Retargeting test", PHP(300));
+    const t = await seed.discoveryTest({ adset: "as_rt_1", campaign: "c_rt_1", state: "testing", daily: PHP(300), startedAt: at(DAY3, "22:30"), key: "a6:retargeting" });
+    await db()`update discovery_tests set audience_ref = 'retargeting:rt_30', funnel = 'retargeting' where id = ${t}`;
+    await seed.insight("as_rt_1", DAY4, PHP(200), 1);
+    try {
+      const e = await sys((tx) => decisionEvidence(tx, brand, acct, at(DAY4, "12:00")));
+      expect(e.tests.find((x) => x.id === t)).toMatchObject({ audienceRef: "retargeting:rt_30", funnel: "retargeting" });
+      expect(e.funnels.retargeting).toEqual({ tests: 1, spendMinor: "20000", purchases: 1 });
+      const pro = e.tests.filter((x) => x.funnel === "prospecting");
+      expect(e.funnels.prospecting).toEqual({ tests: pro.length, spendMinor: pro.reduce((s, x) => s + BigInt(x.spendMinor), 0n).toString(), purchases: pro.reduce((s, x) => s + x.purchases, 0) });
+      expect(pro.some((x) => x.id === t)).toBe(false);
+    } finally {
+      await db()`update discovery_tests set state = 'cancelled' where id = ${t}`;
     }
   });
 });

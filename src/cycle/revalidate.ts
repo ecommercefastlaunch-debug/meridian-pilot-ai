@@ -2,7 +2,8 @@ import type { Db } from "@/lib/db";
 import { UserError } from "@/lib/errors";
 import { overdelivered } from "@/domain/budget";
 import { effectivePolicy } from "@/domain/policy";
-import { candidateByKey, candidateVersion, FUNDED_STATES, offeredCandidate, reconcileTests, versionComparable, type Candidate } from "@/autopilot/discovery";
+import { ALREADY_WITH_AUDIENCE, BROAD_NOT_RUNNING, candidateByKey, candidateVersion, FUNDED_STATES, offeredCandidate, OPEN_STATES, reconcileTests, versionComparable, type Candidate } from "@/autopilot/discovery";
+import { approvedAudiences, AUDIENCE_GONE, BROAD, broadTestOpen, otherAudienceUsed, taken, type AudienceOption } from "./audiences";
 import { CLAIMS_REVIEW_CYCLE } from "@/launch/batch";
 import { getSettings } from "@/autopilot/settings";
 import { activeAuthorization } from "./authorization";
@@ -196,8 +197,8 @@ async function judge(tx: Db, brandId: string, plan: PlanRow, all: PlanActionRow[
   for (const a of launches) {
     if (!a.candidateKey) { legacy.add(a.id); continue; }
     const c = await candidateByKey(tx, brandId, a.candidateKey);
-    const why = await launchVerdict(tx, brandId, a, c);
-    if (why) { gone.set(a.id, why); continue; }
+    const verdict = await launchVerdict(tx, brandId, plan, a, c);
+    if (typeof verdict === "string") { gone.set(a.id, verdict); continue; }
     const assetId = a.assetId ?? ((a.proposed ?? {}).assetId as string | null | undefined) ?? null;
     const postId = a.postId ?? ((a.proposed ?? {}).postId as string | null | undefined) ?? null;
     const shown = (a.proposed ?? {}).name;
@@ -207,6 +208,8 @@ async function judge(tx: Db, brandId: string, plan: PlanRow, all: PlanActionRow[
       assetVersion: a.assetVersion ?? "", offerId: ((a.proposed ?? {}).offerId as string | null | undefined) ?? null,
       assetId, postId: assetId ? null : postId, name: typeof shown === "string" ? shown : a.candidateKey, rank: candidates.length + 1, why: a.reason ?? "",
       hypothesis: a.hypothesis ?? "",
+      // the action's own audience (one stored before audiences is broad), so the re-derived move id is the stored one
+      audienceRef: verdict.ref, audienceName: verdict.name, funnel: verdict.funnel,
       // re-derived on its own reviewed start (the noon slot, or the one an owner chose), so its end is judged like with like
       ...(a.startAt && a.endAt ? { startAt: a.startAt } : {}),
     });
@@ -245,19 +248,36 @@ async function driveGone(tx: Db, c: Pick<Candidate, "video_id" | "variant_id">):
 }
 
 /**
- * Why a launch's own candidate no longer qualifies, or null. It qualifies when noon's rule still offers it, or when it is
- * testing through this action's own test (a launch already attempted and deferred: never removed, and not re-versioned,
- * since its test was made on the creative as it was then). An offered candidate must still be the version planned.
+ * Why a launch's own candidate no longer qualifies (a string), or the audience it is judged with. It qualifies when noon's rule
+ * still offers that (candidate, audience) pair, or when it is testing through this action's own test (a launch already
+ * attempted and deferred: never removed, and not re-versioned, since its test was made on the creative as it was then).
+ * Noon's rule per pair: the broad audience for an offered candidate; an approved audience for a candidate whose broad test
+ * in this account still runs, while that audience is still approved; neither pair tested or planned by another action. An
+ * offered candidate must still be the version planned. An action stored before audiences is broad.
  */
-async function launchVerdict(tx: Db, brandId: string, a: PlanActionRow, c: Candidate | null): Promise<string | null> {
+async function launchVerdict(tx: Db, brandId: string, plan: PlanRow, a: PlanActionRow, c: Candidate | null): Promise<string | AudienceOption> {
   const goneReason = a.sourceType === "post" ? POST_GONE : CREATIVE_GONE;
   if (!c) return goneReason;
-  if (c.status === "testing") {
-    const [own] = await tx`select 1 from discovery_tests where brand_id = ${brandId} and idempotency_key = ${a.idempotencyKey ?? ""} and candidate_id = ${c.id}`;
-    return own ? null : DEFAULT_REASON;
+  const ref = a.audienceRef ?? "broad";
+  let audience: AudienceOption = BROAD;
+  if (ref !== "broad") {
+    const opt = (await approvedAudiences(tx, brandId, plan.adAccountMetaId, c.offer_id)).find((o) => o.ref === ref);
+    // shown as the action stored it when the audience is gone (the line is then removed for that reason anyway)
+    audience = opt ?? { ref, strategy: "interest", funnel: "prospecting", name: "an approved audience", sourceRowId: null };
   }
-  if (!offeredCandidate(c)) return c.status === "blocked" && c.blocked_reason ? c.blocked_reason : DEFAULT_REASON;
-  return sourceCheck(tx, brandId, c, a.assetVersion);
+  const ownTest = async () => (await tx`select 1 from discovery_tests where brand_id = ${brandId} and idempotency_key = ${a.idempotencyKey ?? ""} and candidate_id = ${c.id}`).length > 0;
+  if (c.status === "testing" && (await ownTest())) return audience;
+  if (ref === "broad") {
+    if (c.status === "testing") return DEFAULT_REASON;
+    if (!offeredCandidate(c)) return c.status === "blocked" && c.blocked_reason ? c.blocked_reason : DEFAULT_REASON;
+  } else {
+    if (c.status === "blocked" && c.blocked_reason) return c.blocked_reason;
+    if (c.status !== "testing" || !(await broadTestOpen(tx, brandId, plan.adAccountMetaId, c.id, OPEN_STATES))) return BROAD_NOT_RUNNING;
+    if (audience.sourceRowId === null) return AUDIENCE_GONE;
+    if (await otherAudienceUsed(tx, brandId, c, { exceptKey: a.idempotencyKey, today: plan.cycleDate })) return ALREADY_WITH_AUDIENCE;
+  }
+  if (await taken(tx, brandId, c, ref, { exceptKey: a.idempotencyKey, today: plan.cycleDate })) return ALREADY_WITH_AUDIENCE;
+  return (await sourceCheck(tx, brandId, c, a.assetVersion)) ?? audience;
 }
 
 /**

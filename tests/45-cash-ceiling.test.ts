@@ -122,7 +122,7 @@ describe("cashCeiling (database)", () => {
     const need = overdelivered(TEST_DAILY, days);
     const noon = async () => {
       const input = await sys((tx) => movesInputFor(tx, brand, acct, now));
-      return allowedMoves({ ...input, committedTestMinor: 0n, candidates: [{ key: "k1", sourceType: "drive", sourceRef: "v1", assetVersion: "asset:1", offerId: null, assetId: "cc_asset", postId: null, name: "Cash test", rank: 1, why: "Approved", hypothesis: "h" }] });
+      return allowedMoves({ ...input, committedTestMinor: 0n, candidates: [{ key: "k1", sourceType: "drive", sourceRef: "v1", assetVersion: "asset:1", offerId: null, assetId: "cc_asset", postId: null, name: "Cash test", rank: 1, why: "Approved", hypothesis: "h", audienceRef: "broad", audienceName: "a broad audience", funnel: "prospecting" }] });
     };
     const reserve = (proposalId: string) => sys(async (tx) => reserveBudget(tx, {
       tenantId: ids.tenantId, brandId: brand, proposalId, adAccountId: acct, budgetOwnerMetaId: null, currency: "PHP", dailyDeltaMinor: TEST_DAILY,

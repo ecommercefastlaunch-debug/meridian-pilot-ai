@@ -76,7 +76,9 @@ describe("the candidate key", () => {
     const KEY = "select count(*)::int n from information_schema.columns where table_name = 'plan_actions' and column_name in ('candidate_key', 'source_type', 'source_ref', 'asset_version')";
     const VARIANT = "select count(*)::int n from information_schema.columns where table_name = 'discovery_candidates' and column_name = 'variant_id'";
     const END = "select count(*)::int n from information_schema.columns where table_name = 'plan_actions' and column_name = 'end_at'";
+    const AUDIENCE = "select count(*)::int n from information_schema.columns where table_name = 'discovery_tests' and column_name in ('audience_ref', 'funnel')";
     expect((await db().unsafe<{ n: number }[]>(END))[0].n).toBe(1);
+    expect((await db().unsafe<{ n: number }[]>(AUDIENCE))[0].n).toBe(2);
     expect((await db().unsafe<{ n: number }[]>(KEY))[0].n).toBe(4);
     expect((await db().unsafe<{ n: number }[]>(VARIANT))[0].n).toBe(1);
     class Rollback extends Error {}
@@ -85,10 +87,12 @@ describe("the candidate key", () => {
       expect((await tx.unsafe<{ n: number }[]>(KEY))[0].n).toBe(0);
       expect((await tx.unsafe<{ n: number }[]>(VARIANT))[0].n).toBe(0);
       expect((await tx.unsafe<{ n: number }[]>(END))[0].n).toBe(0);
+      expect((await tx.unsafe<{ n: number }[]>(AUDIENCE))[0].n).toBe(0);
       throw new Rollback();
     })).rejects.toBeInstanceOf(Rollback);
     expect((await db().unsafe<{ n: number }[]>(KEY))[0].n).toBe(4);
     expect((await db().unsafe<{ n: number }[]>(VARIANT))[0].n).toBe(1);
+    expect((await db().unsafe<{ n: number }[]>(AUDIENCE))[0].n).toBe(2);
   });
 });
 

@@ -5,7 +5,7 @@ import { effectivePolicy } from "@/domain/policy";
 import { cashCeiling } from "@/domain/budget";
 import { addDaysLocal, localDate } from "@/domain/slots";
 import { adsetWindow, type Window } from "@/autopilot/loop";
-import { accountSlots, BROAD_AUDIENCE, candidateVersion, hypothesisFor, judge, offeredCandidate, OPEN_STATES, rankedCandidates, testEvidence, type Candidate, type TestEvidence, type TestRow, type Verdict } from "@/autopilot/discovery";
+import { accountSlots, candidateVersion, hypothesisFor, judge, offeredCandidate, OPEN_STATES, rankedCandidates, testEvidence, type Candidate, type TestEvidence, type TestRow, type Verdict } from "@/autopilot/discovery";
 import { CurrencyError, currentEconomics, thresholds, type Thresholds } from "@/autopilot/economics";
 import { recentDecisions } from "@/autopilot/decisions";
 import { getSettings, type AutopilotSettings } from "@/autopilot/settings";
@@ -13,6 +13,7 @@ import { loadPromotedMediaBuyerSkill } from "@/audience/skill";
 import { activeAuthorization, type CycleAction, type CycleAuthorization } from "./authorization";
 import { allowedMoves, envelopes, type AllowedMove, type CandidateLine, type Hold, type MovesInput, type NextUp, type ScalingLine, type StopInput, type TestLine } from "./moves";
 import { manilaDate } from "./clock";
+import { BROAD, nextAudience, taken, type AudienceOption } from "./audiences";
 import { EVENT_ACTION_TYPE } from "@/domain/measurement";
 import { baselineWindow, latestIncrease, readBudgetMinor } from "./increases";
 
@@ -91,7 +92,14 @@ export interface DecisionEvidence {
   /** Complete account-local days, ending yesterday. sinceChange starts the day after the last change (or on the start day). */
   windows: Array<{ level: "adset"; metaId: string; name: string; role: "scaling" | "test"; yesterday: MoneyWindow; last3: MoneyWindow; last7: MoneyWindow; sinceChange: MoneyWindow; lastChangeAt: string | null; matured: boolean }>;
   tests: Array<{ id: string; name: string; state: string; adsetMetaId: string | null; startedAt: string | null; pausedAt: string | null; dailyBudgetMinor: string; dailyBudget: string;
-    spendMinor: string; spend: string; purchases: number; maxSpend: string; maxDays: number; hypothesis: string; verdict: Verdict | null }>;
+    spendMinor: string; spend: string; purchases: number; maxSpend: string; maxDays: number; hypothesis: string; verdict: Verdict | null;
+    /** The audience the test runs to ("broad" or "<strategy>:<key>") and its funnel. */
+    audienceRef: string; funnel: "prospecting" | "retargeting" }>;
+  /**
+   * The shown tests' results per funnel, never added into one number: prospecting (new buyers) and retargeting (people who
+   * already engaged) are read apart. Spend as in `tests` (the larger of the recorded and the insight spend).
+   */
+  funnels: Record<"prospecting" | "retargeting", { tests: number; spendMinor: string; purchases: number }>;
   ledger: { allocationMinor: string; allocation: string; committedMinor: string; committed: string; testDailyMinor: string | null; openSlots: number; unassignedMinor: string; unassigned: string };
   candidates: Array<{ key: string; sourceType: "drive" | "post"; assetId: string | null; postId: string | null; name: string; rank: number; why: string }>;
   /** Ranked candidates beyond today's open test slots (at most 5), for tomorrow's earliest slot. Information only: never a move. */
@@ -305,6 +313,7 @@ async function collect(tx: Db, brandId: string, adAccountId: string, now: Date) 
       id: t.id, name, state: t.state, adsetMetaId: t.adset_meta_id, startedAt: iso(t.started_at), pausedAt: iso(t.paused_at), dailyBudgetMinor: String(t.daily_budget_minor),
       dailyBudget: formatMoney(BigInt(t.daily_budget_minor), t.currency), spendMinor: spent.toString(), spend: formatMoney(spent, t.currency), purchases: ev.purchases,
       maxSpend: formatMoney(BigInt(t.max_spend_minor), t.currency), maxDays: t.max_days, hypothesis: clip(clean(t.hypothesis), LESSON_MAX), verdict,
+      audienceRef: t.audience_ref ?? "broad", funnel: t.funnel === "retargeting" ? "retargeting" : "prospecting",
     });
     if (!open || (t.adset_meta_id && scalingIds.has(t.adset_meta_id))) continue;
     // its budget still counts as committed (accountSlots sums the tests themselves); it is only left out of the moves
@@ -328,13 +337,22 @@ async function collect(tx: Db, brandId: string, adAccountId: string, now: Date) 
   }
 
   // ---------------------------------------------------------------- candidates (best first; ties broken by key so the order never depends on the database)
-  // only a candidate whose source is usable now has a version, and only such a candidate is offered (decision 2)
-  const ranked: Array<Candidate & { version: string; ref: string }> = [];
-  for (const c of (await rankedCandidates(tx, brandId, 200)).filter(offeredCandidate).sort((a, b) => b.rank - a.rank || a.key.localeCompare(b.key))) {
+  // only a candidate whose source is usable now has a version, and only such a candidate is offered (decision 2). Each line is one
+  // (candidate, audience) pair (decisions 13 and 14): an eligible candidate with the broad audience unless that pair is already
+  // tested or planned; a candidate testing to the broad audience in this account, with its one extra approved audience not taken
+  type Ranked = Candidate & { version: string; ref: string; audience: AudienceOption };
+  const ranked: Ranked[] = [];
+  const offeredNow = (await rankedCandidates(tx, brandId, 200)).filter(offeredCandidate);
+  const testingNow = await tx<Candidate[]>`select id, key, source, asset_id, video_id, variant_id, post_id, offer_id, hook, rank::float as rank, reasons, status, blocked_reason
+    from discovery_candidates c where brand_id = ${brandId} and status = 'testing'
+      and exists (select 1 from discovery_tests t where t.candidate_id = c.id and t.ad_account_meta_id = ${adAccountId} and t.audience_ref = 'broad' and t.state = any(${[...OPEN_STATES]}))`;
+  for (const c of [...offeredNow, ...testingNow].sort((a, b) => b.rank - a.rank || a.key.localeCompare(b.key))) {
     if (ranked.length >= 20) break;
+    const audience = c.status === "testing" ? await nextAudience(tx, brandId, adAccountId, c, OPEN_STATES, { today: manilaDate(now) }) : (await taken(tx, brandId, c, BROAD.ref, { today: manilaDate(now) })) ? null : BROAD;
+    if (!audience) continue;
     const ref = c.source === "drive" ? c.video_id ?? c.asset_id : c.post_id;
     const version = ref ? await candidateVersion(tx, brandId, c) : null;
-    if (ref && version) ranked.push({ ...c, version, ref });
+    if (ref && version) ranked.push({ ...c, version, ref, audience });
   }
   const assetNames = new Map((await tx<{ id: string; name: string }[]>`
     select id, name from library_assets where id = any(${ranked.map((c) => c.asset_id).filter((x): x is string => !!x)})`).map((r) => [r.id, r.name]));
@@ -345,7 +363,8 @@ async function collect(tx: Db, brandId: string, adAccountId: string, now: Date) 
     assetId: c.source === "drive" ? c.asset_id : null, postId: c.source === "post" ? c.post_id : null,
     name: clip(clean((c.asset_id && assetNames.get(c.asset_id)) || c.hook || c.key), 120), rank: k + 1, why: clip(clean((c.reasons ?? []).join("; ")), LESSON_MAX),
     // the server's own sentence from the candidate's fields (createTest stores the same on the test), never the model's
-    hypothesis: clip(clean(hypothesisFor({ source: c.source, sourceRef: c.ref, hook: c.hook, offerName: (c.offer_id && offerNames.get(c.offer_id)) || "the offer", audienceName: BROAD_AUDIENCE.name })), LESSON_MAX),
+    hypothesis: clip(clean(hypothesisFor({ source: c.source, sourceRef: c.ref, hook: c.hook, offerName: (c.offer_id && offerNames.get(c.offer_id)) || "the offer", audienceName: c.audience.name })), LESSON_MAX),
+    audienceRef: c.audience.ref, audienceName: c.audience.name, funnel: c.audience.funnel,
   }));
 
   // ---------------------------------------------------------------- authority
@@ -489,6 +508,7 @@ export async function decisionEvidence(tx: Db, brandId: string, adAccountId: str
     settings: settingsOut(s, input, fmt),
     windows: c.windows,
     tests: c.shownTests,
+    funnels: funnelsOf(c.shownTests),
     ledger: {
       allocationMinor: allocation.toString(), allocation: fmt(allocation), committedMinor: input.committedTestMinor.toString(), committed: fmt(input.committedTestMinor),
       testDailyMinor: testDaily?.toString() ?? null, openSlots: open, unassignedMinor: unassigned.toString(), unassigned: fmt(unassigned),
@@ -500,6 +520,18 @@ export async function decisionEvidence(tx: Db, brandId: string, adAccountId: str
     allowedMoves: r.moves.map((m) => ({ ...m, spendImpactMinor: m.spendImpactMinor.toString(), spendImpact: fmt(m.spendImpactMinor) })),
     holds: [...c.holds, ...r.holds],
   };
+}
+
+/** Each funnel's shown tests, spend and purchases, summed apart (never one number for both). */
+function funnelsOf(tests: DecisionEvidence["tests"]): DecisionEvidence["funnels"] {
+  const out: DecisionEvidence["funnels"] = { prospecting: { tests: 0, spendMinor: "0", purchases: 0 }, retargeting: { tests: 0, spendMinor: "0", purchases: 0 } };
+  for (const t of tests) {
+    const f = out[t.funnel];
+    f.tests += 1;
+    f.spendMinor = (BigInt(f.spendMinor) + BigInt(t.spendMinor)).toString();
+    f.purchases += t.purchases;
+  }
+  return out;
 }
 
 function authorizationOut(a: CycleAuthorization): NonNullable<DecisionEvidence["authorization"]> {

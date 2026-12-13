@@ -2,7 +2,7 @@ import type { Db } from "@/lib/db";
 import { jsonSafe } from "@/lib/json";
 import { audit, raiseAlert } from "@/domain/audit";
 import { launchFootprint } from "@/launch/publish";
-import { reconcileTests } from "@/autopilot/discovery";
+import { OPEN_STATES, reconcileTests } from "@/autopilot/discovery";
 import { manilaDate } from "./clock";
 
 /** Plans that could still have run. Done, expired and superseded plans are left as they are. */
@@ -59,7 +59,9 @@ export async function withdrawAction(tx: Db, a: ActionRef, reason: string): Prom
       await tx`update schedule_items set status = 'cancelled', status_reason = ${why}, updated_at = now() where batch_id = ${t.batch_id} and status in ('draft', 'review_pending', 'queued')`;
       if (t.batch_proposal) await tx`update proposals set status = 'cancelled', status_reason = ${why} where id = ${t.batch_proposal} and status in ('pending', 'approved')`;
     }
-    if (t.candidate_id) await tx`update discovery_candidates set status = 'eligible' where id = ${t.candidate_id} and status = 'testing'`;
+    // the creative is free to test again, unless another test of it still runs (its broad test, beside a second audience's)
+    if (t.candidate_id) await tx`update discovery_candidates set status = 'eligible' where id = ${t.candidate_id} and status = 'testing'
+      and not exists (select 1 from discovery_tests x where x.candidate_id = ${t.candidate_id} and x.id <> ${t.id} and x.state = any(${[...OPEN_STATES]}))`;
     return;
   }
   await tx`update proposals set status = 'cancelled', status_reason = ${why}

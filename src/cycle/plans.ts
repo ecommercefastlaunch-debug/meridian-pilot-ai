@@ -243,7 +243,7 @@ export async function submitPlan(tx: Db, brandId: string, input: PlanSubmission,
       : {};
     const provenance = {
       moveId: move.moveId, reason: move.reason, metrics: move.metrics, moveProposed: move.proposed, skillVersion: ev.skill.version, evidenceWindows: windowsFor(ev, move.metaId),
-      ...(move.kind === "launch_test" ? { candidate: { key: move.candidateKey, assetId: move.assetId, postId: move.postId } } : {}),
+      ...(move.kind === "launch_test" ? { candidate: { key: move.candidateKey, assetId: move.assetId, postId: move.postId, audienceRef: move.proposed.audienceRef ?? "broad" } } : {}),
       submittedBy: caller, note,
     };
     const level = move.level ?? null;
@@ -480,7 +480,7 @@ export async function editAction(tx: Db, brandId: string, user: User, actionId: 
     const name = (action.proposed ?? {}).name;
     const c = { startAt, endAt: cal.endAt, maxCommitmentMinor: cal.maxCommitmentMinor };
     reason = typeof ev.why === "string" && typeof ev.rank === "number" && typeof name === "string" && daily !== null
-      ? launchReason({ name, dailyMinor: daily, rank: ev.rank, why: ev.why }, c, plan.currency ?? "")
+      ? launchReason({ name, dailyMinor: daily, rank: ev.rank, why: ev.why, audienceName: typeof ev.audienceName === "string" ? ev.audienceName : null }, c, plan.currency ?? "")
       : withCalendarSentence(action.reason, c, plan.currency ?? "");
   }
   if (action.kind === "launch_test" && cal.endAt) {
@@ -565,7 +565,9 @@ const KIND_GROUP: Record<string, string[]> = {
 /**
  * True when RD disapproved this move's object today (disapprovedToday). A launch is refused when its own candidate key or
  * the asset or post under it was disapproved: a sibling candidate (another copy variant or offer of the same creative) or
- * an action stored under the old id form (launch_test:<asset or post>) cannot bring a disapproved creative back.
+ * an action stored under the old id form (launch_test:<asset or post>) cannot bring a disapproved creative back. The
+ * audience is not compared (controller ruling on A6): a veto of the creative to one audience blocks every launch of it, to
+ * any audience, for the rest of that cycle date; the next day's plan may offer it again to an approved audience not taken.
  */
 export async function moveDisapprovedToday(tx: Db, brandId: string, account: string, move: Pick<EvidenceMove, "kind" | "metaId" | "candidateKey" | "assetId" | "postId">, cycleDate: string): Promise<boolean> {
   const objects = move.kind === "launch_test" ? [move.candidateKey, move.assetId, move.postId] : [move.metaId];

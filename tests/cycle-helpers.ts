@@ -232,3 +232,22 @@ export async function secondAccount(brand: string): Promise<"act_demo_ash"> {
   await db()`update asset_grants set brand_id = ${brand}, verification_status = 'verified' where kind = 'ad_account' and meta_id = 'act_demo_ash'`;
   return "act_demo_ash";
 }
+
+/**
+ * An audience a person approved and Meta created, as the audience-test flow leaves it (the smallest rows approvedAudiences
+ * reads): one audience_test batch the brand's owner requested, its mirrored ad set in `acct` (managed, with its campaign), and
+ * one created launch_audiences row (included, nothing unresolved, nothing left to create) with that ad set. Returns its row id.
+ */
+export async function approvedAudience(brand: string, acct: string, o: {
+  key: string; strategy: "interest" | "lookalike" | "retargeting"; funnel: "prospecting" | "retargeting"; name: string; targeting: Record<string, unknown>;
+}): Promise<string> {
+  const [own] = await db()<{ approved_by: string }[]>`select approved_by from cycle_authorizations where brand_id = ${brand} order by created_at desc limit 1`;
+  const [b] = await db()<{ id: string }[]>`insert into schedule_batches (brand_id, kind, source, requested_by, idempotency_key, name, status, purpose)
+    values (${brand}, 'reuse', 'dashboard', ${`user:${own.approved_by}`}, ${`seed-audience:${acct}:${o.strategy}:${o.key}:${Date.now()}:${Math.random()}`}, 'Audience test', 'scheduled', 'audience_test') returning id`;
+  const adset = `aud_adset_${o.strategy}_${o.key}_${b.id.slice(0, 8)}`;
+  await cycleSeed(brand, acct, { offers: {} } as DemoIds, new Date()).adset(adset, `aud_campaign_${b.id.slice(0, 8)}`, `Audience test ${o.key}`, 30_000n);
+  const [a] = await db()<{ id: string }[]>`insert into launch_audiences (brand_id, batch_id, key, strategy, funnel, included, name, targeting, reasoning, status, adset_meta_id, created_by)
+    values (${brand}, ${b.id}, ${o.key}, ${o.strategy}, ${o.funnel}, true, ${o.name}, ${db().json(o.targeting as never)}, 'Approved in an audience test', 'created', ${adset}, ${`user:${own.approved_by}`})
+    returning id`;
+  return a.id;
+}

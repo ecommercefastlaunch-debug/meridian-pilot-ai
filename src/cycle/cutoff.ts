@@ -547,6 +547,8 @@ async function runLaunch(c: RunCtx, a: PlanActionRow, markSent: () => void): Pro
   try {
     made = await withSystem((tx) => testCreative(tx, c.brandId, {
       candidateKey: key, dailyMinor: daily, key: testKey, actor: "agent:cycle", startAt: start, endAt: cal.endAt, maxSpendMinor: cal.maxSpendMinor, hypothesis: a.hypothesis ?? undefined, standing, livePost,
+      // the reviewed audience (an action stored before audiences is broad); re-checked there as still approved and not taken
+      audienceRef: a.audienceRef ?? "broad",
     }));
   } catch (e) {
     if (e instanceof DiscoveryError || e instanceof UserError) return settle(a, { status: "skipped", reason: e.message });

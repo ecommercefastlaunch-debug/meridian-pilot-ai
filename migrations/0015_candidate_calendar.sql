@@ -30,3 +30,10 @@ alter table plan_actions add column if not exists max_commitment_minor bigint;
 alter table plan_actions add column if not exists next_check_at timestamptz;
 alter table plan_actions add column if not exists hypothesis text;
 alter table plan_actions add column if not exists audience_ref text;
+
+-- One audience per test (decisions 13 and 14): the audience a test runs to and whether it finds new buyers (prospecting) or
+-- returns to people who already engaged (retargeting), so the two are never counted as one. 'broad' is the brand's broad
+-- targeting; any other value is '<strategy>:<key>' of an audience a person approved and Meta created. Every test stored before
+-- this change ran to the broad audience, so the defaults are its true values (no separate backfill).
+alter table discovery_tests add column if not exists audience_ref text not null default 'broad';
+alter table discovery_tests add column if not exists funnel text not null default 'prospecting' check (funnel in ('prospecting', 'retargeting'));

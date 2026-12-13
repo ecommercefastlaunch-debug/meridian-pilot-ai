@@ -47,9 +47,10 @@ export function calendarSentence(c: { startAt: Date; endAt: Date; maxCommitmentM
  * The whole reason of a launch: the creative, its daily amount, its rank and why, then the calendar sentence. The noon move
  * and an owner's edit both build it here from the action's own values, so no amount in it can go stale after an edit.
  */
-export function launchReason(r: { name: string; dailyMinor: bigint; rank: number; why: string }, c: { startAt: Date; endAt: Date; maxCommitmentMinor: bigint }, currency: string): string {
+export function launchReason(r: { name: string; dailyMinor: bigint; rank: number; why: string; audienceName?: string | null }, c: { startAt: Date; endAt: Date; maxCommitmentMinor: bigint }, currency: string): string {
   const why = r.why.trim();
-  return `Test ${r.name} at ${formatMoney(r.dailyMinor, currency)} a day (rank ${r.rank}): ${why}${/[.!?]$/.test(why) ? "" : "."} ${calendarSentence(c, currency)}`;
+  // an approved audience is named (the one variable this test changes); the broad audience is every test's default
+  return `Test ${r.name}${r.audienceName ? ` to ${r.audienceName}` : ""} at ${formatMoney(r.dailyMinor, currency)} a day (rank ${r.rank}): ${why}${/[.!?]$/.test(why) ? "" : "."} ${calendarSentence(c, currency)}`;
 }
 
 /** A launch's reason with its trailing calendar sentence rewritten from `c` (added when it has none). */

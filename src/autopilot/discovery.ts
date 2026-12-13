@@ -20,6 +20,8 @@ import { proposeChange } from "./act";
 import { recordDecision } from "./decisions";
 import { batchFootprint } from "@/cycle/expire";
 import { MIN_START_LEAD_MINUTES, START_PASSED } from "@/cycle/calendar";
+import { manilaDate } from "@/cycle/clock";
+import { approvedAudiences, AUDIENCE_GONE, BROAD, broadTestOpen, otherAudienceUsed, taken, validRef, type AudienceOption } from "@/cycle/audiences";
 
 /**
  * Discovery tests: always looking for the next ad worth scaling.
@@ -287,6 +289,10 @@ export interface TestRow {
   source: "drive" | "post";
   source_ref: string;
   hypothesis: string;
+  /** The audience it runs to: "broad", or "<strategy>:<key>" of an approved audience (cycle/audiences.ts). */
+  audience_ref: string;
+  /** Prospecting (new buyers) or retargeting (people who already engaged): never counted as one. */
+  funnel: "prospecting" | "retargeting";
   slot_reason: string;
   daily_budget_minor: bigint;
   max_spend_minor: bigint;
@@ -320,6 +326,10 @@ export class DiscoveryError extends Error {}
 
 /** The planned candidate's copy variant was replaced or no longer passes the claims check. */
 export const CREATIVE_CHANGED = "The creative changed after the plan";
+/** The same creative was already tested, or is planned, with this audience: an identical duplicate is never launched. */
+export const ALREADY_WITH_AUDIENCE = "This creative is already tested or planned with this audience";
+/** A second audience is tried only beside the creative's broad test while that test runs (one variable at a time). */
+export const BROAD_NOT_RUNNING = "This creative's broad test is no longer running, so it is not tried with another audience";
 
 /**
  * Start up to `count` tests (null: fill every open slot). Must run inside a transaction: it takes a
@@ -430,6 +440,12 @@ export async function testCreative(tx: Db, brandId: string, req: {
   standing?: StandingApproval;
   /** A post candidate's post as Meta returned it just before (the cutoff reads it once); a cycle post test is judged on it. */
   livePost?: PagePost | PostGone;
+  /**
+   * The audience the plan chose (default "broad"). Any other is an audience a person approved and Meta created in this
+   * account (approvedAudiences), checked again here; a creative already testing may run to it only beside its open broad
+   * test and only when that pair was never tested or planned. One campaign, one ad set, one ad, as every test.
+   */
+  audienceRef?: string;
 }): Promise<OneTestResult> {
   await tx`select pg_advisory_xact_lock(hashtextextended(${`autopilot:tests:${brandId}`}, 0))`;
   const s = await getSettings(tx, brandId);
@@ -456,20 +472,36 @@ export async function testCreative(tx: Db, brandId: string, req: {
   await refreshCandidates(tx, brandId, s);
   const c = await candidateByKey(tx, brandId, req.candidateKey);
   if (!c) throw new DiscoveryError("This creative is not ready to test: it needs an approved file or post and copy for an offer Autopilot may advertise");
-  if (c.status === "testing") throw new DiscoveryError("This creative is already being tested");
+  const ref = req.audienceRef ?? "broad";
+  if (!validRef(ref)) throw new DiscoveryError(AUDIENCE_GONE);
+  const account = req.standing?.adAccountId ?? s.accountIds[0];
+  let audience: AudienceOption = BROAD;
+  if (ref === "broad") {
+    if (c.status === "testing") throw new DiscoveryError("This creative is already being tested");
+  } else if (c.status === "testing") {
+    if (!(await broadTestOpen(tx, brandId, account, c.id, OPEN_STATES))) throw new DiscoveryError(BROAD_NOT_RUNNING);
+  } else if (c.status !== "blocked" && c.status !== "excluded") throw new DiscoveryError(BROAD_NOT_RUNNING);
   if (c.status === "blocked") throw new DiscoveryError(c.blocked_reason ?? "This creative is blocked from testing");
   if (c.status === "excluded") throw new DiscoveryError("You excluded this creative from testing");
+  if (ref !== "broad") {
+    const opt = (await approvedAudiences(tx, brandId, account, c.offer_id)).find((o) => o.ref === ref);
+    if (!opt) throw new DiscoveryError(AUDIENCE_GONE);
+    if (await otherAudienceUsed(tx, brandId, c, { exceptKey: req.key, today: manilaDate(now) })) throw new DiscoveryError(ALREADY_WITH_AUDIENCE);
+    audience = opt;
+  }
+  // the daily cycle never launches an identical pair again: the action being run is left out (its own key)
+  if (req.standing && (await taken(tx, brandId, c, ref, { exceptKey: req.key, today: manilaDate(now) }))) throw new DiscoveryError(ALREADY_WITH_AUDIENCE);
   const fund = room.allocationMinor - room.committedMinor >= req.dailyMinor;
   if (req.standing && !fund) throw new DiscoveryError("Not enough room in today's budget");
   const t = await createTest(tx, s, c, { key: req.key, actor: req.actor, launch: fund, policyKey: policy.versionKey, now, dailyMinor: req.dailyMinor, startAt: req.startAt ?? null, endAt: req.endAt ?? null,
-    maxSpendMinor: req.maxSpendMinor, hypothesis: req.hypothesis, standing: req.standing, livePost: req.livePost });
+    maxSpendMinor: req.maxSpendMinor, hypothesis: req.hypothesis, standing: req.standing, livePost: req.livePost, audience });
   const constraint = fund ? null : `Queued: ${formatMoney(room.committedMinor, room.currency)} of the ${formatMoney(room.allocationMinor, room.currency)} testing budget is already committed, so it starts when a slot frees up`;
-  await audit(tx, { brandId, actor: req.actor, action: "autopilot.creative_test", target: t.id, detail: { candidate: c.key, asset: c.asset_id, post: c.post_id, funded: fund, daily: req.dailyMinor.toString(), key: req.key } });
+  await audit(tx, { brandId, actor: req.actor, action: "autopilot.creative_test", target: t.id, detail: { candidate: c.key, asset: c.asset_id, post: c.post_id, audience: audience.ref, funded: fund, daily: req.dailyMinor.toString(), key: req.key } });
   return { test: t, funded: fund, constraint, duplicate: false };
 }
 
-/** The one audience a cycle test uses today: the brand's broad targeting (one variable per test). */
-export const BROAD_AUDIENCE = { ref: "broad", name: "a broad audience" } as const;
+/** The brand's broad targeting, the audience every test runs to unless the plan chose an approved one (cycle/audiences.ts). */
+export const BROAD_AUDIENCE = { ref: BROAD.ref, name: BROAD.name } as const;
 
 /**
  * Hooks are untrusted text: shown as text only, with links (with or without a scheme, bare domains such as shop.example.com/buy
@@ -490,7 +522,7 @@ export function hypothesisFor(c: { source: Candidate["source"]; sourceRef: strin
     : `Drive creative ${c.sourceRef} with the hook "${hook || "(no text)"}" can sell ${c.offerName} at or below the cost per purchase limit when run on its own to ${c.audienceName}.`;
 }
 
-interface LaunchOpts { startAt?: Date | null; endAt?: Date | null; standing?: StandingApproval; livePost?: PagePost | PostGone }
+interface LaunchOpts { startAt?: Date | null; endAt?: Date | null; standing?: StandingApproval; livePost?: PagePost | PostGone; audience?: AudienceOption }
 
 const DAY_MS = 86_400_000;
 
@@ -515,7 +547,7 @@ async function createTest(tx: Db, s: AutopilotSettings, c: Candidate, o: { key: 
     destination = offer.approved_urls.find((u) => norm(u) === norm(src.ctaLink)) ?? null;
     sourceRef = src.postId;
   }
-  const hypothesis = (o.standing ? o.hypothesis : undefined) ?? hypothesisFor({ source: c.source, sourceRef: c.source === "post" ? sourceRef : c.video_id ?? c.asset_id ?? "", hook: c.hook, offerName: offer.name, audienceName: BROAD_AUDIENCE.name });
+  const hypothesis = (o.standing ? o.hypothesis : undefined) ?? hypothesisFor({ source: c.source, sourceRef: c.source === "post" ? sourceRef : c.video_id ?? c.asset_id ?? "", hook: c.hook, offerName: offer.name, audienceName: (o.audience ?? BROAD).name });
   if (!pageId) throw new DiscoveryError(`The offer "${offer.name}" has no default Facebook Page`);
   if (!destination) throw new DiscoveryError(`No approved landing page of "${offer.name}" matches this creative`);
   const markets = s.markets.length ? s.markets : offer.markets;
@@ -537,13 +569,13 @@ async function createTest(tx: Db, s: AutopilotSettings, c: Candidate, o: { key: 
     }
   }
   const [t] = await tx<TestRow[]>`
-    insert into discovery_tests (brand_id, candidate_id, offer_id, ad_account_meta_id, currency, source, source_ref, hypothesis, slot_reason, daily_budget_minor, max_spend_minor, max_days,
+    insert into discovery_tests (brand_id, candidate_id, offer_id, ad_account_meta_id, currency, source, source_ref, hypothesis, audience_ref, funnel, slot_reason, daily_budget_minor, max_spend_minor, max_days,
       state, state_reason, idempotency_key, created_by)
-    values (${s.brandId}, ${c.id}, ${offer.id}, ${account}, ${ctx.currency}, ${c.source}, ${sourceRef}, ${hypothesis}, ${c.reasons.join("; ")}, ${daily}, ${maxSpend}, ${maxDays},
+    values (${s.brandId}, ${c.id}, ${offer.id}, ${account}, ${ctx.currency}, ${c.source}, ${sourceRef}, ${hypothesis}, ${(o.audience ?? BROAD).ref}, ${(o.audience ?? BROAD).funnel}, ${c.reasons.join("; ")}, ${daily}, ${maxSpend}, ${maxDays},
       ${o.launch ? "launching" : "queued"}, ${o.launch ? "Creating the campaign, ad set and ad (paused until scheduled)" : "Waiting for a free test slot"}, ${o.key}, ${o.actor})
     returning *`;
   await tx`update discovery_candidates set status = 'testing' where id = ${c.id}`;
-  if (o.launch) await launchTest(tx, s, t, { pageId, igId: offer.default_ig_meta_id, destination, markets, policyKey: o.policyKey, now: o.now, startAt: o.startAt, endAt: o.endAt, standing: o.standing, livePost: o.livePost });
+  if (o.launch) await launchTest(tx, s, t, { pageId, igId: offer.default_ig_meta_id, destination, markets, policyKey: o.policyKey, now: o.now, startAt: o.startAt, endAt: o.endAt, standing: o.standing, livePost: o.livePost, audience: o.audience });
   return (await tx<TestRow[]>`select * from discovery_tests where id = ${t.id}`)[0];
 }
 
@@ -560,8 +592,9 @@ async function launchTest(tx: Db, s: AutopilotSettings, t: TestRow, o: { pageId:
     const [b] = await tx<{ id: string }[]>`insert into schedule_batches (brand_id, kind, source, requested_by, idempotency_key, name, offer_id, status, source_asset_id, purpose)
       values (${s.brandId}, 'reuse', 'folder', ${requestedBy}, ${`discovery:${t.id}`}, ${label}, ${t.offer_id}, 'awaiting_approval', ${cand.asset_id}, 'discovery') returning id`;
     batchId = b.id;
-    await tx`insert into schedule_items (batch_id, brand_id, template_id, video_id, timezone, daily_budget_minor, currency, max_commitment_minor, status, status_reason, source_post_id, source_creative_id)
-      values (${b.id}, ${s.brandId}, null, null, 'UTC', 0, '', 0, 'draft', 'Checking the post', ${src.postId}, ${src.creatives.find((x) => x.adAccountId === t.ad_account_meta_id)?.creativeId ?? null})`;
+    const audienceRow = await audienceRowFor(tx, s.brandId, b.id, t, o.audience);
+    await tx`insert into schedule_items (batch_id, brand_id, template_id, video_id, timezone, daily_budget_minor, currency, max_commitment_minor, status, status_reason, source_post_id, source_creative_id, audience_row_id)
+      values (${b.id}, ${s.brandId}, null, null, 'UTC', 0, '', 0, 'draft', 'Checking the post', ${src.postId}, ${src.creatives.find((x) => x.adAccountId === t.ad_account_meta_id)?.creativeId ?? null}, ${audienceRow})`;
   } else {
     const [b] = await tx<{ id: string }[]>`insert into schedule_batches (brand_id, kind, template_id, template_version, source, requested_by, idempotency_key, name, offer_id, status, purpose)
       values (${s.brandId}, 'folder', null, null, 'folder', ${requestedBy}, ${`discovery:${t.id}`}, ${label}, ${t.offer_id}, 'awaiting_approval', 'discovery') returning id`;
@@ -578,6 +611,11 @@ async function launchTest(tx: Db, s: AutopilotSettings, t: TestRow, o: { pageId:
       await tx`update schedule_items set variant_id = ${cand.variant_id} where id = ${itemId}`;
       await refreshReadiness(tx, itemId);
     }
+    const audienceRow = await audienceRowFor(tx, s.brandId, b.id, t, o.audience);
+    if (audienceRow) {
+      if (!itemId) throw new DiscoveryError("This creative is not ready to test");
+      await tx`update schedule_items set audience_row_id = ${audienceRow} where id = ${itemId}`;
+    }
   }
   await tx`update discovery_tests set batch_id = ${batchId}, updated_at = now() where id = ${t.id}`;
   await saveTestSettings(tx, s, t, batchId, { ...o, approvedBy: o.standing?.approvedBy });
@@ -593,6 +631,27 @@ async function launchTest(tx: Db, s: AutopilotSettings, t: TestRow, o: { pageId:
     const [x] = await tx<{ state_reason: string | null }[]>`select state_reason from discovery_tests where id = ${t.id}`;
     throw new DiscoveryError((x?.state_reason ?? "This test could not be approved").replace(/^Waiting: /, ""));
   }
+}
+
+/**
+ * An approved audience for this test, copied into the test's own batch as its one ad set's audience (before the settings are
+ * saved, so the item's ad set gets its targeting and the test's daily amount): proposed, by the cycle, with the approved row's
+ * stored targeting, resolutions and expansion, and nothing left to create. Null for the broad audience. An audience no longer
+ * approved for this account is refused, and nothing is made.
+ */
+async function audienceRowFor(tx: Db, brandId: string, batchId: string, t: TestRow, audience: AudienceOption | undefined): Promise<string | null> {
+  if (!audience || audience.ref === "broad") return null;
+  const still = (await approvedAudiences(tx, brandId, t.ad_account_meta_id, t.offer_id)).find((x) => x.ref === audience.ref);
+  if (!still?.sourceRowId) throw new DiscoveryError(AUDIENCE_GONE);
+  const [row] = await tx<{ id: string }[]>`
+    insert into launch_audiences (brand_id, batch_id, key, strategy, funnel, included, name, targeting, targeting_before, resolved, unresolved, requires, reasoning, expansion, controls,
+      budget_minor, status, created_by)
+    select a.brand_id, ${batchId}, a.key, a.strategy, a.funnel, true, a.name, a.targeting, a.targeting_before, a.resolved, '[]'::jsonb, '[]'::jsonb, a.reasoning, a.expansion, a.controls,
+      ${t.daily_budget_minor}, 'proposed', 'agent:cycle'
+    from launch_audiences a where a.id = ${still.sourceRowId} and a.brand_id = ${brandId}
+    returning id`;
+  if (!row) throw new DiscoveryError(AUDIENCE_GONE);
+  return row.id;
 }
 
 /**

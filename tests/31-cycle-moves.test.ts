@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { assessIncrease, thresholds, type Economics, type IncreaseAssessment, type Thresholds } from "@/autopilot/economics";
-import { allowedMoves, CONFIRM_RESERVE, NEEDS_BASELINE, type BaselineWindow, type CandidateLine, type MovesInput, type ScalingLine, type TestLine } from "@/cycle/moves";
+import { allowedMoves, CONFIRM_RESERVE, launchMoveId, NEEDS_BASELINE, type BaselineWindow, type CandidateLine, type MovesInput, type ScalingLine, type TestLine } from "@/cycle/moves";
 import type { IncreaseStatus } from "@/cycle/increases";
 import type { CycleAction } from "@/cycle/authorization";
 import { endDateLine } from "@/ui/cycle/labels";
@@ -89,7 +89,7 @@ function input(o: {
 /** The hold that explains scaling room left over (shown whenever some of the scaling budget is unused). */
 const UNUSED = expect.objectContaining({ subject: "Scaling budget", category: "capacity" });
 
-const cands = (n: number): CandidateLine[] => Array.from({ length: n }, (_, k) => ({ key: `k${k + 1}`, sourceType: "drive", sourceRef: `v${k + 1}`, assetVersion: "asset:1", offerId: null, assetId: `asset_${k + 1}`, postId: null, name: `Creative ${k + 1}`, rank: k + 1, why: "Approved Drive creative, not tested yet", hypothesis: "h" }));
+const cands = (n: number): CandidateLine[] => Array.from({ length: n }, (_, k) => ({ key: `k${k + 1}`, sourceType: "drive", sourceRef: `v${k + 1}`, assetVersion: "asset:1", offerId: null, assetId: `asset_${k + 1}`, postId: null, name: `Creative ${k + 1}`, rank: k + 1, why: "Approved Drive creative, not tested yet", hypothesis: "h", audienceRef: "broad", audienceName: "a broad audience", funnel: "prospecting" }));
 
 function test(o: Partial<TestLine> = {}): TestLine {
   return {
@@ -179,6 +179,22 @@ describe("allowed moves and the profit rule", () => {
     }
     // the same with a last day far enough away lists them
     expect(allowedMoves(input({ candidates: cands(3), committed: 1000 })).nextUp.map((n) => n.rank)).toEqual([1, 2, 3]);
+  });
+
+  it("an approved audience is its own launch move; a pair whose id is not plain or too long is held, never cut", () => {
+    const aud = (k: Partial<CandidateLine>): CandidateLine => ({ ...cands(1)[0], audienceRef: "interest:interest_ab12", audienceName: "Interest: Finance", funnel: "prospecting", ...k });
+    const r = allowedMoves(input({ candidates: [aud({})] }));
+    expect(r.moves.map((x) => x.moveId)).toEqual(["launch_test:k1@interest:interest_ab12"]);
+    expect(launchMoveId("k1")).toBe("launch_test:k1");
+    expect(r.moves[0].proposed).toMatchObject({ audienceRef: "interest:interest_ab12", audienceName: "Interest: Finance", funnel: "prospecting" });
+    expect(r.moves[0].reason).toMatch(/^Test Creative 1 to Interest: Finance at PHP 300\.00 a day/);
+    // only the broad lines are listed for tomorrow
+    expect(allowedMoves(input({ candidates: [aud({})], committed: 1000 })).nextUp).toEqual([]);
+    for (const bad of [aud({ key: "k@1" }), aud({ audienceRef: "interest:a@b" }), aud({ audienceRef: "interest:a b" }), aud({ key: "k".repeat(230) })]) {
+      const h = allowedMoves(input({ candidates: [bad] }));
+      expect(h.moves).toEqual([]);
+      expect(h.holds).toContainEqual(expect.objectContaining({ subject: "Creative 1", category: "authority", reason: expect.stringContaining("its identifier cannot be used safely") }));
+    }
   });
 
   it("wrong currency gives no tests", () => {
