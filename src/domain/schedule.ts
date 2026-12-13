@@ -786,6 +786,9 @@ export async function monitorSchedules(brandId: string, factory: AdapterFactory 
   const items = await withSystem((tx) => tx<ItemRow[]>`select * from schedule_items where brand_id = ${brandId} and status = any(${["review_pending", "queued", "meta_scheduled", "eligible", "delivering", "awaiting_capacity", "paused_draft_verified"]})`);
   const [ctl] = await withSystem((tx) => tx<{ automation_stopped: boolean }[]>`select automation_stopped from automation_controls where brand_id = ${brandId}`);
   for (const it of items) {
+    // a Drive batch still waiting for its settings has no template (and no slot) yet: nothing to watch, and it must not
+    // stop the monitor for the brand's other items
+    if (!it.template_id) continue;
     await withSystem(async (tx) => {
       const now = await appNow(tx);
       const t = await getTemplate(tx, it.template_id);

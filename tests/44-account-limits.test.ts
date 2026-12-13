@@ -96,13 +96,17 @@ describe("per-account test amount and reserve", () => {
   it("rollback drops what 0014 added", async () => {
     const down = (await readFile(path.join(MIGRATIONS, "rollback", "0014_down.sql"), "utf8")).replace(/^\s*(begin|commit);\s*$/gim, "");
     const COLS = "select count(*)::int n from information_schema.columns where table_name = 'cycle_authorizations' and column_name in ('test_daily_minor', 'reserve_minor')";
+    const ITEM = "select count(*)::int n from information_schema.columns where table_name = 'discovery_tests' and column_name = 'schedule_item_id'";
     expect((await db().unsafe<{ n: number }[]>(COLS))[0].n).toBe(2);
+    expect((await db().unsafe<{ n: number }[]>(ITEM))[0].n).toBe(1);
     class Rollback extends Error {}
     await expect(db().begin(async (tx) => {
       await tx.unsafe(down);
       expect((await tx.unsafe<{ n: number }[]>(COLS))[0].n).toBe(0);
+      expect((await tx.unsafe<{ n: number }[]>(ITEM))[0].n).toBe(0);
       throw new Rollback();
     })).rejects.toBeInstanceOf(Rollback);
     expect((await db().unsafe<{ n: number }[]>(COLS))[0].n).toBe(2);
+    expect((await db().unsafe<{ n: number }[]>(ITEM))[0].n).toBe(1);
   });
 });

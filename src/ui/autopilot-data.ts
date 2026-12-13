@@ -57,7 +57,7 @@ export async function loadAutopilot(tx: Db, brandId: string, testLimit = 12): Pr
       t.campaign_meta_id, t.ad_account_meta_id, t.created_at,
       coalesce((select v.original_filename from videos v where v.id::text = t.source_ref), (select left(a.details->>'message', 60) from discovery_candidates c join library_assets a on a.id = c.asset_id where c.id = t.candidate_id)) as name
     from discovery_tests t where t.brand_id = ${brandId}
-    order by case when t.state in ('launching', 'testing', 'awaiting_attribution', 'ready_to_scale', 'scaling', 'queued') then 0 else 1 end, t.created_at desc limit ${testLimit}`;
+    order by case when t.state in ('launching', 'scheduled', 'unknown', 'testing', 'awaiting_attribution', 'ready_to_scale', 'scaling', 'queued') then 0 else 1 end, t.created_at desc limit ${testLimit}`;
   const decisions = await recentDecisions(tx, brandId, 8);
   const offerRows = await tx<{ id: string; name: string }[]>`select id, name from offers where brand_id = ${brandId} and archived_at is null order by name`;
   const offers: OfferEconomics[] = [];
@@ -83,6 +83,8 @@ export async function loadAutopilot(tx: Db, brandId: string, testLimit = 12): Pr
 export const TEST_STATE_LABEL: Record<string, string> = {
   queued: "Queued",
   launching: "Launching",
+  scheduled: "Scheduled on Meta",
+  unknown: "Unconfirmed: check Meta",
   testing: "Testing",
   awaiting_attribution: "Awaiting attribution",
   ready_to_scale: "Ready to scale",

@@ -82,7 +82,7 @@ export interface TestLine {
   campaignMetaId: string | null;
   /** Display name (hypothesis or creative name). */
   name: string;
-  /** discovery_tests.state: launching, testing, awaiting_attribution, ready_to_scale, scaling, ... */
+  /** discovery_tests.state: launching, scheduled, unknown, testing, awaiting_attribution, ready_to_scale, scaling, ... */
   state: string;
   /** discovery_tests.started_at; null until delivery starts. */
   startedAt: Date | null;
@@ -134,7 +134,7 @@ export interface MovesInput {
   scaling: ScalingLine[];
   tests: TestLine[];
   candidates: CandidateLine[];
-  /** Daily budget of this account's funded tests (launching, testing, ready_to_scale) in its currency; per account, never brand-wide. */
+  /** Daily budget of this account's funded tests (FUNDED_STATES: launching, scheduled, unknown, testing, ready_to_scale) in its currency; per account, never brand-wide. */
   committedTestMinor: bigint;
   /**
    * Daily budgets of managed scaling ad sets that still spend but are not lines here (outside the authorized
@@ -255,8 +255,9 @@ export function allowedMoves(i: MovesInput): { moves: AllowedMove[]; holds: Hold
       reason: `${breach}. Pause ${name}.`, metrics: { rule: "stop_condition", stop: breach },
     }, name);
     for (const l of i.scaling) pause(l.adsetMetaId, l.name, l.dailyBudgetMinor);
+    // a scheduled test is already on Meta and switches itself on at its start: it is paused too, once its ad set id is known
     for (const t of i.tests) {
-      if ((t.state !== "testing" && t.state !== "ready_to_scale") || t.pausedAt || !t.adsetMetaId) continue;
+      if (!["scheduled", "testing", "ready_to_scale"].includes(t.state) || t.pausedAt || !t.adsetMetaId) continue;
       pause(t.adsetMetaId, t.name, t.dailyBudgetMinor);
     }
     return { moves, holds };

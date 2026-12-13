@@ -2,6 +2,7 @@ import type { Db } from "@/lib/db";
 import { jsonSafe } from "@/lib/json";
 import { audit, raiseAlert } from "@/domain/audit";
 import { launchFootprint } from "@/launch/publish";
+import { reconcileTests } from "@/autopilot/discovery";
 import { manilaDate } from "./clock";
 
 /** Plans that could still have run. Done, expired and superseded plans are left as they are. */
@@ -32,7 +33,7 @@ export async function withdrawAction(tx: Db, a: ActionRef, reason: string): Prom
     const [t] = await tx<{ id: string; batch_id: string | null; candidate_id: string | null; batch_status: string | null; batch_proposal: string | null }[]>`
       select t.id, t.batch_id, t.candidate_id, b.status as batch_status, b.proposal_id as batch_proposal
       from discovery_tests t left join schedule_batches b on b.id = t.batch_id
-      where t.brand_id = ${a.brand_id} and t.idempotency_key = ${a.idempotency_key} and t.created_by = 'agent:cycle' and t.state = 'launching'
+      where t.brand_id = ${a.brand_id} and t.idempotency_key = ${a.idempotency_key} and t.created_by = 'agent:cycle' and t.state in ('launching', 'unknown')
       for update of t`;
     if (!t || (t.batch_id && !["awaiting_approval", "approved"].includes(t.batch_status ?? ""))) return;
     // an interrupted send may have left objects on Meta (possibly active): never cancel the test or its money then (C1)
@@ -71,10 +72,12 @@ export async function recoverDispatched(tx: Db, brandId: string, now: Date): Pro
     for update skip locked`;
   for (const a of rows) {
     let sent: { proposalId: string | null; receipt: Record<string, unknown> } | null = null;
+    let testId: string | null = null;
     if (a.kind === "launch_test") {
       const [b] = a.idempotency_key ? await tx<{ test_id: string; batch_id: string; status: string; proposal_id: string | null }[]>`
         select t.id as test_id, b.id as batch_id, b.status, b.proposal_id from discovery_tests t join schedule_batches b on b.id = t.batch_id
         where t.brand_id = ${brandId} and t.idempotency_key = ${a.idempotency_key} and t.created_by = 'agent:cycle'` : [];
+      testId = b?.test_id ?? null;
       if (b && ["scheduled", "partially_failed"].includes(b.status)) {
         sent = { proposalId: b.proposal_id, receipt: { proposal_id: b.proposal_id, test_id: b.test_id, batch_id: b.batch_id, outcome: b.status, detail: "Settled after an interrupted run", at: now.toISOString() } };
       }
@@ -88,11 +91,14 @@ export async function recoverDispatched(tx: Db, brandId: string, now: Date): Pro
     if (sent) {
       await tx`update plan_actions set exec_status = 'executed', skip_reason = null, proposal_id = coalesce(${sent.proposalId}, proposal_id),
           receipt = ${tx.json(jsonSafe(sent.receipt) as never)} where id = ${a.id} and exec_status = 'dispatched'`;
+      // the test follows the stored schedule item its launch read back (stable ids, no call to Meta)
+      if (testId) await reconcileTests(tx, brandId, now, { testId });
       continue;
     }
     // never sent again: nothing else may pick up what the interrupted run prepared
     await withdrawAction(tx, a, "The run sending this was interrupted");
     await tx`update plan_actions set exec_status = 'ambiguous', skip_reason = 'The run sending this was interrupted; check it on Meta' where id = ${a.id} and exec_status = 'dispatched'`;
+    if (testId) await reconcileTests(tx, brandId, now, { testId });
     await raiseAlert(tx, {
       brandId, severity: "warning", kind: "cycle_unconfirmed", title: UNCONFIRMED_TITLE,
       body: `Tonight's plan was interrupted while sending a ${a.kind.replace(/_/g, " ")}${a.meta_id ? ` for ${a.meta_id}` : ""}. It will not be sent again. Check it in Ads Manager.`,

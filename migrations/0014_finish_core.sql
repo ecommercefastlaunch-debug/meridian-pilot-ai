@@ -17,3 +17,12 @@ update cycle_authorizations ca
   where s.brand_id = ca.brand_id and ca.revoked_at is null and (ca.expires_at is null or ca.expires_at > now())
     and ca.currency = s.currency and ca.test_daily_minor is null
     and (select count(*) from cycle_authorizations o where o.brand_id = ca.brand_id and o.revoked_at is null and (o.expires_at is null or o.expires_at > now())) = 1;
+
+-- Test lifecycle (decision 3): a launched test is followed from its verified schedule item. 'scheduled' means created
+-- on Meta with its start still ahead; 'unknown' means part of it may be on Meta (an ambiguous write or a lost readback).
+-- Both keep their test slot until a verified result frees it.
+alter table discovery_tests drop constraint if exists discovery_tests_state_check;
+alter table discovery_tests add constraint discovery_tests_state_check check (state in ('queued', 'launching', 'scheduled', 'unknown', 'testing', 'awaiting_attribution',
+  'ready_to_scale', 'inconclusive', 'stopped', 'scaling', 'failed', 'cancelled'));
+-- the schedule item the test's Meta ids and delivery dates were read from
+alter table discovery_tests add column if not exists schedule_item_id uuid references schedule_items(id) on delete set null;

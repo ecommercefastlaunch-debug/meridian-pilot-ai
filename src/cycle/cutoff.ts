@@ -10,7 +10,7 @@ import { applySnapshot, getStoredObject, stateHash } from "@/domain/objects";
 import { effectivePolicy, type Action } from "@/domain/policy";
 import { ApprovalError, createProposal, decideProposal, getProposal, type ProposalRow } from "@/domain/proposals";
 import { localTime } from "@/domain/slots";
-import { DiscoveryError, testCreative } from "@/autopilot/discovery";
+import { DiscoveryError, reconcileTests, testCreative } from "@/autopilot/discovery";
 import { recordDecision, type DecisionInput } from "@/autopilot/decisions";
 import { getSettings } from "@/autopilot/settings";
 import { LaunchError, requireStandingOwner, type StandingApproval } from "@/launch/batch";
@@ -321,8 +321,25 @@ async function runActionAt(run: RunCtx, a: PlanActionRow): Promise<void> {
     const msg = e instanceof Error ? e.message : String(e);
     if (e instanceof LaneDeferred) return settle(action, { status: "deferred", reason: msg });
     // after a write may have started, the outcome is unknown: never send it again
-    await settle(action, sent ? { status: "ambiguous", reason: `Outcome unknown: ${msg}` } : { status: "failed", reason: msg });
+    const f: Finish = sent ? { status: "ambiguous", reason: `Outcome unknown: ${msg}` } : { status: "failed", reason: msg };
+    await settle(action, f);
+    if (action.kind === "launch_test" && action.idempotencyKey) await follow(c.brandId, c.now, { key: action.idempotencyKey }, f.status);
   }
+}
+
+/**
+ * After a launch (or a change to a test's ad set) is settled as executed, failed or ambiguous, the test follows the
+ * verified result at once. Reads and writes only our own tables. If this fails the receipt is already stored, and the
+ * next refresh reconciles the test.
+ */
+async function follow(brandId: string, now: Date, which: { testId?: string; key?: string; adsetMetaId?: string }, status: Finish["status"]): Promise<void> {
+  if (!["executed", "failed", "ambiguous"].includes(status)) return;
+  await withSystem(async (tx) => {
+    const ids = which.testId ? [which.testId] : (await tx<{ id: string }[]>`
+      select id from discovery_tests where brand_id = ${brandId}
+        and ${which.key ? tx`idempotency_key = ${which.key} and created_by = 'agent:cycle'` : tx`adset_meta_id = ${which.adsetMetaId ?? ""}`}`).map((r) => r.id);
+    for (const testId of ids) await reconcileTests(tx, brandId, now, { testId });
+  }).catch(() => undefined);
 }
 
 /** Live check of the object before anything is proposed: it must still exist and match what we know. */
@@ -392,6 +409,8 @@ async function runChange(c: RunCtx, a: PlanActionRow, markSent: () => void): Pro
   const f = fromOutcome(outcome);
   await settle(a, { ...f, proposalId: p.id, receipt: receiptOf(c, a, after, outcome.status, outcome.detail) });
   if (f.status === "executed") await decide(c, a, p.id, null);
+  // a test whose ad set this changed follows the verified receipt too (a pause moves it to awaiting attribution)
+  if (a.level === "adset") await follow(c.brandId, c.now, { adsetMetaId: a.metaId }, f.status);
 }
 
 function receiptOf(c: RunCtx, a: PlanActionRow, p: ProposalRow, outcome: string, detail: string): Record<string, unknown> {
@@ -419,7 +438,12 @@ async function runLaunch(c: RunCtx, a: PlanActionRow, markSent: () => void): Pro
     return { proposal_id: b.proposal_id, test_id: t.id, batch_id: b.id, campaign: it?.campaign_meta_id ?? null, adset: it?.adset_meta_id ?? null, ad: it?.ad_meta_id ?? null,
       item_status: it?.status ?? null, start: it?.slot_start?.toISOString() ?? null, outcome, detail, at: c.now.toISOString() };
   };
-  if (["scheduled", "partially_failed"].includes(b.status)) return settle(a, { status: "executed", reason: null, proposalId: b.proposal_id, receipt: await receipt(b.status, "Already sent") });
+  /** Settles the launch; a verified result (executed, failed or ambiguous) moves the test on at once (reconcileTests). */
+  const settleLaunch = async (f: Finish) => {
+    await settle(a, f);
+    await follow(c.brandId, c.now, { testId: t.id }, f.status);
+  };
+  if (["scheduled", "partially_failed"].includes(b.status)) return settleLaunch({ status: "executed", reason: null, proposalId: b.proposal_id, receipt: await receipt(b.status, "Already sent") });
   if (!["approved", "scheduling"].includes(b.status)) return settle(a, { status: "skipped", reason: `The launch is ${b.status}`, proposalId: b.proposal_id });
 
   const stop = await stopReason(c.brandId, c.plan.adAccountMetaId, c.auth.id, c.now);
@@ -435,7 +459,7 @@ async function runLaunch(c: RunCtx, a: PlanActionRow, markSent: () => void): Pro
         // part of the test is already on Meta (it may even be active): never sent again, never withdrawn; the owner checks it (C1)
         const named = [...made.ids, ...made.unsure.map((k) => `${k} (unknown)`)].join(", ");
         const reason = `Meta stopped answering after part of this test was created (${named}); it will not be sent again. Check it in Ads Manager.`;
-        await settle(a, { status: "ambiguous", reason, proposalId: b.proposal_id, receipt: await receipt("ambiguous", (e as Error).message) });
+        await settleLaunch({ status: "ambiguous", reason, proposalId: b.proposal_id, receipt: await receipt("ambiguous", (e as Error).message) });
         await withSystem((tx) => raiseAlert(tx, {
           brandId: c.brandId, severity: "warning", kind: "cycle_unconfirmed", title: UNCONFIRMED_TITLE,
           body: `Tonight's test launch was interrupted after Meta created ${named}. Ads Pilot will not send it again or remove it. Check it in Ads Manager.`,
@@ -450,11 +474,11 @@ async function runLaunch(c: RunCtx, a: PlanActionRow, markSent: () => void): Pro
     throw e;
   }
   if (out.status === "scheduled" || out.status === "partially_failed") {
-    await settle(a, { status: "executed", reason: out.status === "partially_failed" ? out.detail : null, proposalId: b.proposal_id, receipt: await receipt(out.status, out.detail) });
+    await settleLaunch({ status: "executed", reason: out.status === "partially_failed" ? out.detail : null, proposalId: b.proposal_id, receipt: await receipt(out.status, out.detail) });
     await decide(c, a, b.proposal_id, t.id);
     return;
   }
-  if (out.status === "failed") return settle(a, { status: "failed", reason: out.detail, proposalId: b.proposal_id, receipt: await receipt(out.status, out.detail) });
+  if (out.status === "failed") return settleLaunch({ status: "failed", reason: out.detail, proposalId: b.proposal_id, receipt: await receipt(out.status, out.detail) });
   // held, stale or missed: nothing reached Meta; settle withdraws the test so nothing else sends it later
   return settle(a, { status: "skipped", reason: out.detail, proposalId: b.proposal_id });
 }

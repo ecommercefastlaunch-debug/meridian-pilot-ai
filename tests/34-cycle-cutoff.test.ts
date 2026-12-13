@@ -7,7 +7,7 @@ import { FixtureDriveClient } from "@/drive/fixture";
 import { createGoogleConnection } from "@/drive/inbox";
 import { approveFolderBatch, approveStandingBatch, chooseCover, createFolderBatch, getFolderBatch, redraftCopy, saveFolderSettings, saveItemCopy, setExcluded } from "@/launch/batch";
 import { syncLocalAssets } from "@/library/sync";
-import { refreshCandidates, testCreative } from "@/autopilot/discovery";
+import { accountSlots, reconcileTests, refreshCandidates, testCreative } from "@/autopilot/discovery";
 import { stopAutomation, resumeAutomation } from "@/domain/emergency";
 import { syncStructure } from "@/domain/sync";
 import { optInManagement } from "@/domain/workflow";
@@ -16,7 +16,7 @@ import type { MetaAdapter } from "@/meta/types";
 import type { AdapterFactory } from "@/domain/executor";
 import { MetaApiError } from "@/meta/errors";
 import { LaneDeferred } from "@/meta/lanes";
-import { CYCLE_ACTIONS, saveCycleAuthorization } from "@/cycle/authorization";
+import { CYCLE_ACTIONS, saveCycleAuthorization, type CycleAuthorization } from "@/cycle/authorization";
 import { decisionEvidence } from "@/cycle/evidence";
 import { currentPlans, editAction, publishPlans, reviewAction, submitPlan, type PlanActionRow } from "@/cycle/plans";
 import { refreshData } from "@/cycle/refresh";
@@ -179,6 +179,9 @@ beforeEach(async () => {
   await db()`delete from proposals where brand_id = ${brand} and proposed_by = 'agent:cycle' and action <> 'schedule_delivery'`;
   await db()`update proposals set status = 'cancelled' where brand_id = ${brand} and proposed_by = 'agent:cycle' and status <> 'executed'`;
   await db()`update discovery_tests set state = 'cancelled' where brand_id = ${brand} and created_by = 'agent:cycle' and state not in ('cancelled')`;
+  // the seeded tests go back to their seeded states: a refresh in an earlier case may have moved them on (reconcileTests)
+  await db()`update discovery_tests set state = case idempotency_key when 'co:test' then 'testing' when 'co:lose' then 'scaling' else 'ready_to_scale' end,
+    state_reason = null, paused_at = null, decided_at = null where brand_id = ${brand} and created_by = 'test' and idempotency_key in ('co:test', 'co:lose', 'co:ready')`;
   // an earlier case's launched test is taken down, so its budget does not count against the next case
   const launched = (await db()<{ id: string | null }[]>`
     select unnest(array[i.campaign_meta_id, i.adset_meta_id, i.ad_meta_id]) as id from schedule_items i join schedule_batches b on b.id = i.batch_id
@@ -958,7 +961,7 @@ describe("fix wave (R31)", () => {
       const [after] = await db()<{ state: string; batch: string; proposal: string; reservation: string }[]>`
         select t.state, b.status as batch, p.status as proposal, (select status from budget_reservations where proposal_id = p.id) as reservation
         from discovery_tests t join schedule_batches b on b.id = t.batch_id join proposals p on p.id = b.proposal_id where t.id = ${t.id}`;
-      expect(after.state).toBe("launching");
+      expect(after.state).toBe("unknown");
       expect(after.batch).not.toBe("cancelled");
       expect(after.proposal).not.toBe("cancelled");
       expect(after.reservation).toBe("held");
@@ -966,7 +969,7 @@ describe("fix wave (R31)", () => {
       await db()`delete from alerts where dedupe_key = ${`cycle_unconfirmed:${a.id}`}`;
       await sys((tx) => withdrawAction(tx, { id: a.id, brand_id: brand, kind: "launch_test", idempotency_key: a.idempotencyKey, proposal_id: t.proposal_id }, "Not run by 11:59 PM"));
       const [still] = await db()<{ state: string }[]>`select state from discovery_tests where id = ${t.id}`;
-      expect(still.state).toBe("launching");
+      expect(still.state).toBe("unknown");
       const [again] = await db()<{ body: string }[]>`select body from alerts where brand_id = ${brand} and dedupe_key = ${`cycle_unconfirmed:${a.id}`}`;
       expect(again.body).toContain(created[0]);
     } finally {
@@ -1117,7 +1120,7 @@ describe("audit reproductions (finish-core step 1)", () => {
     });
   });
 
-  it.fails("a launched test is linked to its Meta ids and leaves launching", async () => {
+  it("a launched test is linked to its Meta ids and leaves launching", async () => {
     const launch = await launchMove();
     await published([moveOf("pause", TEST), launch]);
     await cutoff(TEN, countingFactory().factory);
@@ -1128,7 +1131,7 @@ describe("audit reproductions (finish-core step 1)", () => {
     await setNow(at(NEXT, "06:00"));
     await refreshData(brand, at(NEXT, "06:00"), { caller: "test", factory: countingFactory().factory });
     const [t] = await db()<{ adset_meta_id: string | null; state: string }[]>`select adset_meta_id, state from discovery_tests where id = ${r.test_id}`;
-    expect(t).toMatchObject({ adset_meta_id: r.adset, state: expect.stringMatching(/^(scheduled|testing)$/) }); // fails until Task 7 links the launched test and moves it out of launching
+    expect(t).toMatchObject({ adset_meta_id: r.adset, state: expect.stringMatching(/^(scheduled|testing)$/) });
   });
 
   describe("the 22:00 run on 18:00 data", () => {
@@ -1168,5 +1171,94 @@ describe("audit reproductions (finish-core step 1)", () => {
     } finally {
       await db()`update insights_daily set actions = '{"purchase":2}' where object_meta_id = ${READY}`;
     }
+  });
+});
+
+describe("test lifecycle (finish-core)", () => {
+  type CycleTest = { id: string; state: string; batch_id: string; campaign_meta_id: string | null; adset_meta_id: string | null; ad_meta_id: string | null; schedule_item_id: string | null; started_at: Date | null; paused_at: Date | null };
+  type Item = { id: string; status: string; campaign_meta_id: string | null; adset_meta_id: string | null; ad_meta_id: string | null; slot_start: Date | null; slot_end: Date | null };
+  const cycleTest = async () => (await db()<CycleTest[]>`
+    select id, state, batch_id, campaign_meta_id, adset_meta_id, ad_meta_id, schedule_item_id, started_at, paused_at from discovery_tests
+    where brand_id = ${brand} and created_by = 'agent:cycle' order by created_at desc limit 1`)[0];
+  const itemOf = async (batchId: string) => (await db()<Item[]>`
+    select id, status, campaign_meta_id, adset_meta_id, ad_meta_id, slot_start, slot_end from schedule_items where batch_id = ${batchId} order by created_at limit 1`)[0];
+  /** Tonight's plan pauses the finished test and launches the top creative; the cutoff sends it. */
+  const launched = async () => {
+    const launch = await launchMove();
+    await published([moveOf("pause", TEST), launch]);
+    const c = countingFactory();
+    await cutoff(TEN, c.factory);
+    expect(byMove(await actionsNow(), launch).execStatus).toBe("executed");
+    return { launch, c };
+  };
+  const unlink = (id: string) => db()`update discovery_tests set state = 'launching', campaign_meta_id = null, adset_meta_id = null, ad_meta_id = null, schedule_item_id = null, started_at = null where id = ${id}`;
+
+  it("a failed second object: the test fails, frees its slot once, and is never sent again", async () => {
+    await DemoAdapter.injectFault(db(), "adset", { type: "write_invalid", op: "createAdSet", times: 1, message: "Invalid targeting" });
+    await published([moveOf("pause", TEST), await launchMove()]); const c = countingFactory(); await cutoff(TEN, c.factory);
+    const [t] = await db()`select id, state from discovery_tests where brand_id = ${brand} and created_by = 'agent:cycle' order by created_at desc limit 1`;
+    expect(t.state).toBe("failed");
+    const [auth] = await db()<CycleAuthorization[]>`select * from cycle_authorizations where brand_id = ${brand} and revoked_at is null`;
+    const committed = async () => (await sys((tx) => accountSlots(tx, brand, acct, "PHP", auth))).committedMinor;
+    const after = await committed();
+    expect((await sys((tx) => reconcileTests(tx, brand, at(D, "22:10")))).changed).toEqual([]);
+    expect(await committed()).toBe(after);
+    const n = c.writes.length; await cutoff(at(D, "22:20"), c.factory); expect(c.writes.length).toBe(n);
+  });
+
+  it("an expired test moves to awaiting attribution at its confirmed end", async () => {
+    await launched();
+    const t = await cycleTest();
+    const item = await itemOf(t.batch_id);
+    expect(item.slot_start && item.slot_end && item.ad_meta_id).toBeTruthy();
+    // Meta delivered it inside its window: the ad shows impressions in Insights (synthetic)
+    await db()`insert into insights_daily (brand_id, ad_account_meta_id, level, object_meta_id, date, currency, spend_minor, impressions, link_clicks, actions, action_values, fetched_at)
+      values (${brand}, ${acct}, 'ad', ${item.ad_meta_id}, ${NEXT}, 'PHP', ${PHP(250)}, 900, 12, ${db().json({ purchase: 0 })}, ${db().json({ purchase: 0 })}, ${at(NEXT, "12:00")})
+      on conflict do nothing`;
+    const past = new Date(item.slot_end!.getTime() + 3_600_000);
+    await setNow(past);
+    await refreshData(brand, past, { caller: "test", factory: countingFactory().factory });
+    expect((await itemOf(t.batch_id)).status).toBe("completed");
+    const done = await cycleTest();
+    expect(done.state).toBe("awaiting_attribution");
+    expect(done.started_at?.toISOString()).toBe(item.slot_start!.toISOString());
+    expect(done.paused_at?.toISOString()).toBe(item.slot_end!.toISOString());
+  });
+
+  it("restart: a launch whose receipt was lost is linked from the stored schedule item, with no write", async () => {
+    const { launch, c } = await launched();
+    const a = byMove(await actionsNow(), launch);
+    const t = await cycleTest();
+    const item = await itemOf(t.batch_id);
+    const n = c.writes.length;
+    // the run died after Meta answered and before the receipt was stored
+    await db()`update plan_actions set exec_status = 'dispatched', dispatched_at = ${new Date(at(D, "22:20").getTime() - 11 * 60_000)}, receipt = null where id = ${a.id}`;
+    await unlink(t.id);
+    await cutoff(at(D, "22:20"), c.factory);
+    await setNow(at(D, "22:30"));
+    await refreshData(brand, at(D, "22:30"), { caller: "test", factory: c.factory });
+    expect(byMove(await actionsNow(), launch).execStatus).toBe("executed");
+    expect(await cycleTest()).toMatchObject({ campaign_meta_id: item.campaign_meta_id, adset_meta_id: item.adset_meta_id, ad_meta_id: item.ad_meta_id, schedule_item_id: item.id, state: expect.stringMatching(/^(scheduled|testing)$/) });
+    expect(c.writes.length).toBe(n);
+  });
+
+  it("a repeated refresh changes nothing the second time", async () => {
+    await launched();
+    const t = await cycleTest();
+    await unlink(t.id);
+    const now = at(D, "22:10");
+    expect((await sys((tx) => reconcileTests(tx, brand, now))).changed.map((x) => x.testId)).toContain(t.id);
+    expect((await sys((tx) => reconcileTests(tx, brand, now))).changed).toEqual([]);
+  });
+
+  it("no lifecycle refresh writes to Meta", async () => {
+    await launched();
+    const c = countingFactory();
+    for (const hm of ["00:00", "06:00", "12:00", "18:00"]) {
+      await setNow(at(NEXT, hm));
+      await refreshData(brand, at(NEXT, hm), { caller: "test", factory: c.factory });
+    }
+    expect(c.writes).toEqual([]);
+    expect((await cycleTest()).state).not.toBe("launching");
   });
 });

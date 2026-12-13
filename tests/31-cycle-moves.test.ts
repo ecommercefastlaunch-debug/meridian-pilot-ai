@@ -316,6 +316,15 @@ describe("the standing authorization's stop conditions (I5)", () => {
     expect(allowedMoves(world({ cppMinor: null, cppDays: 1, roasBp: 15_000, days: [], window: { from: "2026-12-05", to: "2026-12-09", spendMinor: 0n, valueMinor: 0n } })).moves.some((x) => x.kind === "budget_increase")).toBe(true);
   });
 
+  it("a stop breach also pauses a scheduled test", () => {
+    // created on Meta with a start time still ahead: switched off before it can spend; one with no ad set id yet has nothing to pause
+    const scheduled = test({ testId: "t_sch", adsetMetaId: "as_sch", name: "Scheduled test", state: "scheduled", startedAt: null });
+    const unlinked = test({ testId: "t_new", adsetMetaId: null, name: "Unlinked test", state: "scheduled", startedAt: null });
+    const r = allowedMoves({ ...input({ tests: [scheduled, unlinked] }), stop: { cppMinor: m(400), cppDays: 1, roasBp: null, days: [day("2026-12-09", 900, 1)], window: null } });
+    expect(kinds(r)).toEqual(["pause:as_sch"]);
+    expect(r.moves.find((x) => x.metaId === "as_sch")?.reason).toBe("Stopped: cost per purchase above PHP 400.00 for 1 day. Pause Scheduled test.");
+  });
+
   it("a breach never offers a resume of a paused winner", () => {
     const winner = test({ testId: "t_win", adsetMetaId: "as_ready", name: "Paused winner", state: "ready_to_scale", pausedAt: daysAgo(1), verdict: { state: "ready_to_scale", reason: "Ready.", pause: false } as never });
     const r = allowedMoves({ ...input({ tests: [winner] }), stop: { cppMinor: m(400), cppDays: 1, roasBp: null, days: [day("2026-12-09", 900, 1)], window: null } });

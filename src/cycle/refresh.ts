@@ -1,7 +1,7 @@
 import { withSystem, type Db } from "@/lib/db";
 import { syncInsights, syncStructure } from "@/domain/sync";
 import { monitorSchedules } from "@/domain/schedule";
-import { refreshCandidates } from "@/autopilot/discovery";
+import { reconcileTests, refreshCandidates } from "@/autopilot/discovery";
 import { syncNotion } from "@/autopilot/notion-sync";
 import { tick } from "@/jobs/scheduler";
 import { LaneDeferred } from "@/meta/lanes";
@@ -25,8 +25,9 @@ const defaultFactory: AdapterFactory = (id, p) => adapterForConnection(id, p);
 const LEVEL_WORD: Record<string, string> = { campaign: "campaign", adset: "ad set", ad: "ad" };
 
 /**
- * Read-only refresh that Duet calls four times a day. It syncs every granted ad account, runs the enqueue-only
- * housekeeping and the schedule monitor, and at 18:00 Manila re-checks today's plans. It never writes to Meta.
+ * Read-only refresh that Duet calls four times a day. It syncs every granted ad account, runs the schedule monitor,
+ * brings the tests up to date with what that verified (reconcileTests), runs the enqueue-only housekeeping, and at
+ * 18:00 Manila re-checks today's plans. It never writes to Meta.
  * A cut-short run is stored as partial and the next call for the same slot resumes it.
  */
 export async function refreshData(brandId: string, now: Date, opts: { caller: Caller; budgetMs?: number; factory?: AdapterFactory }): Promise<RefreshReport> {
@@ -68,9 +69,11 @@ export async function refreshData(brandId: string, now: Date, opts: { caller: Ca
   const allDone = accounts.every((a) => a.status === "done");
   // One account that keeps failing must not starve the housekeeping (its connection checks are what alert on that failure).
   if (!outOfTime()) {
+    await monitorSchedules(brandId, factory).catch(() => undefined);
+    // the tests follow what the monitor and the receipts verified, before candidates are ranked again (decision 3)
+    await withSystem((tx) => reconcileTests(tx, brandId, now));
     if (accounts.some((a) => a.status === "done")) await withSystem((tx) => refreshCandidates(tx, brandId)).catch(() => undefined); // no Autopilot settings yet is fine
     await tick(now).catch(() => undefined);
-    await monitorSchedules(brandId, factory).catch(() => undefined);
   }
   if (slotHm(s.slot) === "18") report.flagged = await withSystem((tx) => recheckPlans(tx, brandId, now));
   if (!outOfTime()) await syncNotion(brandId).catch(() => undefined); // no-op without a token and link

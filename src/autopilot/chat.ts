@@ -950,7 +950,7 @@ const PROPOSAL_STATE: Record<string, LiveState["state"]> = {
   rejected: "cancelled", expired: "cancelled", superseded: "cancelled", cancelled: "cancelled",
 };
 const TEST_STATE: Record<string, LiveState["state"]> = {
-  queued: "queued", launching: "running", testing: "done", awaiting_attribution: "done", ready_to_scale: "done", scaling: "done", inconclusive: "done", stopped: "done", failed: "failed", cancelled: "cancelled",
+  queued: "queued", launching: "running", scheduled: "done", unknown: "failed", testing: "done", awaiting_attribution: "done", ready_to_scale: "done", scaling: "done", inconclusive: "done", stopped: "done", failed: "failed", cancelled: "cancelled",
 };
 
 /**

@@ -14,6 +14,7 @@ import { currentEconomics, performance, thresholds, type Thresholds } from "./ec
 import { getSettings, type AutopilotSettings } from "./settings";
 import { proposeChange } from "./act";
 import { recordDecision } from "./decisions";
+import { batchFootprint } from "@/cycle/expire";
 
 /**
  * Discovery tests: always looking for the next ad worth scaling.
@@ -27,9 +28,14 @@ import { recordDecision } from "./decisions";
  * never start the same slot twice.
  */
 
-export const OPEN_STATES = ["launching", "testing", "awaiting_attribution", "ready_to_scale", "scaling"] as const;
+/**
+ * Test states. launching: being created on Meta; scheduled: created on Meta, its start still ahead; unknown: part of it
+ * may be on Meta (an ambiguous write or a lost readback), so it is left as it is and the owner checks it; testing:
+ * delivering. A failed, stopped, cancelled or inconclusive test frees its slot.
+ */
+export const OPEN_STATES = ["launching", "scheduled", "unknown", "testing", "awaiting_attribution", "ready_to_scale", "scaling"] as const;
 /** States whose daily budget still counts against the testing allocation. */
-export const FUNDED_STATES: string[] = ["launching", "testing", "ready_to_scale"];
+export const FUNDED_STATES: string[] = ["launching", "scheduled", "unknown", "testing", "ready_to_scale"];
 
 export interface SlotView {
   currency: string | null;
@@ -571,6 +577,171 @@ export function judge(t: Pick<TestRow, "state" | "started_at" | "max_spend_minor
     return { state: "inconclusive", reason: `Inconclusive: ${figures} (${limits}); not enough purchases to tell.`, pause: false };
   }
   return null;
+}
+
+// ------------------------------------------------------------------------------- following tests (the daily cycle)
+
+export interface TestChange { testId: string; from: string; to: string; reason: string }
+
+type FollowedTest = TestRow & { schedule_item_id: string | null };
+interface ItemFact {
+  id: string; status: string; status_reason: string | null; campaign_meta_id: string | null; adset_meta_id: string | null; ad_meta_id: string | null;
+  slot_start: Date | null; slot_end: Date | null;
+}
+/** What one rule changes besides the state and its reason; null keeps the stored value. */
+interface Change {
+  to: string;
+  reason: string;
+  ids?: { campaign: string | null; adset: string | null; ad: string | null; item: string };
+  startedAt?: Date | null;
+  pausedAt?: Date | null;
+  decided?: boolean;
+  candidate?: { status: "blocked" | "tested"; reason: string | null };
+}
+/** The verified facts about one test, read from this database only; each is read once, when a rule first asks. */
+interface Facts {
+  t: FollowedTest;
+  now: Date;
+  item(): Promise<ItemFact | null>;
+  adsetStatus(): Promise<string | null>;
+  unsure(): Promise<boolean>;
+  ambiguous(): Promise<boolean>;
+  lastPauseAt(): Promise<Date | null>;
+  verdict(): Promise<Verdict | null>;
+}
+interface Rule { from: readonly string[]; apply(f: Facts): Promise<Change | null> }
+
+const GONE = ["failed", "cancelled", "missed"];
+const MAYBE_ON_META = "Part of this test may be on Meta; check it in Ads Manager";
+const linkOf = (it: ItemFact) => ({ campaign: it.campaign_meta_id, adset: it.adset_meta_id, ad: it.ad_meta_id, item: it.id });
+const onMeta = (it: ItemFact) => `campaign ${it.campaign_meta_id}, ad set ${it.adset_meta_id}, ad ${it.ad_meta_id}`;
+
+/**
+ * The lifecycle rules, in order: for a test in one of `from`, the first rule that returns a change wins. Each needs a
+ * verified fact (the schedule item the launch read back, the plan action's settled result, the ad set in our mirror, or
+ * judge() on synced Insights); nothing is assumed from a write that was only attempted.
+ */
+const RULES: Rule[] = [
+  // 1. created on Meta and read back, start still ahead
+  { from: ["launching"], apply: async (f) => {
+    const it = await f.item();
+    if (!it?.adset_meta_id || !["meta_scheduled", "eligible"].includes(it.status)) return null;
+    return { to: "scheduled", reason: `On Meta: ${onMeta(it)}${it.slot_start ? `; starts ${it.slot_start.toISOString()}` : ""}`, ids: linkOf(it) };
+  } },
+  // 2. delivery observed in Insights
+  { from: ["launching", "scheduled"], apply: async (f) => {
+    const it = await f.item();
+    if (it?.status !== "delivering") return null;
+    return { to: "testing", reason: `Delivering on Meta: ${onMeta(it)}`, ids: linkOf(it), startedAt: it.slot_start ?? f.now };
+  } },
+  // 3. its window ended after delivery
+  { from: ["launching", "scheduled", "testing"], apply: async (f) => {
+    const it = await f.item();
+    if (it?.status !== "completed") return null;
+    return { to: "awaiting_attribution", reason: `Its window ended${it.slot_end ? ` ${it.slot_end.toISOString()}` : ""}; late purchases are counted before it is judged`, ids: linkOf(it), startedAt: it.slot_start ?? f.t.started_at ?? f.now, pausedAt: it.slot_end ?? f.now };
+  } },
+  // 4. the launch did not happen, and nothing of it may be left on Meta
+  { from: ["launching", "scheduled"], apply: async (f) => {
+    const it = await f.item();
+    if (!it || !GONE.includes(it.status) || (await f.unsure())) return null;
+    const reason = it.status_reason ?? `The launch ${it.status}`;
+    return { to: "failed", reason, candidate: { status: "blocked", reason } };
+  } },
+  // 5. part of it may be on Meta: left as it is, its slot kept, never sent again
+  { from: ["launching", "scheduled"], apply: async (f) => {
+    const it = await f.item();
+    if ((it && GONE.includes(it.status) && (await f.unsure())) || (await f.ambiguous())) return { to: "unknown", reason: MAYBE_ON_META };
+    return null;
+  } },
+  // 6. its ad set was paused (by its limit, the owner or a person in Ads Manager)
+  { from: ["testing"], apply: async (f) => {
+    if ((await f.adsetStatus()) !== "PAUSED") return null;
+    return { to: "awaiting_attribution", reason: "Its ad set is paused; late purchases are counted before it is judged", pausedAt: (await f.lastPauseAt()) ?? f.now };
+  } },
+  // 7. judged on synced results; a verdict that needs a pause is a plan move for the cutoff, never made here
+  { from: ["testing", "awaiting_attribution"], apply: async (f) => {
+    const v = await f.verdict();
+    if (!v || v.pause !== false || v.state === f.t.state) return null;
+    return { to: v.state, reason: v.reason, decided: true, candidate: ["inconclusive", "stopped"].includes(v.state) ? { status: "tested", reason: null } : undefined };
+  } },
+  // 8. its ad set is gone from Meta, or a scaling winner was switched off
+  { from: ["scheduled", "testing", "ready_to_scale", "scaling"], apply: async (f) => {
+    const st = await f.adsetStatus();
+    const gone = st === "ARCHIVED" || st === "DELETED";
+    if (!gone && !(f.t.state === "scaling" && st === "PAUSED")) return null;
+    return { to: "stopped", reason: gone ? `Its ad set was ${st!.toLowerCase()} on Meta` : "Its ad set was paused on Meta; it no longer scales", pausedAt: f.t.paused_at ?? f.now, decided: true, candidate: { status: "tested", reason: null } };
+  } },
+];
+
+function factsOf(tx: Db, t: FollowedTest, now: Date, ctx: () => Promise<{ s: AutopilotSettings; maxDataAge: number }>): Facts {
+  const once = <T>(read: () => Promise<T>) => { let p: Promise<T> | null = null; return () => (p ??= read()); };
+  return {
+    t, now,
+    item: once(async () => t.batch_id ? (await tx<ItemFact[]>`
+      select id, status, status_reason, campaign_meta_id, adset_meta_id, ad_meta_id, slot_start, slot_end from schedule_items where batch_id = ${t.batch_id} order by created_at, id limit 1`)[0] ?? null : null),
+    adsetStatus: once(async () => t.adset_meta_id ? (await tx<{ status: string | null }[]>`
+      select status from meta_objects where brand_id = ${t.brand_id} and level = 'adset' and meta_id = ${t.adset_meta_id}`)[0]?.status ?? null : null),
+    unsure: once(async () => !!t.batch_id && (await batchFootprint(tx, t.batch_id)).unsure.length > 0),
+    ambiguous: once(async () => (await tx`select 1 from plan_actions where brand_id = ${t.brand_id} and kind = 'launch_test' and idempotency_key = ${t.idempotency_key} and exec_status = 'ambiguous' limit 1`).length > 0),
+    lastPauseAt: once(async () => t.adset_meta_id ? (await tx<{ executed_at: Date }[]>`
+      select executed_at from proposals where brand_id = ${t.brand_id} and target_meta_id = ${t.adset_meta_id} and action = 'pause' and status = 'executed'
+        and executed_at is not null and executed_at <= ${now} order by executed_at desc limit 1`)[0]?.executed_at ?? null : null),
+    verdict: once(async () => {
+      if (!t.adset_meta_id || !t.started_at) return null;
+      const { s, maxDataAge } = await ctx();
+      let th: Thresholds;
+      try { th = thresholds(t.offer_id ? await currentEconomics(tx, t.offer_id) : null, t.currency); } catch { return null; } // a currency mismatch is a hold in the plan, not a verdict
+      return judge(t, await testEvidence(tx, t, s.goalEvent), th, s, now, maxDataAge);
+    }),
+  };
+}
+
+/**
+ * Brings each open test of the brand up to date with what is verified: the schedule item its launch read back, the
+ * plan action's settled result, the ad set in our mirror, and judge() on synced Insights (decision 3). It reads only
+ * this database and writes only discovery_tests and discovery_candidates; it never approves, proposes, funds or
+ * launches, and never calls Meta. Each change is one update guarded by the state it read, so a repeat (or a call
+ * racing this one) changes nothing, and a test frees its slot exactly once. `now` is the only clock it reads.
+ */
+export async function reconcileTests(tx: Db, brandId: string, now: Date, opts: { testId?: string } = {}): Promise<{ changed: TestChange[] }> {
+  const tests = await tx<FollowedTest[]>`select * from discovery_tests where brand_id = ${brandId} and state = any(${[...OPEN_STATES]})
+    and (${opts.testId ?? null}::uuid is null or id = ${opts.testId ?? null}) order by created_at, id`;
+  const changed: TestChange[] = [];
+  const ctx = new Map<string, Promise<{ s: AutopilotSettings; maxDataAge: number }>>();
+  const ctxOf = (account: string) => () => {
+    if (!ctx.has(account)) ctx.set(account, (async () => {
+      const s = await getSettings(tx, brandId);
+      const policy = await effectivePolicy(tx, brandId, account, null, now);
+      return { s, maxDataAge: policy.brand?.max_data_age_minutes ?? 180 };
+    })());
+    return ctx.get(account)!;
+  };
+  for (let t of tests) {
+    // one rule per step, then the facts are read again: a test can move more than one step in one call (launching to
+    // awaiting attribution when its window already ended), and a second call finds nothing left to do
+    for (let step = 0; step < RULES.length; step++) {
+      const f = factsOf(tx, t, now, ctxOf(t.ad_account_meta_id));
+      let c: Change | null = null;
+      for (const r of RULES) if (r.from.includes(t.state) && (c = await r.apply(f))) break;
+      if (!c) break;
+      const [row] = await tx<FollowedTest[]>`
+        update discovery_tests set state = ${c.to}, state_reason = ${c.reason.slice(0, 500)},
+          campaign_meta_id = coalesce(${c.ids?.campaign ?? null}, campaign_meta_id), adset_meta_id = coalesce(${c.ids?.adset ?? null}, adset_meta_id),
+          ad_meta_id = coalesce(${c.ids?.ad ?? null}, ad_meta_id), schedule_item_id = coalesce(${c.ids?.item ?? null}::uuid, schedule_item_id),
+          started_at = coalesce(${c.startedAt ?? null}::timestamptz, started_at), paused_at = coalesce(${c.pausedAt ?? null}::timestamptz, paused_at),
+          decided_at = case when ${!!c.decided} then ${now}::timestamptz else decided_at end, updated_at = ${now}
+        where id = ${t.id} and state = ${t.state}
+        returning *`;
+      if (!row) break; // another call moved it first
+      if (c.candidate && t.candidate_id) {
+        await tx`update discovery_candidates set status = ${c.candidate.status}, blocked_reason = case when ${c.candidate.status} = 'blocked' then ${c.candidate.reason} else blocked_reason end
+          where id = ${t.candidate_id}`;
+      }
+      changed.push({ testId: t.id, from: t.state, to: c.to, reason: c.reason });
+      t = row;
+    }
+  }
+  return { changed };
 }
 
 /**

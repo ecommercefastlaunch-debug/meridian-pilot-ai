@@ -245,6 +245,9 @@ beforeEach(async () => {
   await db()`delete from proposals where brand_id = ${brand} and (proposed_by = 'agent:cycle' or rule_ref = 'manual') and action <> 'schedule_delivery'`;
   await db()`update proposals set status = 'cancelled' where brand_id = ${brand} and proposed_by = 'agent:cycle' and status <> 'executed'`;
   await db()`update discovery_tests set state = 'cancelled' where brand_id = ${brand} and created_by = 'agent:cycle' and state not in ('cancelled')`;
+  // the seeded tests go back to their seeded states: an earlier case's cutoff or refresh may have moved them on (reconcileTests)
+  await db()`update discovery_tests set state = case idempotency_key when 'day:test' then 'testing' when 'day:lose' then 'scaling' else 'ready_to_scale' end,
+    state_reason = null, paused_at = null, decided_at = null where brand_id = ${brand} and created_by = 'test' and idempotency_key in ('day:test', 'day:lose', 'day:ready')`;
   // an earlier case's launched test is taken down, so its budget does not count against the next case
   const launched = (await db()<{ id: string | null }[]>`
     select unnest(array[i.campaign_meta_id, i.adset_meta_id, i.ad_meta_id]) as id from schedule_items i join schedule_batches b on b.id = i.batch_id
@@ -662,9 +665,9 @@ describe("a Manila day", () => {
 
 describe("several Manila days", () => {
   // never seeds a discovery test: the launched test exists only because Duet's routines made it
-  it.fails("an eligible creative is launched and followed with no seeded test row", async () => {
+  it("an eligible creative is launched and followed with no seeded test row", async () => {
     countMeta();
-    // the finished test was already switched off on Meta (the next case's resetMeta turns it back on), so the account has room for a new test
+    // the finished test was already switched off on Meta (this is the file's last case, so nothing after it relies on it being on; a case added below starts from resetMeta, which turns it back on), so the account has room for a new test
     await DemoAdapter.humanEdit(db(), TEST, { status: "PAUSED" });
     // day 1: the refreshes, a noon plan with only the new test, the evening review and the 10 PM cutoff
     for (const hhmm of ["00:00", "06:00", "12:00"]) await routine(hhmm, "refresh_data");
@@ -688,7 +691,7 @@ describe("several Manila days", () => {
     await routine("06:00", "refresh_data", {}, NEXT);
     const [t] = await db()<{ state: string; adset_meta_id: string | null; started_at: Date | null }[]>`
       select state, adset_meta_id, started_at from discovery_tests where created_by = 'agent:cycle' and id = ${receipt.test_id}`;
-    expect({ state: t.state, linked: t.adset_meta_id !== null, started: t.started_at !== null }).toEqual({ state: "testing", linked: true, started: true }); // fails until Task 7 follows a cycle-launched test up
+    expect({ state: t.state, linked: t.adset_meta_id !== null, started: t.started_at !== null }).toEqual({ state: "testing", linked: true, started: true });
   });
 });
 
