@@ -200,6 +200,10 @@ describe("the Autopilot cycle over simulated days (no money moves)", () => {
     // lands on the same simulated date whatever time of day the suite runs
     if (localTime("Asia/Manila", await now()) >= "23:00") await advanceSimClock(db(), 2 * H);
     await syncStructure(brand, "act_demo_ph"); await syncInsights(brand, "act_demo_ph");
+    // The simulated adapter reports every account-local date from each ad set's start through today (today partial).
+    // Started late in the Manila evening, 73 h (+2 h) spans four dates, not three: the launch day kept the adapter's
+    // full-day spend on top of the three days seeded below and pushed the weak test to its limit. Judge only the seeded days.
+    await db()`delete from insights_daily where brand_id = ${brand} and level = 'adset' and object_meta_id = any(${[winner, loser, weak]})`;
     const t0 = await today();
     for (const d of [3, 2, 1]) {
       const date = addDaysLocal(t0, -d);
