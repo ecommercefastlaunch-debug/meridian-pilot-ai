@@ -2064,6 +2064,27 @@ describe("promotion end date and unknown writes (task 8)", () => {
     expect((await readyTest()).state).toBe("ready_to_scale");
   });
 
+  it("I6: an unknown write whose ad set no longer exists on Meta is settled failed, its money released and its alert resolved", async () => {
+    await published([moveOf("pause", LOSER), moveOf("budget_increase", READY)]);
+    const t = timeoutOn("setDailyBudget", false);
+    await cutoff(TEN, t.factory);
+    const a = byMove(await actionsNow(), moveOf("budget_increase", READY));
+    expect(a.execStatus).toBe("ambiguous");
+    expect(await reservationOf(a.proposalId)).toBe("held");
+    // the read-back of the ad set (getObject("adset", READY)) answers that it does not exist
+    const c = countingFactory({ fail: { adset: () => new MetaApiError("not_found", `Object ${READY} does not exist`, { code: 100 }) } });
+    const r = await reconcileUnknownWrites(brand, at(NEXT, "00:05"), c.factory);
+    expect(r).toEqual({ settled: [{ proposalId: a.proposalId, outcome: "failed" }], stillUnknown: 0 });
+    expect(await reservationOf(a.proposalId)).toBe("released");
+    const [p] = await db()<{ status: string; status_reason: string }[]>`select status, status_reason from proposals where id = ${a.proposalId}`;
+    expect(p).toEqual({ status: "failed", status_reason: "The object no longer exists on Meta" });
+    expect(byMove(await actionsNow(), moveOf("budget_increase", READY))).toMatchObject({ execStatus: "failed", skipReason: "The object no longer exists on Meta" });
+    expect(await db()`select 1 from alerts where brand_id = ${brand} and dedupe_key = ${`ambiguous:${a.proposalId}`} and resolved_at is null`).toHaveLength(0);
+    expect(c.writes).toEqual([]);
+    // settled once: a later call finds nothing to do
+    expect(await reconcileUnknownWrites(brand, at(NEXT, "06:05"), countingFactory().factory)).toEqual({ settled: [], stillUnknown: 0 });
+  });
+
   it("an unknown budget write that did apply, end date never sent: unknown while Meta cannot be read, then settled failed with the raised budget mirrored", async () => {
     await published([moveOf("pause", LOSER), moveOf("budget_increase", READY)]);
     await cutoff(TEN, timeoutOn("setDailyBudget", true).factory);

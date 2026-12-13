@@ -7,6 +7,7 @@ import { desiredMatches, promotionIncompleteAlert, type AdapterFactory } from "@
 import { accountContext } from "@/domain/guards";
 import { applySnapshot, getStoredObject } from "@/domain/objects";
 import type { ProposalRow } from "@/domain/proposals";
+import { MetaApiError } from "@/meta/errors";
 import type { MetaObjectSnapshot, ObjectLevel } from "@/meta/types";
 import { batchFootprint } from "./expire";
 import { toAction, type PlanActionRow } from "./plans";
@@ -20,6 +21,7 @@ import { recordAfterExecuted } from "./record-after";
  * - An ambiguous pause, resume or budget proposal of the brand: the read-back decides. In the state the proposal asked
  *   for (desiredMatches, the new end date included) it is executed, its reservation committed and its plan action
  *   executed with a "reconciled" receipt; otherwise it failed, its reservation is released and its plan action failed.
+ *   Meta answering that the object does not exist settles it failed the same way.
  * - A launch step of the brand's cycle batches left in flight or ambiguous without an id: found by its client reference,
  *   the id is stored, the step done and the object mirrored; not found, the step failed. reconcileTests then follows the
  *   test from what is now known.
@@ -58,6 +60,16 @@ export async function reconcileUnknownWrites(brandId: string, now: Date, factory
       const adapter = await adapterFor(String(p.params.ad_account_id ?? target.ad_account_meta_id));
       snap = await adapter.getObject(target.level, target.meta_id);
     } catch (e) {
+      // Meta answered that the object does not exist: the change cannot be on it, so it is settled failed
+      if (e instanceof MetaApiError && e.errorClass === "not_found") {
+        try {
+          if (await withSystem((tx) => settleGone(tx, p, now))) result.settled.push({ proposalId: p.id, outcome: "failed" });
+        } catch (err) {
+          log.warn("reconcileUnknownWrites: settling failed, left unknown", { brandId, proposal: p.id, error: err instanceof Error ? err.message : String(err) });
+          result.stillUnknown += 1;
+        }
+        continue;
+      }
       // not read: nothing changes, the reservation stays held
       log.info("reconcileUnknownWrites: read failed, left unknown", { brandId, proposal: p.id, error: e instanceof Error ? e.message : String(e) });
       result.stillUnknown += 1;
@@ -107,6 +119,23 @@ export async function reconcileUnknownWrites(brandId: string, now: Date, factory
     });
   }
   return result;
+}
+
+export const GONE_FROM_META = "The object no longer exists on Meta";
+
+/**
+ * Settles one ambiguous proposal whose target Meta reports as not existing, once (guarded by its status): the proposal and
+ * its plan action failed, its held reservation released, its alert resolved. Returns false when another call settled it first.
+ */
+async function settleGone(tx: Db, p: ProposalRow, now: Date): Promise<boolean> {
+  const [row] = await tx`update proposals set status = 'failed', status_reason = ${GONE_FROM_META} where id = ${p.id} and status = 'ambiguous' returning id`;
+  if (!row) return false;
+  await settleReservation(tx, p.id, "released");
+  const receipt = { proposal_id: p.id, outcome: "reconciled", settled: "failed", detail: GONE_FROM_META, meta_id: p.target_meta_id, at: now.toISOString() };
+  await tx`update plan_actions set exec_status = 'failed', skip_reason = ${GONE_FROM_META}, receipt = coalesce(receipt, '{}'::jsonb) || ${tx.json(jsonSafe(receipt) as never)}
+    where brand_id = ${p.brand_id} and proposal_id = ${p.id} and exec_status = 'ambiguous'`;
+  await resolveAlert(tx, p.brand_id, `ambiguous:${p.id}`);
+  return true;
 }
 
 /**
