@@ -141,12 +141,13 @@ export async function executeProposal(proposalId: string, actor: Actor, factory:
     if (auth.decision === "blocked") return { done: await finish(tx, p, "blocked", auth.reason, [auth.reason]) };
     if (auth.decision === "needs_approval") return { done: { status: "needs_approval", detail: auth.reason } as ExecOutcome };
 
-    const reasons = await preflight(tx, { ctx, action: p.action, actor, policy, target, now });
+    const { delta, ownerMetaId } = POSITIVE_SPEND_ACTIONS.has(p.action) ? await spendDelta(tx, p, target) : { delta: 0n, ownerMetaId: null };
+    // a budget decrease adds no exposure: it is never held back for stale data (brief step 6)
+    const reasons = await preflight(tx, { ctx, action: p.action, actor, policy, target, now, addsSpend: p.action !== "change_budget" || delta > 0n });
     if (reasons.length) return { done: await finish(tx, p, "blocked", reasons.join("; "), reasons) };
 
     let reserved = false;
     if (POSITIVE_SPEND_ACTIONS.has(p.action)) {
-      const { delta, ownerMetaId } = await spendDelta(tx, p, target);
       if (delta > 0n) {
         const r = await reserveBudget(tx, {
           tenantId: ctx!.tenantId,

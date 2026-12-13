@@ -1147,31 +1147,6 @@ describe("audit reproductions (finish-core step 1)", () => {
     expect(t).toMatchObject({ adset_meta_id: r.adset, state: expect.stringMatching(/^(scheduled|testing)$/) });
   });
 
-  describe("the 22:00 run on 18:00 data", () => {
-    const plan = () => published([moveOf("pause", TEST), moveOf("pause", LOSER), moveOf("budget_increase", READY)]);
-
-    it("data from the 18:00 refresh is 240 minutes old at 22:00: the increase is blocked as stale, the pauses still run", async () => {
-      await plan();
-      await stampSync(brand, acct, at(D, "18:00"));
-      const c = countingFactory();
-      await cutoff(TEN, c.factory);
-      const rows = await actionsNow();
-      expect(byMove(rows, moveOf("pause", TEST)).execStatus).toBe("executed");
-      expect(byMove(rows, moveOf("pause", LOSER)).execStatus).toBe("executed");
-      const inc = byMove(rows, moveOf("budget_increase", READY));
-      expect(inc.execStatus).toBe("skipped");
-      expect(inc.skipReason).toMatch(/Stale structure data \(last good sync 240 min ago, limit 180 min\)/);
-      expect(c.writes.filter((w) => w.endsWith(`:${READY}`))).toEqual([]);
-    });
-
-    it.fails("the cutoff refreshes 240-minute-old data itself, then the increase runs", async () => {
-      await plan();
-      await stampSync(brand, acct, at(D, "18:00"));
-      await cutoff(TEN, countingFactory().factory);
-      expect(byMove(await actionsNow(), moveOf("budget_increase", READY)).execStatus).toBe("executed"); // fails until Task 13 refreshes stale data inside the cutoff
-    });
-  });
-
   it("an unchanged ad set with worse purchases since noon is not raised at 22:00", async () => {
     await published([moveOf("pause", LOSER), moveOf("budget_increase", READY)]);
     // after the plan was published, the ad set's purchases fall to nothing (read by the 21:30 sync); the ad set itself is unchanged on Meta
@@ -1212,6 +1187,113 @@ describe("audit reproductions (finish-core step 1)", () => {
       await db()`update insights_daily set actions = '{"purchase":2}', fetched_at = ${at(D, "11:30")} where object_meta_id = ${READY}`;
       await setNow(NOON);
     }
+  });
+});
+
+describe("freshness at the cutoff (finish-core)", () => {
+  const MOVES = [moveOf("pause", TEST), moveOf("pause", LOSER), moveOf("budget_increase", READY)];
+  /** Tonight's plan, with the data last refreshed at 18:00 (240 minutes old at 10 PM; the limit is 180). */
+  const staleDay = async (publishAt = EIGHT) => {
+    await published(MOVES, publishAt);
+    await stampSync(brand, acct, at(D, "18:00"));
+  };
+  /** The demo adapter, with every insights read failing. */
+  const insightsDown = () => hookFactory((prop) => {
+    if (prop === "getInsightsDaily") throw new MetaApiError("transient", "Meta is temporarily unavailable");
+  });
+  const syncedAt = async (kind: string) => (await db()<{ last_success_at: Date }[]>`
+    select last_success_at from sync_state where brand_id = ${brand} and ad_account_meta_id = ${acct} and kind = ${kind}`)[0].last_success_at;
+  const lists = (reads: string[]) => reads.filter((r) => r.startsWith("listObjects:")).length;
+
+  it("the cutoff refreshes 240-minute-old data itself, then the increase runs", async () => {
+    await staleDay();
+    const c = countingFactory();
+    await cutoff(TEN, c.factory);
+    expect(byMove(await actionsNow(), moveOf("budget_increase", READY)).execStatus).toBe("executed");
+    expect(c.reads.some((r) => r.startsWith("getInsightsDaily:"))).toBe(true);
+  });
+
+  it("a failed refresh at 22:00 blocks added exposure and reports the missing check; the pauses still run", async () => {
+    await staleDay();
+    const h = insightsDown();
+    await cutoff(TEN, h.factory);
+    const rows = await actionsNow();
+    expect(byMove(rows, moveOf("pause", TEST)).execStatus).toBe("executed");
+    expect(byMove(rows, moveOf("pause", LOSER)).execStatus).toBe("executed");
+    const inc = byMove(rows, moveOf("budget_increase", READY));
+    expect(inc.execStatus).toBe("deferred");
+    expect(inc.skipReason).toMatch(/^Not sent: insights data is 240 minutes old \(limit 180\) and the refresh failed: Meta is temporarily unavailable\. Pauses and decreases still ran\./);
+    expect(inc.skipReason).toMatch(/It can still run before 11:59 PM if a refresh succeeds; otherwise the next plan is made at 12:00 PM on 2026-12-13\.$/);
+    expect(h.writes.filter((w) => w.endsWith(`:${READY}`))).toEqual([]);
+    expect(await syncedAt("insights")).toEqual(at(D, "18:00")); // never stamped by the failed sync
+  });
+
+  it("a refresh that runs out of time is not counted as fresh", async () => {
+    await staleDay();
+    const h = hookFactory(async (prop) => {
+      if (prop === "listObjects") await new Promise((r) => setTimeout(r, 50));
+    });
+    await setNow(TEN);
+    await runCutoff(brand, TEN, { caller: "test", factory: h.factory, syncBudgetMs: 10 });
+    const rows = await actionsNow();
+    const inc = byMove(rows, moveOf("budget_increase", READY));
+    expect(inc.execStatus).toBe("deferred");
+    expect(inc.skipReason).toMatch(/^Not sent: structure data is 240 minutes old \(limit 180\) and the refresh ran out of time\. /);
+    expect(byMove(rows, moveOf("pause", LOSER)).execStatus).toBe("executed");
+    expect(h.writes.filter((w) => w.endsWith(`:${READY}`))).toEqual([]);
+    await new Promise((r) => setTimeout(r, 150)); // the abandoned read returns and is dropped
+    expect(await syncedAt("structure")).toEqual(at(D, "18:00"));
+    expect(await syncedAt("insights")).toEqual(at(D, "18:00"));
+  });
+
+  it("the cutoff's own sync is not a fifth refresh and writes nothing", async () => {
+    // a plan with only a new test (the finished test is already off, so the account has room; the next case's resetMeta turns it back on)
+    await db()`update demo_meta_state set data = data || '{"status":"PAUSED"}'::jsonb where meta_id = ${TEST}`;
+    await db()`update meta_objects set status = 'PAUSED', effective_status = 'PAUSED' where meta_id = ${TEST}`;
+    const launch = await launchMove();
+    await published([launch]);
+    await stampSync(brand, acct, at(D, "18:00"));
+    const refreshes = async () => (await db()<{ n: number }[]>`select count(*)::int as n from cycle_runs where brand_id = ${brand} and routine = 'refresh'`)[0].n;
+    const before = await refreshes();
+    const c = countingFactory({ inner: insightsDown().factory });
+    await cutoff(TEN, c.factory);
+    expect(byMove(await actionsNow(), launch).execStatus).toBe("deferred");
+    expect(lists(c.reads)).toBeGreaterThan(0); // it did read Meta
+    expect(c.writes).toEqual([]);
+    expect(await refreshes()).toBe(before);
+  });
+
+  it("duplicate calls: once the data is fresh a second call does not sync again", async () => {
+    await staleDay();
+    // the first call refreshes, then Meta asks it to wait on the increase, which is left for a later call
+    const first = countingFactory({ inner: busyOn(READY).factory });
+    await cutoff(TEN, first.factory);
+    expect(lists(first.reads)).toBeGreaterThan(0);
+    expect(byMove(await actionsNow(), moveOf("budget_increase", READY)).execStatus).toBe("deferred");
+    const second = countingFactory();
+    await cutoff(at(D, "22:02"), second.factory);
+    expect(lists(second.reads)).toBe(0);
+    expect(byMove(await actionsNow(), moveOf("budget_increase", READY)).execStatus).toBe("executed");
+  });
+
+  it("no read and no write before review closes", async () => {
+    await staleDay(at(D, "21:10"));
+    const c = countingFactory();
+    const r = await cutoff(TEN, c.factory);
+    expect(r.plans[0].result).toBe("Review still open until 11:10 PM");
+    expect(c.reads).toEqual([]);
+    expect(c.writes).toEqual([]);
+  });
+
+  it("eligibleActions defers only what adds spend when the data is stale", () => {
+    const base = { reviewStatus: "pending", execStatus: "not_dispatched", materialEdit: false, fundedBy: [], priority: 10, startAt: null, campaignMetaId: "c1", expiresAt: null, invalidReason: null, spendImpactMinor: 0n };
+    const act = (id: string, kind: string) => ({ ...base, id, kind }) as unknown as PlanActionRow;
+    const auth = { id: "auth", actions: [...CYCLE_ACTIONS], campaign_ids: null } as never;
+    const r = eligibleActions([act("p", "pause"), act("d", "budget_decrease"), act("i", "budget_increase"), act("t", "launch_test")],
+      { authorization: auth, policyVersionId: "v1", planPolicyVersionId: "v1", stopped: false, discoveryStopped: false, now: TEN, staleReason: "x" });
+    expect(r.run.map((a) => a.id)).toEqual(["p", "d"]);
+    expect(r.deferred).toEqual([{ id: "i", reason: "x" }, { id: "t", reason: "x" }]);
+    expect(r.skipped).toEqual([]);
   });
 });
 

@@ -10,7 +10,6 @@ import { createGoogleConnection } from "@/drive/inbox";
 import { createFolderBatch } from "@/launch/batch";
 import { syncLocalAssets } from "@/library/sync";
 import { refreshCandidates } from "@/autopilot/discovery";
-import { syncInsights, syncStructure } from "@/domain/sync";
 import { exchange, issueCode, principalFor, registerClient, type McpPrincipal, type Scope } from "@/mcp/oauth";
 import { handleRpc } from "@/mcp/server";
 import { currentPlans, reviewAction, type PlanActionRow } from "@/cycle/plans";
@@ -321,7 +320,6 @@ describe("a Manila day", () => {
 
     // 21:59 too early; 22:00 the cutoff runs what RD did not disapprove, inside the standing authorization
     expect(await refused("21:59", "run_cutoff")).toBe("The cutoff opens at 10:00 PM Manila time.");
-    await syncStructure(brand, acct); await syncInsights(brand, acct);
     const cut = await routine("22:00", "run_cutoff");
     expect(cut).toMatchObject({ slot: at(D, "22:00").toISOString() });
     [plan] = await plans();
@@ -423,7 +421,6 @@ describe("a Manila day", () => {
     // published late (9:50 PM), so review lasts until 11:50 PM; the 10 PM call does nothing for it
     await routine("21:50", "publish_evening_review");
     const early = await routine("22:00", "run_cutoff");
-    await syncStructure(brand, acct); await syncInsights(brand, acct);
     expect((early.plans as Array<{ result: string }>)[0].result).toBe("Review still open until 11:50 PM");
     expect(m.writes).toEqual([]);
     // Duet's retry at 23:50 resumes the same 10 PM slot of today's cycle date
@@ -498,17 +495,18 @@ describe("a Manila day", () => {
     // the first two 10 PM calls arrive at the same moment, on a plan nothing has been sent for yet (two overlapping
     // deliveries of one routine): a genuine race, in which exactly one call sends each action, once
     await setNow(at(D, "22:00"));
-    await syncStructure(brand, acct); await syncInsights(brand, acct);
     const [x, y] = await Promise.all([rpc(duet, "run_cutoff"), rpc(duet, "run_cutoff")]);
     expect(x.result?.isError).toBeFalsy();
     expect(y.result?.isError).toBeFalsy();
     const after = [...m.writes];
     const [raced] = await plans();
     expectOneWriteEach(after, raced.actions.filter((a) => a.execStatus === "executed"));
-    // then twice in a row: the stored result, and nothing more is sent
+    // then twice in a row: the stored result, and nothing more is sent; the data is fresh now, so nothing is synced again
+    const listed = m.reads.filter((r) => r.startsWith("listObjects:")).length;
     const cut = await twice("22:01", "run_cutoff");
     expect(cut.again.result!.structuredContent).toEqual(cut.first);
     expect(m.writes).toEqual(after);
+    expect(m.reads.filter((r) => r.startsWith("listObjects:")).length).toBe(listed);
     const learn = await twice("23:00", "run_daily_learning");
     expect(learn.again.result!.structuredContent).toEqual(learn.first);
 
@@ -578,7 +576,6 @@ describe("a Manila day", () => {
     }));
 
     await setNow(at(D, "22:00"));
-    await syncStructure(brand, acct); await syncInsights(brand, acct);
     const cutoff = rpc(duet, "run_cutoff");
     const waiting = async (sql: string) => (await db().unsafe<{ n: number }[]>(sql))[0].n > 0;
     await until("the cutoff to wait inside its closing step, holding the cycle lock", () => waiting(
@@ -668,9 +665,6 @@ describe("several Manila days", () => {
     await noonPlan((e) => [(launch = launchMoveOf(e))]);
     await routine("18:00", "refresh_data");
     await routine("20:00", "publish_evening_review");
-    // fresh data for the cutoff, as the day above does (the 18:00 data alone is too old at 10 PM: finding B)
-    await setNow(at(D, "21:59"));
-    await syncStructure(brand, acct); await syncInsights(brand, acct);
     await routine("22:00", "run_cutoff");
     const [plan] = await plans();
     expect(plan.actions.map((a) => a.moveId)).toEqual([launch]);

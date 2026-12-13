@@ -25,8 +25,9 @@ import { batchFootprint, FUNDING_DID_NOT_RUN, NOT_RUN_BY_CUTOFF, recoverDispatch
 import { finishedOutcome, NOTHING_SENT } from "./outcome";
 import { cycleLock } from "./invalidate";
 import { currentPlans, toAction, toPlan, type PlanActionRow, type PlanRow } from "./plans";
+import { CUTOFF_SYNC_BUDGET_MS, ensureFresh, type Freshness } from "./freshness";
 import { recordAfterExecuted } from "./record-after";
-import { revalidatePlans } from "./revalidate";
+import { recheckPlans, revalidatePlans } from "./revalidate";
 import { beginRun, finishRun, type Caller } from "./runs";
 
 export { expireStalePlans } from "./expire";
@@ -90,6 +91,8 @@ export interface EligibilityContext {
   now: Date;
   /** The daily cycle was turned off (not an emergency stop). */
   cyclePaused?: boolean;
+  /** Set when the account's data is too old to add exposure on (and the cutoff's own refresh did not fix it): why. */
+  staleReason?: string | null;
 }
 
 // ------------------------------------------------------------------------------------------ eligibility (pure)
@@ -136,9 +139,12 @@ function dropUnfunded(all: PlanActionRow[], run: PlanActionRow[], skipped: Array
 
 /**
  * Which of a plan's actions run at the cutoff, and in what order. Only actions not yet dispatched are looked
- * at; the rest are never touched again. Pure: no database, no clock.
+ * at; the rest are never touched again. With a stale reason, what adds spend (an increase, a resume, a new test) is
+ * deferred for a later call that night, and only pauses and decreases run. Pure: no database, no clock.
  */
-export function eligibleActions(actions: PlanActionRow[], ctx: EligibilityContext): { run: PlanActionRow[]; skipped: Array<{ id: string; reason: string }> } {
+export function eligibleActions(actions: PlanActionRow[], ctx: EligibilityContext): {
+  run: PlanActionRow[]; skipped: Array<{ id: string; reason: string }>; deferred: Array<{ id: string; reason: string }>;
+} {
   const skipped: Array<{ id: string; reason: string }> = [];
   const run: PlanActionRow[] = [];
   for (const a of actions.filter((x) => RUNNABLE.includes(x.execStatus))) {
@@ -146,9 +152,14 @@ export function eligibleActions(actions: PlanActionRow[], ctx: EligibilityContex
     if (reason) skipped.push({ id: a.id, reason });
     else run.push(a);
   }
-  const kept = dropUnfunded(actions, run, skipped);
+  let kept = dropUnfunded(actions, run, skipped);
   kept.sort((x, y) => (KIND_ORDER[x.kind] ?? 9) - (KIND_ORDER[y.kind] ?? 9) || x.priority - y.priority || x.id.localeCompare(y.id));
-  return { run: kept, skipped };
+  const deferred: Array<{ id: string; reason: string }> = [];
+  if (ctx.staleReason) {
+    for (const a of kept) if (SPEND_KINDS.includes(a.kind)) deferred.push({ id: a.id, reason: ctx.staleReason });
+    kept = kept.filter((a) => !SPEND_KINDS.includes(a.kind));
+  }
+  return { run: kept, skipped, deferred };
 }
 
 // ------------------------------------------------------------------------------------------ helpers
@@ -547,8 +558,29 @@ async function terminalResult(tx: Db, plan: { id: string; status: string }): Pro
 const notRechecked = (error: string, now: Date) =>
   `Not sent: the plan could not be rechecked before sending (${error.trim().replace(/\.+$/, "")}). Pauses and decreases still ran. It can still run before 11:59 PM; otherwise the next plan is made at ${nextPlanLabel(now)}.`;
 
-/** Short, under the cycle lock, no Meta call: close review, re-check, decide what runs and record what does not. */
-async function prepare(brandId: string, planId: string, now: Date): Promise<{ plan: PlanRow; run: PlanActionRow[]; auth: CycleAuthorization | null; result?: string }> {
+/** Why a spend-adding action was held back when the data was too old and the cutoff's own refresh did not fix it (step 6). */
+const staleData = (f: Freshness & { error: string | null }, now: Date) =>
+  `Not sent: ${f.missing ?? "the"} data ${f.ageMinutes === null ? "has never been synced" : `is ${f.ageMinutes} minutes old`} (limit ${f.limitMinutes}) and the refresh ${
+    f.error ? `failed: ${f.error.trim().replace(/\.+$/, "")}` : "ran out of time"}. Pauses and decreases still ran. It can still run before 11:59 PM if a refresh succeeds; otherwise the next plan is made at ${nextPlanLabel(now)}.`;
+
+/** True when the plan's review has closed and it still has something not yet sent that adds spend: only then is fresh data required. */
+async function needsFreshData(brandId: string, planId: string, now: Date): Promise<boolean> {
+  return withSystem(async (tx) => {
+    const [p] = await tx<{ status: string; review_closes_at: Date | null }[]>`select status, review_closes_at from daily_plans where id = ${planId} and brand_id = ${brandId}`;
+    if (!p || !["published", "review_closed", "executing"].includes(p.status)) return false;
+    if (p.status === "published" && (!p.review_closes_at || now < p.review_closes_at)) return false;
+    const open = await tx`select 1 from plan_actions where plan_id = ${planId} and kind = any(${SPEND_KINDS}) and exec_status = any(${RUNNABLE})
+      and review_status in ('pending', 'approved') limit 1`;
+    return open.length > 0;
+  });
+}
+
+/**
+ * Short, under the cycle lock, no Meta call: close review, re-check, decide what runs and record what does not. With a
+ * stale reason (the cutoff's own refresh failed or ran out of time), only the hash/existence recheck runs: the re-derivation
+ * waits for fresh data (revalidated_at stays unset, so a later call tries again), and what adds spend is deferred with that reason.
+ */
+async function prepare(brandId: string, planId: string, now: Date, staleReason: string | null = null): Promise<{ plan: PlanRow; run: PlanActionRow[]; auth: CycleAuthorization | null; result?: string }> {
   return withSystem(async (tx) => {
     await cycleLock(tx, brandId);
     const [row] = await tx`select * from daily_plans where id = ${planId} and brand_id = ${brandId} for update`;
@@ -560,7 +592,10 @@ async function prepare(brandId: string, planId: string, now: Date): Promise<{ pl
     // once, after review closed and before any spend-adding action is sent: objects that changed or vanished, and actions
     // today's evidence no longer supports (decision 7). A failed re-derivation holds back only what adds spend, until a later call.
     let recheckFailed: string | null = null;
-    if (!row.revalidated_at) recheckFailed = (await revalidatePlans(tx, brandId, now, { planId: plan.id })).error;
+    if (!row.revalidated_at) {
+      if (staleReason) await recheckPlans(tx, brandId, now);
+      else recheckFailed = (await revalidatePlans(tx, brandId, now, { planId: plan.id })).error;
+    }
     if (plan.status !== "executing") {
       await tx`update daily_plans set status = 'review_closed' where id = ${plan.id}`;
       await tx`update daily_plans set status = 'executing' where id = ${plan.id}`;
@@ -572,11 +607,13 @@ async function prepare(brandId: string, planId: string, now: Date): Promise<{ pl
     const [ctl] = await tx<{ automation_stopped: boolean }[]>`select automation_stopped from automation_controls where brand_id = ${brandId}`;
     const s = await getSettings(tx, brandId);
     const state = await cycleState(tx, brandId, now);
-    const { run, skipped } = eligibleActions(actions, {
+    const { run, skipped, deferred } = eligibleActions(actions, {
       authorization: auth, policyVersionId: policy.account?.id ?? "none", planPolicyVersionId: plan.policyVersionId ?? "missing",
       stopped: !!ctl?.automation_stopped || s.status === "stopped", cyclePaused: !state.enabled,
-      discoveryStopped: s.discoveryStopped || !!(s.suppressTestsUntil && s.suppressTestsUntil > now), now,
+      discoveryStopped: s.discoveryStopped || !!(s.suppressTestsUntil && s.suppressTestsUntil > now), now, staleReason,
     });
+    // one reason per action: on stale data the freshness reason is the one given (no re-derivation ran to fail)
+    for (const d of deferred) await tx`update plan_actions set exec_status = 'deferred', skip_reason = ${d.reason} where id = ${d.id} and exec_status in ('not_dispatched', 'deferred')`;
     let priced = await reprice(tx, brandId, plan, actions, run, skipped);
     if (recheckFailed !== null) {
       const reason = notRechecked(recheckFailed, now);
@@ -653,6 +690,8 @@ export interface CutoffOptions {
   wallNow?: () => number;
   /** The time limit, for tests. Defaults to CUTOFF_DEADLINE_MS. */
   deadlineMs?: number;
+  /** How long the cutoff's own refresh of stale data may take, per plan. Defaults to CUTOFF_SYNC_BUDGET_MS. */
+  syncBudgetMs?: number;
 }
 
 const stoppedText = (n: number) =>
@@ -691,7 +730,15 @@ export async function runCutoff(brandId: string, calledAt: Date, opts: CutoffOpt
         stopped = true;
         result = ["published", "review_closed", "executing"].includes(p.status) ? "Not started before the time limit" : await withSystem((tx) => terminalResult(tx, p));
       } else {
-        const prep = await prepare(brandId, p.id, now);
+        // once review has closed and something that adds spend is still to send: stale data is refreshed first, read-only and
+        // bounded (never past the run's own time limit). What it could not make fresh holds back added exposure (step 6).
+        let staleReason: string | null = null;
+        if (await needsFreshData(brandId, p.id, now)) {
+          const budget = Math.min(opts.syncBudgetMs ?? CUTOFF_SYNC_BUDGET_MS, limit - (wallNow() - startedAt));
+          const f = await ensureFresh(brandId, p.adAccountMetaId, now, { factory, planId: p.id, budgetMs: budget });
+          if (!f.fresh) staleReason = staleData(f, now);
+        }
+        const prep = await prepare(brandId, p.id, now, staleReason);
         result = prep.result ?? null;
         if (!result) {
           if (!prep.auth) result = await close(brandId, prep.plan, opts.caller);

@@ -12,6 +12,9 @@ import { currentPlans, publishPlans, submitPlan } from "@/cycle/plans";
 import { runCutoff } from "@/cycle/cutoff";
 import { refreshData } from "@/cycle/refresh";
 import type { DemoIds } from "@/demo/seed";
+import type { AdapterFactory } from "@/domain/executor";
+import { adapterForConnection } from "@/meta";
+import { MetaApiError } from "@/meta/errors";
 
 /**
  * The increase record (decision 5) on demo data and the simulated Meta adapter: each confirmed increase is one typed row
@@ -224,6 +227,47 @@ describe("the increase record", () => {
       expect(await db()`select id from increase_records where brand_id = ${brand} and budget_owner_meta_id = 'demo_inc'`).toHaveLength(1);
     } finally {
       await db()`update discovery_tests set state = 'cancelled' where brand_id = ${brand} and idempotency_key = 'inc:demo'`;
+      await db()`delete from daily_plans where brand_id = ${brand}`;
+      await db()`delete from cycle_runs where brand_id = ${brand}`;
+    }
+  });
+
+  it("a budget decrease still runs on stale data when the refresh fails", async () => {
+    const D = "2026-12-12";
+    await demoAdset(brand, acct, owner, { adset: "demo_inc", campaign: "demo_inc_c", name: "Increase case", budget: PHP(1200) });
+    await seed.discoveryTest({ adset: "demo_inc", campaign: "demo_inc_c", state: "scaling", daily: PHP(1000), startedAt: at("2026-11-25", "10:00"), key: "inc:demo:stale" });
+    // the case above reversed this ad set tonight: its change (and the cooldown it starts) is not this case's
+    const earlier = db()`select id from proposals where brand_id = ${brand} and target_meta_id = 'demo_inc' and proposed_by = 'agent:cycle'`;
+    await db()`delete from autopilot_decisions where brand_id = ${brand} and proposal_id in (${earlier})`;
+    await db()`delete from budget_reservations where proposal_id in (${earlier})`;
+    await db()`delete from increase_records where proposal_id in (${earlier})`;
+    await db()`delete from proposals where id in (${earlier})`;
+    try {
+      await reseed({ adset: "demo_inc", status: "held", assessment: REVERSE });
+      await db()`update autopilot_settings set allow_reverse = true where brand_id = ${brand}`;
+      await setNow(at(D, "12:00"));
+      const { rejected } = await sys((tx) => submitPlan(tx, brand, { account: acct, summary: "Reverse the losing increase", actions: [{ move_id: "budget_decrease:demo_inc" }] }, at(D, "12:00"), "test"));
+      expect(rejected).toEqual([]);
+      await sys((tx) => publishPlans(tx, brand, at(D, "20:00"), "test"));
+      // the data is from the 18:00 refresh (240 minutes old at 10 PM) and Meta fails every insights read
+      await stampSync(brand, acct, at(D, "18:00"));
+      const insightsDown: AdapterFactory = async (id, p) => {
+        const inner = await adapterForConnection(id, p);
+        return new Proxy(inner, {
+          get(target, prop, receiver) {
+            if (prop === "getInsightsDaily") return async () => { throw new MetaApiError("transient", "Meta is temporarily unavailable"); };
+            return Reflect.get(target, prop, receiver);
+          },
+        });
+      };
+      const c = countingFactory({ inner: insightsDown });
+      await setNow(at(D, "22:00"));
+      await runCutoff(brand, at(D, "22:00"), { caller: "test", factory: c.factory });
+      const [plan] = await sys((tx) => currentPlans(tx, brand, D));
+      expect(plan.actions.find((a) => a.moveId === "budget_decrease:demo_inc")).toMatchObject({ execStatus: "executed" });
+      expect(c.writes).toEqual(["setDailyBudget:demo_inc"]);
+    } finally {
+      await db()`update discovery_tests set state = 'cancelled' where brand_id = ${brand} and idempotency_key = 'inc:demo:stale'`;
       await db()`delete from daily_plans where brand_id = ${brand}`;
       await db()`delete from cycle_runs where brand_id = ${brand}`;
     }
