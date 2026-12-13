@@ -2,7 +2,7 @@ import type { Db } from "@/lib/db";
 import { UserError } from "@/lib/errors";
 import { overdelivered } from "@/domain/budget";
 import { effectivePolicy } from "@/domain/policy";
-import { FUNDED_STATES, reconcileTests } from "@/autopilot/discovery";
+import { FUNDED_STATES, offeredCandidate, reconcileTests, type Candidate } from "@/autopilot/discovery";
 import { getSettings } from "@/autopilot/settings";
 import { activeAuthorization } from "./authorization";
 import { manilaDate, nextPlanLabel } from "./clock";
@@ -11,7 +11,6 @@ import { reviewIncreases } from "./increases";
 import { cycleLock } from "./invalidate";
 import { allowedMoves, type AllowedMove, type CandidateLine, type Hold, type MovesInput } from "./moves";
 import { toAction, toPlan, type PlanActionRow, type PlanRow } from "./plans";
-import { recheckPlans } from "./refresh";
 
 /**
  * Revalidation (finish-core decision 7): at the 18:00 refresh and inside the cutoff before the first dispatch, the stored plan
@@ -25,6 +24,9 @@ import { recheckPlans } from "./refresh";
  * noon (a cooldown ended, a new candidate) never takes room from one that was picked. A launch is judged on its own
  * candidate, not on its place in the ranking. Authority (a changed or missing authorization, a stop, stopped tests) is not
  * judged here: the cutoff's own checks skip those with their own reasons.
+ *
+ * The judging runs in a savepoint: if it fails, nothing is removed for it, the hash/existence recheck still stands, and the
+ * caller is told why (the refresh notes it; the cutoff sends no spend-adding action until a later call revalidates).
  */
 
 /** The actions revalidation judges: those that add spend. */
@@ -36,27 +38,86 @@ const DEFAULT_REASON = "today's rules no longer offer it";
 const minor = (v: unknown): bigint | null => (typeof v === "string" && /^-?\d+$/.test(v)) || (typeof v === "number" && Number.isInteger(v)) ? BigInt(v) : null;
 const removal = (why: string, now: Date) => `No longer qualifies: ${why.trim().replace(/\.+$/, "")}. The next plan is made at ${nextPlanLabel(now)}.`;
 
-export async function revalidatePlans(tx: Db, brandId: string, now: Date): Promise<Array<{ actionId: string; reason: string }>> {
+const LEVEL_WORD: Record<string, string> = { campaign: "campaign", adset: "ad set", ad: "ad" };
+
+/** Plans a refresh judges: not one that has started executing (the cutoff owns that one). */
+const REFRESH_STATUSES = ["draft", "published", "review_closed"];
+
+export interface Revalidation {
+  /** Actions removed: by the hash/existence recheck, then by the re-derivation. */
+  removed: Array<{ actionId: string; reason: string }>;
+  /** Why the re-derivation failed (nothing was removed for it); null when it ran. */
+  error: string | null;
+}
+
+/**
+ * Without `planId` (the 18:00 refresh): today's draft, published and review_closed plans. With `planId` (the cutoff): that plan
+ * only, in any state up to executing, and on success its `revalidated_at` is set, so later calls the same night do not judge
+ * it again (an action deferred mid-dispatch is never re-derived).
+ */
+export async function revalidatePlans(tx: Db, brandId: string, now: Date, opts: { planId?: string } = {}): Promise<Revalidation> {
   await cycleLock(tx, brandId);
   const removed = await recheckPlans(tx, brandId, now); // objects that changed or vanished since the plan was made
-  await reconcileTests(tx, brandId, now);
-  await reviewIncreases(tx, brandId, now);
-
-  const plans = (await tx`select * from daily_plans where brand_id = ${brandId} and cycle_date = ${manilaDate(now)}
-    and status in ('draft', 'published', 'review_closed', 'executing') order by ad_account_meta_id, id`).map(toPlan);
-  for (const plan of plans) {
-    const actions = (await tx`select * from plan_actions where plan_id = ${plan.id} order by priority, created_at, id`).map(toAction);
-    const judged = actions.filter((a) => JUDGED_KINDS.includes(a.kind) && OPEN_REVIEW.includes(a.reviewStatus) && UNDISPATCHED.includes(a.execStatus));
-    if (judged.length === 0) continue;
-    const verdicts = await judge(tx, brandId, plan, actions, judged, now);
-    for (const [a, why] of verdicts) {
-      const reason = removal(why, now);
-      const [hit] = await tx`update plan_actions set review_status = 'invalidated', invalid_reason = ${reason}
-        where id = ${a.id} and review_status in ('pending', 'approved') and exec_status in ('not_dispatched', 'deferred') returning id`;
-      if (hit) removed.push({ actionId: a.id, reason });
-    }
+  try {
+    const judgedOut = await savepoint(tx, async (sp) => {
+      const out: Revalidation["removed"] = [];
+      await reconcileTests(sp, brandId, now);
+      await reviewIncreases(sp, brandId, now);
+      const plans = (opts.planId
+        ? await sp`select * from daily_plans where id = ${opts.planId} and brand_id = ${brandId} and status in ('published', 'review_closed', 'executing')`
+        : await sp`select * from daily_plans where brand_id = ${brandId} and cycle_date = ${manilaDate(now)} and status = any(${REFRESH_STATUSES}) order by ad_account_meta_id, id`).map(toPlan);
+      for (const plan of plans) {
+        const actions = (await sp`select * from plan_actions where plan_id = ${plan.id} order by priority, created_at, id`).map(toAction);
+        const judged = actions.filter((a) => JUDGED_KINDS.includes(a.kind) && OPEN_REVIEW.includes(a.reviewStatus) && UNDISPATCHED.includes(a.execStatus));
+        const verdicts = judged.length ? await judge(sp, brandId, plan, actions, judged, now) : [];
+        for (const [a, why] of verdicts) {
+          const reason = removal(why, now);
+          const [hit] = await sp`update plan_actions set review_status = 'invalidated', invalid_reason = ${reason}
+            where id = ${a.id} and review_status in ('pending', 'approved') and exec_status in ('not_dispatched', 'deferred') returning id`;
+          if (hit) out.push({ actionId: a.id, reason });
+        }
+      }
+      if (opts.planId) await sp`update daily_plans set revalidated_at = ${now} where id = ${opts.planId}`;
+      return out;
+    });
+    return { removed: [...removed, ...judgedOut], error: null };
+  } catch (e) {
+    return { removed, error: e instanceof Error ? e.message : String(e) };
   }
-  return removed;
+}
+
+/** Runs fn in a savepoint of the caller's transaction (or in a new transaction on the pool), so its failure rolls back only itself. */
+function savepoint<T>(db: Db, fn: (sp: Db) => Promise<T>): Promise<T> {
+  return "begin" in db ? (db.begin((t) => fn(t as Db)) as Promise<T>) : (db.savepoint((t) => fn(t as Db)) as Promise<T>);
+}
+
+/**
+ * Flags today's open actions whose object changed or vanished on Meta since the plan was made. Reads only our own tables.
+ * At 18:00 tonight's plan is still a draft (it is published at 20:00), so drafts are checked too. Takes the cycle lock,
+ * like every other change to tonight's plan, so it never races a submit, an edit or the cutoff.
+ */
+export async function recheckPlans(tx: Db, brandId: string, now: Date): Promise<Array<{ actionId: string; reason: string }>> {
+  await cycleLock(tx, brandId);
+  // "present": the structure sync lists only live objects (an archived or deleted one is simply not returned), so an
+  // object that the latest complete sync of its account did not see is gone from Meta
+  const rows = await tx<{ id: string; level: string | null; pre: { stateHash?: string | null } | null; o_hash: string | null; o_status: string | null; present: boolean }[]>`
+    select a.id, a.level, a.preconditions as pre, o.state_hash as o_hash, o.status as o_status,
+      (o.id is not null and not coalesce(ss.last_success_at >= ss.last_attempt_at and o.last_synced_at < ss.last_attempt_at, false)) as present
+    from plan_actions a join daily_plans p on p.id = a.plan_id
+    left join meta_objects o on o.brand_id = a.brand_id and o.meta_id = a.meta_id
+    left join sync_state ss on ss.brand_id = a.brand_id and ss.ad_account_meta_id = a.ad_account_meta_id and ss.kind = 'structure'
+    where a.brand_id = ${brandId} and p.cycle_date = ${manilaDate(now)} and p.status in ('draft', 'published', 'review_closed')
+      and a.review_status in ('pending', 'approved') and a.exec_status in ('not_dispatched', 'deferred') and a.meta_id is not null`;
+  const flagged: Array<{ actionId: string; reason: string }> = [];
+  for (const r of rows) {
+    let reason: string | null = null;
+    if (!r.present || r.o_status === "ARCHIVED" || r.o_status === "DELETED") reason = `This ${LEVEL_WORD[r.level ?? ""] ?? "object"} no longer exists on Meta`;
+    else if (r.pre?.stateHash && r.o_hash !== r.pre.stateHash) reason = "Changed on Meta since the plan was made";
+    if (!reason) continue;
+    await tx`update plan_actions set review_status = 'invalidated', invalid_reason = ${reason} where id = ${r.id}`;
+    flagged.push({ actionId: r.id, reason });
+  }
+  return flagged;
 }
 
 /** The judged actions of one plan that no longer qualify, each with why. */
@@ -107,13 +168,14 @@ async function judge(tx: Db, brandId: string, plan: PlanRow, all: PlanActionRow[
   for (const a of launches) {
     const assetId = a.assetId ?? ((a.proposed ?? {}).assetId as string | null | undefined) ?? null;
     const postId = a.postId ?? ((a.proposed ?? {}).postId as string | null | undefined) ?? null;
-    const [c] = await tx<{ key: string }[]>`
-      select key from discovery_candidates where brand_id = ${brandId} and status = 'eligible'
-        and ((source = 'drive' and asset_id = ${assetId}) or (source = 'post' and post_id = ${postId}))
-        and (ad_account_meta_id is null or ad_account_meta_id = ${account})
-        and (offer_id is null or cardinality(${s.offerIds}::uuid[]) = 0 or offer_id = any(${s.offerIds}::uuid[]))
-      limit 1`;
-    if (!c) { ineligible.add(a.id); continue; }
+    // noon's rule for offering a candidate; one that is testing through this very action's own test (deferred mid-dispatch) still counts
+    const [c] = await tx<Array<Pick<Candidate, "key" | "status"> & { own: boolean }>>`
+      select c.key, c.status, exists (select 1 from discovery_tests t where t.brand_id = c.brand_id and t.idempotency_key = ${a.idempotencyKey ?? ""}
+        and t.candidate_id = c.id) as own
+      from discovery_candidates c where c.brand_id = ${brandId}
+        and ((c.source = 'drive' and c.asset_id = ${assetId}) or (c.source = 'post' and c.post_id = ${postId}))
+      order by c.updated_at desc limit 1`;
+    if (!c || (!offeredCandidate(c) && !(c.status === "testing" && c.own))) { ineligible.add(a.id); continue; }
     const shown = (a.proposed ?? {}).name;
     const name = typeof shown === "string" ? shown : c.key;
     candidates.push({ assetId, postId: assetId ? null : postId, name, rank: candidates.length + 1, why: a.reason ?? "" });

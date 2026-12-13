@@ -100,6 +100,8 @@ describe("per-account test amount and reserve", () => {
     expect((await db().unsafe<{ n: number }[]>(COLS))[0].n).toBe(2);
     expect((await db().unsafe<{ n: number }[]>(ITEM))[0].n).toBe(1);
     const RECORDS = "select to_regclass('increase_records') is not null as present";
+    const REVALIDATED = "select count(*)::int n from information_schema.columns where table_name = 'daily_plans' and column_name = 'revalidated_at'";
+    expect((await db().unsafe<{ n: number }[]>(REVALIDATED))[0].n).toBe(1);
     expect((await db().unsafe<{ present: boolean }[]>(RECORDS))[0].present).toBe(true);
     class Rollback extends Error {}
     await expect(db().begin(async (tx) => {
@@ -107,10 +109,12 @@ describe("per-account test amount and reserve", () => {
       expect((await tx.unsafe<{ n: number }[]>(COLS))[0].n).toBe(0);
       expect((await tx.unsafe<{ n: number }[]>(ITEM))[0].n).toBe(0);
       expect((await tx.unsafe<{ present: boolean }[]>(RECORDS))[0].present).toBe(false);
+      expect((await tx.unsafe<{ n: number }[]>(REVALIDATED))[0].n).toBe(0);
       throw new Rollback();
     })).rejects.toBeInstanceOf(Rollback);
     expect((await db().unsafe<{ n: number }[]>(COLS))[0].n).toBe(2);
     expect((await db().unsafe<{ n: number }[]>(ITEM))[0].n).toBe(1);
     expect((await db().unsafe<{ present: boolean }[]>(RECORDS))[0].present).toBe(true);
+    expect((await db().unsafe<{ n: number }[]>(REVALIDATED))[0].n).toBe(1);
   });
 });

@@ -191,6 +191,9 @@ export async function refreshCandidates(db: Db, brandId: string, s?: AutopilotSe
   return { eligible: rows.filter((r) => r.status === "eligible").length, blocked: rows.filter((r) => r.status === "blocked").length };
 }
 
+/** The rule the noon plan uses to offer a candidate for a new test (evidence.ts), shared by revalidation. */
+export const offeredCandidate = (c: Pick<Candidate, "status">): boolean => c.status === "eligible";
+
 export async function rankedCandidates(db: Db, brandId: string, limit = 20): Promise<Candidate[]> {
   return db<Candidate[]>`select id, key, source, asset_id, video_id, post_id, offer_id, hook, rank::float as rank, reasons, status, blocked_reason
     from discovery_candidates where brand_id = ${brandId} and status in ('eligible', 'blocked') order by (status = 'eligible') desc, rank desc, updated_at desc limit ${limit}`;

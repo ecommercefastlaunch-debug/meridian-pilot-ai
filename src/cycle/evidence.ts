@@ -5,7 +5,7 @@ import { effectivePolicy } from "@/domain/policy";
 import { cashCeiling } from "@/domain/budget";
 import { addDaysLocal, localDate } from "@/domain/slots";
 import { adsetWindow, type Window } from "@/autopilot/loop";
-import { accountSlots, judge, OPEN_STATES, rankedCandidates, testEvidence, type TestEvidence, type TestRow, type Verdict } from "@/autopilot/discovery";
+import { accountSlots, judge, offeredCandidate, OPEN_STATES, rankedCandidates, testEvidence, type TestEvidence, type TestRow, type Verdict } from "@/autopilot/discovery";
 import { CurrencyError, currentEconomics, thresholds, type Thresholds } from "@/autopilot/economics";
 import { recentDecisions } from "@/autopilot/decisions";
 import { getSettings, type AutopilotSettings } from "@/autopilot/settings";
@@ -321,7 +321,7 @@ async function collect(tx: Db, brandId: string, adAccountId: string, now: Date) 
   }
 
   // ---------------------------------------------------------------- candidates (best first; ties broken by key so the order never depends on the database)
-  const ranked = (await rankedCandidates(tx, brandId, 200)).filter((c) => c.status === "eligible")
+  const ranked = (await rankedCandidates(tx, brandId, 200)).filter(offeredCandidate)
     .sort((a, b) => b.rank - a.rank || a.key.localeCompare(b.key)).slice(0, 20);
   const assetNames = new Map((await tx<{ id: string; name: string }[]>`
     select id, name from library_assets where id = any(${ranked.map((c) => c.asset_id).filter((x): x is string => !!x)})`).map((r) => [r.id, r.name]));

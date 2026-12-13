@@ -1,11 +1,29 @@
-import { beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { db, sys } from "./helpers";
 import { at, countingFactory, cycleBrand, cycleSeed, demoAdset, setNow, stampSync } from "./cycle-helpers";
 import type { DemoIds } from "@/demo/seed";
+import type { Db } from "@/lib/db";
+import { assessIncrease, thresholds, type Economics } from "@/autopilot/economics";
 import { currentPlans, publishPlans, reviewAction, submitPlan, type PlanActionRow } from "@/cycle/plans";
 import { runCutoff } from "@/cycle/cutoff";
+import { refreshData } from "@/cycle/refresh";
 import { revalidatePlans } from "@/cycle/revalidate";
+import { movesInputFor } from "@/cycle/evidence";
 import { nextPlanLabel } from "@/cycle/clock";
+import { MetaApiError } from "@/meta/errors";
+import { adapterForConnection } from "@/meta";
+import type { MetaAdapter } from "@/meta/types";
+import type { AdapterFactory } from "@/domain/executor";
+
+// the re-derivation's evidence read, wrapped so a case can make it fail once inside the database (a real SQL error)
+vi.mock("@/cycle/evidence", async (orig) => {
+  const real = await orig<typeof import("@/cycle/evidence")>();
+  return { ...real, movesInputFor: vi.fn(real.movesInputFor) };
+});
+const failOnce = () => vi.mocked(movesInputFor).mockImplementationOnce(async (tx: Db) => {
+  await tx`select 1 / 0`;
+  throw new Error("unreachable");
+});
 
 /**
  * Revalidation (finish-core decision 7): at 18:00 and before the first dispatch the stored plan is re-derived from today's
@@ -34,14 +52,39 @@ let seed: ReturnType<typeof cycleSeed>;
 let asset: string; // the ranked creative the plan tests
 
 const moves = () => [`pause:${TEST}`, `pause:${LOSER}`, `budget_increase:${READY}`, `launch_test:${asset}`];
+/** What revalidation removed; it must have run. */
+const revalidate = async (now: Date) => {
+  const r = await sys((tx) => revalidatePlans(tx, brand, now));
+  expect(r.error).toBeNull();
+  return r.removed;
+};
+/** Meta asks the cutoff to wait whenever it reads this object (the action is deferred, nothing is sent). */
+function busyOn(metaId: string): { factory: AdapterFactory; writes: string[] } {
+  const writes: string[] = [];
+  const factory: AdapterFactory = async (connectionId, priority) => {
+    const inner = await adapterForConnection(connectionId, priority);
+    return new Proxy(inner, {
+      get(target, prop, receiver) {
+        const v = Reflect.get(target, prop, receiver);
+        if (typeof prop !== "string" || typeof v !== "function") return v;
+        return async (...args: unknown[]) => {
+          if (prop === "getObject" && args[1] === metaId) throw new MetaApiError("throttled", "Meta asked us to slow down");
+          if (prop === "setStatus" || prop === "setDailyBudget") writes.push(`${prop}:${String(args[1])}`);
+          return v.apply(target, args);
+        };
+      },
+    }) as MetaAdapter;
+  };
+  return { factory, writes };
+}
 const plans = () => sys((tx) => currentPlans(tx, brand, D));
 const byMove = (rows: PlanActionRow[], moveId: string) => rows.find((r) => r.moveId === moveId)!;
 const snapshot = () => db()`select id, kind, move_id, proposed, spend_impact_minor, funded_by, idempotency_key from plan_actions where brand_id = ${brand} order by id`;
 
-/** Submitted at noon with every move, published at 8 PM. */
-async function published() {
+/** Submitted at noon (every move by default), published at 8 PM. */
+async function published(moveIds = moves()) {
   await setNow(NOON);
-  const { rejected } = await sys((tx) => submitPlan(tx, brand, { account: acct, summary: "Revalidation case", actions: moves().map((m) => ({ move_id: m })) }, NOON, "test"));
+  const { rejected } = await sys((tx) => submitPlan(tx, brand, { account: acct, summary: "Revalidation case", actions: moveIds.map((m) => ({ move_id: m })) }, NOON, "test"));
   expect(rejected).toEqual([]);
   await sys((tx) => publishPlans(tx, brand, EIGHT, "test"));
   const [p] = await plans();
@@ -68,7 +111,12 @@ beforeAll(async () => {
 }, 120_000);
 
 beforeEach(async () => {
+  vi.mocked(movesInputFor).mockReset();
+  vi.mocked(movesInputFor).mockImplementation((await vi.importActual<typeof import("@/cycle/evidence")>("@/cycle/evidence")).movesInputFor);
   await db()`truncate plan_review_events`;
+  await db()`delete from budget_reservations where proposal_id in (select id from proposals where brand_id = ${brand} and proposed_by = 'agent:cycle')`;
+  await db()`delete from increase_records where proposal_id in (select id from proposals where brand_id = ${brand} and proposed_by = 'agent:cycle')`;
+  await db()`delete from proposals where brand_id = ${brand} and proposed_by = 'agent:cycle'`;
   await db()`delete from daily_plans where brand_id = ${brand}`;
   await db()`delete from cycle_runs where brand_id = ${brand}`;
   await db()`delete from meta_calls`;
@@ -92,7 +140,7 @@ describe("revalidation", () => {
     const increaseId = byMove(p.actions, `budget_increase:${READY}`).id;
     const before = await snapshot();
     await worsenReady();
-    const removed = await sys((tx) => revalidatePlans(tx, brand, at(D, "18:00")));
+    const removed = await revalidate(at(D, "18:00"));
     const after = await snapshot();
     expect(after).toEqual(before);
     expect(removed.map((r) => r.actionId)).toEqual([increaseId]);
@@ -107,7 +155,7 @@ describe("revalidation", () => {
   it("an unchanged plan whose evidence still holds keeps every action", async () => {
     const p = await published();
     const before = await snapshot();
-    expect(await sys((tx) => revalidatePlans(tx, brand, at(D, "18:00")))).toEqual([]);
+    expect(await revalidate(at(D, "18:00"))).toEqual([]);
     expect(await snapshot()).toEqual(before);
     expect((await plans())[0].actions.every((a) => a.reviewStatus === "pending")).toBe(true);
     expect(p.actions).toHaveLength(4);
@@ -117,7 +165,7 @@ describe("revalidation", () => {
     const p = await published();
     const launch = byMove(p.actions, `launch_test:${asset}`);
     await sys((tx) => reviewAction(tx, brand, owner, launch.id, "disapprove", "app", at(D, "21:00")));
-    await sys((tx) => revalidatePlans(tx, brand, TEN));
+    await revalidate(TEN);
     const [row] = await db()<{ review_status: string }[]>`select review_status from plan_actions where id = ${launch.id}`;
     expect(row.review_status).toBe("disapproved");
     await setNow(TEN);
@@ -131,9 +179,9 @@ describe("revalidation", () => {
     const launch = byMove(p.actions, `launch_test:${asset}`);
     const higher = [await seed.candidate("A newer hook", 50), await seed.candidate("An even newer hook", 60)];
     try {
-      expect(await sys((tx) => revalidatePlans(tx, brand, at(D, "18:00")))).toEqual([]);
+      expect(await revalidate(at(D, "18:00"))).toEqual([]);
       await db()`update discovery_candidates set status = 'blocked', blocked_reason = 'Claims check failed' where brand_id = ${brand} and asset_id = ${asset}`;
-      const removed = await sys((tx) => revalidatePlans(tx, brand, at(D, "18:05")));
+      const removed = await revalidate(at(D, "18:05"));
       expect(removed.map((r) => r.actionId)).toEqual([launch.id]);
       expect(removed[0].reason).toMatch(/^No longer qualifies: .* The next plan is made at 12:00 PM on 2026-12-13\.$/);
     } finally {
@@ -142,15 +190,103 @@ describe("revalidation", () => {
   });
 
   it("a pause or a decrease is never removed by revalidation", async () => {
-    const p = await published();
-    // the loser recovers after publish: its matured days now show purchases, so the rules would not offer the pause today
-    await db()`update insights_daily set actions = '{"purchase":10}', action_values = '{"purchase":600000}' where object_meta_id = ${LOSER}`;
-    const removed = await sys((tx) => revalidatePlans(tx, brand, at(D, "18:00")));
-    const pause = byMove(p.actions, `pause:${LOSER}`);
-    expect(removed.map((r) => r.actionId)).not.toContain(pause.id);
-    const [row] = await db()<{ review_status: string; exec_status: string }[]>`select review_status, exec_status from plan_actions where id = ${pause.id}`;
-    expect(row).toEqual({ review_status: "pending", exec_status: "not_dispatched" });
-    // the increase it funds is re-derived with that funding assumed, as at noon
-    expect(removed).toEqual([]);
+    // a scaling ad set whose last increase was held with a "reverse" verdict: the rules offer a decrease back to PHP 1,000
+    const DEC = "demo_rv_dec";
+    await demoAdset(brand, acct, owner, { adset: DEC, campaign: "demo_rv_c_dec", name: "Revalidation reverse", budget: PHP(1200) });
+    await seed.discoveryTest({ adset: DEC, campaign: "demo_rv_c_dec", state: "scaling", daily: PHP(1200), startedAt: at("2026-11-25", "10:00"), key: "rv:dec" });
+    const econ: Economics = {
+      offerId: "o", version: 1, currency: "PHP", revenueMinor: PHP(600), refundBp: 0, cogsMinor: 0n, paymentFeeMinor: 0n, fulfillmentMinor: 0n, desiredContributionMinor: PHP(200),
+      costsKnown: true, targetCppMinor: null, targetRoas: null, revenueBasis: "collected", source: "test", effectiveDate: "2026-12-01",
+    };
+    const window = (spend: bigint, purchases: number) => ({ days: 3, spendMinor: spend, purchases, valueMinor: PHP(600) * BigInt(purchases), matured: true, covered: true });
+    const reverse = assessIncrease({ baseline: window(PHP(3000), 10), after: window(PHP(4000), 11), thresholds: thresholds(econ, "PHP"), currency: "PHP", minPurchases: 3, allowReverse: true });
+    await seed.increase({ adset: DEC, previous: PHP(1000), next: PHP(1200), effectiveAt: at("2026-12-06", "22:05"), status: "held", assessment: reverse, baseline: { from: "2026-12-03", to: "2026-12-05", spend: PHP(3000), purchases: 10 } });
+    await db()`update autopilot_settings set allow_reverse = true where brand_id = ${brand}`;
+    try {
+      const p = await published([...moves(), `budget_decrease:${DEC}`]);
+      // after publish the loser recovers (its matured days now show purchases) and reversing is turned off: today's rules
+      // would offer neither the pause nor the decrease
+      await db()`update insights_daily set actions = '{"purchase":10}', action_values = '{"purchase":600000}' where object_meta_id = ${LOSER}`;
+      await db()`update autopilot_settings set allow_reverse = false where brand_id = ${brand}`;
+      const removed = await revalidate(at(D, "18:00"));
+      // and the increase the pause funds is re-derived with that funding assumed, as at noon
+      expect(removed).toEqual([]);
+      const ids = [byMove(p.actions, `pause:${LOSER}`).id, byMove(p.actions, `budget_decrease:${DEC}`).id];
+      const rows = await db()<{ review_status: string; exec_status: string }[]>`select review_status, exec_status from plan_actions where id = any(${ids})`;
+      expect(rows).toEqual([{ review_status: "pending", exec_status: "not_dispatched" }, { review_status: "pending", exec_status: "not_dispatched" }]);
+    } finally {
+      await db()`update autopilot_settings set allow_reverse = false where brand_id = ${brand}`;
+      await db()`delete from increase_records where brand_id = ${brand} and budget_owner_meta_id = ${DEC}`;
+      await db()`delete from proposals where brand_id = ${brand} and target_meta_id = ${DEC} and proposed_by = 'test'`;
+      await db()`update discovery_tests set state = 'stopped' where brand_id = ${brand} and idempotency_key = 'rv:dec'`;
+      await db()`update demo_meta_state set data = data || '{"status":"PAUSED"}'::jsonb where meta_id = ${DEC}`;
+      await db()`update meta_objects set status = 'PAUSED', effective_status = 'PAUSED' where meta_id = ${DEC}`;
+    }
+  });
+});
+
+describe("when the re-derivation fails", () => {
+  const PLAN = () => [`pause:${TEST}`, `pause:${LOSER}`, `budget_increase:${READY}`];
+  const rowsNow = async () => (await plans())[0].actions;
+
+  it("the cutoff still runs the pauses, holds back the increase with the reason, and a later call sends it", async () => {
+    await published(PLAN());
+    await setNow(TEN);
+    failOnce();
+    const c = countingFactory();
+    await runCutoff(brand, TEN, { caller: "test", factory: c.factory });
+    let rows = await rowsNow();
+    expect(byMove(rows, `pause:${TEST}`).execStatus).toBe("executed");
+    expect(byMove(rows, `pause:${LOSER}`).execStatus).toBe("executed");
+    const inc = byMove(rows, `budget_increase:${READY}`);
+    expect({ exec: inc.execStatus, review: inc.reviewStatus, reason: inc.skipReason }).toEqual({
+      exec: "deferred", review: "pending",
+      reason: "Not sent: the plan could not be rechecked before sending (division by zero). Pauses and decreases still ran. It can still run before 11:59 PM; otherwise the next plan is made at 12:00 PM on 2026-12-13.",
+    });
+    expect(c.writes).not.toContain(`setDailyBudget:${READY}`);
+    const [plan] = await db()<{ status: string; revalidated_at: Date | null }[]>`select status, revalidated_at from daily_plans where brand_id = ${brand}`;
+    expect(plan).toEqual({ status: "executing", revalidated_at: null });
+
+    // the fault is gone: the next call revalidates the plan and sends what survives
+    await setNow(at(D, "22:10"));
+    const again = countingFactory();
+    await runCutoff(brand, at(D, "22:10"), { caller: "test", factory: again.factory });
+    rows = await rowsNow();
+    expect(byMove(rows, `budget_increase:${READY}`).execStatus).toBe("executed");
+    expect(again.writes).toContain(`setDailyBudget:${READY}`);
+    const [after] = await db()<{ revalidated_at: Date | null }[]>`select revalidated_at from daily_plans where brand_id = ${brand}`;
+    expect(after.revalidated_at).toEqual(at(D, "22:10"));
+  });
+
+  it("the 18:00 refresh is still saved, notes the failure, and removes nothing for it", async () => {
+    const p = await published(PLAN());
+    await worsenReady();
+    await setNow(at(D, "18:00"));
+    failOnce();
+    const r = await refreshData(brand, at(D, "18:00"), { caller: "test", factory: countingFactory().factory });
+    expect(r.recheckFailed).toBe("division by zero");
+    expect(r.flagged).toEqual([]);
+    const [run] = await db()<{ status: string; result: { recheckFailed?: string } }[]>`select status, result from cycle_runs where brand_id = ${brand} and routine = 'refresh'`;
+    expect(run).toMatchObject({ status: "done", result: { recheckFailed: "division by zero" } });
+    const statuses = await db()<{ review_status: string }[]>`select review_status from plan_actions where plan_id = ${p.id}`;
+    expect(statuses.every((x) => x.review_status === "pending")).toBe(true);
+  });
+
+  it("after one successful revalidation, a later cutoff call judges the plan no more", async () => {
+    await published(PLAN());
+    await setNow(TEN);
+    // Meta is busy on the ad set the increase raises: the pauses run, the increase waits
+    const busy = busyOn(READY);
+    await runCutoff(brand, TEN, { caller: "test", factory: busy.factory });
+    expect(byMove(await rowsNow(), `budget_increase:${READY}`).execStatus).toBe("deferred");
+    // the evidence then turns against it; the plan was already revalidated after review closed, so it is not judged again
+    await worsenReady();
+    await setNow(at(D, "22:10"));
+    const calls = vi.mocked(movesInputFor).mock.calls.length;
+    await runCutoff(brand, at(D, "22:10"), { caller: "test", factory: countingFactory().factory });
+    expect(vi.mocked(movesInputFor).mock.calls.length).toBe(calls);
+    const rows = await rowsNow();
+    expect(rows.every((a) => a.reviewStatus === "pending")).toBe(true);
+    expect(byMove(rows, `budget_increase:${READY}`).execStatus).toBe("executed");
   });
 });

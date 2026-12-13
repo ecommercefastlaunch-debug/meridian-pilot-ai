@@ -86,3 +86,7 @@ begin
     grant select, insert, update, delete on increase_records to mab_app;
   end if;
 end $$;
+
+-- revalidation (decision 7): when the cutoff last re-derived this plan from current evidence after review closed. Until
+-- it has, no spend-adding action of the plan is sent; null on every existing plan.
+alter table daily_plans add column if not exists revalidated_at timestamptz;

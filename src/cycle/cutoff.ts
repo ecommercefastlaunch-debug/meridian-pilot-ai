@@ -20,7 +20,7 @@ import { MetaApiError } from "@/meta/errors";
 import { LaneDeferred } from "@/meta/lanes";
 import type { ObjectLevel } from "@/meta/types";
 import { activeAuthorization, cycleState, type CycleAuthorization } from "./authorization";
-import { MANILA, manilaAt, slotFor } from "./clock";
+import { MANILA, manilaAt, nextPlanLabel, slotFor } from "./clock";
 import { batchFootprint, FUNDING_DID_NOT_RUN, NOT_RUN_BY_CUTOFF, recoverDispatched, UNCONFIRMED_TITLE, withdrawAction, type ActionRef } from "./expire";
 import { finishedOutcome, NOTHING_SENT } from "./outcome";
 import { cycleLock } from "./invalidate";
@@ -543,6 +543,10 @@ async function terminalResult(tx: Db, plan: { id: string; status: string }): Pro
   return finishedOutcome(rows.map((r) => r.exec_status)).label;
 }
 
+/** Why a spend-adding action was held back when the plan could not be revalidated (decision 7). */
+const notRechecked = (error: string, now: Date) =>
+  `Not sent: the plan could not be rechecked before sending (${error.trim().replace(/\.+$/, "")}). Pauses and decreases still ran. It can still run before 11:59 PM; otherwise the next plan is made at ${nextPlanLabel(now)}.`;
+
 /** Short, under the cycle lock, no Meta call: close review, re-check, decide what runs and record what does not. */
 async function prepare(brandId: string, planId: string, now: Date): Promise<{ plan: PlanRow; run: PlanActionRow[]; auth: CycleAuthorization | null; result?: string }> {
   return withSystem(async (tx) => {
@@ -553,9 +557,11 @@ async function prepare(brandId: string, planId: string, now: Date): Promise<{ pl
     if (plan.status === "published" && (!plan.reviewClosesAt || now < plan.reviewClosesAt)) {
       return { plan, run: [], auth: null, result: plan.reviewClosesAt ? `Review still open until ${clockLabel(plan.reviewClosesAt)}` : "Review still open" };
     }
+    // once, after review closed and before any spend-adding action is sent: objects that changed or vanished, and actions
+    // today's evidence no longer supports (decision 7). A failed re-derivation holds back only what adds spend, until a later call.
+    let recheckFailed: string | null = null;
+    if (!row.revalidated_at) recheckFailed = (await revalidatePlans(tx, brandId, now, { planId: plan.id })).error;
     if (plan.status !== "executing") {
-      // before the first dispatch: objects that changed or vanished, and actions today's evidence no longer supports (decision 7)
-      await revalidatePlans(tx, brandId, now);
       await tx`update daily_plans set status = 'review_closed' where id = ${plan.id}`;
       await tx`update daily_plans set status = 'executing' where id = ${plan.id}`;
       plan.status = "executing";
@@ -571,7 +577,13 @@ async function prepare(brandId: string, planId: string, now: Date): Promise<{ pl
       stopped: !!ctl?.automation_stopped || s.status === "stopped", cyclePaused: !state.enabled,
       discoveryStopped: s.discoveryStopped || !!(s.suppressTestsUntil && s.suppressTestsUntil > now), now,
     });
-    const priced = await reprice(tx, brandId, plan, actions, run, skipped);
+    let priced = await reprice(tx, brandId, plan, actions, run, skipped);
+    if (recheckFailed !== null) {
+      const reason = notRechecked(recheckFailed, now);
+      const held = priced.filter((a) => SPEND_KINDS.includes(a.kind));
+      for (const a of held) await tx`update plan_actions set exec_status = 'deferred', skip_reason = ${reason} where id = ${a.id} and exec_status in ('not_dispatched', 'deferred')`;
+      priced = priced.filter((a) => !held.includes(a));
+    }
     for (const sk of skipped) {
       const status = sk.reason === AUTOMATION_STOPPED ? "cancelled" : sk.reason === NOT_RUN_BY_CUTOFF ? "expired" : "skipped";
       const rows = await tx<ActionRef[]>`update plan_actions set exec_status = ${status}, skip_reason = ${sk.reason}

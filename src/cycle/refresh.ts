@@ -8,14 +8,15 @@ import { LaneDeferred } from "@/meta/lanes";
 import { log } from "@/lib/log";
 import { adapterForConnection } from "@/meta";
 import type { AdapterFactory } from "@/domain/executor";
-import { manilaDate, slotFor } from "./clock";
+import { slotFor } from "./clock";
 import { beginRun, finishRun, type Caller } from "./runs";
 import { cycleState } from "./authorization";
 import { expireStalePlans } from "./expire";
 import { followUnknownLaunches, reconcileUnknownWrites } from "./unknown-writes";
-import { cycleLock } from "./invalidate";
 import { reviewIncreases } from "./increases";
 import { revalidatePlans } from "./revalidate";
+
+export { recheckPlans } from "./revalidate";
 
 export type AccountStatus = "done" | "partial" | "deferred" | "failed";
 export interface RefreshReport {
@@ -25,10 +26,11 @@ export interface RefreshReport {
   flagged: Array<{ actionId: string; reason: string }>;
   /** Tests reconcileTests could not bring up to date this time (each is skipped and logged); absent when none. */
   testErrors?: number;
+  /** At 18:00: why the plan could not be re-derived from this evidence (nothing was removed for it); absent when it was. */
+  recheckFailed?: string;
 }
 
 const defaultFactory: AdapterFactory = (id, p) => adapterForConnection(id, p);
-const LEVEL_WORD: Record<string, string> = { campaign: "campaign", adset: "ad set", ad: "ad" };
 
 /**
  * Read-only refresh that Duet calls four times a day. It reads back writes whose outcome was unknown (reconcileUnknownWrites),
@@ -92,7 +94,14 @@ export async function refreshData(brandId: string, now: Date, opts: { caller: Ca
     await tick(now).catch(() => undefined);
   }
   // at 18:00 the stored plan is re-derived from this evidence: what stopped qualifying is removed (decision 7)
-  if (slotHm(s.slot) === "18") report.flagged = await withSystem((tx) => revalidatePlans(tx, brandId, now));
+  if (slotHm(s.slot) === "18") {
+    const r = await withSystem((tx) => revalidatePlans(tx, brandId, now));
+    report.flagged = r.removed;
+    if (r.error) {
+      report.recheckFailed = r.error;
+      log.warn("refresh: plan not revalidated", { brandId, error: r.error });
+    }
+  }
   if (!outOfTime()) await syncNotion(brandId).catch(() => undefined); // no-op without a token and link
 
   report.partial = !allDone;
@@ -101,32 +110,3 @@ export async function refreshData(brandId: string, now: Date, opts: { caller: Ca
 }
 
 const slotHm = (slot: Date) => new Intl.DateTimeFormat("en-GB", { timeZone: "Asia/Manila", hour: "2-digit", hourCycle: "h23" }).format(slot);
-
-/**
- * Flags today's open actions whose object changed or vanished on Meta since the plan was made. Reads only our own tables.
- * At 18:00 tonight's plan is still a draft (it is published at 20:00), so drafts are checked too. Takes the cycle lock,
- * like every other change to tonight's plan, so it never races a submit, an edit or the cutoff.
- */
-export async function recheckPlans(tx: Db, brandId: string, now: Date): Promise<Array<{ actionId: string; reason: string }>> {
-  await cycleLock(tx, brandId);
-  // "present": the structure sync lists only live objects (an archived or deleted one is simply not returned), so an
-  // object that the latest complete sync of its account did not see is gone from Meta
-  const rows = await tx<{ id: string; level: string | null; pre: { stateHash?: string | null } | null; o_hash: string | null; o_status: string | null; present: boolean }[]>`
-    select a.id, a.level, a.preconditions as pre, o.state_hash as o_hash, o.status as o_status,
-      (o.id is not null and not coalesce(ss.last_success_at >= ss.last_attempt_at and o.last_synced_at < ss.last_attempt_at, false)) as present
-    from plan_actions a join daily_plans p on p.id = a.plan_id
-    left join meta_objects o on o.brand_id = a.brand_id and o.meta_id = a.meta_id
-    left join sync_state ss on ss.brand_id = a.brand_id and ss.ad_account_meta_id = a.ad_account_meta_id and ss.kind = 'structure'
-    where a.brand_id = ${brandId} and p.cycle_date = ${manilaDate(now)} and p.status in ('draft', 'published', 'review_closed')
-      and a.review_status in ('pending', 'approved') and a.exec_status in ('not_dispatched', 'deferred') and a.meta_id is not null`;
-  const flagged: Array<{ actionId: string; reason: string }> = [];
-  for (const r of rows) {
-    let reason: string | null = null;
-    if (!r.present || r.o_status === "ARCHIVED" || r.o_status === "DELETED") reason = `This ${LEVEL_WORD[r.level ?? ""] ?? "object"} no longer exists on Meta`;
-    else if (r.pre?.stateHash && r.o_hash !== r.pre.stateHash) reason = "Changed on Meta since the plan was made";
-    if (!reason) continue;
-    await tx`update plan_actions set review_status = 'invalidated', invalid_reason = ${reason} where id = ${r.id}`;
-    flagged.push({ actionId: r.id, reason });
-  }
-  return flagged;
-}

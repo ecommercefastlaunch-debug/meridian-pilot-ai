@@ -968,6 +968,29 @@ describe("fix wave (R31)", () => {
     }
   });
 
+  it("a launch deferred mid-dispatch survives an 18:00-slot refresh after 10 PM and the next cutoff call", async () => {
+    const launch = await launchMove();
+    await published([moveOf("pause", TEST), launch]);
+    const lane = countingFactory({ fail: { [acct]: () => new LaneDeferred(`meta:${acct}`, Date.now() + 60_000, "Meta asked us to wait") } });
+    await cutoff(TEN, lane.factory);
+    const a = byMove(await actionsNow(), launch);
+    expect(a.execStatus).toBe("deferred");
+    // its candidate is now "testing" through this action's own test; the late refresh (still the 18:00 slot) must leave the
+    // executing plan alone. Both calls stay before the test's scheduled start (10:30 PM), so the launch can still be sent.
+    await setNow(at(D, "22:10"));
+    const r = await refreshData(brand, at(D, "22:10"), { caller: "test", factory: countingFactory().factory });
+    expect(r.flagged).toEqual([]);
+    const mid = byMove(await actionsNow(), launch);
+    expect({ review: mid.reviewStatus, exec: mid.execStatus }).toEqual({ review: "pending", exec: "deferred" });
+    const testState = async () => (await db()<{ state: string }[]>`select state from discovery_tests where brand_id = ${brand} and idempotency_key = ${a.idempotencyKey}`)[0].state;
+    expect(await testState()).not.toBe("cancelled");
+    // Meta answers again: the next call sends it
+    await cutoff(at(D, "22:15"), countingFactory().factory);
+    const done = byMove(await actionsNow(), launch);
+    expect({ review: done.reviewStatus, exec: done.execStatus }).toEqual({ review: "pending", exec: "executed" });
+    expect(await testState()).not.toBe("cancelled");
+  });
+
   it("C1: a wait before anything reached Meta is still only deferred", async () => {
     const launch = await launchMove();
     await published([moveOf("pause", TEST), launch]);
@@ -1187,6 +1210,7 @@ describe("audit reproductions (finish-core step 1)", () => {
       expect(c.writes).toEqual([`setStatus:${LOSER}`]);
     } finally {
       await db()`update insights_daily set actions = '{"purchase":2}', fetched_at = ${at(D, "11:30")} where object_meta_id = ${READY}`;
+      await setNow(NOON);
     }
   });
 });
