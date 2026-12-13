@@ -179,7 +179,7 @@ describe("an Instagram post becomes an ad from its own media id", () => {
     await setNow(at(NEXT2, "12:00"));
     await sys((tx) => refreshCandidates(tx, brand));
     const why = creativeRefusedReason(new Date(r.at));
-    expect(why).toMatch(/^Meta refused this creative on [A-Z][a-z]{2} \d{1,2}, \d{4}; it is not offered again until its source changes$/);
+    expect(why).toMatch(/^Meta refused this creative on [A-Z][a-z]{2} \d{1,2}, \d{4}; it is not offered again until its source changes or 7 days have passed$/);
     expect(await sys((tx) => candidateByKey(tx, brand, key("demo_ig_rd_image_1")))).toMatchObject({ status: "blocked", blocked_reason: why });
     const e = await sys((tx) => decisionEvidence(tx, brand, acct, at(NEXT2, "12:00")));
     expect(e.allowedMoves.some((m) => m.candidateKey === key("demo_ig_rd_image_1"))).toBe(false);

@@ -50,12 +50,14 @@ export interface FolderPlan extends LaunchPlan {
 type Outcome = { status: string; detail: string; ambiguous?: boolean; stillOn?: string[]; owner?: string; creativeRefused?: boolean };
 
 /**
- * Errors Meta returned when asked to create a creative that are a refusal of that creative (not a wait, an outage, a lost
- * answer or an expired sign-in): the daily cycle does not offer the same version of that creative again (M6).
+ * Errors Meta returned when asked to create a creative that say Meta will not accept THIS creative (class invalid or
+ * policy): the daily cycle sets that version of it aside for a while (M6, C4). An account-level or access problem (sign-in,
+ * permission, the account disabled or unsettled, a wait, an outage, a lost answer) never does: the launch fails or waits,
+ * and the creative can be offered again.
  */
 const refusedCreatives = new WeakSet<object>();
 const creativeRefusal = (e: unknown): never => {
-  if (e instanceof MetaApiError && !["throttled", "transient", "ambiguous", "auth"].includes(e.errorClass)) refusedCreatives.add(e);
+  if (e instanceof MetaApiError && (e.errorClass === "invalid" || e.errorClass === "policy")) refusedCreatives.add(e);
   throw e;
 };
 

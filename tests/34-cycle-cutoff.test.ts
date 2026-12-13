@@ -1674,7 +1674,7 @@ describe("test lifecycle (finish-core)", () => {
     expect(a).toMatchObject({ execStatus: "failed", receipt: { creativeRefused: true } });
     await sys((tx) => refreshCandidates(tx, brand));
     const why = creativeRefusedReason(new Date((a.receipt as { at: string }).at));
-    expect(why).toBe(`Meta refused this creative on ${new Intl.DateTimeFormat("en-US", { timeZone: "Asia/Manila", month: "short", day: "numeric", year: "numeric" }).format(TEN)}; it is not offered again until its source changes`);
+    expect(why).toBe(`Meta refused this creative on ${new Intl.DateTimeFormat("en-US", { timeZone: "Asia/Manila", month: "short", day: "numeric", year: "numeric" }).format(TEN)}; it is not offered again until its source changes or 7 days have passed`);
     expect(await sys((tx) => candidateByKey(tx, brand, a.candidateKey!))).toMatchObject({ status: "blocked", blocked_reason: why });
     const ev = await sys((tx) => decisionEvidence(tx, brand, acct, at(NEXT, "12:00")));
     expect(ev.allowedMoves.some((m) => m.candidateKey === a.candidateKey)).toBe(false);
@@ -1688,6 +1688,38 @@ describe("test lifecycle (finish-core)", () => {
     const a = byMove(await actionsNow(), move);
     // part of it was created before the wait, so it is unconfirmed, never marked refused
     expect(a.execStatus).toBe("ambiguous");
+    expect((a.receipt ?? {}) as Record<string, unknown>).not.toHaveProperty("creativeRefused");
+    await sys((tx) => refreshCandidates(tx, brand));
+    expect((await sys((tx) => candidateByKey(tx, brand, a.candidateKey!)))!.blocked_reason ?? "").not.toMatch(/Meta refused this creative/);
+  });
+
+  it("C4: a refused creative's block lifts 7 days after the refusal, by the application clock, even when its source never changes", async () => {
+    const move = await launchMove();
+    await published([moveOf("pause", TEST), move]);
+    await DemoAdapter.injectFault(db(), "creative_refused", { type: "write_invalid", op: "createCreative", times: 1, message: "Creative rejected (DEMO)" });
+    await cutoff(TEN, countingFactory().factory);
+    const a = byMove(await actionsNow(), move);
+    expect(a.receipt).toMatchObject({ creativeRefused: true });
+    const refusedAt = new Date((a.receipt as { at: string }).at);
+    try {
+      await setNow(new Date(refusedAt.getTime() + 7 * 86_400_000 - 60_000));
+      await sys((tx) => refreshCandidates(tx, brand));
+      expect(await sys((tx) => candidateByKey(tx, brand, a.candidateKey!))).toMatchObject({ status: "blocked", blocked_reason: creativeRefusedReason(refusedAt) });
+      await setNow(new Date(refusedAt.getTime() + 7 * 86_400_000));
+      await sys((tx) => refreshCandidates(tx, brand));
+      expect(await sys((tx) => candidateByKey(tx, brand, a.candidateKey!))).toMatchObject({ status: "eligible", blocked_reason: null });
+    } finally {
+      await setNow(TEN);
+    }
+  });
+
+  it("C4: a permission error at creative creation is not about the creative: the launch fails and nothing is set aside", async () => {
+    const move = await launchMove();
+    await published([moveOf("pause", TEST), move]);
+    const h = hookFactory((prop) => { if (prop === "createCreative") throw new MetaApiError("permission", "(#200) Requires ads_management permission", { code: 200 }); });
+    await cutoff(TEN, h.factory);
+    const a = byMove(await actionsNow(), move);
+    expect(a.execStatus).toBe("failed");
     expect((a.receipt ?? {}) as Record<string, unknown>).not.toHaveProperty("creativeRefused");
     await sys((tx) => refreshCandidates(tx, brand));
     expect((await sys((tx) => candidateByKey(tx, brand, a.candidateKey!)))!.blocked_reason ?? "").not.toMatch(/Meta refused this creative/);

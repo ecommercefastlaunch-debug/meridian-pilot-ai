@@ -44,9 +44,11 @@ import { approvedAudiences, AUDIENCE_GONE, BROAD, broadTestOpen, otherAudienceUs
  * may be on Meta (an ambiguous write or a lost readback), so it is left as it is and the owner checks it; testing:
  * delivering. A failed, stopped, cancelled or inconclusive test frees its slot.
  */
-/** A creative Meta refused when the 10 PM run created it (M6): set aside until its source changes. */
+/** A creative Meta refused when the 10 PM run created it (M6): set aside until its source changes or 7 days have passed (C4). */
 export const creativeRefusedReason = (at: Date): string =>
-  `Meta refused this creative on ${new Intl.DateTimeFormat("en-US", { timeZone: "Asia/Manila", month: "short", day: "numeric", year: "numeric" }).format(at)}; it is not offered again until its source changes`;
+  `Meta refused this creative on ${new Intl.DateTimeFormat("en-US", { timeZone: "Asia/Manila", month: "short", day: "numeric", year: "numeric" }).format(at)}; it is not offered again until its source changes or 7 days have passed`;
+/** How long a refused creative is set aside when its source does not change (an unversioned post or file is never blocked for good). */
+const REFUSED_BLOCK_MS = 7 * 86_400_000;
 /** A post whose link button goes elsewhere: the post's own link is never echoed (it is untrusted text). */
 export const POST_LINK_NOT_APPROVED = "The post's link button goes to a page that is not an approved link of the offers in scope";
 export const OPEN_STATES = ["launching", "scheduled", "unknown", "testing", "awaiting_attribution", "ready_to_scale", "scaling"] as const;
@@ -395,7 +397,9 @@ export async function refreshCandidates(db: Db, brandId: string, s?: AutopilotSe
   }
 
   // a creative Meta refused at the 10 PM run (marked on its failed launch's receipt) is not offered again while its source is
-  // the version that was refused; a new version (new copy, a changed post or media) is offered again (M6)
+  // the version that was refused; a new version (new copy, a changed post or media) is offered again (M6), and so is the same
+  // version 7 days after the refusal, by the application clock (C4)
+  const refusedNow = await appNow(db);
   const refused = await db<{ key: string; version: string | null; at: Date }[]>`
     select distinct on (candidate_key) candidate_key as key, asset_version as version, coalesce((receipt->>'at')::timestamptz, dispatched_at, created_at) as at from plan_actions
     where brand_id = ${brandId} and kind = 'launch_test' and exec_status = 'failed' and candidate_key is not null and receipt->>'creativeRefused' = 'true'
@@ -403,6 +407,7 @@ export async function refreshCandidates(db: Db, brandId: string, s?: AutopilotSe
   for (const f of refused) {
     const r = rows.find((x) => x.key === f.key);
     if (!r || r.status !== "eligible" || !f.version) continue;
+    if (refusedNow.getTime() - new Date(f.at).getTime() >= REFUSED_BLOCK_MS) continue;
     if ((await candidateVersion(db, brandId, r)) === f.version) { r.status = "blocked"; r.blocked_reason = creativeRefusedReason(f.at); }
   }
 
