@@ -13,7 +13,7 @@ import { approvalSummary, approveDiscoveryBatch, approveStandingBatch, getFolder
 import { activeAuthorization, cycleState, type CycleAuthorization } from "@/cycle/authorization";
 import { CONFIRM_TEST_AMOUNT, TEST_ALLOCATION_PCT } from "@/cycle/moves";
 import { postSource, recheckPosts } from "@/reuse/post";
-import { checkInstagramEligibility, IG_NO_OFFER, IG_NO_RECORD, IG_NOT_GRANTED, INSTAGRAM_OFF, instagramSource, recheckInstagram } from "@/reuse/instagram";
+import { checkInstagramEligibility, IG_MANY_OFFERS, IG_NO_OFFER, IG_NO_RECORD, IG_NOT_GRANTED, INSTAGRAM_OFF, instagramSource, landingHost, recheckInstagram } from "@/reuse/instagram";
 import { postMedia, type OrganicFormat, type OrganicPost, type PagePost, type PostGone } from "@/meta/types";
 import { ownAssetName } from "@/library/names";
 import { ageBand, NO_NUMBERS, organicPoints, organicStanding, organicSummary, type OrganicSignal, type OrganicStanding } from "./organic-rank";
@@ -345,7 +345,9 @@ export async function refreshCandidates(db: Db, brandId: string, s?: AutopilotSe
         and exists (select 1 from asset_grants g where g.brand_id = p.brand_id and g.kind = 'ig_account' and g.meta_id = p.owner_meta_id)
       order by coalesce(p.published_at, p.first_seen_at) desc, p.source_id limit 200`;
     for (const m of media) {
-      const offer = offers.find((o) => o.default_ig_meta_id === m.owner_meta_id);
+      // paired by account alone (a post's content names no offer): only when exactly one in-scope offer uses the account
+      const users = offers.filter((o) => o.default_ig_meta_id === m.owner_meta_id);
+      const offer = users.length === 1 ? users[0] : undefined;
       const key = `instagram:${m.source_id}:${offer?.id ?? "none"}`;
       if (seen.has(key)) continue;
       seen.add(key);
@@ -362,7 +364,7 @@ export async function refreshCandidates(db: Db, brandId: string, s?: AutopilotSe
       rank += organicPoints(standing);
       reasons.push(organicSummary(rec?.signal.format ?? "other", standing));
       const src = await instagramSource(db, brandId, m.source_id);
-      let blocked: string | null = !offer ? IG_NO_OFFER : !src ? IG_NO_RECORD : null;
+      let blocked: string | null = users.length > 1 ? IG_MANY_OFFERS : !offer ? IG_NO_OFFER : !src ? IG_NO_RECORD : null;
       if (offer && src) {
         const e = await checkInstagramEligibility(db, brandId, src, { adAccountId: s.accountIds[0] ?? "", pageId: offer.default_page_meta_id ?? "", igId: offer.default_ig_meta_id, offerId: offer.id, destinationUrl: offer.approved_urls[0] ?? null }, null);
         blocked = e.reasons[0] ?? null;
@@ -371,9 +373,13 @@ export async function refreshCandidates(db: Db, brandId: string, s?: AutopilotSe
         status: blocked ? "blocked" : "eligible", blocked_reason: blocked, organic: storedOrganic(rec, standing, rec?.publishedAt ?? null) });
     }
     // an eligible row this refresh no longer produced: its account is no longer granted to the brand, or no offer in scope
-    // uses that account any more (the key names the offer). It stays listed, set aside with the reason, and is not offered
+    // uses that account any more, or more than one does (the key names the offer). It stays listed, set aside with the reason,
+    // and is not offered
     const igKeys = rows.filter((r) => r.source === "instagram").map((r) => r.key);
+    const shared = [...new Set(offers.map((o) => o.default_ig_meta_id).filter((x): x is string => !!x))].filter((ig) => offers.filter((o) => o.default_ig_meta_id === ig).length > 1);
     await db`update discovery_candidates c set status = 'blocked', updated_at = now(), blocked_reason = case
+        when exists (select 1 from organic_posts p join asset_grants g on g.brand_id = p.brand_id and g.kind = 'ig_account' and g.meta_id = p.owner_meta_id
+          where p.brand_id = c.brand_id and p.platform = 'instagram' and p.source_id = c.post_id and p.owner_meta_id = any(${shared}::text[])) then ${IG_MANY_OFFERS}
         when exists (select 1 from organic_posts p join asset_grants g on g.brand_id = p.brand_id and g.kind = 'ig_account' and g.meta_id = p.owner_meta_id
           where p.brand_id = c.brand_id and p.platform = 'instagram' and p.source_id = c.post_id) then ${IG_NO_OFFER} else ${IG_NOT_GRANTED} end
       where c.brand_id = ${brandId} and c.source = 'instagram' and c.status = 'eligible' and not (c.key = any(${igKeys}::text[]))`;
@@ -750,10 +756,11 @@ const nameText = (t: string | null) => (t ?? "").replace(/[\u0000-\u001f\u007f]/
  * id (asset, video or post id): the owner and the planner read it. createTest stores it on the test; the noon plan shows
  * it on the move.
  */
-export function hypothesisFor(c: { source: Candidate["source"]; name: string | null; hook: string | null; offerName: string; audienceName: string }): string {
+export function hypothesisFor(c: { source: Candidate["source"]; name: string | null; hook: string | null; offerName: string; audienceName: string; landingHost?: string | null }): string {
   const hook = hookText(c.hook);
   const name = nameText(c.name);
-  if (c.source === "instagram") return `Instagram post ("${hook || "(no text)"}") can sell ${c.offerName} at or below the cost per purchase limit when run on its own to ${c.audienceName}.`;
+  // an Instagram post is paired with its offer by account alone: the hypothesis names the offer and where its button sends people
+  if (c.source === "instagram") return `Instagram post ("${hook || "(no text)"}") can sell ${c.offerName}${c.landingHost ? `, its button sending people to ${c.landingHost},` : ""} at or below the cost per purchase limit when run on its own to ${c.audienceName}.`;
   return c.source === "post"
     ? `${name ? `Existing post "${name}"` : "An existing post"} ("${hook || "(no text)"}") can sell ${c.offerName} at or below the cost per purchase limit when run on its own to ${c.audienceName}.`
     : `${name ? `Drive creative "${name}"` : "A Drive creative"} with the hook "${hook || "(no text)"}" can sell ${c.offerName} at or below the cost per purchase limit when run on its own to ${c.audienceName}.`;
@@ -794,7 +801,7 @@ async function createTest(tx: Db, s: AutopilotSettings, c: Candidate, o: { key: 
   }
   // a stored fallback name carrying Meta's id is no name here (library/names.ts)
   const assetName = c.asset_id ? ownAssetName((await tx<{ name: string }[]>`select name from library_assets where id = ${c.asset_id} and brand_id = ${s.brandId}`)[0]?.name) : null;
-  const hypothesis = (o.standing ? o.hypothesis : undefined) ?? hypothesisFor({ source: c.source, name: assetName, hook: c.hook, offerName: offer.name, audienceName: (o.audience ?? BROAD).name });
+  const hypothesis = (o.standing ? o.hypothesis : undefined) ?? hypothesisFor({ source: c.source, name: assetName, hook: c.hook, offerName: offer.name, audienceName: (o.audience ?? BROAD).name, landingHost: landingHost(destination) });
   if (!pageId) throw new DiscoveryError(`The offer "${offer.name}" has no default Facebook Page`);
   if (!destination) throw new DiscoveryError(`No approved landing page of "${offer.name}" matches this creative`);
   const markets = s.markets.length ? s.markets : offer.markets;

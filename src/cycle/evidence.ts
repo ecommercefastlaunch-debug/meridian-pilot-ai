@@ -18,6 +18,7 @@ import { neutralAssetName, ownAssetName } from "@/library/names";
 import { BROAD, nextAudience, secondAudienceAllowed, taken, type AudienceOption } from "./audiences";
 import { EVENT_ACTION_TYPE } from "@/domain/measurement";
 import { baselineWindow, latestIncrease, readBudgetMinor } from "./increases";
+import { landingHost } from "@/reuse/instagram";
 
 /**
  * The noon evidence bundle for one ad account: what Duet reads before it picks moves, and what
@@ -408,8 +409,11 @@ async function collect(tx: Db, brandId: string, adAccountId: string, now: Date) 
     select id, name, kind, coalesce(meta_created_at, created_at) as at from library_assets where id = any(${ranked.map((c) => c.asset_id).filter((x): x is string => !!x)})`).map((r) => [r.id, r]));
   const assetNames = new Map([...assetRows].flatMap(([id, r]) => { const n = ownAssetName(r.name); return n ? [[id, n] as const] : []; }));
   const neutral = (c: Candidate) => { const r = c.asset_id ? assetRows.get(c.asset_id) : undefined; return neutralAssetName(r?.kind ?? (c.source === "drive" ? null : c.source), r?.at ?? null); };
-  const offerNames = new Map((await tx<{ id: string; name: string }[]>`
-    select id, name from offers where brand_id = ${brandId} and id = any(${[...new Set(ranked.map((c) => c.offer_id).filter((x): x is string => !!x))]})`).map((r) => [r.id, r.name]));
+  const offerRows = await tx<{ id: string; name: string; approved_urls: string[] }[]>`
+    select id, name, approved_urls from offers where brand_id = ${brandId} and id = any(${[...new Set(ranked.map((c) => c.offer_id).filter((x): x is string => !!x))]})`;
+  const offerNames = new Map(offerRows.map((r) => [r.id, r.name]));
+  // an Instagram post's button goes to its offer's first approved landing page (createTest): its host is named with the offer
+  const hosts = new Map(offerRows.map((r) => [r.id, landingHost(r.approved_urls[0])]));
   const candidates: CandidateLine[] = ranked.map((c, k) => ({
     key: c.key, sourceType: c.source, sourceRef: c.ref, assetVersion: c.version, offerId: c.offer_id,
     assetId: c.source === "drive" ? c.asset_id : null, postId: c.source !== "drive" ? c.post_id : null,
@@ -420,7 +424,9 @@ async function collect(tx: Db, brandId: string, adAccountId: string, now: Date) 
     hypothesis: clip(hypothesisFor({
       source: c.source, name: part((c.asset_id && assetNames.get(c.asset_id)) || c.hook, 80), hook: part(c.hook, 120),
       offerName: part(c.offer_id ? offerNames.get(c.offer_id) ?? null : null, 80) ?? "the offer", audienceName: part(c.audience.name, 80) ?? "a broad audience",
+      landingHost: c.source === "instagram" && c.offer_id ? hosts.get(c.offer_id) ?? null : null,
     }), LESSON_MAX),
+    destination: c.source === "instagram" && c.offer_id && hosts.get(c.offer_id) ? { offerName: part(offerNames.get(c.offer_id) ?? null, 80) ?? "the offer", host: hosts.get(c.offer_id)! } : null,
     audienceRef: c.audience.ref, audienceName: c.audience.name, funnel: c.audience.funnel,
     ...organicLine(c),
   }));

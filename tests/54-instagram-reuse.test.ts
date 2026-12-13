@@ -11,7 +11,7 @@ import { addDaysLocal } from "@/domain/slots";
 import { currentPlans, publishPlans, submitPlan, toAction, type PlanActionRow } from "@/cycle/plans";
 import { revalidatePlans } from "@/cycle/revalidate";
 import { runCutoff } from "@/cycle/cutoff";
-import { checkInstagramEligibility, IG_NO_OFFER, IG_NOT_CHECKED, IG_NOT_GRANTED, instagramSource, INSTAGRAM_OFF } from "@/reuse/instagram";
+import { checkInstagramEligibility, IG_MANY_OFFERS, IG_NO_OFFER, IG_NOT_CHECKED, IG_NOT_GRANTED, instagramSource, INSTAGRAM_OFF } from "@/reuse/instagram";
 import { CYCLE_ACTIONS, saveCycleAuthorization } from "@/cycle/authorization";
 import { ask } from "@/autopilot/chat";
 import { resetEnvCache } from "@/lib/env";
@@ -269,6 +269,45 @@ describe("more Instagram cases (J2 review)", () => {
     }
     await sys((tx) => refreshCandidates(tx, brand));
     expect(await eligible()).toContain("demo_ig_rd_image_1");
+  });
+
+  it("Part 2 final I5: a post is offered only when exactly one in-scope offer uses its account; the launch names the offer and its landing page", async () => {
+    await reset("demo_ig_rd_image_1");
+    const [{ name: offerName }] = await db()<{ name: string }[]>`select name from offers where id = ${ids.offers.masterclass}`;
+    // a second in-scope offer on the same Instagram account: the post can no longer be paired with one offer
+    const [o2] = await db()<{ id: string }[]>`insert into offers (brand_id, name, offer_type, markets, price_minor, currency, default_ig_meta_id, default_page_meta_id, approved_urls)
+      values (${brand}, 'Second offer (DEMO)', 'product', ${["PH"]}, 60000, 'PHP', 'demo_ig_rd', 'demo_page_rd', ${["https://second.example/offer"]}) returning id`;
+    const eligible = async () => (await db()`select post_id from discovery_candidates where brand_id = ${brand} and source = 'instagram' and status = 'eligible' order by post_id`).map((r) => r.post_id);
+    try {
+      await sys((tx) => saveSettings(tx, brand, { offerIds: [ids.offers.masterclass, o2.id] }, "test"));
+      await sys((tx) => refreshCandidates(tx, brand));
+      expect(await eligible()).toEqual([]);
+      // still listed, set aside with the reason: the row stored for the masterclass and the row with no offer alike
+      const rows = await db()<{ key: string; status: string; blocked_reason: string }[]>`select key, status, blocked_reason from discovery_candidates where brand_id = ${brand} and post_id = 'demo_ig_rd_image_1' order by key`;
+      expect(rows).toEqual([
+        { key: key("demo_ig_rd_image_1"), status: "blocked", blocked_reason: IG_MANY_OFFERS },
+        { key: "instagram:demo_ig_rd_image_1:none", status: "blocked", blocked_reason: IG_MANY_OFFERS },
+      ]);
+      expect(IG_MANY_OFFERS).toBe("More than one offer uses this Instagram account, so Ads Pilot cannot tell which one this post is for");
+      await setNow(at(addDaysLocal(TODAY, 10), "12:00"));
+      const e = await sys((tx) => decisionEvidence(tx, brand, acct, at(addDaysLocal(TODAY, 10), "12:00")));
+      expect(e.allowedMoves.filter((m) => m.proposed.sourceType === "instagram")).toEqual([]);
+    } finally {
+      await sys((tx) => saveSettings(tx, brand, { offerIds: [ids.offers.masterclass] }, "test"));
+      await db()`delete from discovery_candidates where brand_id = ${brand} and key like 'instagram:%:none'`;
+    }
+    // one offer again: offered, and the reason and the hypothesis name the offer and the landing page's host
+    await sys((tx) => refreshCandidates(tx, brand));
+    expect(await eligible()).toContain("demo_ig_rd_image_1");
+    try {
+      const p = await planned(key("demo_ig_rd_image_1"), addDaysLocal(TODAY, 10));
+      expect(p.reason).toContain(` It is for ${offerName}; its button sends people to rdmorales.example. Starts `);
+      expect(p.hypothesis).toContain(`can sell ${offerName}, its button sending people to rdmorales.example, at or below`);
+      expect(p.reason).not.toMatch(/https?:/);
+    } finally {
+      // the plan is only read here: it is taken away so the cases below can plan the same post
+      await db()`delete from daily_plans where brand_id = ${brand} and cycle_date = ${addDaysLocal(TODAY, 10)}`;
+    }
   });
 
   it("Meta refuses the 10 PM read (not a throttle): skipped with a fixed sentence, Meta's own text only in the receipt", async () => {

@@ -184,6 +184,11 @@ export interface CandidateLine {
   why: string;
   /** What the test would show, built by the server from the candidate's own fields (hypothesisFor); shown as text only. */
   hypothesis: string;
+  /**
+   * Instagram only (Part 2 final I5): the offer the post is paired with (by its account alone) and its landing page's host,
+   * named in the launch's reason. Server values: never from a caption.
+   */
+  destination?: { offerName: string; host: string } | null;
   /** The audience the test runs to: "broad", or "<strategy>:<key>" of an approved audience (cycle/audiences.ts). One variable per test. */
   audienceRef: string;
   /** The audience's name, cleaned and bounded (untrusted text, shown only). */
@@ -848,9 +853,9 @@ export function allowedMoves(i: MovesInput): { moves: AllowedMove[]; holds: Hold
         },
         spendImpactMinor: testDaily, fundedBy: [],
         priority: PRIORITY.launch_test + cd.rank,
-        reason: launchReason({ name: cd.name, dailyMinor: testDaily, rank: cd.rank, why: cd.why, audienceName: broad ? null : cd.audienceName }, cal, c),
+        reason: launchReason({ name: cd.name, dailyMinor: testDaily, rank: cd.rank, why: cd.why, audienceName: broad ? null : cd.audienceName, destination: cd.destination ?? null }, cal, c),
         // name, rank, why and the audience are kept so an owner's edit rebuilds the whole reason with the same builder
-        metrics: { rule: "test_slots", rank: cd.rank, why: cd.why, ...(broad ? {} : { audienceName: cd.audienceName, funnel: cd.funnel }), ...ledger, days: cal.days, startReason: START_REASON,
+        metrics: { rule: "test_slots", rank: cd.rank, why: cd.why, ...(broad ? {} : { audienceName: cd.audienceName, funnel: cd.funnel }), ...(cd.destination ? { destination: cd.destination } : {}), ...ledger, days: cal.days, startReason: START_REASON,
           route: cd.route ?? "ranked", organic: cd.organic ?? null },
       }, cd.name);
       if (launched) { chargeCash(testDaily, testDays); offered++; }

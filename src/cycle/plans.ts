@@ -480,7 +480,7 @@ export async function editAction(tx: Db, brandId: string, user: User, actionId: 
     const name = (action.proposed ?? {}).name;
     const c = { startAt, endAt: cal.endAt, maxCommitmentMinor: cal.maxCommitmentMinor, dailyMinor: daily };
     reason = typeof ev.why === "string" && typeof ev.rank === "number" && typeof name === "string"
-      ? launchReason({ name, dailyMinor: daily, rank: ev.rank, why: ev.why, audienceName: typeof ev.audienceName === "string" ? ev.audienceName : null }, c, plan.currency ?? "")
+      ? launchReason({ name, dailyMinor: daily, rank: ev.rank, why: ev.why, audienceName: typeof ev.audienceName === "string" ? ev.audienceName : null, destination: destinationOf(ev.destination) }, c, plan.currency ?? "")
       : withCalendarSentence(action.reason, c, plan.currency ?? "");
   }
   if (action.kind === "launch_test" && cal.endAt) {
@@ -597,4 +597,10 @@ export async function disapprovedToday(tx: Db, brandId: string, account: string,
   const current = rows.filter((r) => r.current);
   if (current.length) return current.some((r) => r.review_status === "disapproved");
   return rows.some((r) => r.review_status === "disapproved");
+}
+
+/** An Instagram launch's stored destination (its move's metrics): the offer and landing page host, or null. */
+function destinationOf(v: unknown): { offerName: string; host: string } | null {
+  const d = v as { offerName?: unknown; host?: unknown } | null | undefined;
+  return d && typeof d.offerName === "string" && typeof d.host === "string" ? { offerName: d.offerName, host: d.host } : null;
 }

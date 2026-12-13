@@ -71,10 +71,12 @@ export function calendarSentence(c: CalendarText, currency: string): string {
  * The whole reason of a launch: the creative, its daily amount, its rank and why, then the calendar sentence. The noon move
  * and an owner's edit both build it here from the action's own values, so no amount in it can go stale after an edit.
  */
-export function launchReason(r: { name: string; dailyMinor: bigint; rank: number; why: string; audienceName?: string | null }, c: { startAt: Date; endAt: Date; maxCommitmentMinor: bigint }, currency: string): string {
+export function launchReason(r: { name: string; dailyMinor: bigint; rank: number; why: string; audienceName?: string | null; destination?: { offerName: string; host: string } | null }, c: { startAt: Date; endAt: Date; maxCommitmentMinor: bigint }, currency: string): string {
   const why = r.why.trim();
+  // an Instagram post is paired with its offer by account alone: the offer and its landing page's host are named
+  const dest = r.destination ? ` It is for ${r.destination.offerName}; its button sends people to ${r.destination.host}.` : "";
   // an approved audience is named (the one variable this test changes); the broad audience is every test's default
-  return `Test ${r.name}${r.audienceName ? ` to ${r.audienceName}` : ""} at ${formatMoney(r.dailyMinor, currency)} a day (rank ${r.rank}): ${why}${/[.!?]$/.test(why) ? "" : "."} ${calendarSentence({ ...c, dailyMinor: r.dailyMinor }, currency)}`;
+  return `Test ${r.name}${r.audienceName ? ` to ${r.audienceName}` : ""} at ${formatMoney(r.dailyMinor, currency)} a day (rank ${r.rank}): ${why}${/[.!?]$/.test(why) ? "" : "."}${dest} ${calendarSentence({ ...c, dailyMinor: r.dailyMinor }, currency)}`;
 }
 
 /** A launch's reason with its trailing calendar sentences rewritten from `c` (added when it has none; the older "At most" form too). */

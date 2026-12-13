@@ -18,6 +18,19 @@ export const IG_UNCONFIRMED = "Meta has not confirmed this Instagram post can be
 export const IG_NO_LANDING = "The offer has no approved landing page for the ad's button";
 export const IG_NO_PIXEL = "The offer's pixel is not mapped to this brand";
 export const IG_NO_OFFER = "No offer in scope uses this Instagram account";
+/** Part 2 final I5: a post is paired with an offer by its account alone, so only an account exactly one in-scope offer uses. */
+export const IG_MANY_OFFERS = "More than one offer uses this Instagram account, so Ads Pilot cannot tell which one this post is for";
+
+/** The host of an offer's landing page ("shop.example"), named in an Instagram test's reason and hypothesis; null when unreadable. */
+export function landingHost(url: string | null | undefined): string | null {
+  if (!url) return null;
+  try {
+    const h = new URL(url).hostname.toLowerCase();
+    return /^[a-z0-9.-]{1,253}$/.test(h) ? h : null;
+  } catch {
+    return null;
+  }
+}
 export const IG_NOT_GRANTED = "This Instagram post's account is no longer granted to this brand";
 export const IG_NO_RECORD = "This Instagram post has no stored record with its account; the next refresh reads it again";
 export const igNotMapped = (who: string) => `This Instagram post belongs to ${who}, which is not the Instagram account mapped to this brand`;
