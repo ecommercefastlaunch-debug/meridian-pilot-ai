@@ -6,7 +6,7 @@ import type { DemoIds } from "@/demo/seed";
 import { withBrandScope } from "@/lib/db";
 import { resetEnvCache } from "@/lib/env";
 import { setAgentProvider } from "@/agents/llm";
-import { ask } from "@/autopilot/chat";
+import { ask, tonightCard } from "@/autopilot/chat";
 import { recordDecision } from "@/autopilot/decisions";
 import { decisionEvidence } from "@/cycle/evidence";
 import { NO_PLAN, readDaySheet, recordNoPlanDay, tonight, OBSERVED_LABEL } from "@/cycle/records";
@@ -15,7 +15,7 @@ import { NEEDS_ORDERS, VERIFIED_LABEL, estLabel, ownerNumbers, verifiedProfit } 
 import { CYCLE_TOOLS } from "@/mcp/cycle-tools";
 import { ACCOUNT_TOTAL, HOME_BUTTON, LAST_CHANGE_LABEL, ROOM_LEFT_LABEL, homeBlocks, homeButton, lastChangeText, verifiedTitle } from "@/ui/home-data";
 import { autopilotTop, heldToday, loadCycle, metaPicture } from "@/ui/autopilot-data";
-import { HELD_TODAY, HOLD_GROUP, REVIEW_PLAN, UNPUBLISHED, countdown, planState, tonightStrip, verdictLine } from "@/ui/cycle/labels";
+import { DOES_NOT_RUN, HELD_TODAY, HOLD_GROUP, REVIEW_PLAN, UNPUBLISHED, chip, countdown, planState, tonightStrip, verdictLine } from "@/ui/cycle/labels";
 import { thumbImgAttrs } from "@/ui/thumb-img";
 import { dayList, needsSpend, notFinalLine } from "@/cycle/numbers";
 import { HOME_UNREADABLE } from "@/ui/home-data";
@@ -206,11 +206,29 @@ describe("the strip at the top of Autopilot", () => {
     } finally {
       await db()`update cycle_settings set enabled = true where brand_id = ${brand}`;
     }
-    // a draft still unpublished at 9 PM: the 10 PM run never sends a draft, so the strip says so plainly
-    const [late] = await strip(at(D, "21:00"));
+    // a draft still unpublished at 9 PM can still be published (and then runs after its full two-hour review): nothing is
+    // promised as running, no countdown, and the strip says what would make it run
+    const [nine] = await strip(at(D, "21:00"));
+    expect(nine.text).toBe("Tonight: Not published for review yet. If it is published before 10:00 PM it gets its full two-hour review and then runs.");
+    expect(nine.state).toBe("awaiting_publish");
+    expect(planState({ status: "draft", cycleDate: D } as never, at(D, "21:00"), D, true)).toBe("awaiting_publish");
+    expect(planState({ status: "draft", cycleDate: D } as never, at(D, "21:59"), D, true)).toBe("awaiting_publish");
+    // the chat's card lists nothing as running, and Home's button only offers to see the plan
+    const card9 = await withBrandScope([brand], (tx) => tonightCard(tx, brand, at(D, "21:00"), true));
+    expect(card9.actions).toEqual([]);
+    expect(card9.notRunning.map((x) => x.state)).toEqual(card9.notRunning.map(() => "Not published for review yet"));
+    expect(card9.notRunning.length).toBeGreaterThan(0);
+    expect(homeButton({ status: "draft", reviewClosesAt: null, cutoffFinishedAt: null }, at(D, "21:00")).label).toBe(HOME_BUTTON.see);
+    // from 10 PM a publish could no longer finish its review before midnight: nothing from it runs tonight
+    const [late] = await strip(at(D, "22:05"));
     expect(late.text).toBe(`Tonight: nothing runs · ${UNPUBLISHED}`);
     expect(UNPUBLISHED).toBe("The plan was not published for review, so nothing from it runs tonight");
-    expect(planState({ status: "draft", cycleDate: D } as never, at(D, "21:00"), D, true)).toBe("unpublished");
+    expect(planState({ status: "draft", cycleDate: D } as never, at(D, "22:00"), D, true)).toBe("unpublished");
+    // the waiting actions of a plan from which nothing runs say so (never "Locked")
+    const a = { execStatus: "not_dispatched", reviewStatus: "pending", materialEdit: false } as never;
+    expect(chip(a, "unpublished")).toEqual({ label: DOES_NOT_RUN, tone: "neutral" });
+    expect(chip(a, "not_live")).toEqual({ label: "Does not run tonight", tone: "neutral" });
+    expect(chip(a, "awaiting_publish").label).toBe("Pending review");
   });
 
   it("fix round: a hold of a group this reader does not know is still counted, as other", async () => {

@@ -32,7 +32,7 @@ import { currentEconomics, saveEconomics, thresholds } from "./economics";
 import { recentDecisions, recordDecision } from "./decisions";
 import { dateRange, EST_NOTE, estLabel, matchedLine, ownerNumbers, PROFIT_UNVERIFIED, roasShown, sourceLine, untiedLine, verifiedProfit, type OwnerNumbers, type Window } from "@/cycle/numbers";
 import { autopilotTop, heldToday } from "@/ui/autopilot-data";
-import { amount, change, chip, HELD_TODAY, headline, HOLD_GROUP, NO_PLAN_YET, NOTHING_RUNS, NOTHING_RUNS_STATES, perDay, PLAN_STATE_LABEL } from "@/ui/cycle/labels";
+import { amount, change, chip, HELD_TODAY, headline, HOLD_GROUP, NO_PLAN_YET, NOTHING_RUNS, NOT_PROMISED_STATES, perDay, PLAN_STATE_LABEL } from "@/ui/cycle/labels";
 import { savepoint, willRunTonight } from "@/cycle/records";
 import { lastChangeText, lastSevenDays, roomLeftShown, verifiedScopeTitle } from "@/ui/home-data";
 import { loadCampaigns } from "@/ui/campaign-data";
@@ -1170,10 +1170,10 @@ export async function tonightCard(tx: Db, brandId: string, now: Date, owner = fa
   const notRunning: TonightCard["notRunning"] = [];
   for (const p of plans) {
     const name = await targetNames(tx, brandId, p.actions);
-    // the plan's state as its strip line reads it: in a state where nothing runs, nothing is listed as running
+    // the plan's state as its strip line reads it: in a state where nothing runs (or a draft not yet published), nothing is listed as running
     const line = top.lines.find((l) => l.accountId === p.adAccountMetaId);
     const state = line?.state ?? "locked";
-    const runs = !NOTHING_RUNS_STATES.includes(state);
+    const runs = !NOT_PROMISED_STATES.includes(state);
     for (const a of p.actions) {
       if (!UUID.test(a.id)) continue;
       const raw = name(a);

@@ -116,7 +116,7 @@ export interface ScalingLine {
   thresholds: Thresholds;
   /** The 7-day manual override (meta_objects.manual_override_until): while it is later than now nothing is offered (D13). */
   overrideUntil?: Date | null;
-  /** When the edit that set the override was made (a snapshot difference or an unmatched activity entry). */
+  /** When the edit that set the override was made, from the activity-log entry that set it; null when a snapshot difference set it. */
   overrideChangedAt?: Date | null;
 }
 
@@ -616,8 +616,9 @@ export function allowedMoves(i: MovesInput): { moves: AllowedMove[]; holds: Hold
   const overrideHold = (x: { overrideUntil?: Date | null; overrideChangedAt?: Date | null }): string | null => {
     if (!x.overrideUntil || x.overrideUntil <= i.now) return null;
     const tz = i.timezone ?? "Asia/Manila";
-    const changed = x.overrideChangedAt ?? new Date(x.overrideUntil.getTime() - OVERRIDE_DAYS * 86_400_000);
-    return manualHold(localDate(tz, changed), localDate(tz, x.overrideUntil));
+    // the edit's own time when an activity entry set it ("changed on"); else when the refresh noticed it (the hold's start)
+    if (x.overrideChangedAt) return manualHold(localDate(tz, x.overrideChangedAt), localDate(tz, x.overrideUntil));
+    return manualHold(localDate(tz, new Date(x.overrideUntil.getTime() - OVERRIDE_DAYS * 86_400_000)), localDate(tz, x.overrideUntil), "noticed");
   };
 
   // ---------------------------------------------------------------- 1. protective pauses on scaling ad sets (loop.ts scaling_loss)

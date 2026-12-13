@@ -1,4 +1,4 @@
-import { manilaAt, manilaStamp, MANILA } from "@/cycle/clock";
+import { lastFullReviewPublish, manilaAt, manilaDate, manilaStamp, MANILA } from "@/cycle/clock";
 import { plannedSpend } from "@/cycle/calendar";
 import type { PlanActionRow, PlanRow } from "@/cycle/plans";
 import type { CutoffReport } from "@/cycle/cutoff";
@@ -88,13 +88,19 @@ const publishAt = (cycleDate: string) => manilaAt(cycleDate, "20:00");
 /**
  * A plan's state on the page and the strip. A plan of an earlier day that never finished is shown as expired (the page itself
  * changes nothing). The 10 PM run never sends a draft (cutoff.ts: a draft is a finished plan, "Not published"), so a draft whose
- * cycle is not live reads "not_live" (nothing runs), and a draft still unpublished once the 8 PM publish has passed reads
- * "unpublished" (nothing from it runs tonight). `live` is `tonight().live`, the cutoff's own rule (see records.ts).
+ * cycle is not live reads "not_live" (nothing runs). A draft still unpublished after 8 PM can still be published and then runs
+ * once its full two-hour review closes, as long as that review ends before midnight: until then it reads "awaiting_publish"
+ * (nothing promised, no countdown); from `lastFullReviewPublish` (10:00 PM) it reads "unpublished" (nothing from it runs
+ * tonight). `live` is `tonight().live`, the cutoff's own rule (see records.ts).
  */
 export function planState(p: PlanRow, now: Date, today: string, live: boolean): string {
   if (p.status === "done" || p.status === "expired" || p.status === "no_authority" || p.status === "superseded") return p.status;
   if (p.cycleDate < today) return "expired";
-  if (p.status === "draft") return !live ? "not_live" : now >= publishAt(p.cycleDate) ? "unpublished" : "draft";
+  if (p.status === "draft") {
+    if (!live) return "not_live";
+    if (now < publishAt(p.cycleDate)) return "draft";
+    return now < lastFullReviewPublish(p.cycleDate) ? "awaiting_publish" : "unpublished";
+  }
   // paused, stopped or not authorized: nothing runs at the cutoff, so never say it will (review stays open while it is)
   if (!live && p.status === "published") return reviewOpen(p, now) ? "not_live_review" : "not_live";
   return reviewOpen(p, now) ? "review" : "locked";
@@ -140,18 +146,24 @@ export function chip(a: PlanActionRow, state: string): { label: string; tone: To
   if (state === "expired") return { label: "Expired", tone: "neutral" };
   if (a.execStatus === "deferred") return { label: "Waiting for cutoff", tone: "warn" };
   if (a.materialEdit && a.reviewStatus === "pending") return { label: EDIT_WAITING, tone: "warn" };
-  if (isReviewState(state) || state === "draft") return a.reviewStatus === "approved" ? { label: "Approved", tone: "ok" } : { label: "Pending review", tone: "warn" };
+  // a plan in which nothing runs tonight (not live, not published in time, no authority): its waiting actions say so
+  if (NOTHING_RUNS_STATES.includes(state) && state !== "not_live_review" && undispatched(a)) return { label: DOES_NOT_RUN, tone: "neutral" };
+  if (isReviewState(state) || state === "draft" || state === "awaiting_publish") return a.reviewStatus === "approved" ? { label: "Approved", tone: "ok" } : { label: "Pending review", tone: "warn" };
   return { label: "Locked", tone: "neutral" };
 }
 
-/** A draft still unpublished after 8 PM: the 10 PM run never sends it (chosen here). */
+/** The chip of a waiting action in a plan from which nothing runs tonight. */
+export const DOES_NOT_RUN = "Does not run tonight";
+/** A draft still unpublished from 10 PM: it can no longer finish its review before midnight, so the run never sends it. */
 export const UNPUBLISHED = "The plan was not published for review, so nothing from it runs tonight";
+/** A draft not yet published between 8 and 10 PM: it can still be published, and then runs after its full review. */
+export const notPublishedYet = (by: Date) => `Not published for review yet. If it is published before ${clock(by)} it gets its full two-hour review and then runs.`;
 
 export const PLAN_STATE_LABEL: Record<string, string> = {
   done: "Ran", expired: "Expired", no_authority: "Skipped: no standing authorization", draft: "Not published yet", review: "Pending review", locked: "Locked", superseded: "Replaced",
-  not_live_review: "Pending review", not_live: "Not live", unpublished: UNPUBLISHED,
+  not_live_review: "Pending review", not_live: "Not live", unpublished: UNPUBLISHED, awaiting_publish: "Not published for review yet",
 };
-export const PLAN_STATE_TONE: Record<string, Tone> = { done: "ok", expired: "neutral", no_authority: "warn", draft: "neutral", review: "warn", locked: "neutral", superseded: "neutral", not_live_review: "warn", not_live: "warn", unpublished: "warn" };
+export const PLAN_STATE_TONE: Record<string, Tone> = { done: "ok", expired: "neutral", no_authority: "warn", draft: "neutral", review: "warn", locked: "neutral", superseded: "neutral", not_live_review: "warn", not_live: "warn", unpublished: "warn", awaiting_publish: "warn" };
 
 /** A plan's badge. A finished plan is "Ran" only if something ran; a change that may have reached Meta is never "nothing sent". */
 export function planBadge(state: string, actions: Array<{ execStatus: string }>): { label: string; tone: Tone } {
@@ -265,6 +277,8 @@ export function stripForState(state: string, s: { deltaMinor: bigint; actions: n
   if (NOTHING_RUNS_STATES.includes(state)) {
     return `${NOTHING_RUNS} · ${PLAN_STATE_LABEL[state === "not_live_review" ? "not_live" : state]}${held}`;
   }
+  // nothing is promised as running and no countdown: the plan may still be published (and then runs after its review)
+  if (state === "awaiting_publish") return `Tonight: ${notPublishedYet(lastFullReviewPublish(manilaDate(opensAt)))}${held}`;
   if (state === "draft") return `${tonightStrip({ ...s, vetoUntil: null, heldMinor: 0n }, currency, now)} · ${reviewOpensAt(opensAt)}${held}`;
   if (state === "locked") return tonightStrip({ ...s, vetoUntil: s.vetoUntil ?? now }, currency, now);
   return tonightStrip(s, currency, now, opts);
@@ -272,6 +286,8 @@ export function stripForState(state: string, s: { deltaMinor: bigint; actions: n
 
 /** Plan states in which nothing runs at 10 PM: the strip says so and lists nothing as running. */
 export const NOTHING_RUNS_STATES = ["no_authority", "expired", "not_live", "not_live_review", "superseded", "unpublished"];
+/** States in which nothing is promised as running (the chat card lists nothing as running): the above, and a draft not published yet. */
+export const NOT_PROMISED_STATES = [...NOTHING_RUNS_STATES, "awaiting_publish"];
 
 /**
  * The strip after the 10 PM run: what the run did (`ranNotice`'s words) and, from the stored records, how many changes ran and

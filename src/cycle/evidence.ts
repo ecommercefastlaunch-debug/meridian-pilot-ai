@@ -273,10 +273,20 @@ async function collect(tx: Db, brandId: string, adAccountId: string, now: Date) 
     const c = campaigns.get(o.campaign_meta_id ?? t.campaign_meta_id ?? "");
     return o.management !== "managed" || c?.management !== "managed";
   };
-  /** The ad set's 7-day manual override and when the edit that set it was made (the override runs 7 days from the edit). */
+  // the outside edits from the activity log that set an override (applied, 7 days from the entry's own time)
+  const logged = await tx<{ object_meta_id: string; event_at: Date }[]>`
+    select object_meta_id, event_at from meta_activity where brand_id = ${brandId} and ad_account_meta_id = ${adAccountId} and match_state = 'unmatched'
+      and applied_at is not null and object_meta_id = any(${adsetIds})`;
+  /**
+   * The ad set's 7-day manual override and, when an activity-log entry set it, the edit's own time; a snapshot difference sets
+   * it from the refresh that noticed the edit, so no edit time is claimed (null: the hold says "noticed on").
+   */
   const override = (o: AdsetRow | undefined): Pick<ScalingLine, "overrideUntil" | "overrideChangedAt"> => {
     const until = o?.manual_override_until ? new Date(o.manual_override_until) : null;
-    return { overrideUntil: until, overrideChangedAt: until ? new Date(until.getTime() - OVERRIDE_DAYS * 86_400_000) : null };
+    if (!until || !o) return { overrideUntil: until, overrideChangedAt: null };
+    const start = until.getTime() - OVERRIDE_DAYS * 86_400_000;
+    const entry = logged.find((e) => e.object_meta_id === o.meta_id && Math.abs(new Date(e.event_at).getTime() - start) < 1000);
+    return { overrideUntil: until, overrideChangedAt: entry ? new Date(entry.event_at) : null };
   };
   const notManaged = (name: string) => `${name} or its campaign is not managed by Ads Pilot, so it is left alone.`;
   // managed scaling ad sets that are not lines still spend from the scaling envelope

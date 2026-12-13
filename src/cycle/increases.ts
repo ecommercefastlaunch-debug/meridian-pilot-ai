@@ -8,7 +8,7 @@ import { assessIncrease, BASELINE_DAYS, CurrencyError, currentEconomics, economi
 import { getSettings } from "@/autopilot/settings";
 import { ACTIVITY_CHECKED, coverage as activityCoverage, SNAPSHOTS_ONLY } from "@/domain/activity";
 import type { PlanActionRow } from "./plans";
-import { coverageGap, pendingOutsideEdits } from "./outside-edits";
+import { coverageGap, outsideEditReason, pendingOutsideEdits } from "./outside-edits";
 
 /**
  * The increase record (decision 5): one typed row per confirmed budget increase, so it can be reviewed and, when it lost
@@ -473,8 +473,13 @@ export async function reviewIncreases(tx: Db, brandId: string, now: Date): Promi
       const pending = ac.state === "complete" ? await pendingOutsideEdits(tx, brandId, r.adAccountMetaId, r.budgetOwnerMetaId, r.effectiveAt, now) : [];
       if (ac.state === "incomplete" || pending.length) {
         if (now < r.horizonEndsAt) continue;
-        const days = ac.state === "incomplete" ? ac.missingDates : [...new Set(pending.map((d) => localDate(r.accountTimezone, d)))];
-        await settle(r, "expired", coverageGap(days), null);
+        // an outside edit was read but has not acted yet when the horizon ends: it is held for that edit (it was read), never
+        // expired as if the edits could not be checked
+        if (ac.state === "complete" && pending.length) {
+          await settle(r, "held", outsideEditReason(pending[0].kind, localDate(r.accountTimezone, pending[0].at)), null, "activity");
+          continue;
+        }
+        await settle(r, "expired", coverageGap(ac.state === "incomplete" ? ac.missingDates : []), null);
         continue;
       }
       edits = "activity";

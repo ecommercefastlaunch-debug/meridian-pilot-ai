@@ -1,4 +1,4 @@
-import { beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { db, DemoAdapter, sys } from "./helpers";
 import { at, baseAuthorization, countingFactory, cycleBrand, cycleSeed, demoAdset, handEdit, measurableStep, records, setNow, stampSync } from "./cycle-helpers";
 import { drain } from "./helpers";
@@ -6,7 +6,7 @@ import { saveCycleAuthorization } from "@/cycle/authorization";
 import { decisionEvidence } from "@/cycle/evidence";
 import { currentPlans, publishPlans } from "@/cycle/plans";
 import { runCutoff } from "@/cycle/cutoff";
-import { applyOutsideEdits } from "@/cycle/outside-edits";
+import { applyOutsideEdits, pendingOutsideEdits } from "@/cycle/outside-edits";
 import { syncActivity } from "@/domain/activity";
 import { runEmergencyPause, startEmergencyPause } from "@/domain/emergency";
 import { approveBatch, createBatch, executeItem, getItems, saveTemplate } from "@/domain/schedule";
@@ -163,6 +163,139 @@ describe("an unmatched change holds the increase it touches", () => {
   });
 });
 
+describe("a campaign budget (CBO): an edit inside the campaign touches the campaign's increase", () => {
+  const CBO_C = "a3_cbo_c";
+  const CBO_A = "a3_cbo_a";
+  const CBO_B = "a3_cbo_b"; // a sibling ad set: never given the override
+  let cboRecord: string;
+
+  beforeEach(async () => {
+    // a campaign that owns the budget (PHP 1,200 a day after an increase from PHP 1,000 at 10:00 on Dec 6), with two ad sets
+    const now = new Date().toISOString();
+    for (const row of [
+      { id: CBO_C, account: acct, level: "campaign", name: "CBO winner campaign", objective: "OUTCOME_SALES", status: "ACTIVE", daily_budget: "120000", special_ad_categories: [], updated_time: now },
+      { id: CBO_A, account: acct, level: "adset", name: "CBO set A", campaign_id: CBO_C, status: "ACTIVE", optimization_goal: "OFFSITE_CONVERSIONS", updated_time: now },
+      { id: CBO_B, account: acct, level: "adset", name: "CBO set B", campaign_id: CBO_C, status: "ACTIVE", optimization_goal: "OFFSITE_CONVERSIONS", updated_time: now },
+    ]) {
+      await db()`insert into demo_meta_state (account_meta_id, kind, meta_id, data) values (${acct}, ${row.level}, ${row.id}, ${db().json(row as never)})
+        on conflict (account_meta_id, kind, meta_id) do update set data = excluded.data`;
+    }
+    await syncStructure(brand, acct);
+    const [m] = await db()<{ management: string; is_budget_owner: boolean }[]>`select management, is_budget_owner from meta_objects where brand_id = ${brand} and meta_id = ${CBO_C}`;
+    expect(m.is_budget_owner, "the campaign owns the budget").toBe(true);
+    if (m.management !== "managed") await sys((tx) => optInManagement(tx, brand, CBO_C, owner));
+    await db()`update meta_objects set manual_override_until = null, pause_reason = null where brand_id = ${brand}`;
+    await db()`delete from increase_records where brand_id = ${brand} and budget_owner_meta_id = ${CBO_C}`;
+    await db()`delete from proposals where brand_id = ${brand} and target_meta_id = ${CBO_C}`;
+    const seed = cycleSeed(brand, acct, ids, at("2026-12-12", "05:00"));
+    ({ recordId: cboRecord } = await seed.increase({ adset: CBO_C, previous: PHP(1000), next: PHP(1200), effectiveAt: EFFECTIVE, baseline: { from: "2026-12-03", to: "2026-12-05", spend: PHP(3000), purchases: 10 } }));
+  });
+
+  // the campaign is taken away again, so the other cases see the account as they always did
+  afterEach(async () => {
+    await db()`delete from increase_records where brand_id = ${brand} and budget_owner_meta_id = ${CBO_C}`;
+    await db()`delete from proposals where brand_id = ${brand} and target_meta_id = ${CBO_C}`;
+    await db()`delete from meta_activity where brand_id = ${brand} and object_meta_id = any(${[CBO_A, CBO_B, CBO_C]})`;
+    await db()`delete from demo_meta_state where account_meta_id = ${acct} and meta_id = any(${[CBO_A, CBO_B, CBO_C]})`;
+    await db()`delete from meta_objects where brand_id = ${brand} and meta_id = any(${[CBO_A, CBO_B, CBO_C]})`;
+  });
+
+  it("an ad set paused by hand inside the campaign holds the campaign's increase, with the reason and no figures", async () => {
+    await handEdit(acct, CBO_A, at("2026-12-07", "13:00"), { status: "PAUSED" });
+    await refresh(at("2026-12-07", "18:00"));
+    expect(await increaseRow(cboRecord)).toMatchObject({ status: "held", status_reason: "It was paused or turned on outside Ads Pilot on Dec 7, so this increase is not measured", assessment: null, edits_checked: "activity" });
+    // the 7-day hold on the edited ad set and on the campaign being measured, never on the sibling ad set
+    expect(await overrideUntil(CBO_A)).not.toBeNull();
+    expect(near(await overrideUntil(CBO_C), new Date(at("2026-12-07", "13:00").getTime() + 7 * DAY_MS))).toBe(true);
+    expect(await overrideUntil(CBO_B)).toBeNull();
+    // an edit inside one campaign holds nothing of another campaign's increase
+    expect((await increaseRow()).status).toBe("unresolved");
+  });
+
+  it("while the entry is younger than 30 minutes the campaign's review waits for it", async () => {
+    await handEdit(acct, CBO_A, at("2026-12-11", "23:50"), { status: "PAUSED" });
+    await handEdit(acct, CBO_A, at("2026-12-11", "23:52"), { status: "ACTIVE" });
+    await refresh(at("2026-12-12", "00:00"));
+    expect((await entries(CBO_A)).every((e) => e.match_state === "unmatched" && e.applied_at === null)).toBe(true);
+    // the review of the campaign's increase sees the ad set's entries as pending (it waits for them to act)
+    const pending = await sys((tx) => pendingOutsideEdits(tx, brand, acct, CBO_C, EFFECTIVE, at("2026-12-12", "00:00")));
+    expect(pending.map((p) => p.kind)).toEqual(["status", "status"]);
+    expect((await increaseRow(cboRecord)).status).toBe("unresolved");
+    expect(await overrideUntil(CBO_C)).toBeNull();
+    // an ad set's own review does not wait for a sibling's entry
+    expect(await sys((tx) => pendingOutsideEdits(tx, brand, acct, CBO_B, EFFECTIVE, at("2026-12-12", "00:00")))).toEqual([]);
+  });
+
+  it("an edit on an ad set of a different campaign holds nothing of the campaign's increase", async () => {
+    await handEdit(acct, SCALE, at("2026-12-07", "13:00"), { daily_budget: "150000" });
+    await handEdit(acct, SCALE, at("2026-12-07", "14:00"), { daily_budget: "120000" });
+    await refresh(at("2026-12-07", "18:00"));
+    expect((await increaseRow()).status).toBe("held");
+    expect((await increaseRow(cboRecord)).status).toBe("unresolved");
+    expect(await overrideUntil(CBO_C)).toBeNull();
+  });
+
+  it("another brand's entry on the same object never holds or waits", async () => {
+    const [other] = await db()<{ id: string }[]>`select id from brands where id <> ${brand} order by created_at limit 1`;
+    await db()`insert into meta_activity (brand_id, ad_account_meta_id, entry_key, event_at, event_type, kind, object_meta_id, object_level, match_state, first_seen_at)
+      values (${other.id}, ${acct}, 'other-brand-63', ${at("2026-12-07", "13:00")}, 'update_ad_set_run_status', 'status', ${CBO_A}, 'adset', 'unmatched', ${at("2026-12-07", "13:05")})`;
+    try {
+      expect(await sys((tx) => applyOutsideEdits(tx, brand, acct, at("2026-12-07", "18:00")))).toEqual({ held: 0, overrides: 0 });
+      expect(await sys((tx) => pendingOutsideEdits(tx, brand, acct, CBO_C, EFFECTIVE, at("2026-12-07", "18:00")))).toEqual([]);
+      expect((await increaseRow(cboRecord)).status).toBe("unresolved");
+    } finally {
+      await db()`delete from meta_activity where entry_key = 'other-brand-63'`;
+    }
+  });
+});
+
+describe("Last change on Home", () => {
+  const last = (now: Date) => sys((tx) => ownerNumbers(tx, brand, acct, { from: "2026-12-01", to: "2026-12-06" }, now)).then((n) => n.lastChange);
+
+  it("an entry younger than 30 minutes is not shown as yours yet; a spend cap is a plain amount with its kind", async () => {
+    await handEdit(acct, SCALE, at("2026-12-07", "13:00"), { daily_budget: "130000" });
+    await refresh(at("2026-12-07", "18:00"));
+    expect(await last(at("2026-12-07", "18:00"))).toMatchObject({ by: LAST_CHANGE_YOU, text: "PHP 1,300/day" });
+    // raised and set back minutes before the 6 AM refresh: read, but still provisional at 6:00
+    await handEdit(acct, SCALE, at("2026-12-08", "05:50"), { daily_budget: "140000" });
+    await handEdit(acct, SCALE, at("2026-12-08", "05:52"), { daily_budget: "130000" });
+    await refresh(at("2026-12-08", "06:00"));
+    expect((await entries(SCALE)).length).toBe(3);
+    // the change shown at 6:00 is still the one settled on Dec 7, not the provisional entries
+    const six = await last(at("2026-12-08", "06:00"));
+    expect(six).toMatchObject({ by: LAST_CHANGE_YOU, text: "PHP 1,300/day" });
+    expect(six!.at < at("2026-12-08", "05:50")).toBe(true);
+    // half an hour on it is settled, and shown
+    const later = await last(at("2026-12-08", "06:30"));
+    expect(later).toMatchObject({ by: LAST_CHANGE_YOU, text: "PHP 1,300/day" });
+    expect(near(later!.at, at("2026-12-08", "05:52"))).toBe(true);
+    // a spend cap set outside Ads Pilot is never shown as a daily budget
+    await logEntry(acct, { eventType: "update_ad_set_spend_cap", objectId: SCALE, at: at("2026-12-08", "07:00"), extra: { old_value: 0, new_value: 500000 } });
+    await refresh(at("2026-12-08", "12:00"));
+    expect(await last(at("2026-12-08", "12:00"))).toMatchObject({ by: LAST_CHANGE_YOU, text: "Spend cap PHP 5,000" });
+  });
+});
+
+describe("a review that reaches its horizon with an edit read but not acted on", () => {
+  it("is held for that edit (it was read), never expired as unchecked", async () => {
+    const [h] = await db()<{ horizon_ends_at: Date }[]>`select horizon_ends_at from increase_records where id = ${recordId}`;
+    // the log read over the increase and its review days (complete coverage), without a review in between
+    for (const when of [at("2026-12-08", "00:00"), at("2026-12-10", "06:00")]) { await setNow(when); await syncActivity(brand, acct, when); }
+    // raised and set back by hand minutes before the horizon, and read: the entries are younger than 30 minutes, so not acted on
+    await handEdit(acct, SCALE, new Date(h.horizon_ends_at.getTime() - 6 * 60_000), { daily_budget: "130000" });
+    await handEdit(acct, SCALE, new Date(h.horizon_ends_at.getTime() - 5 * 60_000), { daily_budget: "120000" });
+    await setNow(h.horizon_ends_at);
+    await syncActivity(brand, acct, h.horizon_ends_at);
+    expect((await entries(SCALE)).map((e) => [e.match_state, e.applied_at])).toEqual([["unmatched", null], ["unmatched", null]]);
+    await sys((tx) => reviewIncreases(tx, brand, h.horizon_ends_at));
+    const rec = await increaseRow();
+    expect(rec.status).toBe("held");
+    expect(rec.status_reason).toMatch(/^Its budget was changed outside Ads Pilot on .+, so this increase is not measured$/);
+    expect(rec.status_reason).not.toMatch(/could not be checked/);
+    expect(rec.edits_checked).toBe("activity");
+  });
+});
+
 describe("what may place a hold (ruling 1)", () => {
   it("an entry younger than 30 minutes waits for a later refresh; the review waits for it too", async () => {
     await handEdit(acct, SCALE, at("2026-12-11", "23:50"), { daily_budget: "130000" });
@@ -260,6 +393,20 @@ describe("noon tells the truth (D13)", () => {
     const moves = await db()<{ kind: string }[]>`select kind from plan_actions where brand_id = ${brand} and meta_id = ${SCALE}`;
     expect(moves).toEqual([]);
   });
+
+  it("a hold a snapshot set says when the edit was noticed, never a 'changed on' date it cannot know", async () => {
+    // no activity log on this account: only the 6 AM snapshot finds the edit made at 11:50 PM the day before
+    await DemoAdapter.injectFault(db(), "activity_unsupported", { type: "activity_unsupported" });
+    await handEdit(acct, SCALE, at("2026-12-07", "23:50"), { daily_budget: "150000" });
+    await refresh(at("2026-12-08", "06:00"));
+    await stampSync(brand, acct, at("2026-12-08", "11:30"));
+    await setNow(at("2026-12-08", "12:00"));
+    await sys((tx) => submitPlan(tx, brand, { account: acct, summary: "A3 noon snapshot", actions: [] }, at("2026-12-08", "12:00"), "test"));
+    const reason = "You changed this ad set yourself (noticed on Dec 8). Ads Pilot leaves it alone until Dec 15.";
+    expect(manualHold("2026-12-08", "2026-12-15", "noticed")).toBe(reason);
+    const [hold] = await records(brand, `cycle-hold:${acct}:2026-12-08:${SCALE}`);
+    expect(hold).toMatchObject({ status: "held", status_reason: reason });
+  });
 });
 
 describe("never a hold on our own write (ruling 4)", () => {
@@ -268,21 +415,37 @@ describe("never a hold on our own write (ruling 4)", () => {
   const LOSER = "a3_lose";
   const READY = "a3_ready";
   const REV = "a3_rev";
-  const OURS = [LOSER, READY, REV, "a3_c_lose", "a3_c_ready", "a3_c_rev", SCALE, SCALE_C];
-  /** Every budget, status and schedule entry stored for the brand's objects: [object, kind, match state]. */
-  const changes = async (brandId = brand) => (await db()<{ object_meta_id: string; kind: string; match_state: string }[]>`
-    select object_meta_id, kind, match_state from meta_activity where brand_id = ${brandId} and kind in ('budget', 'status', 'schedule') order by event_at, object_meta_id`)
-    .map((r) => [r.object_meta_id, r.kind, r.match_state]);
+  const OBJECTS = [
+    { adset: LOSER, campaign: "a3_c_lose", name: "A3 old winner", budget: PHP(3700) },
+    { adset: READY, campaign: "a3_c_ready", name: "A3 ready test", budget: PHP(300) },
+    { adset: REV, campaign: "a3_c_rev", name: "A3 reverse", budget: PHP(1200) },
+  ];
+  /** The stored budget, status and schedule entries on one object: [kind, match state]. */
+  const entriesOn = async (metaId: string, brandId = brand) => (await db()<{ kind: string; match_state: string }[]>`
+    select kind, match_state from meta_activity where brand_id = ${brandId} and object_meta_id = ${metaId} and kind in ('budget', 'status', 'schedule') order by event_at`)
+    .map((r) => [r.kind, r.match_state]);
+  const overrideOn = async (metaId: string) => (await db()<{ manual_override_until: Date | null }[]>`select manual_override_until from meta_objects where brand_id = ${brand} and meta_id = ${metaId}`)[0]?.manual_override_until ?? null;
+  const manualAlerts = () => db()`select dedupe_key from alerts where brand_id = ${brand} and kind = 'manual_override' and status <> 'resolved'`;
+  let revRecord: string;
 
-  it("an increase and a pause by the 10 PM run, a reverse, an emergency pause and a scheduled test switched on: nothing unmatched, no override, nothing held", async () => {
+  /** The three ad sets as each case starts them: the loser, the ready test and a held increase whose review said reverse. */
+  beforeEach(async () => {
     await sys((tx) => saveCycleAuthorization(tx, brand, { ...baseAuthorization(acct), dailyBudgetMinor: PHP(10_000) }, owner));
     await db()`update autopilot_settings set allow_reverse = true where brand_id = ${brand}`;
+    const sets = OBJECTS.map((o) => o.adset);
+    await db()`delete from budget_reservations where proposal_id in (select id from proposals where brand_id = ${brand} and target_meta_id = any(${sets}))`;
+    await db()`delete from increase_records where brand_id = ${brand} and budget_owner_meta_id = any(${sets})`;
+    await db()`delete from proposals where brand_id = ${brand} and target_meta_id = any(${sets})`;
+    await db()`delete from discovery_tests where brand_id = ${brand} and adset_meta_id = any(${sets})`;
+    await db()`delete from insights_daily where brand_id = ${brand} and object_meta_id = any(${sets})`;
+    await db()`delete from emergency_runs where brand_id = ${brand}`.catch(() => undefined);
+    await db()`update automation_controls set automation_stopped = false, reason = null where brand_id = ${brand}`;
     await setNow(at(D, "09:00"));
-    for (const o of [
-      { adset: LOSER, campaign: "a3_c_lose", name: "A3 old winner", budget: PHP(3700) },
-      { adset: READY, campaign: "a3_c_ready", name: "A3 ready test", budget: PHP(300) },
-      { adset: REV, campaign: "a3_c_rev", name: "A3 reverse", budget: PHP(1200) },
-    ]) await demoAdset(brand, acct, owner, o);
+    for (const o of OBJECTS) await demoAdset(brand, acct, owner, o);
+    // SCALE and every object back as the case expects (demoAdset clears the sync's own marks); the journal recorded throughout
+    await demoAdset(brand, acct, owner, { adset: SCALE, campaign: SCALE_C, name: NAME, budget: PHP(1200) });
+    // putting an earlier case's objects back is ours too: the alert that reset raised is not this case's
+    await db()`delete from alerts where brand_id = ${brand} and kind = 'manual_override'`;
     await journalStart(brand, acct, at("2026-12-01", "00:00"));
     const seed = cycleSeed(brand, acct, ids, at(D, "11:30"));
     await seed.discoveryTest({ adset: LOSER, campaign: "a3_c_lose", state: "scaling", daily: PHP(3700), startedAt: at("2026-11-20", "10:00"), key: "a3:lose" });
@@ -292,24 +455,25 @@ describe("never a hold on our own write (ruling 4)", () => {
     for (const d of ["2026-12-06", "2026-12-07", "2026-12-08", "2026-12-09", "2026-12-10", "2026-12-11"]) await seed.insight(READY, d, PHP(200), 2);
     await seed.discoveryTest({ adset: REV, campaign: "a3_c_rev", state: "scaling", daily: PHP(1200), startedAt: at("2026-11-25", "10:00"), key: "a3:rev" });
     for (const d of ["2026-12-07", "2026-12-08", "2026-12-09", "2026-12-10", "2026-12-11"]) await seed.insight(REV, d, PHP(800), 3);
-    const rev = await seed.increase({
+    ({ recordId: revRecord } = await seed.increase({
       adset: REV, previous: PHP(1000), next: PHP(1200), effectiveAt: at("2026-12-06", "10:00"), status: "held", baseline: { from: "2026-12-03", to: "2026-12-05", spend: PHP(3000), purchases: 10 },
       assessment: {
         version: 1, verdict: "reverse", failed: ["marginal_cpp"], extraSpendMinor: PHP(1000), extraPurchases: 1, marginalCpp: { spendMinor: PHP(1000), purchases: 1 },
         marginalCppDisplayMinor: PHP(1000), pooledCppDisplayMinor: PHP(363), extraContributionMinor: PHP(-400), explanation: "The extra PHP 1,000.00 brought 1 extra purchase.",
       },
-    });
-
-    // the morning refresh reads the log (SCALE's review falls due and is judged with it complete)
+    }));
+    // the morning refresh reads the log first (SCALE's review falls due and is judged with it complete)
     await refresh(at(D, "06:00"));
-    // noon: the plan chooses the loss pause, the promotion's increase and the reverse; 8 PM publishes; 10 PM runs them
+  });
+
+  /** Noon chooses these moves (by kind and ad set), 8 PM publishes, 10 PM runs them, and the midnight refresh reads the log. */
+  async function night(picks: Array<[string, string]>) {
     await stampSync(brand, acct, at(D, "11:30"));
     await setNow(at(D, "12:00"));
     const ev = await sys((tx) => decisionEvidence(tx, brand, acct, at(D, "12:00")));
-    const chosen = ["pause:" + LOSER, "budget_increase:" + READY].map((id) => ev.allowedMoves.find((m) => m.moveId === id)?.moveId);
-    const reverse = ev.allowedMoves.find((m) => m.kind === "budget_decrease" && m.metaId === REV)?.moveId;
-    expect([...chosen, reverse], JSON.stringify(ev.holds.map((h) => [h.subject, h.reason]))).not.toContain(undefined);
-    const { rejected } = await sys((tx) => submitPlan(tx, brand, { account: acct, summary: "A3 ours", actions: [...chosen, reverse].map((m) => ({ move_id: m! })) }, at(D, "12:00"), "test"));
+    const chosen = picks.map(([kind, metaId]) => ev.allowedMoves.find((m) => m.kind === kind && m.metaId === metaId)?.moveId);
+    expect(chosen, JSON.stringify(ev.holds.map((h) => [h.subject, h.reason]))).not.toContain(undefined);
+    const { rejected } = await sys((tx) => submitPlan(tx, brand, { account: acct, summary: "A3 ours", actions: chosen.map((m) => ({ move_id: m! })) }, at(D, "12:00"), "test"));
     expect(rejected).toEqual([]);
     await setNow(at(D, "20:00"));
     await sys((tx) => publishPlans(tx, brand, at(D, "20:00"), "test"));
@@ -317,35 +481,55 @@ describe("never a hold on our own write (ruling 4)", () => {
     await setNow(at(D, "22:00"));
     await runCutoff(brand, at(D, "22:00"), { caller: "test", factory: countingFactory().factory });
     const [plan] = await sys((tx) => currentPlans(tx, brand, D));
-    expect(plan.actions.map((a) => [a.moveId, a.execStatus]).sort()).toEqual([...chosen, reverse].map((m) => [m, "executed"]).sort());
-
-    // the midnight refresh reads the log: every one of those writes is ours
+    expect(plan.actions.map((a) => [a.moveId, a.execStatus]).sort()).toEqual(chosen.map((m) => [m, "executed"]).sort());
     await refresh(at(NEXT, "00:00"));
-    const mine = await changes();
-    expect(mine.length).toBeGreaterThanOrEqual(4); // a pause, a budget raise and its end date, a reverse
-    expect(mine.filter((c) => c[2] !== "ours")).toEqual([]);
-    expect(await db()`select meta_id from meta_objects where brand_id = ${brand} and meta_id = any(${OURS}) and manual_override_until is not null`).toEqual([]);
-    expect(await db()`select dedupe_key from alerts where brand_id = ${brand} and kind = 'manual_override' and status <> 'resolved'`).toEqual([]);
-    expect(await increaseRow(rev.recordId)).toMatchObject({ status: "reversed" });
+  }
+
+  it("the 10 PM run's budget increase is read as ours: no override, no alert, its own increase still measured", async () => {
+    await night([["pause", LOSER], ["budget_increase", READY]]);
+    expect(await entriesOn(READY)).toContainEqual(["budget", "ours"]);
+    expect((await entriesOn(READY)).filter((e) => e[1] !== "ours")).toEqual([]);
+    expect(await overrideOn(READY)).toBeNull();
+    expect(await manualAlerts()).toEqual([]);
     const [ready] = await db()<{ status: string }[]>`select status from increase_records where brand_id = ${brand} and budget_owner_meta_id = ${READY}`;
     expect(ready.status).toBe("unresolved");
     // SCALE's own review fell due: judged on its figures, with the log complete, never held for an outside edit
     expect(await increaseRow()).toMatchObject({ status: "held", edits_checked: "activity", assessment: expect.objectContaining({ verdict: "hold" }) });
+  });
 
-    // an emergency pause of every managed campaign, then the 6 AM refresh
+  it("the 10 PM run's pause is read as ours: no override, no alert", async () => {
+    await night([["pause", LOSER]]);
+    expect(await entriesOn(LOSER)).toEqual([["status", "ours"]]);
+    expect(await overrideOn(LOSER)).toBeNull();
+    expect(await manualAlerts()).toEqual([]);
+  });
+
+  it("a reverse is read as ours: no override, and the increase it undid is marked reversed, not held for an edit", async () => {
+    await night([["budget_decrease", REV]]);
+    expect(await entriesOn(REV)).toEqual([["budget", "ours"]]);
+    expect(await overrideOn(REV)).toBeNull();
+    expect(await manualAlerts()).toEqual([]);
+    expect(await increaseRow(revRecord)).toMatchObject({ status: "reversed" });
+  });
+
+  it("an emergency pause is read as ours: no override on any managed campaign, nothing held for an edit", async () => {
     await setNow(at(NEXT, "01:00"));
     const run = await sys((tx) => startEmergencyPause(tx, brand, owner.id));
     await runEmergencyPause(run);
     await refresh(at(NEXT, "06:00"));
-    const after = await changes();
-    expect(after.length).toBeGreaterThan(mine.length);
-    expect(after.filter((c) => c[2] !== "ours")).toEqual([]);
-    expect(await db()`select meta_id from meta_objects where brand_id = ${brand} and manual_override_until is not null`).toEqual([]);
+    const managed = (await db()<{ meta_id: string }[]>`select meta_id from meta_objects where brand_id = ${brand} and level = 'campaign' and management = 'managed' and meta_id = any(${OBJECTS.map((o) => o.campaign)})`).map((r) => r.meta_id);
+    expect(managed.length).toBe(3);
+    for (const c of managed) {
+      expect(await entriesOn(c), c).toContainEqual(["status", "ours"]);
+      expect((await entriesOn(c)).filter((e) => e[1] !== "ours"), c).toEqual([]);
+      expect(await overrideOn(c), c).toBeNull();
+    }
+    expect(await manualAlerts()).toEqual([]);
     expect(await increaseRow()).toMatchObject({ status_reason: expect.not.stringMatching(/outside Ads Pilot/) });
-    expect((await db()<{ status: string }[]>`select status from increase_records where brand_id = ${brand} and budget_owner_meta_id = ${READY}`)[0].status).toBe("unresolved");
+  });
 
-    // a scheduled test created and switched on by the scheduler (the side-hustle brand on act_demo_ash): the same two calls
-    // the refresh makes for an account, the read and acting on it, leave nothing unmatched
+  it("a scheduled test the scheduler switches on is read as ours, and acting on the log holds nothing", async () => {
+    // the side-hustle brand on act_demo_ash: the same two calls the refresh makes for an account, the read and acting on it
     const SH = ids.brands.sidehustle;
     const ASH = "act_demo_ash";
     await setNow(at(NEXT, "06:10"));
@@ -366,16 +550,21 @@ describe("never a hold on our own write (ruling 4)", () => {
     await sys((tx) => approveBatch(tx, b.batchId, bv.version, { id: ids.users.approver, role: "approver" }));
     const [it1] = await sys((tx) => getItems(tx, b.batchId));
     expect(await executeItem(it1.id, it1.version)).toMatchObject({ status: "meta_scheduled" });
-    const [done] = await db()<{ campaign_meta_id: string }[]>`select campaign_meta_id from schedule_items where id = ${it1.id}`;
+    const [done] = await db()<{ campaign_meta_id: string; adset_meta_id: string; ad_meta_id: string }[]>`select campaign_meta_id, adset_meta_id, ad_meta_id from schedule_items where id = ${it1.id}`;
+    const made = [done.campaign_meta_id, done.adset_meta_id, done.ad_meta_id];
     await syncStructure(SH, ASH);
     await sys((tx) => optInManagement(tx, SH, done.campaign_meta_id, { id: ids.users.owner, role: "owner" }));
-    await db()`update meta_objects set manual_override_until = null where brand_id = ${SH}`;
+    // only the objects this test made: the structure sync above marks a first sight of them, which is not what is checked here
+    await db()`update meta_objects set manual_override_until = null where brand_id = ${SH} and meta_id = any(${made})`;
     await journalStart(SH, ASH, at("2026-12-01", "00:00"));
     await setNow(at(NEXT, "07:00"));
     await syncActivity(SH, ASH, at(NEXT, "07:00"));
     expect(await sys((tx) => applyOutsideEdits(tx, SH, ASH, at(NEXT, "07:00")))).toEqual({ held: 0, overrides: 0 });
-    const sh = await changes(SH);
-    expect(sh.length).toBeGreaterThan(0);
-    expect(sh.filter((c) => c[2] !== "ours")).toEqual([]);
+    // the switch-on of what it made is in the log, and it is ours
+    const switched = (await Promise.all(made.map((id) => entriesOn(id, SH)))).flat();
+    expect(switched).toContainEqual(["status", "ours"]);
+    expect(switched.filter((e) => e[1] !== "ours")).toEqual([]);
+    const marks = await db()`select meta_id from meta_objects where brand_id = ${SH} and meta_id = any(${made}) and manual_override_until is not null`;
+    expect(marks).toEqual([]);
   }, 240_000);
 });

@@ -5,7 +5,8 @@ import { reconcile } from "@/domain/creative";
 import { OUTSIDE_EDIT_HOLD_DAYS } from "@/domain/objects";
 import { CurrencyError, currentEconomics, thresholds, type Thresholds } from "@/autopilot/economics";
 import { getSettings } from "@/autopilot/settings";
-import { perDay, shortDate, when } from "./format";
+import { amount, perDay, shortDate, when } from "./format";
+import { SETTLE_MS } from "./outside-edits";
 import { manilaDate } from "./clock";
 import { daysOf, localMidnight, uncoveredDays } from "./increases";
 import { localDate, addDaysLocal } from "@/domain/slots";
@@ -294,17 +295,24 @@ async function lastChange(tx: Db, brandId: string, accountId: string, currency: 
   } : null;
   // the account activity log, when it has an entry: who is "Ads Pilot" (a journaled write of ours) or "you" (anyone else);
   // never a person's name, none is stored
-  const acts = await tx<{ event_at: Date; kind: string; match_state: string; new_value: string | null }[]>`
-    select distinct on (a.match_state) a.event_at, a.kind, a.match_state, a.new_value from meta_activity a
+  // an unmatched entry younger than SETTLE_MS is provisional (it may still be matched to a write of ours): not shown as "you" yet
+  const settled = new Date(now.getTime() - SETTLE_MS);
+  const acts = await tx<{ event_at: Date; kind: string; event_type: string; match_state: string; new_value: string | null; daily: boolean; lifetime: boolean }[]>`
+    select distinct on (a.match_state) a.event_at, a.kind, a.event_type, a.match_state, a.new_value,
+      o.daily_budget_minor is not null as daily, o.lifetime_budget_minor is not null as lifetime from meta_activity a
     join meta_objects o on o.brand_id = a.brand_id and o.ad_account_meta_id = a.ad_account_meta_id and o.meta_id = a.object_meta_id
     where a.brand_id = ${brandId} and a.ad_account_meta_id = ${accountId} and a.match_state in ('ours', 'unmatched') and a.kind in ('budget', 'status', 'schedule')
-      and o.management = 'managed' and a.event_at <= ${now}
+      and o.management = 'managed' and a.event_at <= ${now} and (a.match_state = 'ours' or a.event_at <= ${settled})
     order by a.match_state, a.event_at desc, a.id desc`;
   const fromLog = (state: string): LastChange | null => {
     const e = acts.find((x) => x.match_state === state);
     if (!e) return null;
     const v = e.new_value;
-    const text = e.kind === "budget" && v !== null && /^\d+$/.test(v) ? perDay(BigInt(v), currency)
+    // "/day" only for a daily budget; a spend cap or a lifetime budget is a plain amount with its kind in words
+    const budgetText = (minor: bigint) => /spend_cap/.test(e.event_type) ? `Spend cap ${amount(minor, currency)}`
+      : /budget_split|scheduling/.test(e.event_type) ? "Budget changed"
+      : e.daily ? perDay(minor, currency) : e.lifetime ? `Lifetime budget ${amount(minor, currency)}` : `Budget ${amount(minor, currency)}`;
+    const text = e.kind === "budget" && v !== null && /^\d+$/.test(v) ? budgetText(BigInt(v))
       : e.kind === "status" ? (v === "PAUSED" || v === "INACTIVE" ? "Paused" : v === "ACTIVE" ? "Turned on" : "Changed")
       : e.kind === "schedule" ? "Schedule changed" : "Changed";
     return { at: new Date(e.event_at), by: state === "ours" ? LAST_CHANGE_US : LAST_CHANGE_YOU, text };

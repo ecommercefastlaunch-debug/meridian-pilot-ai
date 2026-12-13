@@ -68,10 +68,13 @@ export function windowClose(routine: Routine, slot: Date): Date {
   return manilaAt(date, WINDOWS[routine].end);
 }
 
+/** How long the owner has to review a published plan. */
+export const REVIEW_MS = 2 * 3_600_000;
+
 /** Review ends at max(22:00 Manila, published + 2h) on the cycle date, so a late publication keeps its full two hours. */
 export function reviewClose(publishedAt: Date, cycleDate: string): Date {
   const floor = manilaAt(cycleDate, "22:00");
-  const full = new Date(publishedAt.getTime() + 2 * 3_600_000);
+  const full = new Date(publishedAt.getTime() + REVIEW_MS);
   return full > floor ? full : floor;
 }
 
@@ -86,4 +89,12 @@ export function manilaStamp(d: Date): string {
 /** When the next noon plan is made: "12:00 PM on <the next Manila date>". */
 export function nextPlanLabel(now: Date): string {
   return `${label(WINDOWS.plan.start)} on ${addDaysLocal(manilaDate(now), 1)}`;
+}
+
+/**
+ * The last moment a draft can be published and still finish its full review before the cycle day ends (the cutoff window closes
+ * at midnight): midnight less the review length, 10:00 PM. After it, nothing from an unpublished draft runs that night.
+ */
+export function lastFullReviewPublish(cycleDate: string): Date {
+  return new Date(manilaAt(addDaysLocal(cycleDate, 1), "00:00").getTime() - REVIEW_MS);
 }
