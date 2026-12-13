@@ -399,12 +399,12 @@ Ads Pilot), with the simulated Meta adapter and the simulated clock. No real Met
 | Tests never reach Meta: outbound Meta traffic is blocked and a live adapter is refused | `tests/42-offline-guard.test.ts` | 2 cases, all pass |
 | One clock: syncs, the data age check, reservations and execution all read the same (simulated) time | `tests/43-time-source.test.ts` | 2 cases, all pass |
 | Each account has its own test amount and "keep unassigned" amount; an authorization without them offers no new test and no increase | `tests/44-account-limits.test.ts` | 12 cases, all pass |
-| The cash ceiling: worst case at 175% of each managed daily budget, only managed campaigns, a new total on every save | `tests/45-cash-ceiling.test.ts` | 11 cases, all pass |
+| The cash ceiling: worst case at 175% of each managed daily budget, only managed campaigns, a new total on every save | `tests/45-cash-ceiling.test.ts` | 12 cases, all pass |
 | The one verdict on an increase (Increase allowed, Hold, Reverse, No further increase, Profit unverified), exact to the centavo | `tests/46-assess-increase.test.ts` | 10 cases, all pass |
 | Increase records: frozen baseline, review only on matured days fetched after they matured, late purchases, missing days, outside edits, the reversal | `tests/47-increase-records.test.ts` | 17 cases, all pass |
 | Revalidation at 6 PM and before the first 10 PM write only removes actions; worse results since noon stop an increase | `tests/48-revalidation.test.ts` | 10 cases, all pass |
 | A decision still being measured is looked at again at the next night's 11 PM learning, even when that call lands a few seconds earlier in the minute | `tests/35-cycle-learning.test.ts` | 21 cases, all pass |
-| The whole test suite, types, the build and the browser tests | `npm run typecheck`, `npm test`, `npm run build`, `npm run test:e2e` | December 13, 2026, after the final fixes: types clean. 722 tests in 49 files: 720 pass and 2 are expected to fail (the post-only launch, part 2, and a paused winner's resume at the cutoff, refused by the per-change limit, waiting on a decision). Build passes. Browser tests: 27 of 28 on the full run; the one known flaky phone test (`e2e/floating-assistant.spec.ts`, panel size read right after a window resize) passed 1 of 2 times alone |
+| The whole test suite, types, the build and the browser tests | `npm run typecheck`, `npm test`, `npm run build`, `npm run test:e2e` | December 13, 2026, after the final fixes: types clean. 725 tests in 49 files: 724 pass and 1 is expected to fail (the post-only launch, part 2). Build passes. Browser tests: 27 of 28 on the full run; the one known flaky phone test (`e2e/floating-assistant.spec.ts`, panel size read right after a window resize) passed 1 of 2 times alone |
 
 | Depends on you (not checked here) | What to do |
 | --- | --- |
