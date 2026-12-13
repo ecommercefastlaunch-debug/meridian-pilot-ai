@@ -18,6 +18,7 @@ import { autoBatch, ensureChannels, importVersion, processChanges, reconcileMapp
 import { DriveError } from "@/drive/client";
 import { libraryHistoryChunk, librarySyncPage, startLibrarySync, syncLocalAssets, type SyncPayload } from "@/library/sync";
 import { cacheThumbnails, runDownload } from "@/library/media";
+import { organicSyncPage, type OrganicPayload } from "@/library/organic";
 import { fillCovers, rescanRemembered } from "@/launch/batch";
 import { executeFolderBatch } from "@/launch/publish";
 import { importFile, scanBatch, type FoundFile } from "@/launch/sources";
@@ -119,6 +120,8 @@ export const HANDLERS: Record<string, Handler> = {
   // creative library (read-only imports from Meta, downloads to our own storage)
   library_refresh: (j) => withSystem((tx) => startLibrarySync(tx, p(j, "brandId"), { reason: "scheduled" })),
   library_sync: (j, f) => librarySyncPage(j.payload as unknown as SyncPayload, f),
+  // organic inventory: one page of published Page posts or Instagram media per job (read only)
+  organic_sync: (j, f) => organicSyncPage(j.payload as unknown as OrganicPayload, f),
   library_history: (j, f) => libraryHistoryChunk(p(j, "brandId"), p(j, "adAccountId"), p(j, "run"), f),
   library_thumbs: async (j) => {
     const r = await cacheThumbnails(p(j, "brandId"));

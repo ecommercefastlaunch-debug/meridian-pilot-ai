@@ -24,8 +24,18 @@ export const SCOPE_SETS = {
   read: ["ads_read", "pages_show_list", "pages_read_engagement", "instagram_basic", "business_management"],
   manage: ["ads_management", "pages_manage_ads", "business_management"],
   leads: ["leads_retrieval"],
+  // organic numbers (post and Instagram media insights): asked for only when an owner reconnects on purpose from the
+  // Connections page, never on a normal sign-in. UNVERIFIED that these are what the insights edges need
+  // (docs/meta-capabilities.md section 9); NUMBERS_PERMISSION in src/library/organic.ts names the same two.
+  organic: ["read_insights", "instagram_manage_insights"],
 } as const;
 export type Feature = keyof typeof SCOPE_SETS;
+
+/** The features an OAuth start link asks for (`?features=manage,organic`); anything else is ignored. */
+export function requestedFeatures(raw: string | null): Feature[] {
+  const known: Feature[] = ["manage", "leads", "organic"];
+  return [...new Set((raw ?? "").split(",").filter((f): f is Feature => (known as string[]).includes(f)))];
+}
 export const OAUTH_STATE_COOKIE = "mab_oauth_state";
 const STATE_TTL_MIN = 10;
 

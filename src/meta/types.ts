@@ -315,6 +315,74 @@ export interface HistoryPage<T> extends Page<T> {
   parents?: MetaObjectSnapshot[];
 }
 
+// ------------------------------------------------------------------------------- organic inventory (read only)
+
+export type OrganicPlatform = "facebook" | "instagram";
+export type OrganicFormat = "image" | "video" | "carousel" | "other";
+
+/** A published Page post or an Instagram media of the linked professional account. Captions are untrusted text. */
+export interface OrganicPost {
+  platform: OrganicPlatform;
+  /** The Page post id or the Instagram media id, exactly as Meta gave it (immutable). */
+  sourceId: string;
+  /** The Page id or the Instagram account id. */
+  ownerId: string;
+  ownerName: string | null;
+  format: OrganicFormat;
+  /** Instagram's FEED, REELS or STORY; null for Facebook posts. */
+  productType: string | null;
+  caption: string | null;
+  permalink: string | null;
+  thumbnailUrl: string | null;
+  /** The video or image the story shows, when Meta names it (two stories may show the same one). */
+  mediaRef: string | null;
+  /**
+   * Instagram carousel cards. Facebook albums come back as `carousel` with NO children (subattachments are not read):
+   * never use the child count for Facebook.
+   */
+  children: Array<{ id: string; format: "image" | "video" }>;
+  publishedAt: Date | null;
+  updatedAt: Date | null;
+  isPublished: boolean | null;
+  ctaType: string | null;
+  ctaLink: string | null;
+  eligibleForPromotion: boolean | null;
+  ineligibleReason: string | null;
+}
+
+/** Organic numbers of one post. `reach` is the denominator. null means Meta gave none (never zero); its name is in `unavailable`. */
+export interface OrganicNumbers {
+  sourceId: string;
+  reach: bigint | null;
+  views: bigint | null;
+  /**
+   * NOT the same measure on both platforms: Facebook is reactions only (post_reactions_by_type_total); Instagram is
+   * total interactions (likes, comments, saves and shares). Compare engagements only within one platform.
+   */
+  engagements: bigint | null;
+  saves: bigint | null;
+  shares: bigint | null;
+  clicks: bigint | null;
+  unavailable: string[];
+}
+
+/** The organic figures, in the order `unavailable` lists them. */
+export const ORGANIC_FIGURES = ["reach", "views", "engagements", "saves", "shares", "clicks"] as const;
+export type OrganicFigure = (typeof ORGANIC_FIGURES)[number];
+/**
+ * Our figure → Meta's Page post insight metric (UNVERIFIED names). Facebook has no saves metric, and shares are not an
+ * insight (only a post field this build does not read), so both are always unavailable for Facebook.
+ */
+export const FB_POST_METRICS: Readonly<Partial<Record<OrganicFigure, string>>> = { reach: "post_impressions_unique", views: "post_video_views", engagements: "post_reactions_by_type_total", clicks: "post_clicks" };
+/** Our figure → Meta's Instagram media insight metric (UNVERIFIED names). Instagram has no clicks metric here. */
+export const IG_MEDIA_METRICS: Readonly<Partial<Record<OrganicFigure, string>>> = { reach: "reach", views: "views", engagements: "total_interactions", saves: "saved", shares: "shares" };
+
+/** The figures asked of Meta for a post: those the platform has, and views only for videos. Both adapters use this. */
+export function askedFigures(platform: OrganicPlatform, format: OrganicFormat): OrganicFigure[] {
+  const map = platform === "facebook" ? FB_POST_METRICS : IG_MEDIA_METRICS;
+  return ORGANIC_FIGURES.filter((k) => map[k] && (k !== "views" || format === "video"));
+}
+
 export interface MetaAdapter {
   readonly kind: "demo" | "graph";
   debugToken(): Promise<TokenInfo>;
@@ -372,6 +440,15 @@ export interface MetaAdapter {
   deliveryEstimate(adAccountId: string, targeting: Record<string, unknown>, optimizationGoal: string, promotedObject: Record<string, string> | null): Promise<DeliveryEstimate | null>;
   /** Where to download a media file now, or null when Meta no longer serves it. */
   mediaSource(adAccountId: string, kind: "video" | "image", key: string): Promise<MediaSource | null>;
+
+  /** A Page's published posts (never dark or deleted ones), read with the Page's own token. Needs pages_read_engagement. */
+  listPublishedPosts(pageId: string, cursor: string | null): Promise<HistoryPage<OrganicPost>>;
+  /** The media of the Instagram professional account linked to the Page. Needs instagram_basic. */
+  listInstagramMedia(igUserId: string, pageId: string, cursor: string | null): Promise<HistoryPage<OrganicPost>>;
+  /** One Instagram media, or why it can no longer be used. */
+  getInstagramMedia(igUserId: string, pageId: string, mediaId: string): Promise<OrganicPost | PostGone>;
+  /** A post's organic numbers. A missing permission throws (never zeros). */
+  getOrganicNumbers(platform: OrganicPlatform, ownerId: string, pageId: string, sourceId: string, format: OrganicFormat): Promise<OrganicNumbers>;
 }
 
 export function adsManagerUrl(adAccountId: string, level: ObjectLevel | "account", metaId?: string): string {

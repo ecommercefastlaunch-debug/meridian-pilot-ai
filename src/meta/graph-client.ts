@@ -47,9 +47,36 @@ export class GraphClient {
     this.proof = opts.appSecret ? createHmac("sha256", opts.appSecret).update(opts.accessToken).digest("hex") : null;
   }
 
+  /**
+   * A path under the pinned version, or an absolute URL on Meta's Graph host (for example a paging.next URL). The token
+   * is attached to whatever this returns, so an absolute URL on any other host, or not over https, is refused here,
+   * before any network call. No caller passes an absolute URL today (paging uses the `after` cursor).
+   */
   url(path: string): string {
-    if (path.startsWith("https://")) return path; // paging.next URLs
+    if (/^[a-z][a-z0-9+.-]*:/i.test(path) || path.startsWith("//")) {
+      let u: URL | null = null;
+      try {
+        u = new URL(path);
+      } catch {
+        u = null;
+      }
+      if (!u || u.protocol !== "https:" || !this.allowedHosts().has(u.hostname.toLowerCase()) || u.username || u.password) {
+        throw new MetaApiError("invalid", "Refused a Graph request to an address that is not Meta's Graph API");
+      }
+      return path;
+    }
     return `${this.base}/${this.version}/${path.replace(/^\//, "")}`;
+  }
+
+  /** graph.facebook.com and the configured Graph base's own host (META_GRAPH_BASE). */
+  private allowedHosts(): Set<string> {
+    const hosts = new Set(["graph.facebook.com"]);
+    try {
+      hosts.add(new URL(this.base).hostname.toLowerCase());
+    } catch {
+      // a malformed base adds nothing
+    }
+    return hosts;
   }
 
   async get<T>(path: string, params: Record<string, string | number | undefined> = {}): Promise<T> {

@@ -33,6 +33,7 @@ export default async function Connections({ searchParams }: { searchParams: Prom
   const appEnv = env().APP_ENV;
   const isOwner = user.isTenantAdmin || Object.values(user.roles).includes("owner");
   const writeScopes: readonly string[] = SCOPE_SETS.manage;
+  const organicScopes: readonly string[] = SCOPE_SETS.organic;
   // brands this person can set up: only a brand's owners may change its Meta assets
   const editable = brands.filter((b) => user.roles[b.id] === "owner");
   const brandNames = new Map(brands.map((b) => [b.id, b.name]));
@@ -63,6 +64,7 @@ export default async function Connections({ searchParams }: { searchParams: Prom
         <ul className="space-y-4">
           {conns.map((c) => {
             const canWrite = writeScopes.every((s) => c.scopes.includes(s));
+            const hasOrganicNumbers = organicScopes.every((s) => c.scopes.includes(s));
             const expiring = c.expires_at && c.expires_at.getTime() - Date.now() < 7 * 86_400_000;
             return (
               <li key={c.id} className="rounded-md border border-rule bg-card p-4 text-sm">
@@ -103,6 +105,7 @@ export default async function Connections({ searchParams }: { searchParams: Prom
                 <div className="mt-3 flex flex-wrap gap-3 border-t border-rule pt-3">
                   {c.adapter === "graph" && isOwner && c.status !== "active" ? <a className="underline underline-offset-2" href="/api/meta/oauth/start">Reconnect</a> : null}
                   {c.adapter === "graph" && isOwner && c.status === "active" && !canWrite ? <a className="underline underline-offset-2" href="/api/meta/oauth/start?features=manage">Allow campaign management</a> : null}
+                  {c.adapter === "graph" && isOwner && c.status === "active" && !hasOrganicNumbers ? <a className="underline underline-offset-2" href="/api/meta/oauth/start?features=organic">Allow organic numbers</a> : null}
                   {c.adapter === "graph" && (user.isTenantAdmin || c.created_by === user.id) ? (
                     <form action={disconnectAction}>
                       <input type="hidden" name="connectionId" value={c.id} />
