@@ -13,7 +13,9 @@ import { approvalSummary, approveDiscoveryBatch, approveStandingBatch, getFolder
 import { activeAuthorization, cycleState, type CycleAuthorization } from "@/cycle/authorization";
 import { CONFIRM_TEST_AMOUNT, TEST_ALLOCATION_PCT } from "@/cycle/moves";
 import { postSource, recheckPosts } from "@/reuse/post";
-import type { PagePost, PostGone } from "@/meta/types";
+import type { OrganicFormat, PagePost, PostGone } from "@/meta/types";
+import { ownAssetName } from "@/library/names";
+import { NO_NUMBERS, organicPoints, organicStanding, organicSummary, type OrganicSignal, type OrganicStanding } from "./organic-rank";
 import { currentEconomics, performance, thresholds, type Thresholds } from "./economics";
 import { getSettings, type AutopilotSettings } from "./settings";
 import { proposeChange } from "./act";
@@ -111,6 +113,37 @@ export interface Candidate {
   reasons: string[];
   status: string;
   blocked_reason: string | null;
+  /** A post's organic standing as refreshCandidates stored it (bigints as strings); null for Drive creatives and rows stored before it. */
+  organic?: StoredOrganic | null;
+}
+
+/** discovery_candidates.organic: the post's own organic numbers (null: no organic record) and its standing among its peers. */
+export interface StoredOrganic {
+  signal: { format: OrganicFormat; ageDays: number; reach: string | null; engagements: string | null; saves: string | null; shares: string | null; clicks: string | null } | null;
+  standing: { route: "ranked"; score: number; peers: number; band: string; reach: string; clickRateBp: number | null; keepRateBp: number | null; engageRateBp: number | null } | { route: "explore"; reason: string };
+}
+
+/** A post whose organic source lost its access (revoked, or a permission removed). */
+export const ORGANIC_ACCESS_LOST = "Access to this Page was lost; reconnect Meta";
+/** A post the organic sync no longer finds on its Page (a complete pass marked it deleted). */
+export const ORGANIC_POST_DELETED = "The post is no longer on the Page";
+
+const DAY = 86_400_000;
+const big = (v: unknown): bigint | null => (v === null || v === undefined ? null : BigInt(v as string));
+const str = (v: bigint | null): string | null => (v === null ? null : v.toString());
+
+/** The brand's Facebook organic records, by post id, each with its signal (Instagram media are not launch candidates here). */
+async function organicRecords(db: Db, brandId: string, now: Date) {
+  const rows = await db<{ id: string; source_id: string; format: OrganicFormat; at: Date; deleted_at: Date | null; access: string;
+    reach: bigint | null; engagements: bigint | null; saves: bigint | null; shares: bigint | null; clicks: bigint | null }[]>`
+    select p.id, p.source_id, p.format, coalesce(p.published_at, p.first_seen_at) as at, p.deleted_at, s.access,
+      n.reach, n.engagements, n.saves, n.shares, n.clicks
+    from organic_posts p join organic_sources s on s.id = p.source_row_id left join organic_numbers n on n.post_id = p.id
+    where p.brand_id = ${brandId} and p.platform = 'facebook'`;
+  return rows.map((r) => ({
+    id: r.id, postId: r.source_id, deleted: r.deleted_at !== null, access: r.access,
+    signal: { format: r.format, ageDays: Math.max(0, Math.floor((now.getTime() - new Date(r.at).getTime()) / DAY)), reach: big(r.reach), engagements: big(r.engagements), saves: big(r.saves), shares: big(r.shares), clicks: big(r.clicks) } as OrganicSignal,
+  }));
 }
 
 const hookOf = (t: string | null | undefined) => (t ? t.replace(/\s+/g, " ").trim().slice(0, 80).toLowerCase() : null);
@@ -127,7 +160,7 @@ export async function refreshCandidates(db: Db, brandId: string, s?: AutopilotSe
   const offers = await db<{ id: string; approved_urls: string[] }[]>`select id, approved_urls from offers where id = any(${s.offerIds}) and brand_id = ${brandId} and archived_at is null`;
   const seen = new Set<string>();
   const hooks = new Map<string, number>();
-  const rows: Array<Omit<Candidate, "id" | "status"> & { status: "eligible" | "blocked" }> = [];
+  const rows: Array<Omit<Candidate, "id" | "status" | "organic"> & { status: "eligible" | "blocked"; organic: StoredOrganic | null }> = [];
 
   if (s.creativeSources.includes("drive")) {
     const drive = await db<{ video_id: string; variant_id: string; offer_id: string; primary_text: string | null; headline: string | null; asset_id: string | null; ads: number; created_at: Date }[]>`
@@ -151,11 +184,20 @@ export async function refreshCandidates(db: Db, brandId: string, s?: AutopilotSe
         hooks.set(hook, n + 1);
         if (n > 0) { rank -= 25; reasons.push("Same opening line as a higher-ranked creative"); } else { rank += 10; reasons.push("Distinct opening line"); }
       }
-      rows.push({ key, source: "drive", asset_id: d.asset_id, video_id: d.video_id, variant_id: d.variant_id, post_id: null, offer_id: d.offer_id, hook, rank, reasons, status: "eligible", blocked_reason: null });
+      rows.push({ key, source: "drive", asset_id: d.asset_id, video_id: d.video_id, variant_id: d.variant_id, post_id: null, offer_id: d.offer_id, hook, rank, reasons, status: "eligible", blocked_reason: null, organic: null });
     }
   }
 
   if (s.creativeSources.includes("posts")) {
+    // each post is looked up in the organic inventory: compared only with the brand's other Facebook posts of its format and
+    // age band, on rates per reach (organic-rank.ts). Organic signal earns a test (rank, and the exploration route), never a
+    // budget: the amount of a test is always the account's test amount. A source mid-import or incomplete blocks nothing:
+    // its posts without numbers go to the exploration route.
+    const records = await organicRecords(db, brandId, await appNow(db));
+    const byPost = new Map(records.map((r) => [r.postId, r]));
+    // each Page's organic source: a post the organic listing has not stored (a dark or promotable-only post) follows its Page's access
+    const pageAccess = new Map((await db<{ owner_meta_id: string; access: string }[]>`
+      select owner_meta_id, access from organic_sources where brand_id = ${brandId} and platform = 'facebook'`).map((r) => [r.owner_meta_id, r.access]));
     const posts = await db<{ asset_id: string; post_id: string; message: string | null; cta_link: string | null; page_id: string | null; purchases: number; spend: bigint | null }[]>`
       select a.id as asset_id, k.meta_key as post_id, a.details->>'message' as message, a.details->>'cta_link' as cta_link, a.details->>'page_id' as page_id,
         coalesce((select sum(coalesce((d.actions->>'purchase')::numeric, 0)) from library_ads la join library_creatives lc on lc.creative_meta_id = la.creative_meta_id
@@ -186,15 +228,28 @@ export async function refreshCandidates(db: Db, brandId: string, s?: AutopilotSe
         hooks.set(hook, n + 1);
         if (n > 0) { rank -= 25; reasons.push("Same opening line as a higher-ranked creative"); }
       }
-      const blocked = !offer ? (p.cta_link ? `The post links to ${p.cta_link}, which is not an approved link of the offers in scope` : "The post has no link button to send people to the offer") : null;
-      rows.push({ key, source: "post", asset_id: p.asset_id, video_id: null, variant_id: null, post_id: p.post_id, offer_id: offer?.id ?? null, hook, rank, reasons, status: blocked ? "blocked" : "eligible", blocked_reason: blocked });
+      // the organic sentence stays apart from the paid one above
+      const rec = byPost.get(p.post_id) ?? null;
+      const standing: OrganicStanding = rec && !rec.deleted ? organicStanding(rec.signal, records.filter((x) => x.id !== rec.id && !x.deleted).map((x) => x.signal)) : { route: "explore", reason: NO_NUMBERS };
+      rank += organicPoints(standing);
+      reasons.push(organicSummary(rec?.signal.format ?? "other", standing));
+      const organic: StoredOrganic = {
+        signal: rec ? { ...rec.signal, reach: str(rec.signal.reach), engagements: str(rec.signal.engagements), saves: str(rec.signal.saves), shares: str(rec.signal.shares), clicks: str(rec.signal.clicks) } : null,
+        standing: standing.route === "ranked" ? { ...standing, reach: standing.reach.toString() } : standing,
+      };
+      const access = rec?.access ?? (p.page_id ? pageAccess.get(p.page_id) : undefined);
+      const blocked = access === "revoked" || access === "missing_permission" ? ORGANIC_ACCESS_LOST
+        : rec?.deleted ? ORGANIC_POST_DELETED
+        : !offer ? (p.cta_link ? `The post links to ${p.cta_link}, which is not an approved link of the offers in scope` : "The post has no link button to send people to the offer") : null;
+      rows.push({ key, source: "post", asset_id: p.asset_id, video_id: null, variant_id: null, post_id: p.post_id, offer_id: offer?.id ?? null, hook, rank, reasons, status: blocked ? "blocked" : "eligible", blocked_reason: blocked, organic });
     }
   }
 
   for (const r of rows) {
-    await db`insert into discovery_candidates (brand_id, key, source, asset_id, video_id, variant_id, post_id, offer_id, hook, rank, reasons, status, blocked_reason, updated_at)
-      values (${brandId}, ${r.key}, ${r.source}, ${r.asset_id}, ${r.video_id}, ${r.variant_id}, ${r.post_id}, ${r.offer_id}, ${r.hook}, ${r.rank}, ${db.json(r.reasons as never)}, ${r.status}, ${r.blocked_reason}, now())
-      on conflict (brand_id, key) do update set rank = excluded.rank, reasons = excluded.reasons, hook = excluded.hook, updated_at = now(),
+    await db`insert into discovery_candidates (brand_id, key, source, asset_id, video_id, variant_id, post_id, offer_id, hook, rank, reasons, status, blocked_reason, organic, updated_at)
+      values (${brandId}, ${r.key}, ${r.source}, ${r.asset_id}, ${r.video_id}, ${r.variant_id}, ${r.post_id}, ${r.offer_id}, ${r.hook}, ${r.rank}, ${db.json(r.reasons as never)}, ${r.status}, ${r.blocked_reason},
+        ${r.organic ? db.json(r.organic as never) : null}, now())
+      on conflict (brand_id, key) do update set rank = excluded.rank, reasons = excluded.reasons, hook = excluded.hook, organic = excluded.organic, updated_at = now(),
         -- the key names the variant, so this only fills a row stored before the column existed
         variant_id = coalesce(discovery_candidates.variant_id, excluded.variant_id),
         -- a candidate already being tested, tested or excluded keeps that status
@@ -208,13 +263,13 @@ export async function refreshCandidates(db: Db, brandId: string, s?: AutopilotSe
 export const offeredCandidate = (c: Pick<Candidate, "status">): boolean => c.status === "eligible";
 
 export async function rankedCandidates(db: Db, brandId: string, limit = 20): Promise<Candidate[]> {
-  return db<Candidate[]>`select id, key, source, asset_id, video_id, variant_id, post_id, offer_id, hook, rank::float as rank, reasons, status, blocked_reason
+  return db<Candidate[]>`select id, key, source, asset_id, video_id, variant_id, post_id, offer_id, hook, rank::float as rank, reasons, status, blocked_reason, organic
     from discovery_candidates where brand_id = ${brandId} and status in ('eligible', 'blocked') order by (status = 'eligible') desc, rank desc, updated_at desc limit ${limit}`;
 }
 
 /** The candidate row with this exact key (discovery_candidates.key), or null. */
 export async function candidateByKey(tx: Db, brandId: string, key: string): Promise<Candidate | null> {
-  const [c] = await tx<Candidate[]>`select id, key, source, asset_id, video_id, variant_id, post_id, offer_id, hook, rank::float as rank, reasons, status, blocked_reason
+  const [c] = await tx<Candidate[]>`select id, key, source, asset_id, video_id, variant_id, post_id, offer_id, hook, rank::float as rank, reasons, status, blocked_reason, organic
     from discovery_candidates where brand_id = ${brandId} and key = ${key}`;
   return c ?? null;
 }
@@ -225,6 +280,16 @@ export async function candidateByKey(tx: Db, brandId: string, key: string): Prom
  */
 export function postFingerprint(p: { ctaType: string | null; ctaLink: string | null; mediaType: string | null; videoId: string | null; message: string | null }): string {
   return createHash("sha256").update(JSON.stringify([p.ctaType, norm(p.ctaLink), p.mediaType, p.videoId, (p.message ?? "").slice(0, 2000)])).digest("hex");
+}
+
+/**
+ * A Page post's version from its own organic record. The fields map as the 10 PM run's live read maps the post Meta shows
+ * (toPagePost): a video is "video" with its video id, a photo or an album is "image" with no video id, anything else
+ * "other"; the button, its link and the text as stored. So an unchanged post fingerprints the same on both sides.
+ */
+export function organicPostVersion(o: { format: OrganicFormat; media_ref: string | null; caption: string | null; cta_type: string | null; cta_link: string | null }): string {
+  const mediaType = o.format === "video" ? "video" : o.format === "image" || o.format === "carousel" ? "image" : "other";
+  return `post:${postFingerprint({ ctaType: o.cta_type, ctaLink: o.cta_link, mediaType, videoId: o.format === "video" ? o.media_ref : null, message: o.caption })}`;
 }
 
 /** The prefix of a post's unversioned marker: its library row holds more than one post, so none has details of its own. */
@@ -242,11 +307,13 @@ export function versionComparable(v: string | null | undefined): boolean {
  * replaced or did not pass screening, the library row or the post is missing or unavailable): such a candidate is not offered.
  * A Drive file without a video and without a content hash falls back to its library row id, which never changes, so such
  * a version cannot show that the file was replaced.
- * A post whose library row holds more than one story key (an identical-bytes merge, an upload merge, a manual link) has no
- * stored details of its own: the row keeps whichever post the sync wrote last. Its version is the unversioned marker
- * `post:shared:<row id>` (SHARED_POST), which never shows a change: revalidation and the 10 PM run judge only whether
- * the post is still there, usable and fits the offer, never its fingerprint. The complete fix, a fingerprint from the
- * per-post records the organic sync stores, lands with the joined track.
+ * A post with its own organic record (organic_posts: one per post, whatever its library row holds) is versioned by that
+ * record's button, link, media and text, mapped exactly as the 10 PM run maps the post Meta shows (organicPostVersion and
+ * graph-adapter toPagePost): alone on its library row or sharing it alike. A record the organic sync marked deleted gives
+ * none. Without a record, a post alone on its row is versioned by the row's details; a post whose row holds more than one
+ * story key (an identical-bytes merge, an upload merge, a manual link) has no details of its own (the row keeps whichever
+ * post the sync wrote last) and gets the unversioned marker `post:shared:<row id>` (SHARED_POST), which never shows a
+ * change: revalidation and the 10 PM run then judge only whether the post is still there, usable and fits the offer.
  */
 export async function candidateVersion(tx: Db, brandId: string, c: Pick<Candidate, "source" | "asset_id" | "video_id" | "variant_id" | "post_id">): Promise<string | null> {
   if (c.source === "drive") {
@@ -271,6 +338,10 @@ export async function candidateVersion(tx: Db, brandId: string, c: Pick<Candidat
     where k.brand_id = ${brandId} and k.key_kind = 'story' and k.meta_key = ${c.post_id}
     order by (a.merged_into is null) desc, a.created_at limit 1`;
   if (!p || p.availability === "unavailable") return null;
+  const [o] = await tx<{ format: OrganicFormat; media_ref: string | null; caption: string | null; cta_type: string | null; cta_link: string | null; deleted_at: Date | null }[]>`
+    select format, media_ref, caption, cta_type, cta_link, deleted_at from organic_posts
+    where brand_id = ${brandId} and platform = 'facebook' and source_id = ${c.post_id} order by last_seen_at desc limit 1`;
+  if (o) return o.deleted_at ? null : organicPostVersion(o);
   if (p.stories > 1) return `${SHARED_POST}${p.id}`;
   const d = p.details ?? {};
   const s = (v: unknown) => (typeof v === "string" ? v : null);
@@ -559,7 +630,8 @@ async function createTest(tx: Db, s: AutopilotSettings, c: Candidate, o: { key: 
     destination = offer.approved_urls.find((u) => norm(u) === norm(src.ctaLink)) ?? null;
     sourceRef = src.postId;
   }
-  const assetName = c.asset_id ? (await tx<{ name: string }[]>`select name from library_assets where id = ${c.asset_id} and brand_id = ${s.brandId}`)[0]?.name ?? null : null;
+  // a stored fallback name carrying Meta's id is no name here (library/names.ts)
+  const assetName = c.asset_id ? ownAssetName((await tx<{ name: string }[]>`select name from library_assets where id = ${c.asset_id} and brand_id = ${s.brandId}`)[0]?.name) : null;
   const hypothesis = (o.standing ? o.hypothesis : undefined) ?? hypothesisFor({ source: c.source, name: assetName, hook: c.hook, offerName: offer.name, audienceName: (o.audience ?? BROAD).name });
   if (!pageId) throw new DiscoveryError(`The offer "${offer.name}" has no default Facebook Page`);
   if (!destination) throw new DiscoveryError(`No approved landing page of "${offer.name}" matches this creative`);

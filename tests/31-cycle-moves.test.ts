@@ -89,7 +89,7 @@ function input(o: {
 /** The hold that explains scaling room left over (shown whenever some of the scaling budget is unused). */
 const UNUSED = expect.objectContaining({ subject: "Scaling budget", category: "capacity" });
 
-const cands = (n: number): CandidateLine[] => Array.from({ length: n }, (_, k) => ({ key: `k${k + 1}`, sourceType: "drive", sourceRef: `v${k + 1}`, assetVersion: "asset:1", offerId: null, assetId: `asset_${k + 1}`, postId: null, name: `Creative ${k + 1}`, rank: k + 1, why: "Approved Drive creative, not tested yet", hypothesis: "h", audienceRef: "broad", audienceName: "a broad audience", funnel: "prospecting" }));
+const cands = (n: number): CandidateLine[] => Array.from({ length: n }, (_, k) => ({ key: `k${k + 1}`, sourceType: "drive", sourceRef: `v${k + 1}`, assetVersion: "asset:1", offerId: null, assetId: `asset_${k + 1}`, postId: null, name: `Creative ${k + 1}`, rank: k + 1, why: "Approved Drive creative, not tested yet", hypothesis: "h", audienceRef: "broad", audienceName: "a broad audience", funnel: "prospecting", route: "ranked", organic: null }));
 
 function test(o: Partial<TestLine> = {}): TestLine {
   return {
@@ -195,6 +195,40 @@ describe("allowed moves and the profit rule", () => {
       expect(h.moves).toEqual([]);
       expect(h.holds).toContainEqual(expect.objectContaining({ subject: "Creative 1", category: "authority", reason: expect.stringContaining("its identifier cannot be used safely") }));
     }
+  });
+
+  it("with three slots, two go to ranked candidates and one to an unseen post", () => {
+    const lines = [...cands(3), { ...cands(4)[3], key: "post:new:o1", route: "explore" as const, rank: 9 }];
+    expect(allowedMoves(input({ candidates: lines })).moves.map((m) => m.moveId)).toEqual(["launch_test:k1", "launch_test:k2", "launch_test:post:new:o1"]);
+  });
+
+  it("exploration never takes more than one slot in three; a slot either route cannot fill goes to the other, at the test amount", () => {
+    const explore = (n: number): CandidateLine[] => cands(n).map((c, k) => ({ ...c, key: `post:e${k + 1}:o1`, route: "explore" as const, rank: 10 + k,
+      organic: { score: null, reach: null, summary: "Organic: no numbers yet, so it is tried on the exploration route" } }));
+    const ids = (c: CandidateLine[], o: Parameters<typeof input>[0] = {}) => allowedMoves(input({ candidates: c, ...o })).moves.map((m) => m.moveId);
+    // two slots: none kept for exploration, so the ranked lines take both
+    expect(ids([...cands(3), ...explore(2)], { testDaily: 500 })).toEqual(["launch_test:k1", "launch_test:k2"]);
+    // only explore lines: they fill every slot; only ranked lines: the same
+    expect(ids(explore(4))).toEqual(["launch_test:post:e1:o1", "launch_test:post:e2:o1", "launch_test:post:e3:o1"]);
+    expect(ids(cands(4))).toEqual(["launch_test:k1", "launch_test:k2", "launch_test:k3"]);
+    // one ranked line: the other two slots go to explore lines
+    expect(ids([...cands(1), ...explore(3)])).toEqual(["launch_test:k1", "launch_test:post:e1:o1", "launch_test:post:e2:o1"]);
+    // the move carries the route and the organic line; its amount is the account's test amount whatever the route
+    const r = allowedMoves(input({ candidates: [...cands(2), ...explore(1)] }));
+    expect(r.moves.map((m) => [m.metrics.route, m.proposed.dailyBudgetMinor])).toEqual([["ranked", "30000"], ["ranked", "30000"], ["explore", "30000"]]);
+    expect(r.moves[2].metrics.organic).toEqual({ score: null, reach: null, summary: "Organic: no numbers yet, so it is tried on the exploration route" });
+    // the explore line left out today is listed next up, never a move
+    expect(allowedMoves(input({ candidates: [...cands(3), ...explore(2)] })).nextUp.map((n) => n.candidateKey)).toEqual(["k3", "post:e2:o1"]);
+  });
+
+  it("organic numbers never reach scaling, promotion or an increase", () => {
+    // the same scaling and test lines with and without a strongly ranked organic candidate: every non-launch move is identical
+    const base = { tests: [test({ state: "ready_to_scale", verdict: null })] };
+    const strong: CandidateLine = { ...cands(1)[0], key: "post:p1:o1", sourceType: "post", assetId: null, postId: "p1", route: "ranked", organic: { score: 100, reach: "4200", summary: "Organic: ahead of 100% of 3 videos from the last 30 days (reach 4,200, 3.1% clicked)" } };
+    const without = allowedMoves(input({ ...base, candidates: [] })).moves;
+    const withIt = allowedMoves(input({ ...base, candidates: [strong] })).moves.filter((m) => m.kind !== "launch_test");
+    expect(withIt).toEqual(without);
+    for (const m of withIt) expect(JSON.stringify(m)).not.toMatch(/organic|Organic/);
   });
 
   it("wrong currency gives no tests", () => {

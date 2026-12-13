@@ -102,3 +102,8 @@ begin
     end if;
   end loop;
 end $$;
+
+-- A launch candidate's organic standing (task J1): its own numbers and where it stands among comparable posts, or why it
+-- goes to the exploration route. Null for Drive creatives and for rows stored before it. Organic signal earns a test,
+-- never a budget.
+alter table discovery_candidates add column if not exists organic jsonb;

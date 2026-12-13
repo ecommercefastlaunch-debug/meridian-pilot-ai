@@ -7,6 +7,7 @@ import type { CycleAction } from "./authorization";
 import { manilaDate } from "./clock";
 import { calendarFrom, earliestStart, launchReason, START_REASON } from "./calendar";
 import { addDaysLocal, localDate } from "@/domain/slots";
+import { exploreSlots } from "@/autopilot/organic-rank";
 
 /**
  * What the noon plan may pick from. Pure and deterministic: the same evidence always gives the same
@@ -37,7 +38,10 @@ import { addDaysLocal, localDate } from "@/domain/slots";
  *     a pause; its first increase comes later, as for any ad set never raised;
  *   - launch the top-ranked candidates into fully funded test slots only, each with its calendar (calendar.ts): the earliest
  *     slot after tonight's run, its end (capped at the authorization's last day), the most it can spend and its next check;
- *     the ranked candidates beyond today's slots are listed as "next up" for tomorrow's slot, never as moves.
+ *     the ranked candidates beyond today's slots are listed as "next up" for tomorrow's slot, never as moves. One open
+ *     slot in three goes to the exploration route (posts with no organic numbers yet, too little reach or too few
+ *     comparable posts), so popularity never starves them; organic signal changes the order only, never a test's amount,
+ *     and nothing in scaling, promotion or increase review reads it;
  *
  * Conventions: `previous`, `proposed` and `metrics` hold bigint amounts as decimal strings (minor units)
  * so they can be stored as jsonb and sent over MCP as-is; `spendImpactMinor` stays a bigint and is the
@@ -186,6 +190,18 @@ export interface CandidateLine {
   audienceName: string;
   /** Prospecting or retargeting, never counted as one. */
   funnel: "prospecting" | "retargeting";
+  /**
+   * How it competes for a test slot: "ranked" by its rank, or "explore" (a post with no organic numbers yet, too little reach
+   * or too few comparable posts), which keeps one slot in three (exploreSlots). Drive creatives are ranked. An input read
+   * from JSON without it is ranked.
+   */
+  route: "ranked" | "explore";
+  /**
+   * A post's organic standing as the planner may read it: its score among comparable posts (null on the exploration route),
+   * its reach (null when it was not fetched, never 0) and one sentence. Never a caption, link or address. Null for Drive.
+   * Organic signal changes the order and the route only, never the amount of a test.
+   */
+  organic: { score: number | null; reach: string | null; summary: string } | null;
   /**
    * Revalidation only: the start the stored action holds (an owner may have moved it), so the action is re-derived on its own
    * calendar. Never set from evidence: a noon move always starts at the earliest slot.
@@ -768,7 +784,15 @@ export function allowedMoves(i: MovesInput): { moves: AllowedMove[]; holds: Hold
     const open = free > 0n ? free / testDaily : 0n;
     const unassigned = free - open * testDaily > 0n ? free - open * testDaily : 0n;
     const ranked = [...i.candidates].filter((x) => x.assetId || x.postId).sort((a, b) => a.rank - b.rank);
-    const picked = ranked.slice(0, Number(open));
+    // one slot in three is kept for the exploration route (new or unmeasured posts), each route by rank; a slot one route
+    // cannot fill goes to the other. The route decides who is tried, never how much: every test is at the test amount.
+    const explore = ranked.filter((x) => (x.route ?? "ranked") === "explore");
+    const byRank = ranked.filter((x) => (x.route ?? "ranked") !== "explore");
+    const slots = Number(open);
+    const rankedTake = Math.min(byRank.length, slots - Math.min(exploreSlots(slots), explore.length));
+    const exploreTake = Math.min(explore.length, slots - rankedTake);
+    const chosen = new Set([...byRank.slice(0, rankedTake), ...explore.slice(0, exploreTake)]);
+    const picked = ranked.filter((x) => chosen.has(x));
     const ledger = { allocationMinor: allocation.toString(), committedMinor: i.committedTestMinor.toString(), testDailyMinor: testDaily.toString(), openSlots: Number(open), unassignedMinor: unassigned.toString() };
     // the days its schedule window touches, as the cutoff's reservation will charge them
     const testDays = cash !== null && !("blocked" in cash) ? testWindowDays(i.testMaxDays, cash.daysToExpiry) : null;
@@ -814,14 +838,15 @@ export function allowedMoves(i: MovesInput): { moves: AllowedMove[]; holds: Hold
         priority: PRIORITY.launch_test + cd.rank,
         reason: launchReason({ name: cd.name, dailyMinor: testDaily, rank: cd.rank, why: cd.why, audienceName: broad ? null : cd.audienceName }, cal, c),
         // name, rank, why and the audience are kept so an owner's edit rebuilds the whole reason with the same builder
-        metrics: { rule: "test_slots", rank: cd.rank, why: cd.why, ...(broad ? {} : { audienceName: cd.audienceName, funnel: cd.funnel }), ...ledger, days: cal.days, startReason: START_REASON },
+        metrics: { rule: "test_slots", rank: cd.rank, why: cd.why, ...(broad ? {} : { audienceName: cd.audienceName, funnel: cd.funnel }), ...ledger, days: cal.days, startReason: START_REASON,
+          route: cd.route ?? "ranked", organic: cd.organic ?? null },
       }, cd.name);
       if (launched) { chargeCash(testDaily, testDays); offered++; }
     }
     // the next ranked candidates, for tomorrow's earliest slot: listed only, no action and no reservation (decision 16). A
     // calendar blocked by the authorization (today's slot, or a picked candidate's own start) blocks tomorrow's the same way
     const tomorrow = earliestStart(addDaysLocal(cycleDate, 1)).toISOString();
-    if (!blocked && calendarHeld.size === 0) for (const cd of ranked.slice(picked.length).filter((x) => (x.audienceRef ?? "broad") === "broad").slice(0, NEXT_UP_MAX)) nextUp.push({ candidateKey: cd.key, name: cd.name, rank: cd.rank, earliestStartAt: tomorrow });
+    if (!blocked && calendarHeld.size === 0) for (const cd of ranked.filter((x) => !chosen.has(x) && (x.audienceRef ?? "broad") === "broad").slice(0, NEXT_UP_MAX)) nextUp.push({ candidateKey: cd.key, name: cd.name, rank: cd.rank, earliestStartAt: tomorrow });
     if (ranked.length > picked.length) {
       hold("Testing", "capacity", `${ranked.length - picked.length} more candidate(s) wait for a funded test slot: ${fmt(i.committedTestMinor)} of the ${fmt(allocation)} testing budget is committed${offered ? ` and ${offered} new test(s) are offered` : ""}; ${fmt(unassigned)} is left, less than one ${fmt(testDaily)} test.`);
     }

@@ -54,7 +54,8 @@ export const CLAIMS_FAILED = "The copy no longer passes the claims check";
  * only when it can show a change: an empty one (an action stored before versions existed) never matches "any version"
  * and never removes by itself, a Drive file without a video or a content hash is versioned by its row id, which
  * never changes, so for it only "gone" can be told, not "changed", and a post whose library row holds other posts too
- * (SHARED_POST, then or now) has no details of its own to compare.
+ * and that has no organic record of its own (SHARED_POST, then or now) has no details of its own to compare; with an
+ * organic record it is compared like any post (candidateVersion).
  */
 export async function sourceCheck(tx: Db, brandId: string, c: Pick<Candidate, "source" | "asset_id" | "video_id" | "variant_id" | "post_id">, stored: string | null): Promise<string | null> {
   const version = await candidateVersion(tx, brandId, c);
@@ -202,6 +203,9 @@ async function judge(tx: Db, brandId: string, plan: PlanRow, all: PlanActionRow[
   // the version it was planned on, in the plan's order. An action stored before keys existed (no candidate key) is not
   // judged here and takes no room: the cutoff resolves it by the unique verified match or skips it (LEGACY_ACTION).
   const launches = mine.filter((a) => a.kind === "launch_test");
+  // the slot route each launch was planned on (its move's metrics, stored as the action's evidence), so it is re-derived in
+  // the same share of the slots
+  const routes = new Map((await tx<{ id: string; route: string | null }[]>`select id, evidence->>'route' as route from plan_actions where id = any(${launches.map((a) => a.id)})`).map((r) => [r.id, r.route]));
   const candidates: CandidateLine[] = [];
   const gone = new Map<string, string>(); // action id -> why its own candidate no longer qualifies
   const legacy = new Set<string>();
@@ -221,6 +225,8 @@ async function judge(tx: Db, brandId: string, plan: PlanRow, all: PlanActionRow[
       hypothesis: a.hypothesis ?? "",
       // the action's own audience (one stored before audiences is broad), so the re-derived move id is the stored one
       audienceRef: verdict.ref, audienceName: verdict.name, funnel: verdict.funnel,
+      // the route it was planned on (an action stored before routes is ranked), so it is re-derived in the same slot share
+      route: routes.get(a.id) === "explore" ? "explore" : "ranked", organic: null,
       // re-derived on its own reviewed start (the noon slot, or the one an owner chose), so its end is judged like with like
       ...(a.startAt && a.endAt ? { startAt: a.startAt } : {}),
     });

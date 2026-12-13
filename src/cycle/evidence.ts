@@ -13,6 +13,8 @@ import { loadPromotedMediaBuyerSkill } from "@/audience/skill";
 import { activeAuthorization, type CycleAction, type CycleAuthorization } from "./authorization";
 import { allowedMoves, envelopes, type AllowedMove, type CandidateLine, type Hold, type MovesInput, type NextUp, type ScalingLine, type StopInput, type TestLine } from "./moves";
 import { manilaDate } from "./clock";
+import { organicSummary, type OrganicStanding } from "@/autopilot/organic-rank";
+import { neutralAssetName, ownAssetName } from "@/library/names";
 import { BROAD, nextAudience, secondAudienceAllowed, taken, type AudienceOption } from "./audiences";
 import { EVENT_ACTION_TYPE } from "@/domain/measurement";
 import { baselineWindow, latestIncrease, readBudgetMinor } from "./increases";
@@ -101,7 +103,11 @@ export interface DecisionEvidence {
    */
   funnels: Record<"prospecting" | "retargeting", { tests: number; spendMinor: string; purchases: number }>;
   ledger: { allocationMinor: string; allocation: string; committedMinor: string; committed: string; testDailyMinor: string | null; openSlots: number; unassignedMinor: string; unassigned: string };
-  candidates: Array<{ key: string; sourceType: "drive" | "post"; assetId: string | null; postId: string | null; name: string; rank: number; why: string }>;
+  /**
+   * route: "ranked" or "explore" (the slot route); organic: a post's score, reach (null when not fetched) and one sentence,
+   * never a caption beyond its hook, a link or a Meta address; null for Drive.
+   */
+  candidates: Array<{ key: string; sourceType: "drive" | "post"; assetId: string | null; postId: string | null; name: string; rank: number; why: string; route: "ranked" | "explore"; organic: CandidateLine["organic"] }>;
   /** Ranked candidates beyond today's open test slots (at most 5), for tomorrow's earliest slot. Information only: never a move. */
   nextUp: NextUp[];
   priorLessons: Array<{ kind: string; when: string; outcome: string; lesson: string }>;
@@ -125,6 +131,18 @@ const clean = (t: string) => t.replace(/\S*@\S*/g, "[removed]").replace(/\+?\d{2
 
 interface AdsetRow { meta_id: string; campaign_meta_id: string | null; name: string; status: string | null; daily_budget_minor: bigint | null; management: string; end_time: Date | null }
 interface ChangeRow { id: string; target_meta_id: string; action: string; executed_at: Date }
+
+/**
+ * A candidate's slot route and the organic line the planner may read: its score, its reach (null when not fetched, never 0)
+ * and one sentence built from numbers only. Drive creatives, and rows stored before organic standings, are ranked with none.
+ */
+function organicLine(c: Pick<Candidate, "source" | "organic">): Pick<CandidateLine, "route" | "organic"> {
+  const o = c.source === "post" ? c.organic ?? null : null;
+  if (!o) return { route: "ranked", organic: null };
+  const st = o.standing;
+  const standing: OrganicStanding = st.route === "ranked" ? { ...st, reach: BigInt(st.reach) } : st;
+  return { route: st.route, organic: { score: st.route === "ranked" ? st.score : null, reach: o.signal?.reach ?? null, summary: organicSummary(o.signal?.format ?? "other", standing) } };
+}
 
 /** The deterministic inputs for allowedMoves, plus what the bundle shows around them. */
 async function collect(tx: Db, brandId: string, adAccountId: string, now: Date) {
@@ -346,7 +364,7 @@ async function collect(tx: Db, brandId: string, adAccountId: string, now: Date) 
   type Ranked = Candidate & { version: string; ref: string; audience: AudienceOption };
   const ranked: Ranked[] = [];
   const offeredNow = (await rankedCandidates(tx, brandId, 200)).filter(offeredCandidate);
-  const testingNow = !secondAudienceAllowed(auth) ? [] : await tx<Candidate[]>`select id, key, source, asset_id, video_id, variant_id, post_id, offer_id, hook, rank::float as rank, reasons, status, blocked_reason
+  const testingNow = !secondAudienceAllowed(auth) ? [] : await tx<Candidate[]>`select id, key, source, asset_id, video_id, variant_id, post_id, offer_id, hook, rank::float as rank, reasons, status, blocked_reason, organic
     from discovery_candidates c where brand_id = ${brandId} and status = 'testing'
       and exists (select 1 from discovery_tests t where t.candidate_id = c.id and t.ad_account_meta_id = ${adAccountId} and t.audience_ref = 'broad' and t.state = any(${[...OPEN_STATES]}))`;
   for (const c of [...offeredNow, ...testingNow].sort((a, b) => b.rank - a.rank || a.key.localeCompare(b.key))) {
@@ -357,14 +375,17 @@ async function collect(tx: Db, brandId: string, adAccountId: string, now: Date) 
     const version = ref ? await candidateVersion(tx, brandId, c) : null;
     if (ref && version) ranked.push({ ...c, version, ref, audience });
   }
-  const assetNames = new Map((await tx<{ id: string; name: string }[]>`
-    select id, name from library_assets where id = any(${ranked.map((c) => c.asset_id).filter((x): x is string => !!x)})`).map((r) => [r.id, r.name]));
+  // a stored fallback name carrying Meta's id ("Video <id>", library/sync.ts) is never shown: the hook, else a neutral name
+  const assetRows = new Map((await tx<{ id: string; name: string | null; kind: string; at: Date | null }[]>`
+    select id, name, kind, coalesce(meta_created_at, created_at) as at from library_assets where id = any(${ranked.map((c) => c.asset_id).filter((x): x is string => !!x)})`).map((r) => [r.id, r]));
+  const assetNames = new Map([...assetRows].flatMap(([id, r]) => { const n = ownAssetName(r.name); return n ? [[id, n] as const] : []; }));
+  const neutral = (c: Candidate) => { const r = c.asset_id ? assetRows.get(c.asset_id) : undefined; return neutralAssetName(r?.kind ?? (c.source === "post" ? "post" : null), r?.at ?? null); };
   const offerNames = new Map((await tx<{ id: string; name: string }[]>`
     select id, name from offers where brand_id = ${brandId} and id = any(${[...new Set(ranked.map((c) => c.offer_id).filter((x): x is string => !!x))]})`).map((r) => [r.id, r.name]));
   const candidates: CandidateLine[] = ranked.map((c, k) => ({
     key: c.key, sourceType: c.source, sourceRef: c.ref, assetVersion: c.version, offerId: c.offer_id,
     assetId: c.source === "drive" ? c.asset_id : null, postId: c.source === "post" ? c.post_id : null,
-    name: clip(clean((c.asset_id && assetNames.get(c.asset_id)) || c.hook || c.key), 120), rank: k + 1, why: clip(clean((c.reasons ?? []).join("; ")), LESSON_MAX),
+    name: clip(clean((c.asset_id && assetNames.get(c.asset_id)) || c.hook || neutral(c)), 120), rank: k + 1, why: clip(clean((c.reasons ?? []).join("; ")), LESSON_MAX),
     // the server's own sentence from the candidate's fields (createTest stores the same on the test), never the model's. It names
     // the creative as its card does (the asset's name, else its hook), never by an internal id; each untrusted part is cleaned
     // and bounded on its own, so the sanitizer never reads across the words the server writes around them
@@ -373,6 +394,7 @@ async function collect(tx: Db, brandId: string, adAccountId: string, now: Date) 
       offerName: part(c.offer_id ? offerNames.get(c.offer_id) ?? null : null, 80) ?? "the offer", audienceName: part(c.audience.name, 80) ?? "a broad audience",
     }), LESSON_MAX),
     audienceRef: c.audience.ref, audienceName: c.audience.name, funnel: c.audience.funnel,
+    ...organicLine(c),
   }));
 
   // ---------------------------------------------------------------- authority
@@ -521,7 +543,7 @@ export async function decisionEvidence(tx: Db, brandId: string, adAccountId: str
       allocationMinor: allocation.toString(), allocation: fmt(allocation), committedMinor: input.committedTestMinor.toString(), committed: fmt(input.committedTestMinor),
       testDailyMinor: testDaily?.toString() ?? null, openSlots: open, unassignedMinor: unassigned.toString(), unassigned: fmt(unassigned),
     },
-    candidates: c.candidates.map((x) => ({ key: x.key, sourceType: x.sourceType, assetId: x.assetId, postId: x.postId, name: x.name, rank: x.rank, why: x.why })),
+    candidates: c.candidates.map((x) => ({ key: x.key, sourceType: x.sourceType, assetId: x.assetId, postId: x.postId, name: x.name, rank: x.rank, why: x.why, route: x.route, organic: x.organic })),
     nextUp: r.nextUp,
     priorLessons,
     skill: { version: skill.version, guidance: clip(body, GUIDANCE_MAX) },

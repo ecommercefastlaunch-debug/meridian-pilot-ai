@@ -539,8 +539,10 @@ async function runLaunch(c: RunCtx, a: PlanActionRow, markSent: () => void): Pro
     }
     if (!pre.sent) {
       if ("missing" in livePost) return settle(a, { status: "skipped", reason: POST_GONE });
-      // the post as Meta shows it now must be the post planned (an action stored before versions existed, or planned on a post
-      // whose library row holds other posts too, has no version to compare: only its existence and fit are judged)
+      // the post as Meta shows it now must be the post planned. A post with its own organic record was versioned from it with
+      // the same mapping (organicPostVersion), alone on its library row or sharing it. An action stored before versions
+      // existed, or planned on a post sharing its row with no organic record (SHARED_POST), has no version to compare:
+      // only its existence and fit are judged
       const now = `post:${postFingerprint({ ctaType: livePost.ctaType ?? null, ctaLink: livePost.ctaLink ?? null, mediaType: livePost.mediaType, videoId: livePost.videoId, message: livePost.message })}`;
       if (versionComparable(a.assetVersion) && now !== a.assetVersion) return settle(a, { status: "skipped", reason: SOURCE_CHANGED });
     }

@@ -4,6 +4,7 @@ import { audit, raiseAlert } from "@/domain/audit";
 import { appNow } from "@/lib/clock";
 import { formatMoney } from "@/lib/money";
 import { manilaStamp } from "./clock";
+import { ownAssetName } from "@/library/names";
 import { loadPolicyVersion, savePolicyVersion, type PolicyInput } from "@/domain/policy";
 
 /**
@@ -198,7 +199,7 @@ export async function scheduledCommitments(tx: Db, brandId: string, adAccountId:
     where t.brand_id = ${brandId} and t.ad_account_meta_id = ${adAccountId} and t.state in ('scheduled', 'unknown') and i.slot_start > ${now}
     order by i.slot_start, t.id`;
   return rows.map((r) => ({
-    testId: r.id, name: shownName(r.asset_name) ?? shownName(r.adset_name) ?? `a test starting ${manilaStamp(new Date(r.slot_start))}`, adsetMetaId: r.adset_meta_id,
+    testId: r.id, name: shownName(ownAssetName(r.asset_name)) ?? shownName(r.adset_name) ?? `a test starting ${manilaStamp(new Date(r.slot_start))}`, adsetMetaId: r.adset_meta_id,
     startAt: new Date(r.slot_start), endAt: r.slot_end ? new Date(r.slot_end) : null, dailyMinor: BigInt(r.daily_budget_minor), currency: r.currency,
     audienceRef: r.audience_ref, mayBeOnMeta: r.state === "unknown",
   }));
