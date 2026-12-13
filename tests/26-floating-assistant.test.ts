@@ -7,7 +7,7 @@ import { FixtureDriveClient } from "@/drive/fixture";
 import { createGoogleConnection } from "@/drive/inbox";
 import { createFolderBatch } from "@/launch/batch";
 import { setAgentProvider } from "@/agents/llm";
-import { ask, confirmAction, type ChatContext } from "@/autopilot/chat";
+import { ask, confirmAction, NOT_RUNNING_TITLE, tonightCard, type ChatContext } from "@/autopilot/chat";
 import { saveEconomics } from "@/autopilot/economics";
 import { getSettings, saveSettings } from "@/autopilot/settings";
 import { advanceTests, refreshCandidates, startTests, DiscoveryError } from "@/autopilot/discovery";
@@ -334,8 +334,32 @@ describe("tonight's plan and held today, built by the server (D22)", () => {
       expect(card!.strip).toBe("Tonight: +PHP 300/day in 2 actions · you can veto until 10:00 PM (1 h 30 min) · PHP 300/day held");
       const top = await sys((tx) => autopilotTop(tx, brand, at(D, "20:30"), true));
       expect(card!.strip).toBe(top.lines.find((l) => l.accountId === ACCT)!.text);
+      // fix round: the card lists what will run (as many as the strip counts), then what will not, in the page's words
+      expect(card!.actions.map((a) => a.href)).toEqual(actionIds.slice(0, 2).map((id) => `/b/${brand}/autopilot#act-${id}`));
+      expect(card!.notRunningTitle).toBe(NOT_RUNNING_TITLE);
+      expect(card!.notRunning).toEqual([{ text: "Raise the daily budget of Tonight winner: PHP 1,000/day → PHP 1,050/day", state: "Disapproved", href: `/b/${brand}/autopilot#act-${actionIds[2]}` }]);
     } finally {
       await db()`update plan_actions set review_status = 'pending' where id = ${actionIds[2]}`;
+    }
+  });
+
+  it("fix round: with the cycle paused nothing is listed as running, and the strip says nothing runs", async () => {
+    await db()`update cycle_settings set enabled = false where brand_id = ${brand}`;
+    try {
+      const card = await sys((tx) => tonightCard(tx, brand, at(D, "20:30"), true));
+      expect(card.strip).toBe("Tonight: nothing runs · Not live · PHP 300/day held");
+      expect(card.actions).toEqual([]);
+      expect(card.notRunning.map((a) => a.state)).toEqual(["Not live", "Not live", "Not live"]);
+    } finally {
+      await db()`update cycle_settings set enabled = true where brand_id = ${brand}`;
+    }
+    // an action whose change has no words (no stored previous budget) gets no trailing colon
+    await db()`update plan_actions set previous = null where id = ${actionIds[0]}`;
+    try {
+      const card = await sys((tx) => tonightCard(tx, brand, at(D, "20:30"), true));
+      expect(card.actions[0].text).toBe("Raise the daily budget of Tonight winner");
+    } finally {
+      await db()`update plan_actions set previous = ${db().json({ dailyBudgetMinor: String(PHP(1000)) } as never)} where id = ${actionIds[0]}`;
     }
   });
 

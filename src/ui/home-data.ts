@@ -1,7 +1,7 @@
 import type { Db } from "@/lib/db";
 import { addDaysLocal } from "@/domain/slots";
 import { manilaAt, manilaDate } from "@/cycle/clock";
-import { shortDate } from "@/cycle/format";
+import { perDay, shortDate } from "@/cycle/format";
 import { currentPlans } from "@/cycle/plans";
 import { dateRange, LAST_CHANGE_YOU, ownerNumbers, VERIFIED_LABEL, verifiedProfit, type LastChange, type OwnerNumbers, type VerifiedProfit, type Window } from "@/cycle/numbers";
 import { savepoint } from "@/cycle/records";
@@ -17,7 +17,7 @@ export const HOME_BUTTON = { see: "See today's plan", review: "Review today's pl
 export const LAST_CHANGE_LABEL = "Last change";
 export const ROOM_LEFT_LABEL = "Room left today";
 /** Each account block's figures are that account's whole total (chosen here, plain words). */
-export const ACCOUNT_TOTAL = "Account total: everything this account runs, prospecting and retargeting together";
+export const ACCOUNT_TOTAL = "Account total (prospecting and retargeting)";
 /** A Home block that could not be read (the rest of Home stands). */
 export const HOME_UNREADABLE = "Could not be read";
 /** No change has run or been seen yet (chosen here). */
@@ -58,6 +58,19 @@ export function verifiedTitle(v: VerifiedProfit, allAccounts: boolean): string {
   return [VERIFIED_LABEL, allAccounts ? `all ${v.currency} accounts` : null, v.covered ? dateRange(v.covered) : null].filter(Boolean).join(", ");
 }
 
+/**
+ * The verified line's title for the accounts asked about (Home and the chat both call this): the brand's figure for that currency
+ * is "all <currency> accounts" when the brand has more accounts in that currency (`granted`) than are asked about (`chosen`).
+ */
+export function verifiedScopeTitle(v: VerifiedProfit, granted: Array<{ meta_id: string; currency: string | null }>, chosen: string[]): string {
+  const inCurrency = granted.filter((a) => a.currency === v.currency);
+  return verifiedTitle(v, inCurrency.length > inCurrency.filter((a) => chosen.includes(a.meta_id)).length);
+}
+
+/** Room left today as Home prints it: the amount per day, else the reader's own reason. */
+export const roomLeftShown = (n: Pick<OwnerNumbers, "roomLeftMinor" | "roomLeftReason" | "currency">) =>
+  n.roomLeftMinor !== null ? perDay(n.roomLeftMinor, n.currency) : n.roomLeftReason ?? HOME_UNREADABLE;
+
 export interface HomeVerified { row: VerifiedProfit; title: string }
 
 /**
@@ -67,7 +80,7 @@ export interface HomeVerified { row: VerifiedProfit; title: string }
  * throws is contained: it says "Could not be read" and the error's class is logged (no data). Throws for an account that is
  * not the brand's (the reader's own check), before any block is built.
  */
-export async function homeBlocks(tx: Db, brandId: string, accountIds: string[], now: Date, window: Window = lastSevenDays(now)): Promise<{ blocks: HomeBlock[]; verified: HomeVerified[]; button: { label: string; href: string } }> {
+export async function homeBlocks(tx: Db, brandId: string, accountIds: string[], now: Date, window: Window = lastSevenDays(now)): Promise<{ blocks: HomeBlock[]; verified: HomeVerified[]; verifiedError: string | null; button: { label: string; href: string } }> {
   const today = manilaDate(now);
   const plans = await currentPlans(tx, brandId, today);
   const [cut] = await tx<{ finished_at: Date | null }[]>`
@@ -98,13 +111,16 @@ export async function homeBlocks(tx: Db, brandId: string, accountIds: string[], 
   const button = buttons.find((b) => b.label === HOME_BUTTON.review) ?? (buttons.length && buttons.every((b) => b.label === HOME_BUTTON.ran) ? buttons[0] : homeButton(null, now, brandId));
   const currencies = new Set(blocks.map((b) => b.numbers?.currency).filter((c): c is string => !!c));
   let verified: HomeVerified[] = [];
+  let verifiedError: string | null = null;
   if (blocks.length) {
     try {
       const rows = (await savepoint(tx, (sp) => verifiedProfit(sp, brandId, window, now))).filter((v) => currencies.has(v.currency));
-      verified = rows.map((row) => ({ row, title: verifiedTitle(row, accounts.filter((a) => a.currency === row.currency).length > accountIds.filter((id) => accounts.find((a) => a.meta_id === id)?.currency === row.currency).length) }));
+      verified = rows.map((row) => ({ row, title: verifiedScopeTitle(row, accounts, accountIds) }));
     } catch (e) {
+      // the line stays, saying it could not be read (never a vanished block)
       log.warn("home: a block could not be read", { block: "verified", error: (e as Error)?.constructor?.name ?? "unknown" });
+      verifiedError = HOME_UNREADABLE;
     }
   }
-  return { blocks, verified, button };
+  return { blocks, verified, verifiedError, button };
 }

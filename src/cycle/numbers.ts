@@ -45,8 +45,22 @@ export function notFinalLine(rest: Window, notFinalDays: string[]): string {
   const verb = (n: number) => (n === 1 ? "is" : "are");
   const restDays = daysOf(rest.from, rest.to);
   if (restDays.every((x) => d.includes(x))) return `${dateRange(rest)} ${verb(restDays.length)} not final yet`;
-  const list = d.length > 3 ? dateRange({ from: d[0], to: d[d.length - 1] }) : d.map(shortDate).join(", ");
-  return `${dateRange(rest)} ${verb(restDays.length)} left out: ${list} ${verb(d.length)} not final yet`;
+  return `${dateRange(rest)} ${verb(restDays.length)} left out: ${dayList(d)} ${verb(d.length)} not final yet`;
+}
+
+/**
+ * Days named truthfully, Manila style: each run of consecutive days as one range, single days alone, in order:
+ * "Dec 8, Dec 10, Dec 12 to Dec 13" (never "Dec 8 to Dec 13" when Dec 9 and Dec 11 are fine).
+ */
+export function dayList(days: string[]): string {
+  const d = [...new Set(days)].sort();
+  const runs: Array<[string, string]> = [];
+  for (const x of d) {
+    const last = runs[runs.length - 1];
+    if (last && addDaysLocal(last[1], 1) === x) last[1] = x;
+    else runs.push([x, x]);
+  }
+  return runs.map(([from, to]) => dateRange({ from, to })).join(", ");
 }
 export const NEEDS_ORDERS = "Needs your order records";
 /** Order records are in, but payment tracking is not healthy (chosen here). */
@@ -58,11 +72,9 @@ export const needsCosts = (offer: string) => `Needs costs for ${untrustedText(of
 export const needsRealCosts = (offer: string) => `${needsCosts(offer)}: tick "These costs are real (any may be zero)" under "What an order is worth" in Autopilot's Setup`;
 /** Settings' payment fees and cost per sale are not entered for the offer: names that page, as the menu labels it. */
 export const needsCostEntries = (offer: string) => `${needsCosts(offer)}: enter its payment fees and cost per sale in Settings, "Costs and margin"`;
-/** A window day whose ad spend is not final yet (or was never read): the dates, Manila style; a long list as "<first> to <last>". */
+/** A window day whose ad spend is not final yet (or was never read): the dates, Manila style, runs of days as ranges (`dayList`). */
 export function needsSpend(days: string[]): string {
-  const d = [...new Set(days)].sort();
-  const dates = d.length > 3 ? `${shortDate(d[0])} to ${shortDate(d[d.length - 1])}` : d.map(shortDate).join(", ");
-  return `Needs complete ad spend for ${dates}`;
+  return `Needs complete ad spend for ${dayList(days)}`;
 }
 /** The accounts of one currency keep their days in different time zones, so orders cannot be cut to the same days. */
 export const NEEDS_ONE_TZ = "Needs accounts in one time zone";

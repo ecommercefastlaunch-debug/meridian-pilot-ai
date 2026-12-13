@@ -13,7 +13,7 @@ type Cards =
   | { kind: "candidates"; items: Array<{ assetId: string | null; name: string; source: string; hook: string | null; rank: number; evidence: string[]; href: string }> }
   | { kind: "activity"; account: string | null; items: Array<{ at: string; text: string; outcome: string; href: string }> }
   | { kind: "routines"; items: Array<{ id: string; summary: string; account: string; status: string; perTest: string | null; nextRunAt: string | null; lastRunAt: string | null; lastResult: { note?: string | null; started?: number; queued?: number } | null }> }
-  | { kind: "tonight"; title: string; strip: string; actions: Array<{ text: string; href: string }> }
+  | { kind: "tonight"; title: string; strip: string; actions: Array<{ text: string; href: string }>; notRunning?: Array<{ text: string; state: string; href: string }>; notRunningTitle?: string }
   | { kind: "held"; title: string; groups: Array<{ title: string; items: string[] }> };
 
 /**
@@ -427,6 +427,17 @@ function CardsView({ cards }: { cards: Cards }) {
               return <li key={a.href} className="break-words">{href ? <Link href={href} className="text-steel underline">{a.text}</Link> : a.text}</li>;
             })}
           </ul>
+        ) : null}
+        {cards.notRunning?.length ? (
+          <>
+            <p className="mt-2 font-medium">{cards.notRunningTitle}</p>
+            <ul className="mt-1 space-y-1 text-ink-soft">
+              {cards.notRunning.map((a) => {
+                const href = actionHref(a.href);
+                return <li key={a.href} className="break-words">{href ? <Link href={href} className="text-steel underline">{a.text}</Link> : a.text}: {a.state}</li>;
+              })}
+            </ul>
+          </>
         ) : null}
       </div>
     );

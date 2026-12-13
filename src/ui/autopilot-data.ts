@@ -382,6 +382,10 @@ export interface StripLine {
   /** Tonight's figures, live from the stored plan (`tonight`); null when the account has no plan today. */
   tonight: { deltaMinor: bigint; actions: number; vetoUntil: Date | null; heldMinor: bigint } | null;
   text: string;
+  /** The plan's state (`planState`; "ran" after the run; null without a plan): the page counts down only a line in "review". */
+  state: string | null;
+  /** The line as the Autopilot page prints it: as `text`, without the time left that the page counts live beside it. */
+  pageText: string;
 }
 
 /** A block of Home or Autopilot that could not be read (its own words; the rest of the page stands). */
@@ -407,12 +411,14 @@ export async function autopilotTop(tx: Db, brandId: string, now: Date, owner: bo
     select finished_at from cycle_runs where brand_id = ${brandId} and routine = 'cutoff' and slot >= ${manilaAt(today, "00:00")} and slot < ${manilaAt(today, "24:00")}
     order by started_at desc limit 1`;
   const lines: StripLine[] = [];
+  // the cycle's state once for the request (the cutoff's own rule: records.ts `tonight`)
+  const cycle = await cycleState(tx, brandId, now);
   for (const id of accountIds) {
     const base = { accountId: id, name: nameOf(id), currency: facts.find((f) => f.meta_id === id)?.currency || "" };
     try {
-      const t = await savepoint(tx, (sp) => tonightOf(sp, brandId, id, now, today));
+      const t = await savepoint(tx, (sp) => tonightOf(sp, brandId, id, now, today, { state: cycle }));
       const currency = t.currency || base.currency;
-      if (!t.planId) { lines.push({ ...base, currency, tonight: null, text: t.noPlanReason ?? NO_PLAN_YET }); continue; }
+      if (!t.planId) { const text = t.noPlanReason ?? NO_PLAN_YET; lines.push({ ...base, currency, tonight: null, text, state: null, pageText: text }); continue; }
       const tonight = { deltaMinor: t.deltaMinor, actions: t.actions, vetoUntil: t.vetoUntil, heldMinor: t.heldMinor };
       const held = owner ? t.heldMinor : 0n;
       const p = plans.find((x) => x.id === t.planId) ?? plans.find((x) => x.adAccountMetaId === id);
@@ -420,14 +426,16 @@ export async function autopilotTop(tx: Db, brandId: string, now: Date, owner: bo
       if (p && (p.status === "done" || finished)) {
         const ran = t.recordKeys.filter((k) => k.startsWith("cycle:")).length;
         const notRun = t.recordKeys.filter((k) => k.startsWith("cycle-not:")).length;
-        lines.push({ ...base, currency, tonight, text: afterRunStrip(ranNotice({ ...p, cutoffFinishedAt: finished }), { ran, notRun, heldMinor: held }, currency) });
+        const text = afterRunStrip(ranNotice({ ...p, cutoffFinishedAt: finished }), { ran, notRun, heldMinor: held }, currency);
+        lines.push({ ...base, currency, tonight, text, state: "ran", pageText: text });
         continue;
       }
-      const state = p ? planState(p, now, today, t.live) : "draft";
-      lines.push({ ...base, currency, tonight, text: stripForState(state, { ...tonight, heldMinor: held }, currency, now, manilaAt(today, "20:00")) });
+      const state = p ? planState(p, now, today, t.live) : t.live ? "draft" : "not_live";
+      const strip = (liveCountdown: boolean) => stripForState(state, { ...tonight, heldMinor: held }, currency, now, manilaAt(today, "20:00"), { liveCountdown });
+      lines.push({ ...base, currency, tonight, text: strip(false), state, pageText: strip(state === "review") });
     } catch (e) {
       log.warn("autopilot: a strip line could not be read", { block: "tonight", error: (e as Error)?.constructor?.name ?? "unknown" });
-      lines.push({ ...base, tonight: null, text: BLOCK_UNREADABLE });
+      lines.push({ ...base, tonight: null, text: BLOCK_UNREADABLE, state: null, pageText: BLOCK_UNREADABLE });
     }
   }
   return { lines, source: await sourceLine(tx, brandId, accountIds, now) };

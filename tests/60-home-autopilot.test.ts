@@ -1,4 +1,4 @@
-import { afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { db, sys } from "./helpers";
 import { at, baseAuthorization, cycleBrand, cycleSeed, secondAccount, setNow, stampSync } from "./cycle-helpers";
 import { saveCycleAuthorization } from "@/cycle/authorization";
@@ -15,8 +15,21 @@ import { NEEDS_ORDERS, VERIFIED_LABEL, estLabel, ownerNumbers, verifiedProfit } 
 import { CYCLE_TOOLS } from "@/mcp/cycle-tools";
 import { ACCOUNT_TOTAL, HOME_BUTTON, LAST_CHANGE_LABEL, ROOM_LEFT_LABEL, homeBlocks, homeButton, lastChangeText, verifiedTitle } from "@/ui/home-data";
 import { autopilotTop, heldToday, loadCycle, metaPicture } from "@/ui/autopilot-data";
-import { HELD_TODAY, HOLD_GROUP, REVIEW_PLAN, countdown, tonightStrip, verdictLine } from "@/ui/cycle/labels";
+import { HELD_TODAY, HOLD_GROUP, REVIEW_PLAN, UNPUBLISHED, countdown, planState, tonightStrip, verdictLine } from "@/ui/cycle/labels";
 import { thumbImgAttrs } from "@/ui/thumb-img";
+import { dayList, needsSpend, notFinalLine } from "@/cycle/numbers";
+import { HOME_UNREADABLE } from "@/ui/home-data";
+import type { Db } from "@/lib/db";
+
+/** Fix round: with the fault set, the verified reader runs a statement the database refuses; otherwise the real reader runs. */
+const fault = vi.hoisted(() => ({ verified: false }));
+vi.mock("@/cycle/numbers", async (orig) => {
+  const real = await orig<typeof import("@/cycle/numbers")>();
+  return { ...real, verifiedProfit: async (tx: Db, ...rest: Parameters<typeof real.verifiedProfit> extends [unknown, ...infer R] ? R : never) => {
+    if (fault.verified) await tx`select 1 / 0`;
+    return real.verifiedProfit(tx, ...rest);
+  } };
+});
 
 /**
  * Home and Autopilot answer first (D18, D21), proven through their data loaders on synthetic data and a fake clock: the strip
@@ -179,6 +192,51 @@ describe("the strip at the top of Autopilot", () => {
       await db()`update cycle_settings set enabled = true where brand_id = ${brand}`;
       await db()`update autopilot_settings set status = 'running' where brand_id = ${brand}`;
     }
+  });
+
+  it("fix round: a draft never promises a run when the cycle is paused, after 8 PM, or with no review open", async () => {
+    // a draft at 3 PM with the cycle paused: nothing runs (never "review opens at 8:00 PM")
+    await plan({ status: "draft" });
+    await db()`update daily_plans set published_at = null, review_closes_at = null where brand_id = ${brand}`;
+    await db()`update cycle_settings set enabled = false where brand_id = ${brand}`;
+    try {
+      const [paused] = await strip(at(D, "15:00"));
+      expect(paused.text).toBe("Tonight: nothing runs · Not live");
+      expect(paused.state).toBe("not_live");
+    } finally {
+      await db()`update cycle_settings set enabled = true where brand_id = ${brand}`;
+    }
+    // a draft still unpublished at 9 PM: the 10 PM run never sends a draft, so the strip says so plainly
+    const [late] = await strip(at(D, "21:00"));
+    expect(late.text).toBe(`Tonight: nothing runs · ${UNPUBLISHED}`);
+    expect(UNPUBLISHED).toBe("The plan was not published for review, so nothing from it runs tonight");
+    expect(planState({ status: "draft", cycleDate: D } as never, at(D, "21:00"), D, true)).toBe("unpublished");
+  });
+
+  it("fix round: a hold of a group this reader does not know is still counted, as other", async () => {
+    await plan();
+    await hold(A, "economics", "Home answer winner", "Costly.", PHP(100));
+    await hold("demo_ha_other", "some_new_group", "Another", "Held for a reason from a newer version.", null);
+    const t = await sys((tx) => tonight(tx, brand, acct, at(D, "20:30")));
+    expect(t.holdCounts).toEqual({ economics: 1, evidence: 0, capacity: 0, authority: 0, other: 1 });
+  });
+
+  it("fix round: between 8 and 10 PM a plan that is not live has no countdown; a plan open for review has the one live countdown", async () => {
+    await publishedPlan();
+    await db()`update cycle_settings set enabled = false where brand_id = ${brand}`;
+    try {
+      const [line] = await strip(at(D, "20:48"));
+      expect(line.state).toBe("not_live_review");
+      expect(line.text).toBe("Tonight: nothing runs · Not live");
+      expect(line.pageText).not.toMatch(/min|veto/);
+    } finally {
+      await db()`update cycle_settings set enabled = true where brand_id = ${brand}`;
+    }
+    const [open] = await strip(at(D, "20:48"));
+    expect(open.state).toBe("review");
+    // Home and the chat keep the time left in words; the page counts it live beside the line and keeps the absolute time
+    expect(open.text).toBe("Tonight: +PHP 600/day in 3 actions · you can veto until 10:00 PM (1 h 12 min)");
+    expect(open.pageText).toBe("Tonight: +PHP 600/day in 3 actions · you can veto until 10:00 PM");
   });
 
   it("after the 10 PM run the strip says what ran, from the stored records", async () => {
@@ -349,13 +407,33 @@ describe("Home", () => {
     const n = await sys((tx) => ownerNumbers(tx, brand, acct, blocks[0].numbers!.window, now));
     expect(blocks[0].numbers).toEqual(n);
     expect(blocks[0]).toMatchObject({ accountName: expect.any(String), scope: ACCOUNT_TOTAL, error: null });
-    expect(ACCOUNT_TOTAL).toBe("Account total: everything this account runs, prospecting and retargeting together");
+    expect(ACCOUNT_TOTAL).toBe("Account total (prospecting and retargeting)");
     expect(blocks[0].accountName).not.toBe(acct);
     expect(n).toMatchObject({ spendMinor: PHP(4000), purchases: 12, cppMinor: 33333n, roas: 1.8 });
     // the brand's role sees the same; another brand's scope sees nothing of it
     const scoped = await withBrandScope([brand], (tx) => homeBlocks(tx, brand, [acct], now));
     expect(scoped.blocks[0].numbers).toEqual(n);
     await expect(withBrandScope([ids.brands.shop], (tx) => homeBlocks(tx, brand, [acct], now))).rejects.toThrow();
+    // fix round: a verified figure that cannot be read keeps its line, saying so; the blocks stand
+    fault.verified = true;
+    try {
+      const broken = await withBrandScope([brand], (tx) => homeBlocks(tx, brand, [acct], now));
+      expect(broken.verified).toEqual([]);
+      expect(broken.verifiedError).toBe(HOME_UNREADABLE);
+      expect(HOME_UNREADABLE).toBe("Could not be read");
+      expect(broken.blocks[0].numbers).toEqual(n);
+    } finally {
+      fault.verified = false;
+    }
+    expect((await sys((tx) => homeBlocks(tx, brand, [acct], now))).verifiedError).toBeNull();
+  });
+
+  it("fix round: days that are not final are named truthfully, runs of days as ranges", () => {
+    expect(dayList(["2026-12-12", "2026-12-08", "2026-12-10", "2026-12-13"])).toBe("Dec 8, Dec 10, Dec 12 to Dec 13");
+    expect(dayList(["2026-12-08", "2026-12-09", "2026-12-10", "2026-12-11"])).toBe("Dec 8 to Dec 11");
+    expect(needsSpend(["2026-12-08", "2026-12-10", "2026-12-12", "2026-12-13"])).toBe("Needs complete ad spend for Dec 8, Dec 10, Dec 12 to Dec 13");
+    expect(notFinalLine({ from: "2026-12-08", to: "2026-12-13" }, ["2026-12-08", "2026-12-10", "2026-12-12", "2026-12-13"]))
+      .toBe("Dec 8 to Dec 13 are left out: Dec 8, Dec 10, Dec 12 to Dec 13 are not final yet");
   });
 
   it("an explicit window is used as given, and the button follows today's plan", async () => {

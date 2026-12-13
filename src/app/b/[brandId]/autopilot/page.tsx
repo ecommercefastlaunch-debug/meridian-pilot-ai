@@ -37,7 +37,8 @@ export default async function AutopilotPage({ params, searchParams }: { params: 
         held.push({ ...l, holds: [], failed: true });
       }
     }
-    const open = top.lines.map((l) => l.tonight?.vetoUntil).filter((d): d is Date => !!d && d > now).sort((a, b) => a.getTime() - b.getTime())[0] ?? null;
+    // the one live countdown: only a line whose plan is open for review and will run (never a paused, stopped or unpublished one)
+    const open = top.lines.filter((l) => l.state === "review").map((l) => l.tonight?.vetoUntil).filter((d): d is Date => !!d && d > now).sort((a, b) => a.getTime() - b.getTime())[0] ?? null;
     return {
       c, top, held, closesAt: open ? open.toISOString() : null, serverNow: now.toISOString(),
       v: await loadAutopilot(tx, brandId, 40),
@@ -72,7 +73,7 @@ export default async function AutopilotPage({ params, searchParams }: { params: 
       <FlashMessages msg={sp.msg} error={sp.error} />
       {/* an automation stop is announced by the brand layout's banner and the status pill ("Not live") */}
 
-      {top.lines.length ? <TonightStrip text={top.lines.length > 1 ? top.lines.map((l) => `${l.name}: ${l.text}`) : top.lines.map((l) => l.text)} source={top.source} href="#plan" closesAt={closesAt} serverNow={serverNow} /> : null}
+      {top.lines.length ? <TonightStrip text={top.lines.length > 1 ? top.lines.map((l) => `${l.name}: ${l.pageText}`) : top.lines.map((l) => l.pageText)} source={top.source} href="#plan" closesAt={closesAt} serverNow={serverNow} /> : null}
 
       <div className="space-y-5">
         <div className="grid gap-5 xl:grid-cols-2">

@@ -1,4 +1,4 @@
-import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { resetEnvCache } from "@/lib/env";
 import { db, freshDemo, sys } from "./helpers";
 import type { DemoIds } from "@/demo/seed";
@@ -11,6 +11,29 @@ import { numberFacts } from "@/autopilot/chat";
 import { amount } from "@/cycle/format";
 import { ownerNumbers } from "@/cycle/numbers";
 import { at, cycleSeed, setNow, stampSync } from "./cycle-helpers";
+import { FACT_UNREADABLE } from "@/autopilot/chat";
+import { roomLeftShown } from "@/ui/home-data";
+import type { Db } from "@/lib/db";
+
+/**
+ * Forced read failures for the fix round: with a fault set, the reader runs a statement the database refuses (a real failed
+ * statement, which would abort the whole transaction without its own savepoint); otherwise the real reader runs.
+ */
+const fault = vi.hoisted(() => ({ numbers: false, held: false }));
+vi.mock("@/cycle/numbers", async (orig) => {
+  const real = await orig<typeof import("@/cycle/numbers")>();
+  return { ...real, ownerNumbers: async (tx: Db, ...rest: Parameters<typeof real.ownerNumbers> extends [unknown, ...infer R] ? R : never) => {
+    if (fault.numbers) await tx`select 1 / 0`;
+    return real.ownerNumbers(tx, ...rest);
+  } };
+});
+vi.mock("@/ui/autopilot-data", async (orig) => {
+  const real = await orig<typeof import("@/ui/autopilot-data")>();
+  return { ...real, heldToday: async (tx: Db, ...rest: Parameters<typeof real.heldToday> extends [unknown, ...infer R] ? R : never) => {
+    if (fault.held) await tx`select 1 / 0`;
+    return real.heldToday(tx, ...rest);
+  } };
+});
 
 /** Chat answers in the request here (the agent runtime), not on the Mac. */
 const useApiChat = () => { process.env.CHAT_PROVIDER = "api"; resetEnvCache(); };
@@ -255,6 +278,33 @@ describe("Ask Ads Pilot", () => {
       expect(fact).toEqual({ account_id: ACCT, ...numberFacts(n, true), period: "selected dates" });
       expect(fact.spend).toBe(`unknown: ${n.noData}`);
       expect(fact.purchases).not.toBe(0);
+    });
+
+    it("fix round: a figure that cannot be read is told as unknown; the turn still answers", async () => {
+      fault.numbers = true;
+      fault.held = true;
+      try {
+        let req: { facts?: Record<string, unknown> } = {};
+        setAgentProvider({ name: "anthropic", run: async <T,>(r: typeof req) => { req = r; return { reply: "Some figures could not be read right now.", question: null, actions: [] } as T; } });
+        const t = await ask(brand, owner, { threadId: null, clientId: `d22-${++n}-xxxxxxxx`, text: "How did my ads do yesterday?", context: { account: ACCT, range: YESTERDAY } });
+        expect(t.reply).toBe("Some figures could not be read right now.");
+        const f = req.facts as { owner_numbers: Array<Record<string, unknown>>; held_today?: unknown };
+        expect(f.owner_numbers).toContainEqual({ account_id: ACCT, period: "selected dates", error: FACT_UNREADABLE });
+        expect(f.held_today).toContainEqual({ account_id: ACCT, error: FACT_UNREADABLE });
+        expect(FACT_UNREADABLE).toBe("unknown: could not be read");
+        expect(JSON.stringify(f)).toContain(`"error":"${FACT_UNREADABLE}"`);
+      } finally {
+        fault.numbers = false;
+        fault.held = false;
+      }
+    });
+
+    it("fix round: room left today is Home's own words, the reader's reason when there is no amount", () => {
+      const base = { roomLeftMinor: null, roomLeftReason: "This account reports in another currency", currency: "PHP" };
+      expect(roomLeftShown(base)).toBe("This account reports in another currency");
+      expect(numberFacts({ ...base, window: { from: "2026-12-09", to: "2026-12-09" }, est: { kind: "missing", text: "x" }, spendMinor: null, purchases: null, cppMinor: null, roas: null, partial: null, noData: null, untiedPurchases: 0, lastChange: null } as never, true).room_left_today)
+        .toBe(`unknown: ${roomLeftShown(base)}`);
+      expect(roomLeftShown({ roomLeftMinor: PHP(250), roomLeftReason: null, currency: "PHP" })).toBe("PHP 250/day");
     });
 
     it("no chat fact carries a web address, a token or a picture address", async () => {

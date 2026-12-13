@@ -32,8 +32,9 @@ import { currentEconomics, saveEconomics, thresholds } from "./economics";
 import { recentDecisions, recordDecision } from "./decisions";
 import { dateRange, EST_NOTE, estLabel, matchedLine, ownerNumbers, PROFIT_UNVERIFIED, roasShown, sourceLine, untiedLine, verifiedProfit, type OwnerNumbers, type Window } from "@/cycle/numbers";
 import { autopilotTop, heldToday } from "@/ui/autopilot-data";
-import { amount, change, HELD_TODAY, headline, HOLD_GROUP, NO_PLAN_YET, perDay } from "@/ui/cycle/labels";
-import { lastChangeText, lastSevenDays, verifiedTitle } from "@/ui/home-data";
+import { amount, change, chip, HELD_TODAY, headline, HOLD_GROUP, NO_PLAN_YET, NOTHING_RUNS, NOTHING_RUNS_STATES, perDay, PLAN_STATE_LABEL } from "@/ui/cycle/labels";
+import { savepoint, willRunTonight } from "@/cycle/records";
+import { lastChangeText, lastSevenDays, roomLeftShown, verifiedScopeTitle } from "@/ui/home-data";
 import { loadCampaigns } from "@/ui/campaign-data";
 
 /**
@@ -159,7 +160,16 @@ export interface ChatTurn { threadId: string; messageId: string; reply: string; 
 export type Cards = { kind: "candidates"; items: CandidateCard[] } | { kind: "activity"; items: ActivityItem[]; account: string | null } | { kind: "routines"; items: ReturnType<typeof routineCard>[] }
   | ({ kind: "tonight" } & TonightCard) | ({ kind: "held" } & HeldCard);
 /** "Tonight's plan": the Autopilot strip's own line and each action of today's plans, linked to that action's card on Autopilot. */
-export interface TonightCard { title: "Tonight's plan"; strip: string; actions: Array<{ text: string; href: string }> }
+export interface TonightCard {
+  title: "Tonight's plan"; strip: string;
+  /** What the 10 PM run will send (`willRunTonight`); their count is the strip's. */
+  actions: Array<{ text: string; href: string }>;
+  /** The rest of the plan, under `NOT_RUNNING_TITLE`, each with its state in the page's words. */
+  notRunning: Array<{ text: string; state: string; href: string }>;
+  notRunningTitle: typeof NOT_RUNNING_TITLE;
+}
+/** The heading over a plan's actions that will not run tonight (chosen here). */
+export const NOT_RUNNING_TITLE = "Not running tonight" as const;
 /** "Held today": the stored hold records, in the page's plain groups. */
 export interface HeldCard { title: "Held today"; groups: Array<{ title: string; items: string[] }> }
 export interface CandidateCard { assetId: string | null; name: string; source: string; hook: string | null; rank: number; evidence: string[]; href: string }
@@ -299,6 +309,19 @@ async function facts(tx: Tx, brandId: string, sel: ChatContext, role: Role): Pro
 }
 
 const UNKNOWN = (why: string) => `unknown: ${why}`;
+/** What the model is told for a fact that could not be read: never a 0, never left out silently. */
+export const FACT_UNREADABLE = UNKNOWN("could not be read");
+
+/**
+ * Reads one fact in its own savepoint, so a failed read rolls back only itself and the turn goes on (a failed statement would
+ * otherwise abort the whole transaction). On failure it logs which fact and the error's class (no data, no message) and returns null.
+ */
+async function readFact<T>(tx: Db, fact: string, fn: (sp: Db) => Promise<T>): Promise<T | null> {
+  try { return await savepoint(tx, fn); } catch (e) {
+    log.warn("chat: a fact could not be read", { fact, error: (e as Error)?.constructor?.name ?? "unknown" });
+    return null;
+  }
+}
 
 /**
  * The owner's figures as the chat states them: exactly `ownerNumbers` (and `verifiedProfit`) for the accounts and dates, the same
@@ -314,17 +337,17 @@ async function ownerFacts(tx: Db, brandId: string, accountIds: string[], window:
   const currencies = new Set<string>();
   for (const id of accountIds) {
     for (const { period, w } of windows) {
-      let n: OwnerNumbers;
-      try { n = await ownerNumbers(tx, brandId, id, w, now); } catch { continue; }
+      const n: OwnerNumbers | null = await readFact(tx, "numbers", (sp) => ownerNumbers(sp, brandId, id, w, now));
+      if (!n) { accounts.push({ account_id: id, period, error: FACT_UNREADABLE }); continue; }
       if (n.currency) currencies.add(n.currency);
       accounts.push({ account_id: id, ...numberFacts(n, owner), period });
     }
   }
   // titled as Home titles it: the brand's figure for the currency, "all PHP accounts" when only some of them are asked about
   const all = owner ? await tx<{ meta_id: string; currency: string | null }[]>`select g.meta_id, ma.currency from asset_grants g join meta_assets ma on ma.id = g.asset_id where g.brand_id = ${brandId} and g.kind = 'ad_account'` : [];
-  const partOf = (cur: string) => all.filter((a) => a.currency === cur).length > all.filter((a) => a.currency === cur && accountIds.includes(a.meta_id)).length;
-  const verified = !owner ? "shown to the owner only" : (await verifiedProfit(tx, brandId, window, now)).filter((v) => currencies.has(v.currency)).map((v) => ({
-    currency: v.currency, label: verifiedTitle(v, partOf(v.currency)),
+  const rows = owner ? await readFact(tx, "verified", (sp) => verifiedProfit(sp, brandId, window, now)) : [];
+  const verified = !owner ? "shown to the owner only" : rows === null ? FACT_UNREADABLE : rows.filter((v) => currencies.has(v.currency)).map((v) => ({
+    currency: v.currency, label: verifiedScopeTitle(v, all, accountIds),
     value: v.minor !== null ? amount(v.minor, v.currency) : UNKNOWN(v.needs ?? "not shown"),
     orders_matched: v.matched ? matchedLine(v.matched.matched, v.matched.total) : null, not_final: v.notFinal,
   }));
@@ -353,16 +376,19 @@ export function numberFacts(n: OwnerNumbers, owner: boolean): Record<string, unk
     },
     left_out: n.untiedPurchases > 0 ? untiedLine(n.untiedPurchases) : null,
     last_change: lastChangeText(n.lastChange),
-    room_left_today: n.roomLeftMinor !== null ? perDay(n.roomLeftMinor, n.currency) : UNKNOWN("could not be read"),
+    // Home's own words: the amount, else the reader's reason
+    room_left_today: n.roomLeftMinor !== null ? roomLeftShown(n) : UNKNOWN(roomLeftShown(n)),
   };
 }
 
 /** Today's stored holds (the owner's, as on Autopilot): group and amount as facts; subject and stored reason in the names block. */
 async function heldFacts(tx: Db, brandId: string, accounts: Array<{ accountId: string; currency: string }>, date: string) {
-  const facts: Array<{ id: string; account_id: string; group: string; amount: string | null }> = [];
+  const facts: Array<{ id: string; account_id: string; group: string; amount: string | null } | { account_id: string; error: string }> = [];
   const names: Record<string, { subject: string; reason: string }> = {};
   for (const { accountId: id, currency } of accounts) {
-    for (const h of await heldToday(tx, brandId, id, date)) {
+    const holds = await readFact(tx, "held", (sp) => heldToday(sp, brandId, id, date));
+    if (!holds) { facts.push({ account_id: id, error: FACT_UNREADABLE }); continue; }
+    for (const h of holds) {
       const key = `held-${facts.length + 1}`;
       facts.push({ id: key, account_id: id, group: HOLD_GROUP[h.category], amount: h.amountMinor !== null ? perDay(h.amountMinor, currency) : null });
       names[key] = { subject: h.subject, reason: h.reason };
@@ -1119,6 +1145,13 @@ export async function liveStates(tx: Db, brandId: string, actionIds: string[]): 
   return out;
 }
 
+/** An action that will not run, in the page's words: its chip ("Disapproved", "Waiting for your approval of the edit", ...),
+ * and for one removed at a re-check the reason its card shows. */
+function notRunningState(a: PlanActionRow, state: string): string {
+  const c = chip(a, state).label;
+  return a.reviewStatus === "invalidated" && a.invalidReason ? `${c}: ${untrustedText(a.invalidReason, 200)}` : c;
+}
+
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
 /**
@@ -1131,19 +1164,29 @@ export async function tonightCard(tx: Db, brandId: string, now: Date, owner = fa
   const top = await autopilotTop(tx, brandId, now, owner);
   const many = top.lines.length > 1;
   const strip = top.lines.length ? top.lines.map((l) => (many ? `${untrustedText(l.name, 60) || "Ad account"}: ${l.text}` : l.text)).join("\n") : NO_PLAN_YET;
-  const plans = await currentPlans(tx, brandId, manilaDate(now));
+  const today = manilaDate(now);
+  const plans = await currentPlans(tx, brandId, today);
   const actions: TonightCard["actions"] = [];
+  const notRunning: TonightCard["notRunning"] = [];
   for (const p of plans) {
     const name = await targetNames(tx, brandId, p.actions);
+    // the plan's state as its strip line reads it: in a state where nothing runs, nothing is listed as running
+    const line = top.lines.find((l) => l.accountId === p.adAccountMetaId);
+    const state = line?.state ?? "locked";
+    const runs = !NOTHING_RUNS_STATES.includes(state);
     for (const a of p.actions) {
       if (!UUID.test(a.id)) continue;
       const raw = name(a);
       // an id is never shown: without a name the card's own words ("this ad set") stand
       const target = raw === a.metaId || raw === a.assetId || raw === a.postId || raw === "unknown" ? null : untrustedText(raw, 80) || null;
-      actions.push({ text: `${headline(a, target)}: ${change(a, p.currency)}`, href: `/b/${brandId}/autopilot#act-${a.id}` });
+      const what = change(a, p.currency);
+      const text = what ? `${headline(a, target)}: ${what}` : headline(a, target);
+      const href = `/b/${brandId}/autopilot#act-${a.id}`;
+      if (runs && willRunTonight(a)) { actions.push({ text, href }); continue; }
+      notRunning.push({ text, href, state: runs ? notRunningState(a, state) : PLAN_STATE_LABEL[state === "not_live_review" ? "not_live" : state] ?? NOTHING_RUNS });
     }
   }
-  return { title: "Tonight's plan", strip, actions };
+  return { title: "Tonight's plan", strip, actions, notRunning, notRunningTitle: NOT_RUNNING_TITLE };
 }
 
 /**

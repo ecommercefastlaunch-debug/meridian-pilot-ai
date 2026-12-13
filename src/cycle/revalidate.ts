@@ -343,5 +343,6 @@ function fits(a: PlanActionRow, moves: AllowedMove[], testMaxDays: number): bool
 
 /** The hold that explains why an object is no longer offered: its own, else (for a test) the testing one, else a breached stop. */
 function holdFor(holds: Hold[], name: string | null, launch: boolean): Hold | undefined {
-  return (name ? holds.find((h) => h.subject === name) : undefined) ?? (launch ? holds.find((h) => h.subject === "Testing") : undefined) ?? holds.find((h) => h.subject === "Stopped");
+  // the testing hold is found by its flag, never by its subject text (a test may be named "Testing")
+  return (name ? holds.find((h) => h.subject === name) : undefined) ?? (launch ? holds.find((h) => h.testing) : undefined) ?? holds.find((h) => h.subject === "Stopped");
 }

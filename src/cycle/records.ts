@@ -10,7 +10,7 @@ import { effectivePolicy } from "@/domain/policy";
 import { recordDecision, type DecisionInput } from "@/autopilot/decisions";
 import { getSettings } from "@/autopilot/settings";
 import { manilaAt, manilaDate } from "./clock";
-import { cycleState } from "./authorization";
+import { cycleState, type CycleState } from "./authorization";
 import type { DecisionEvidence } from "./evidence";
 import type { Hold, HoldCategory } from "./moves";
 import { toAction, toPlan, type PlanActionRow, type PlanRow } from "./plans";
@@ -364,9 +364,11 @@ export async function recordNoPlanDay(tx: Db, brandId: string, accountId: string
 export interface DaySheetAccount {
   accountId: string; currency: string; planId: string | null; planVersion: number | null; noPlanReason: string | null;
   tonightDeltaMinor: string; tonightActions: number; vetoUntil: string | null; roomLeftMinor: string | null;
-  heldMinor: string; holdCounts: Record<HoldCategory, number>; recordKeys: string[];
+  heldMinor: string; holdCounts: Record<HoldCategory | "other", number>; recordKeys: string[];
 }
 export interface DaySheet { date: string; writtenAt: string; accounts: DaySheetAccount[] }
+
+const HOLD_CATEGORIES: HoldCategory[] = ["economics", "evidence", "capacity", "authority"];
 
 /** Actions that are part of tonight's run: not vetoed, removed or ended without running. */
 const TONIGHT_EXEC = ["not_dispatched", "deferred", "dispatched", "executed", "ambiguous"];
@@ -422,7 +424,7 @@ export interface Tonight {
   /** Tonight's change and the number of actions that will run (`willRunTonight`). */
   deltaMinor: bigint; actions: number;
   /** Held spend (each target once, its largest amount) and the holds per group, from the stored hold records. */
-  heldMinor: bigint; holdCounts: Record<HoldCategory, number>;
+  heldMinor: bigint; holdCounts: Record<HoldCategory | "other", number>;
   /** The day's record keys (holds, omissions, the no-plan day, and what ran or did not run). */
   recordKeys: string[];
 }
@@ -432,7 +434,7 @@ export interface Tonight {
  * version's stored actions, the plan's stored deadline and the stored records: the strip, Home, the chat and the day sheet all
  * call it, so an owner's approve, disapprove or edit shows at once. Read-only; it decides nothing and writes nothing.
  */
-export async function tonight(tx: Db, brandId: string, accountId: string, now: Date, date: string = manilaDate(now)): Promise<Tonight> {
+export async function tonight(tx: Db, brandId: string, accountId: string, now: Date, date: string = manilaDate(now), opts: { state?: CycleState } = {}): Promise<Tonight> {
   const [row] = await tx`select * from daily_plans where brand_id = ${brandId} and ad_account_meta_id = ${accountId} and cycle_date = ${date}::date and status <> 'superseded' order by version desc limit 1`;
   const plan = row ? toPlan(row) : null;
   const [acct] = await tx<{ currency: string | null }[]>`select ma.currency from asset_grants g join meta_assets ma on ma.id = g.asset_id where g.brand_id = ${brandId} and g.kind = 'ad_account' and g.meta_id = ${accountId}`;
@@ -445,12 +447,13 @@ export async function tonight(tx: Db, brandId: string, accountId: string, now: D
       and (key like ${`cycle-hold:${prefix}%`} or key like ${`cycle-omit:${prefix}%`} or key = ${keys.day(accountId, date)}
         or key = any(${actions.flatMap((a) => [keys.ran(a.id), keys.notRun(a.id)])}))
     order by key`;
-  const holdCounts: Record<HoldCategory, number> = { economics: 0, evidence: 0, capacity: 0, authority: 0 };
+  const holdCounts: Record<HoldCategory | "other", number> = { economics: 0, evidence: 0, capacity: 0, authority: 0, other: 0 };
   // held spend counts each target once: the largest amount among that target's holds (two holds on one ad set are one budget)
   const heldByTarget = new Map<string, bigint>();
   for (const h of dayRecords.filter((r) => r.key.startsWith("cycle-hold:"))) {
     const cat = h.evidence?.category as HoldCategory | undefined;
-    if (cat && cat in holdCounts) holdCounts[cat] += 1;
+    // a category this reader does not know (or none) is still counted, as "other"
+    holdCounts[cat && (HOLD_CATEGORIES as string[]).includes(cat) ? cat : "other"] += 1;
     if (h.budget_change_minor === null || BigInt(h.budget_change_minor) <= 0n) continue;
     const target = heldTarget(h);
     const amount = BigInt(h.budget_change_minor);
@@ -460,7 +463,9 @@ export async function tonight(tx: Db, brandId: string, accountId: string, now: D
   const [cs] = await tx<{ enabled: boolean; enabled_at: Date | null }[]>`select enabled, enabled_at from cycle_settings where brand_id = ${brandId}`;
   const dayRecord = dayRecords.find((r) => r.key === keys.day(accountId, date));
   const reason = plan ? null : dayRecord ? dayRecord.status_reason ?? NO_PLAN : now >= manilaAt(date, "20:00") ? noPlanReason(cs, date) : null;
-  const state = await cycleState(tx, brandId, now);
+  // the cutoff's own rule (cutoff.ts `stopReason` and `eligibleActions`): switched on, not stopped, this account authorized.
+  // A caller reading several accounts passes the state it read once for the request.
+  const state = opts.state ?? await cycleState(tx, brandId, now);
   const live = state.live && state.accounts.some((a) => a.id === accountId && !!a.authorization);
   return {
     accountId, date, currency, planId: plan?.id ?? null, planVersion: plan?.version ?? null, planStatus: plan?.status ?? null, vetoUntil: plan?.reviewClosesAt ?? null,

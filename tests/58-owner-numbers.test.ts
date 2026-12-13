@@ -204,8 +204,9 @@ describe("verified net profit", () => {
     await db()`delete from insights_daily where brand_id = ${brand}`;
     await stampSync(brand, acct, at("2026-12-07", "07:00"));
     try {
-      expect((await vp())[0]).toMatchObject({ minor: null, covered: null, label: VERIFIED_LABEL, notFinal: null, needs: "Needs complete ad spend for Dec 7, Dec 8, Dec 9" });
-      expect(needsSpend(["2026-12-03", "2026-12-04", "2026-12-05", "2026-12-09"])).toBe("Needs complete ad spend for Dec 3 to Dec 9");
+      expect((await vp())[0]).toMatchObject({ minor: null, covered: null, label: VERIFIED_LABEL, notFinal: null, needs: "Needs complete ad spend for Dec 7 to Dec 9" });
+      // runs of days as ranges, never one range over days that are fine (fix round)
+      expect(needsSpend(["2026-12-03", "2026-12-04", "2026-12-05", "2026-12-09"])).toBe("Needs complete ad spend for Dec 3 to Dec 5, Dec 9");
     } finally {
       await stampSync(brand, acct, REREAD);
     }

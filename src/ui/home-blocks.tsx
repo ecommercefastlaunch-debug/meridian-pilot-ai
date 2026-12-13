@@ -1,11 +1,8 @@
 import Link from "next/link";
 import { BTN } from "@/ui/components";
-import { amount, perDay } from "@/ui/cycle/labels";
-import { EST_NOTE, estLabel, matchedLine, PROFIT_UNVERIFIED, roasShown, untiedLine, type OwnerNumbers } from "@/cycle/numbers";
-import { LAST_CHANGE_LABEL, lastChangeText, ROOM_LEFT_LABEL, type HomeBlock, type HomeVerified } from "./home-data";
-
-/** Room left could not be read (chosen here: shown instead of a figure, never 0). */
-const ROOM_UNKNOWN = "Could not be read";
+import { amount } from "@/ui/cycle/labels";
+import { EST_NOTE, estLabel, matchedLine, PROFIT_UNVERIFIED, roasShown, untiedLine, VERIFIED_LABEL, type OwnerNumbers } from "@/cycle/numbers";
+import { LAST_CHANGE_LABEL, lastChangeText, ROOM_LEFT_LABEL, roomLeftShown, type HomeBlock, type HomeVerified } from "./home-data";
 
 /** A figure, or the reason it is missing, in words (never 0, never blank). */
 function Cell({ label, value, missing }: { label: string; value: string | null; missing: string }) {
@@ -41,7 +38,7 @@ function Estimate({ n, setupHref }: { n: OwnerNumbers; setupHref: string }) {
  * line; under all blocks, verified net profit once per currency, titled for what it covers (owner only), and the page's ONE
  * primary button. A block that could not be read says so. Every figure is the reader's; this component only formats.
  */
-export function HomeBlocks({ blocks, verified, button, brandId, owner }: { blocks: HomeBlock[]; verified: HomeVerified[]; button: { label: string; href: string }; brandId: string; owner: boolean }) {
+export function HomeBlocks({ blocks, verified, verifiedError = null, button, brandId, owner }: { blocks: HomeBlock[]; verified: HomeVerified[]; verifiedError?: string | null; button: { label: string; href: string }; brandId: string; owner: boolean }) {
   if (blocks.length === 0) return null;
   const setupHref = `/b/${brandId}/autopilot#setup`;
   const many = new Set(verified.map((v) => v.row.currency)).size > 1;
@@ -77,7 +74,7 @@ export function HomeBlocks({ blocks, verified, button, brandId, owner }: { block
                   <Line label={estLabel(n.window)}><Estimate n={n} setupHref={setupHref} /></Line>
                   {n.untiedPurchases > 0 ? <p className="text-[13px] text-ink-soft">{untiedLine(n.untiedPurchases)}</p> : null}
                   <Line label={LAST_CHANGE_LABEL}>{lastChangeText(n.lastChange)}</Line>
-                  <Line label={ROOM_LEFT_LABEL}><span className="tabular-nums">{n.roomLeftMinor !== null ? perDay(n.roomLeftMinor, n.currency) : n.roomLeftReason ?? ROOM_UNKNOWN}</span></Line>
+                  <Line label={ROOM_LEFT_LABEL}><span className="tabular-nums">{roomLeftShown(n)}</span></Line>
                 </dl>
               ) : null}
               <p className="text-[13px] text-ink-soft">{n.source}</p>
@@ -99,6 +96,10 @@ export function HomeBlocks({ blocks, verified, button, brandId, owner }: { block
               )}
             </Line>
           ))}
+        </dl>
+      ) : owner && verifiedError ? (
+        <dl className="space-y-2 rounded-[10px] border border-rule bg-card px-4 py-3 text-[14px]">
+          <Line label={VERIFIED_LABEL}><span className="text-ink-soft">{verifiedError}</span></Line>
         </dl>
       ) : null}
       <Link href={button.href} className={`${BTN.primary} w-full sm:w-auto`}>{button.label}</Link>
