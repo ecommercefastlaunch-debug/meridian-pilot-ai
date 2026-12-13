@@ -29,6 +29,25 @@ export const PROFIT_UNVERIFIED = "Profit unverified: enter this offer's real cos
 /** No offer is tied to these ads (chosen here: the brief gives no sentence for it). */
 export const NO_OFFER = "Profit unverified: no offer is chosen for these ads";
 export const VERIFIED_LABEL = "Verified net profit";
+/** "Dec 1 to Dec 11"; one day: "Dec 11" (the app's date wording). */
+export const dateRange = (w: Window) => w.from === w.to ? shortDate(w.from) : `${shortDate(w.from)} to ${shortDate(w.to)}`;
+/** "Verified net profit, Dec 1 to Dec 11": the figure is for these final days only. */
+export const verifiedLabel = (covered: Window) => `${VERIFIED_LABEL}, ${dateRange(covered)}`;
+/** "Est. profit after ads, Dec 1 to Dec 13": the estimate is for the whole selected window. */
+export const estLabel = (w: Window) => `${EST_LABEL}, ${dateRange(w)}`;
+/**
+ * The line under a verified figure whose window runs past its final days: "Dec 12 to Dec 13 are not final yet" (one day: "Dec 13
+ * is not final yet"). When a final day follows the gap, the left-out dates and the ones not final are both named:
+ * "Dec 8 to Dec 9 are left out: Dec 8 is not final yet".
+ */
+export function notFinalLine(rest: Window, notFinalDays: string[]): string {
+  const d = [...new Set(notFinalDays)].sort();
+  const verb = (n: number) => (n === 1 ? "is" : "are");
+  const restDays = daysOf(rest.from, rest.to);
+  if (restDays.every((x) => d.includes(x))) return `${dateRange(rest)} ${verb(restDays.length)} not final yet`;
+  const list = d.length > 3 ? dateRange({ from: d[0], to: d[d.length - 1] }) : d.map(shortDate).join(", ");
+  return `${dateRange(rest)} ${verb(restDays.length)} left out: ${list} ${verb(d.length)} not final yet`;
+}
 export const NEEDS_ORDERS = "Needs your order records";
 /** Order records are in, but payment tracking is not healthy (chosen here). */
 export const NEEDS_TRACKING = "Needs healthy payment tracking";
@@ -84,7 +103,15 @@ export interface OwnerNumbers {
   tonight: { deltaMinor: bigint; actions: number; vetoUntil: Date | null; heldMinor: bigint } | null;
   source: string;
 }
-export interface VerifiedProfit { currency: string; minor: bigint | null; matched: { matched: number; total: number } | null; needs: string | null }
+/**
+ * `covered`: the dates the figure counts (the final part of the window: the longest run of final days from its start), null when
+ * there is no figure. `label`: "Verified net profit, Dec 1 to Dec 11" with a figure, else VERIFIED_LABEL. `notFinal`: the line under
+ * it when the window runs past the covered dates ("Dec 12 to Dec 13 are not final yet"), else null.
+ */
+export interface VerifiedProfit {
+  currency: string; minor: bigint | null; matched: { matched: number; total: number } | null; needs: string | null;
+  covered: Window | null; label: string; notFinal: string | null;
+}
 
 // ------------------------------------------------------------------------------------------ accounts and offers
 
@@ -307,7 +334,9 @@ export async function ownerNumbers(tx: Db, brandId: string, adAccountId: string,
  *  - the brand has more than one offer (orders carry no offer, so they cannot be told apart), or an account sells several: MULTI_OFFER;
  *  - no offer: NO_OFFER; the currency's accounts keep different time zones: NEEDS_ONE_TZ;
  *  - no order records in the window: NEEDS_ORDERS;
- *  - a window day whose ad spend is not final (coverage rule; today or later never is): `needsSpend(dates)`;
+ *  - no day of the window has final ad spend (coverage rule; today or later never is): `needsSpend(dates)`. Otherwise the figure is
+ *    for the final part of the window only (the longest run of final days from its start, `covered`), never mixing final and
+ *    non-final days; orders are cut to the same days, and `notFinal` names the rest;
  *  - Setup's "costs are real" not ticked: `needsRealCosts`; Settings' fees and cost per sale missing: `needsCostEntries`;
  *  - payment tracking not healthy: NEEDS_TRACKING; order records without a currency: ORDERS_NO_CURRENCY.
  * Orders are cut at the accounts' own midnights (the same days as the spend), as instants, never the database's time zone.
@@ -317,33 +346,39 @@ export async function verifiedProfit(tx: Db, brandId: string, window: Window, no
   const accounts = (await accountsOf(tx, brandId, null)).filter((a): a is Account & { currency: string } => !!a.currency);
   const currencies = [...new Set(accounts.map((a) => a.currency))].sort();
   const [brandOffers] = await tx<{ n: number }[]>`select count(*)::int as n from offers where brand_id = ${brandId} and archived_at is null`;
+  const days = daysOf(window.from, window.to);
   const out: VerifiedProfit[] = [];
+  const none = (currency: string, needs: string, matched: VerifiedProfit["matched"] = null): VerifiedProfit =>
+    ({ currency, minor: null, matched, needs, covered: null, label: VERIFIED_LABEL, notFinal: null });
   for (const currency of currencies) {
     const inCurrency = accounts.filter((a) => a.currency === currency);
     let multi = brandOffers.n > 1;
     const offers = new Set<string>();
-    let spend = 0n;
     const missingDays: string[] = [];
     for (const a of inCurrency) {
       const m = await offerMap(tx, brandId, a.id);
       if (m.offers.length > 1) multi = true;
       for (const o of m.offers) offers.add(o);
-      const t = await windowTotals(tx, brandId, a.id, s.goalEvent, window);
-      spend += t.spendMinor;
       missingDays.push(...(await notFinal(tx, brandId, a, window, s.conversionLagHours, now)));
     }
-    if (multi || offers.size > 1) { out.push({ currency, minor: null, matched: null, needs: MULTI_OFFER }); continue; }
+    if (multi || offers.size > 1) { out.push(none(currency, MULTI_OFFER)); continue; }
     const offerId = [...offers][0] ?? null;
-    if (!offerId) { out.push({ currency, minor: null, matched: null, needs: NO_OFFER }); continue; }
+    if (!offerId) { out.push(none(currency, NO_OFFER)); continue; }
     const zones = new Set(inCurrency.map((a) => a.tz));
     const tz = zones.size === 1 ? [...zones][0] : null;
-    if (!tz) { out.push({ currency, minor: null, matched: null, needs: NEEDS_ONE_TZ }); continue; }
-    const orders = { from: localMidnight(tz, window.from), to: localMidnight(tz, addDaysLocal(window.to, 1)) };
-    const r = (await reconcile(tx, brandId, offerId, window.from, window.to, 7, orders)).find((x) => x.currency === currency);
+    if (!tz) { out.push(none(currency, NEEDS_ONE_TZ)); continue; }
+    // the final part of the window: the days from its start up to the first day not final in any account of this currency
+    const firstGap = days.findIndex((d) => missingDays.includes(d));
+    const covered: Window | null = firstGap === 0 ? null : { from: window.from, to: firstGap === -1 ? window.to : days[firstGap - 1] };
+    // spend and orders over the same days (orders cut at the accounts' own midnights, as instants); with no final day, the whole
+    // window is read only to tell "no order records" from "spend not final"
+    const span = covered ?? window;
+    const orders = { from: localMidnight(tz, span.from), to: localMidnight(tz, addDaysLocal(span.to, 1)) };
+    const r = (await reconcile(tx, brandId, offerId, span.from, span.to, 7, orders)).find((x) => x.currency === currency);
     const matched = r && r.crmSales > 0 ? { matched: r.matchedToAd, total: r.crmSales } : null;
     const need = async (): Promise<string | null> => {
       if (!r || r.crmSales === 0) return NEEDS_ORDERS;
-      if (missingDays.length) return needsSpend(missingDays);
+      if (!covered) return needsSpend(missingDays);
       const econ = await currentEconomics(tx, offerId);
       if (!econ?.costsKnown || r.feesMinor === null || r.variableCostMinor === null) {
         const [o] = await tx<{ name: string }[]>`select name from offers where id = ${offerId} and brand_id = ${brandId}`;
@@ -354,9 +389,13 @@ export async function verifiedProfit(tx: Db, brandId: string, window: Window, no
       return null;
     };
     const needs = await need();
-    // the ad spend is the reader's own (account rows, else the ad sets), so it matches every other surface
-    const minor = needs === null && r ? r.crmRevenueMinor - r.refundsMinor - r.feesMinor! - r.variableCostMinor! - spend : null;
-    out.push({ currency, minor, matched, needs });
+    if (needs !== null || !covered || !r) { out.push(none(currency, needs ?? NEEDS_ORDERS, matched)); continue; }
+    // the ad spend is the reader's own (account rows, else the ad sets), over the covered days only, so it matches every surface
+    let spend = 0n;
+    for (const a of inCurrency) spend += (await windowTotals(tx, brandId, a.id, s.goalEvent, covered)).spendMinor;
+    const minor = r.crmRevenueMinor - r.refundsMinor - r.feesMinor! - r.variableCostMinor! - spend;
+    const rest = covered.to === window.to ? null : { from: addDaysLocal(covered.to, 1), to: window.to };
+    out.push({ currency, minor, matched, needs: null, covered, label: verifiedLabel(covered), notFinal: rest ? notFinalLine(rest, missingDays) : null });
   }
   return out;
 }

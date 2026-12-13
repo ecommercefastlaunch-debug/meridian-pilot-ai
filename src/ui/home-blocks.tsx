@@ -1,7 +1,7 @@
 import Link from "next/link";
 import { BTN } from "@/ui/components";
 import { amount, perDay } from "@/ui/cycle/labels";
-import { EST_LABEL, EST_NOTE, matchedLine, PROFIT_UNVERIFIED, roasShown, untiedLine, VERIFIED_LABEL, type OwnerNumbers, type VerifiedProfit } from "@/cycle/numbers";
+import { EST_NOTE, estLabel, matchedLine, PROFIT_UNVERIFIED, roasShown, untiedLine, type OwnerNumbers, type VerifiedProfit } from "@/cycle/numbers";
 import { LAST_CHANGE_LABEL, lastChangeText, ROOM_LEFT_LABEL, type HomeBlock } from "./home-data";
 
 /** Room left could not be read (chosen here: shown instead of a figure, never 0). */
@@ -62,7 +62,7 @@ export function HomeBlocks({ blocks, verified, brandId, owner }: { blocks: HomeB
               {n.partial ? <p className="text-[13px] text-amber">{n.partial}</p> : null}
               {owner ? (
                 <dl className="space-y-2">
-                  <Line label={EST_LABEL}><Estimate n={n} setupHref={setupHref} /></Line>
+                  <Line label={estLabel(n.window)}><Estimate n={n} setupHref={setupHref} /></Line>
                   {n.untiedPurchases > 0 ? <p className="text-[13px] text-ink-soft">{untiedLine(n.untiedPurchases)}</p> : null}
                   <Line label={LAST_CHANGE_LABEL}>{lastChangeText(n.lastChange)}</Line>
                   <Line label={ROOM_LEFT_LABEL}><span className="tabular-nums">{n.roomLeftMinor !== null ? perDay(n.roomLeftMinor, n.currency) : ROOM_UNKNOWN}</span></Line>
@@ -77,9 +77,12 @@ export function HomeBlocks({ blocks, verified, brandId, owner }: { blocks: HomeB
       {owner && verified.length ? (
         <dl className="space-y-2 rounded-[10px] border border-rule bg-card px-4 py-3 text-[14px]">
           {verified.map((v) => (
-            <Line key={v.currency} label={many ? `${VERIFIED_LABEL} (${v.currency})` : VERIFIED_LABEL}>
+            <Line key={v.currency} label={many ? `${v.label} (${v.currency})` : v.label}>
               {v.minor !== null ? (
-                <><span className="font-semibold tabular-nums">{amount(v.minor, v.currency)}</span>{v.matched ? <span className="text-[13px] text-ink-soft"> · {matchedLine(v.matched.matched, v.matched.total)}</span> : null}</>
+                <>
+                  <span className="font-semibold tabular-nums">{amount(v.minor, v.currency)}</span>{v.matched ? <span className="text-[13px] text-ink-soft"> · {matchedLine(v.matched.matched, v.matched.total)}</span> : null}
+                  {v.notFinal ? <span className="block text-[13px] text-ink-soft">{v.notFinal}</span> : null}
+                </>
               ) : (
                 <span className="text-ink-soft">{v.needs}</span>
               )}

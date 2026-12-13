@@ -126,7 +126,7 @@ describe("verified net profit", () => {
     await insight(A, "2026-12-08", PHP(1000), 2);
     // no order records
     let [v] = await vp();
-    expect(v).toEqual({ currency: "PHP", minor: null, matched: null, needs: NEEDS_ORDERS });
+    expect(v).toEqual({ currency: "PHP", minor: null, matched: null, needs: NEEDS_ORDERS, covered: null, label: VERIFIED_LABEL, notFinal: null });
     expect(NEEDS_ORDERS).toBe("Needs your order records");
 
     // order records, but the offer's fees and cost per sale are not entered
@@ -158,7 +158,7 @@ describe("verified net profit", () => {
     // the costs entered: revenue PHP 1,200 - fees (3% + PHP 10 each) PHP 56 - cost per sale 2 x PHP 100 - spend PHP 1,000 = PHP -56
     await db()`insert into offer_costs (offer_id, brand_id, currency, payment_fee_bp, payment_fee_fixed_minor, variable_cost_minor) values (${ids.offers.masterclass}, ${brand}, 'PHP', 300, ${PHP(10)}, ${PHP(100)})`;
     [v] = await vp();
-    expect(v).toEqual({ currency: "PHP", minor: -PHP(56), matched: { matched: 1, total: 2 }, needs: null });
+    expect(v).toEqual({ currency: "PHP", minor: -PHP(56), matched: { matched: 1, total: 2 }, needs: null, covered: W, label: "Verified net profit, Dec 7 to Dec 9", notFinal: null });
     expect(matchedLine(31, 40)).toBe("31 of 40 orders matched to an ad");
     expect(VERIFIED_LABEL).toBe("Verified net profit");
 
@@ -187,33 +187,59 @@ describe("verified net profit", () => {
     expect((await vp())[0]).toMatchObject({ minor: null, needs: MULTI_OFFER });
   });
 
-  it("verified profit needs final ad spend for every day of the window", async () => {
+  it("verified profit counts only the final part of the window", async () => {
     await db()`insert into offer_costs (offer_id, brand_id, currency, payment_fee_bp, payment_fee_fixed_minor, variable_cost_minor) values (${ids.offers.masterclass}, ${brand}, 'PHP', 0, 0, 0)`;
-    await sys((tx) => importCrmEvents(tx, brand, batch([order("o-1", "purchase", 600, "demo_ad_1")])));
+    await sys((tx) => importCrmEvents(tx, brand, batch([order("o-1", "purchase", 600, "demo_ad_1", "2026-12-07"), order("o-2", "purchase", 600, "demo_ad_1", "2026-12-09")])));
     for (const d of ["2026-12-07", "2026-12-08", "2026-12-09"]) await insight(A, d, PHP(100), 1);
-    // every day final: the figure (PHP 600 - PHP 300)
-    expect((await vp())[0]).toMatchObject({ minor: PHP(300), needs: null });
-    // Dec 8's rows were read before the day was final, and no sync since says otherwise
+    // every day final: the figure for the whole window (PHP 1,200 - PHP 300), no line under it
+    expect((await vp())[0]).toMatchObject({ minor: PHP(900), needs: null, covered: W, label: "Verified net profit, Dec 7 to Dec 9", notFinal: null });
+    // a gap: Dec 8's rows were read before the day was final. Only Dec 7 counts (PHP 600 - PHP 100); Dec 9's order and spend stay out
     await db()`update insights_daily set fetched_at = ${at("2026-12-08", "18:00")} where brand_id = ${brand} and date = '2026-12-08'`;
-    expect((await vp())[0]).toMatchObject({ minor: null, needs: "Needs complete ad spend for Dec 8" });
-    // a day with no rows at all, before any sync after it: not final either
+    expect((await vp())[0]).toMatchObject({
+      minor: PHP(500), needs: null, covered: { from: "2026-12-07", to: "2026-12-07" }, label: "Verified net profit, Dec 7",
+      notFinal: "Dec 8 to Dec 9 are left out: Dec 8 is not final yet",
+    });
+    // no final day at all: the "Needs" sentence
     await db()`delete from insights_daily where brand_id = ${brand}`;
     await stampSync(brand, acct, at("2026-12-07", "07:00"));
     try {
-      expect((await vp())[0]).toMatchObject({ minor: null, needs: "Needs complete ad spend for Dec 7, Dec 8, Dec 9" });
+      expect((await vp())[0]).toMatchObject({ minor: null, covered: null, label: VERIFIED_LABEL, notFinal: null, needs: "Needs complete ad spend for Dec 7, Dec 8, Dec 9" });
       expect(needsSpend(["2026-12-03", "2026-12-04", "2026-12-05", "2026-12-09"])).toBe("Needs complete ad spend for Dec 3 to Dec 9");
     } finally {
       await stampSync(brand, acct, REREAD);
     }
-    // a window that runs to today is never verified, and the plain figures say how much is final
+    // a window that runs to today: the figure for its final days, and the plain figures say how much is final
     for (const d of ["2026-12-09", "2026-12-10", "2026-12-11", "2026-12-12", "2026-12-13"]) await insight(A, d, PHP(100), 1);
-    await sys((tx) => importCrmEvents(tx, brand, batch([order("o-9", "purchase", 600, "demo_ad_1", "2026-12-09")])));
     const T = { from: "2026-12-09", to: "2026-12-13" };
-    expect((await vp(T))[0]).toMatchObject({ minor: null, needs: "Needs complete ad spend for Dec 11, Dec 12, Dec 13" });
+    expect((await vp(T))[0]).toMatchObject({ minor: PHP(400), covered: { from: "2026-12-09", to: "2026-12-10" }, label: "Verified net profit, Dec 9 to Dec 10", notFinal: "Dec 11 to Dec 13 are not final yet" });
     const n = await sys((tx) => ownerNumbers(tx, brand, acct, T, LATE));
     expect(n).toMatchObject({ coveredDays: 2, totalDays: 5, partial: partialLine(2, 5) });
     expect(partialLine(2, 5)).toBe("Complete for 2 of 5 days");
     expect((await sys((tx) => ownerNumbers(tx, brand, acct, W, LATE))).partial).toBeNull();
+  });
+
+  it("a 13-day window whose last two days are not final shows the first 11 days' verified figure, labelled with those dates", async () => {
+    await db()`insert into offer_costs (offer_id, brand_id, currency, payment_fee_bp, payment_fee_fixed_minor, variable_cost_minor) values (${ids.offers.masterclass}, ${brand}, 'PHP', 300, ${PHP(10)}, ${PHP(100)})`;
+    const days = Array.from({ length: 13 }, (_, i) => `2026-12-${String(i + 1).padStart(2, "0")}`);
+    for (const [i, d] of days.entries()) await insight(A, d, PHP(100 + i * 10), 1);
+    // one order a day, each at 01:00 Manila (Dec 12 and Dec 13's orders must stay out with their spend)
+    await sys((tx) => importCrmEvents(tx, brand, batch(days.map((d, i) => ({ external_id: `d-${d}`, event_type: "purchase" as const, occurred_at: `${d}T01:00:00+08:00`, value: String(500 + i), currency: "PHP", ad_id: i % 2 ? null : "demo_ad_1" })))));
+    // read on Dec 14 after a 7 AM re-read: Dec 1 to Dec 11 are final (matured, 48 h lag), Dec 12 and Dec 13 are not yet
+    const READ = at("2026-12-14", "09:00");
+    await db()`update insights_daily set fetched_at = ${at("2026-12-14", "07:00")} where brand_id = ${brand}`;
+    const full = { from: "2026-12-01", to: "2026-12-13" };
+    const first11 = { from: "2026-12-01", to: "2026-12-11" };
+    const [v] = await sys((tx) => verifiedProfit(tx, brand, full, READ));
+    const [eleven] = await sys((tx) => verifiedProfit(tx, brand, first11, READ));
+    expect(eleven).toMatchObject({ needs: null, covered: first11, notFinal: null });
+    expect(v).toEqual({ ...eleven, label: "Verified net profit, Dec 1 to Dec 11", notFinal: "Dec 12 to Dec 13 are not final yet" });
+    expect(v.minor).not.toBeNull();
+    // by hand: 11 orders (PHP 500..510) - fees (3% + PHP 10 each) - cost per sale 11 x PHP 100 - spend (PHP 100..200)
+    const revenue = days.slice(0, 11).reduce((n, _, i) => n + PHP(500 + i), 0n);
+    const fees = (revenue * 300n) / 10_000n + 11n * PHP(10);
+    const spend = days.slice(0, 11).reduce((n, _, i) => n + PHP(100 + i * 10), 0n);
+    expect(v.minor).toBe(revenue - fees - PHP(1100) - spend);
+    expect(v.matched).toEqual({ matched: 6, total: 11 });
   });
 
   it("orders are cut at the accounts' own midnights", async () => {

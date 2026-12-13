@@ -9,7 +9,7 @@ import { ask } from "@/autopilot/chat";
 import { recordDecision } from "@/autopilot/decisions";
 import { decisionEvidence } from "@/cycle/evidence";
 import { readDaySheet, writeDaySheet, OBSERVED_LABEL } from "@/cycle/records";
-import { NEEDS_ORDERS, ownerNumbers } from "@/cycle/numbers";
+import { NEEDS_ORDERS, VERIFIED_LABEL, estLabel, ownerNumbers, verifiedProfit } from "@/cycle/numbers";
 import { CYCLE_TOOLS } from "@/mcp/cycle-tools";
 import { HOME_BUTTON, LAST_CHANGE_LABEL, ROOM_LEFT_LABEL, homeBlocks, homeButton, lastChangeText } from "@/ui/home-data";
 import { autopilotTop, heldToday, loadCycle, metaPicture } from "@/ui/autopilot-data";
@@ -231,8 +231,13 @@ describe("Home", () => {
     await setNow(now);
     const { blocks, verified } = await sys((tx) => homeBlocks(tx, brand, [acct], now));
     expect(blocks[0].numbers.est).toEqual({ kind: "estimate", minor: PHP(3200), basis: "verified" });
-    expect(verified).toEqual([expect.objectContaining({ currency: "PHP", needs: "Needs your order records" })]);
+    expect(verified).toEqual([expect.objectContaining({ currency: "PHP", needs: "Needs your order records", covered: null, label: VERIFIED_LABEL })]);
     expect(NEEDS_ORDERS).toBe("Needs your order records");
+    // Home's verified line is the reader's own for the same window (the same covered dates on every surface)
+    expect(verified).toEqual(await sys((tx) => verifiedProfit(tx, brand, blocks[0].numbers.window, now)));
+    // the estimate is for the whole selected window and says so
+    expect(blocks[0].numbers.window).toEqual({ from: "2026-12-03", to: "2026-12-09" });
+    expect(estLabel(blocks[0].numbers.window)).toBe("Est. profit after ads, Dec 3 to Dec 9");
     // every cell is the reader's own figure for the same window
     const n = await sys((tx) => ownerNumbers(tx, brand, acct, blocks[0].numbers.window, now));
     expect(blocks[0].numbers).toEqual(n);
