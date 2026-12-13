@@ -25,6 +25,11 @@ export interface CycleAuthorizationInput {
   stopCppMinor: bigint | null;
   stopCppDays: number | null;
   stopRoasBp: number | null;
+  /**
+   * The most this account may spend in total until the last day: a hard cash ceiling (null: none authorized). Stored as the account
+   * policy version's lifetime_envelope_minor; new spend is refused when the worst case would not fit (cashCeiling in domain/budget).
+   */
+  lifetimeEnvelopeMinor: bigint | null;
   expiresAt: Date;
 }
 
@@ -82,6 +87,7 @@ export async function saveCycleAuthorization(tx: Db, brandId: string, i: CycleAu
   if (i.dailyBudgetMinor <= 0n) throw new UserError("Enter a daily budget above zero");
   if (i.testDailyMinor <= 0n) throw new UserError("Enter a daily amount for each test above zero");
   if (i.reserveMinor < 0n || i.reserveMinor >= i.dailyBudgetMinor) throw new UserError("The reserve must be less than the daily budget");
+  if (i.lifetimeEnvelopeMinor !== null && i.lifetimeEnvelopeMinor <= 0n) throw new UserError("Enter a total above zero, or leave it empty for no total limit");
   const [settings] = await tx<{ scale_step_pct: number }[]>`select scale_step_pct from autopilot_settings where brand_id = ${brandId}`;
   if (!settings) throw new UserError("Save your Autopilot limits first");
   const kinds = [...new Set(i.actions.flatMap((a) => POLICY_KINDS[a] ?? []))];
@@ -92,6 +98,7 @@ export async function saveCycleAuthorization(tx: Db, brandId: string, i: CycleAu
 
   const accountVersion = await savePolicyVersion(tx, brandId, "account", i.adAccountId, {
     mode: "autopilot", autopilotActions: kinds, dailyEnvelopeMinor: i.dailyBudgetMinor, reserveMinor: i.reserveMinor, currency: i.currency, expiresAt: i.expiresAt,
+    lifetimeEnvelopeMinor: i.lifetimeEnvelopeMinor,
     notes: "Daily cycle standing authorization",
   }, user.id);
 
@@ -128,7 +135,7 @@ export async function saveCycleAuthorization(tx: Db, brandId: string, i: CycleAu
 
   await audit(tx, { brandId, actor: `user:${user.id}`, action: "cycle.authorization_saved", target: `account:${i.adAccountId}`, detail: {
     authorizationId: row.id, actions: i.actions, dailyBudgetMinor: String(i.dailyBudgetMinor), currency: i.currency, testDailyMinor: String(i.testDailyMinor),
-    reserveMinor: String(i.reserveMinor), expiresAt: i.expiresAt.toISOString(), policyVersionId: accountVersion.id } });
+    reserveMinor: String(i.reserveMinor), lifetimeEnvelopeMinor: i.lifetimeEnvelopeMinor === null ? null : String(i.lifetimeEnvelopeMinor), expiresAt: i.expiresAt.toISOString(), policyVersionId: accountVersion.id } });
   return { id: row.id, policyVersionId: accountVersion.id };
 }
 

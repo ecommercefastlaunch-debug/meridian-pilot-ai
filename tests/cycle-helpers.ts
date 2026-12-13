@@ -61,7 +61,7 @@ export async function cycleBrand(): Promise<{ brand: string; owner: { id: string
 export function baseAuthorization(acct: string): CycleAuthorizationInput {
   return {
     adAccountId: acct, actions: [...CYCLE_ACTIONS], campaignIds: null, dailyBudgetMinor: PHP(5000), currency: "PHP", testDailyMinor: PHP(300), reserveMinor: PHP(100),
-    stopCppMinor: null, stopCppDays: null, stopRoasBp: null, expiresAt: new Date(Date.now() + 30 * 86_400_000),
+    stopCppMinor: null, stopCppDays: null, stopRoasBp: null, lifetimeEnvelopeMinor: null, expiresAt: new Date(Date.now() + 30 * 86_400_000),
   };
 }
 

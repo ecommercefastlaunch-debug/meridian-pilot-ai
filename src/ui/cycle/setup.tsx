@@ -57,7 +57,8 @@ function Authorization({ c, a, isOwner, hidden }: { c: CycleView; a: CycleView["
           Saved: up to {au.daily_budget_minor !== null ? perDay(au.daily_budget_minor, au.currency) : "no amount"};
           {" "}each test {au.test_daily_minor !== null ? perDay(au.test_daily_minor, au.currency) : "not set"}; keep unassigned {au.reserve_minor !== null ? perDay(au.reserve_minor, au.currency) : "not set"};
           {" "}{au.actions.map((x) => ACTION_LABEL[x]?.toLowerCase() ?? x).join(", ")};
-          {au.campaign_ids ? ` ${au.campaign_ids.length} chosen campaign(s)` : " only campaigns Autopilot manages"}{au.expires_at ? `; until ${dayLabel(manilaDate(au.expires_at))}` : ""}.
+          {au.campaign_ids ? ` ${au.campaign_ids.length} chosen campaign(s)` : " only campaigns Autopilot manages"}{au.expires_at ? `; until ${dayLabel(manilaDate(au.expires_at))}` : ""}
+          {a.cashCeilingMinor !== null ? `; at most ${money(a.cashCeilingMinor, au.currency ?? cur)} in total` : ""}.
         </p>
       ) : null}
       {a.manila && isOwner ? (
@@ -116,6 +117,11 @@ function Authorization({ c, a, isOwner, hidden }: { c: CycleView; a: CycleView["
                   <span className="font-medium">Stop below ROAS</span>
                   <input id={fid("roas")} name="stopRoas" inputMode="decimal" autoComplete="off" className={`${inputCls} mt-1`} />
                   <span className="mt-0.5 block text-xs text-ink-soft">Optional, like 1.5. On a breach tonight&rsquo;s plan offers only pauses.</span>
+                </label>
+                <label className="block text-sm" htmlFor={fid("cash")}>
+                  <span className="font-medium">Most it may spend in total until the last day, in {cur}</span>
+                  <input id={fid("cash")} name="cashCeiling" inputMode="decimal" autoComplete="off" className={`${inputCls} mt-1`} />
+                  <span className="mt-0.5 block text-xs text-ink-soft">Optional. Meta may spend up to 75% over a daily budget on one day, so nothing new is added unless that worst case still fits.</span>
                 </label>
                 <label className="block text-sm" htmlFor={fid("until")}>
                   <span className="font-medium">Last day it lasts</span>

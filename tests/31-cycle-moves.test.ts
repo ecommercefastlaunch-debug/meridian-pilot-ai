@@ -30,7 +30,7 @@ function line(o: { id?: string; budget?: number; before?: W; after?: W; recent?:
 function input(o: {
   currency?: string; revenue?: number; desired?: number; before?: W; after?: W; matured?: boolean; scaling?: ScalingLine[]; tests?: TestLine[]; candidates?: CandidateLine[];
   authorized?: CycleAction[]; dailyBudget?: number; reserve?: number | null; testDaily?: number | null; committed?: number; allowReverse?: boolean; minPurchases?: number;
-  otherScaling?: number; exposureUnknown?: boolean;
+  otherScaling?: number; exposureUnknown?: boolean; cash?: MovesInput["cash"];
 } = {}): MovesInput {
   const currency = o.currency ?? "PHP";
   const revenue = o.revenue ?? 600;
@@ -39,7 +39,7 @@ function input(o: {
     testDailyMinor: o.testDaily === null ? null : m(o.testDaily ?? 300), thresholds: thresholds(econ(currency, revenue, o.desired ?? 200), currency),
     scaling: o.scaling ?? (o.before || o.after || o.matured !== undefined ? [line({ before: o.before, after: o.after, matured: o.matured, revenue })] : []),
     tests: o.tests ?? [], candidates: o.candidates ?? [], committedTestMinor: m(o.committed ?? 0), otherScalingCommittedMinor: m(o.otherScaling ?? 0), scalingExposureUnknown: o.exposureUnknown ?? false, scaleStepPct: 20, scaleCooldownHours: 48,
-    allowReverse: o.allowReverse ?? false, minPurchases: o.minPurchases ?? 3, now: NOW,
+    allowReverse: o.allowReverse ?? false, minPurchases: o.minPurchases ?? 3, now: NOW, cash: o.cash ?? null,
   };
 }
 
@@ -320,5 +320,17 @@ describe("the standing authorization's stop conditions (I5)", () => {
     const winner = test({ testId: "t_win", adsetMetaId: "as_ready", name: "Paused winner", state: "ready_to_scale", pausedAt: daysAgo(1), verdict: { state: "ready_to_scale", reason: "Ready.", pause: false } as never });
     const r = allowedMoves({ ...input({ tests: [winner] }), stop: { cppMinor: m(400), cppDays: 1, roasBp: null, days: [day("2026-12-09", 900, 1)], window: null } });
     expect(r.moves).toEqual([]);
+  });
+});
+
+describe("the cash ceiling", () => {
+  it("exact equality fits; one centavo more is held with the reason", () => {
+    // the +PHP 240 raise on PHP 1,200 can spend up to 175% for 2 days: 24,000 x 1.75 x 2 = 84,000 minor units
+    const after = { spend: 4000, purchases: 15 };
+    const fits = allowedMoves(input({ cash: { roomMinor: 84_000n, daysToExpiry: 2 }, after }));
+    expect(fits.moves.find((x) => x.kind === "budget_increase")?.spendImpactMinor).toBe(m(240));
+    const held = allowedMoves(input({ cash: { roomMinor: 83_999n, daysToExpiry: 2 }, after }));
+    expect(held.moves.find((x) => x.kind === "budget_increase")).toBeUndefined();
+    expect(held.holds.find((h) => h.subject === "Ad set as_win")?.reason).toMatch(/^Cash ceiling:/);
   });
 });

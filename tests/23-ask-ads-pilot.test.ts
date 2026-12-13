@@ -130,7 +130,7 @@ describe("Ask Ads Pilot", () => {
 
   it("the facts do not offer the ignored settings budget as the budget: the authorization's is shown", async () => {
     await sys((tx) => saveSettings(tx, brand, { dailyBudgetMinor: PHP(7777) }, "test"));
-    await sys((tx) => saveCycleAuthorization(tx, brand, { adAccountId: "act_demo_ph", actions: ["pause"], campaignIds: null, dailyBudgetMinor: PHP(3500), currency: "PHP", testDailyMinor: PHP(275), reserveMinor: PHP(125), stopCppMinor: null, stopCppDays: null, stopRoasBp: null, expiresAt: new Date(Date.now() + 30 * 86_400_000) }, owner));
+    await sys((tx) => saveCycleAuthorization(tx, brand, { adAccountId: "act_demo_ph", actions: ["pause"], campaignIds: null, dailyBudgetMinor: PHP(3500), currency: "PHP", testDailyMinor: PHP(275), reserveMinor: PHP(125), stopCppMinor: null, stopCppDays: null, stopRoasBp: null, lifetimeEnvelopeMinor: null, expiresAt: new Date(Date.now() + 30 * 86_400_000) }, owner));
     let seen = "";
     setAgentProvider({ name: "anthropic", run: async <T,>(req: { facts?: unknown }) => { seen = JSON.stringify(req.facts); return { reply: "ok", question: null, actions: [] } as T; } });
     await msg("what is my daily budget?");
@@ -145,7 +145,7 @@ describe("Ask Ads Pilot", () => {
 
   it("the test-slot and scaling facts follow the account's authorization, not the brand settings", async () => {
     // brand settings: PHP 900 testing at PHP 300 a test (3 slots). The authorization: PHP 5,000 a day, PHP 500 a test, PHP 100 kept unassigned.
-    await sys((tx) => saveCycleAuthorization(tx, brand, { adAccountId: "act_demo_ph", actions: ["pause"], campaignIds: null, dailyBudgetMinor: PHP(5000), currency: "PHP", testDailyMinor: PHP(500), reserveMinor: PHP(100), stopCppMinor: null, stopCppDays: null, stopRoasBp: null, expiresAt: new Date(Date.now() + 30 * 86_400_000) }, owner));
+    await sys((tx) => saveCycleAuthorization(tx, brand, { adAccountId: "act_demo_ph", actions: ["pause"], campaignIds: null, dailyBudgetMinor: PHP(5000), currency: "PHP", testDailyMinor: PHP(500), reserveMinor: PHP(100), stopCppMinor: null, stopCppDays: null, stopRoasBp: null, lifetimeEnvelopeMinor: null, expiresAt: new Date(Date.now() + 30 * 86_400_000) }, owner));
     let seen = "";
     setAgentProvider({ name: "anthropic", run: async <T,>(req: { facts?: unknown }) => { seen = JSON.stringify(req.facts); return { reply: "ok", question: null, actions: [] } as T; } });
     await msg("how many tests can start?");

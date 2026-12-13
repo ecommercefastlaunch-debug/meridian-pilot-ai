@@ -2,6 +2,7 @@ import type { Db } from "@/lib/db";
 import { UserError } from "@/lib/errors";
 import { formatMoney } from "@/lib/money";
 import { effectivePolicy } from "@/domain/policy";
+import { cashCeiling } from "@/domain/budget";
 import { addDaysLocal, localDate } from "@/domain/slots";
 import { adsetWindow, type Window } from "@/autopilot/loop";
 import { accountSlots, judge, OPEN_STATES, rankedCandidates, testEvidence, type TestEvidence, type TestRow, type Verdict } from "@/autopilot/discovery";
@@ -311,11 +312,17 @@ async function collect(tx: Db, brandId: string, adAccountId: string, now: Date) 
   // this account's testing room: its funded tests in its currency only (slotView is brand-wide)
   const slots = await accountSlots(tx, brandId, adAccountId, currency, auth ?? { daily_budget_minor: null, test_daily_minor: null });
   const stop = auth ? await stopInput(tx, auth, adAccountId, tz, maturedBy, s.goalEvent) : null;
+  // the authorization's hard cash ceiling: what reserveBudget will enforce at the cutoff, so nothing is offered that it would refuse
+  const cc = await cashCeiling(tx, brandId, adAccountId, now);
+  const cash: MovesInput["cash"] = cc.ceilingMinor === null ? null
+    : cc.blocked ? { blocked: cc.blocked }
+    : cc.daysToExpiry === null || cc.roomMinor === null ? { blocked: "The cash ceiling cannot be guaranteed: the authorization has no last day" }
+    : { roomMinor: cc.roomMinor, daysToExpiry: cc.daysToExpiry, ceilingMinor: cc.ceilingMinor };
   const input: MovesInput = {
     currency, authorized, dailyBudgetMinor: auth?.daily_budget_minor != null ? BigInt(auth.daily_budget_minor) : 0n, reserveMinor: big(auth?.reserve_minor), testDailyMinor: big(auth?.test_daily_minor),
     thresholds: th, scaling, tests: testLines, candidates: testsStopped ? [] : candidates, committedTestMinor: slots.committedMinor,
     otherScalingCommittedMinor: otherScaling, scalingExposureUnknown: exposureUnknown, scaleStepPct: s.scaleStepPct,
-    scaleCooldownHours: s.scaleCooldownHours, allowReverse: s.allowReverse, minPurchases: s.minPurchases, now, stop,
+    scaleCooldownHours: s.scaleCooldownHours, allowReverse: s.allowReverse, minPurchases: s.minPurchases, now, stop, cash, testMaxDays: s.testMaxDays,
   };
   return { acct: { id: adAccountId, name: acct.name, currency, timezone: tz }, s, auth, th, offerId, input, slots, holds, windows, shownTests, candidates, fmt };
 }

@@ -528,7 +528,7 @@ describe("the 10 PM cutoff", () => {
     await published([moveOf("pause", TEST), moveOf("pause", LOSER)]);
     await sys((tx) => saveCycleAuthorization(tx, brand, {
       adAccountId: acct, actions: [...CYCLE_ACTIONS], campaignIds: null, dailyBudgetMinor: PHP(5000), currency: "PHP", testDailyMinor: PHP(300), reserveMinor: PHP(100),
-      stopCppMinor: null, stopCppDays: null, stopRoasBp: null, expiresAt: new Date(Date.now() + 30 * 86_400_000),
+      stopCppMinor: null, stopCppDays: null, stopRoasBp: null, lifetimeEnvelopeMinor: null, expiresAt: new Date(Date.now() + 30 * 86_400_000),
     }, owner));
     const c = countingFactory();
     await cutoff(TEN, c.factory);
@@ -1061,6 +1061,23 @@ describe("account and scope (finish-core)", () => {
       expect(c.writes).toEqual([]);
     } finally {
       await db()`update cycle_authorizations set revoked_at = null where id = ${id}`;
+    }
+  });
+
+  it("the cutoff refuses an increase that would break the cash ceiling, and writes nothing for it", async () => {
+    await published([moveOf("pause", LOSER), moveOf("budget_increase", READY)]); // the pause funds the increase
+    // after publication the owner's total limit is set to one centavo on the same policy version (so the plan's limits still match)
+    const [{ id: version }] = await db()<{ id: string }[]>`select policy_version_id as id from cycle_authorizations where brand_id = ${brand} and revoked_at is null`;
+    await db()`update policy_versions set lifetime_envelope_minor = 1 where id = ${version}`;
+    try {
+      const c = countingFactory();
+      await cutoff(TEN, c.factory);
+      const rows = await actionsNow();
+      expect(byMove(rows, moveOf("pause", LOSER)).execStatus).toBe("executed");
+      expect(byMove(rows, moveOf("budget_increase", READY)).skipReason).toMatch(/^Cash ceiling:/);
+      expect(c.writes).not.toContain(`setDailyBudget:${READY}`);
+    } finally {
+      await db()`update policy_versions set lifetime_envelope_minor = null where id = ${version}`;
     }
   });
 });

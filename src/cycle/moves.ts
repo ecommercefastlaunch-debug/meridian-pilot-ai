@@ -1,6 +1,7 @@
 import { marginal, performance, type MarginalResult, type Thresholds, type Window } from "@/autopilot/economics";
 import type { TestEvidence, Verdict } from "@/autopilot/discovery";
 import { formatMoney } from "@/lib/money";
+import { cashCeilingReason, overdelivered } from "@/domain/budget";
 import type { CycleAction } from "./authorization";
 
 /**
@@ -154,6 +155,13 @@ export interface MovesInput {
   now: Date;
   /** The standing authorization's stop conditions with this account's managed results; null or absent when none are set. */
   stop?: StopInput | null;
+  /**
+   * The authorization's hard cash ceiling (cashCeiling in domain/budget): the room left under the worst case, and the account days
+   * to its last day; or why no new spend can be guaranteed. Null or absent: no total limit was authorized.
+   */
+  cash?: { roomMinor: bigint; daysToExpiry: number; ceilingMinor?: bigint } | { blocked: string } | null;
+  /** Days a new test runs (autopilot_settings.test_max_days); absent: charged to the authorization's last day. */
+  testMaxDays?: number;
 }
 
 /**
@@ -304,6 +312,23 @@ export function allowedMoves(i: MovesInput): { moves: AllowedMove[]; holds: Hold
       : `the scaling budget has ${fmt(freeNow())} free (${fmt(scalingCommitted)} of ${fmt(scalingTotal)} committed${pending}) and ${what} needs ${fmt(need)}.`;
   };
 
+  // ---------------------------------------------------------------- the hard cash ceiling
+  // Each spend-adding move is charged at the overdelivery allowance for the days it can run, in the order moves are offered;
+  // what does not fit in the room left is held. When the ceiling cannot be guaranteed, nothing that adds spend is offered.
+  const cash = i.cash ?? null;
+  let cashUsed = 0n;
+  /** The hold reason when `dailyMinor` for `days` would not fit (null: fits, or no ceiling). Reserves nothing. */
+  const cashProblem = (dailyMinor: bigint, days: number | null): string | null => {
+    if (cash === null) return null;
+    if ("blocked" in cash) return cash.blocked;
+    const need = overdelivered(dailyMinor, days ?? cash.daysToExpiry);
+    const room = cash.roomMinor - cashUsed;
+    return need > room ? cashCeilingReason(need, room, cash.ceilingMinor ?? null, c) : null;
+  };
+  const chargeCash = (dailyMinor: bigint, days: number | null) => {
+    if (cash !== null && !("blocked" in cash)) cashUsed += overdelivered(dailyMinor, days ?? cash.daysToExpiry);
+  };
+
   const th = i.thresholds;
   const thProblem = th.currency !== c
     ? `The offer's economics are in ${th.currency}; this account reports in ${c}. No conversion is assumed, so nothing is scaled.`
@@ -412,12 +437,15 @@ export function allowedMoves(i: MovesInput): { moves: AllowedMove[]; holds: Hold
     if (i.reserveMinor === null) { holds.push({ subject: l.name, reason: CONFIRM_RESERVE }); continue; }
     if (i.scalingExposureUnknown) { holds.push({ subject: l.name, reason: `${EXPOSURE_UNKNOWN} It would scale otherwise (${m.explanation})` }); continue; }
     if (!authorized.has("budget_increase")) { offer({ kind: "budget_increase", level: "adset", metaId: l.adsetMetaId, assetId: null, postId: null, previous: {}, proposed: {}, spendImpactMinor: inc, fundedBy: [], reason, metrics: {} }, l.name); continue; }
+    const overCash = cashProblem(inc, null);
+    if (overCash) { holds.push({ subject: l.name, reason: `${overCash}. ${reason}` }); continue; }
     const envBefore = envelopeMetrics();
     const fundedBy = fund(inc);
     if (fundedBy === null) {
       holds.push({ subject: l.name, reason: `It would scale (${m.explanation}), but ${noRoom(inc, `the ${i.scaleStepPct}% step`)}` });
       continue;
     }
+    chargeCash(inc, null);
     offer({
       kind: "budget_increase", level: "adset", metaId: l.adsetMetaId, assetId: null, postId: null,
       previous: { dailyBudgetMinor: l.dailyBudgetMinor.toString() }, proposed: { dailyBudgetMinor: next.toString() }, spendImpactMinor: inc, fundedBy,
@@ -460,12 +488,16 @@ export function allowedMoves(i: MovesInput): { moves: AllowedMove[]; holds: Hold
     // moving into the scaling envelope: the whole new budget must fit there (its test slot frees from tomorrow).
     // Charged once, even when the promotion is a resume plus an increase.
     const need = raise ? next : t.dailyBudgetMinor;
+    // the cash ceiling: its whole new budget, to the authorization's last day
+    const overCash = cashProblem(need, null);
+    if (overCash) { holds.push({ subject, reason: `${overCash}. ${t.name} is ready to scale. ${waiting}` }); pauseInstead(); continue; }
     const pauseIds = fund(need);
     if (pauseIds === null) {
       holds.push({ subject, reason: `Ready to scale, but ${noRoom(need, "moving it onto the scaling budget")} ${waiting}` });
       pauseInstead();
       continue;
     }
+    chargeCash(need, null);
     const funded = pauseIds.length ? ` Funded by pausing ${pauseIds.join(", ")}.` : "";
     const metrics = { rule: "promote", testId: t.testId, spendMinor: spent.toString(), purchases: t.evidence.purchases, maxCppMinor: s(maxCpp), minRoas: th.minRoas, stepPct: i.scaleStepPct, envelopeChargeMinor: need.toString(), ...envBefore };
     let resumeId: string | null = null;
@@ -499,14 +531,18 @@ export function allowedMoves(i: MovesInput): { moves: AllowedMove[]; holds: Hold
     const ranked = [...i.candidates].filter((x) => x.assetId || x.postId).sort((a, b) => a.rank - b.rank);
     const picked = ranked.slice(0, Number(open));
     const ledger = { allocationMinor: allocation.toString(), committedMinor: i.committedTestMinor.toString(), testDailyMinor: testDaily.toString(), openSlots: Number(open), unassignedMinor: unassigned.toString() };
+    const testDays = cash !== null && !("blocked" in cash) && i.testMaxDays !== undefined ? Math.min(i.testMaxDays, cash.daysToExpiry) : null;
     for (const cd of picked) {
-      offer({
+      const overCash = authorized.has("launch_test") ? cashProblem(testDaily, testDays) : null;
+      if (overCash) { holds.push({ subject: cd.name, reason: `${overCash}. Test ${cd.name} at ${fmt(testDaily)} a day waits.` }); continue; }
+      const launched = offer({
         kind: "launch_test", level: null, metaId: null, assetId: cd.assetId, postId: cd.postId,
         previous: {}, proposed: { dailyBudgetMinor: testDaily.toString(), assetId: cd.assetId, postId: cd.postId, name: cd.name }, spendImpactMinor: testDaily, fundedBy: [],
         priority: PRIORITY.launch_test + cd.rank,
         reason: `Test ${cd.name} at ${fmt(testDaily)} a day (rank ${cd.rank}): ${cd.why}`,
         metrics: { rule: "test_slots", rank: cd.rank, ...ledger },
       }, cd.name);
+      if (launched) chargeCash(testDaily, testDays);
     }
     if (ranked.length > picked.length) {
       holds.push({ subject: "Testing", reason: `${ranked.length - picked.length} more candidate(s) wait for a funded test slot: ${fmt(i.committedTestMinor)} of the ${fmt(allocation)} testing budget is committed${picked.length ? ` and ${picked.length} new test(s) are offered` : ""}; ${fmt(unassigned)} is left, less than one ${fmt(testDaily)} test.` });

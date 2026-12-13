@@ -24,7 +24,7 @@ beforeAll(async () => {
   await db()`insert into autopilot_settings (brand_id, reserve_minor, scale_step_pct) values (${brand}, ${PHP(100)}, 20) on conflict (brand_id) do update set reserve_minor = excluded.reserve_minor`;
   base = {
     adAccountId: "act_demo_client", actions: ["pause", "budget_decrease", "launch_test"], campaignIds: null,
-    dailyBudgetMinor: PHP(5000), currency: "PHP", testDailyMinor: PHP(300), reserveMinor: PHP(100), stopCppMinor: null, stopCppDays: null, stopRoasBp: null,
+    dailyBudgetMinor: PHP(5000), currency: "PHP", testDailyMinor: PHP(300), reserveMinor: PHP(100), stopCppMinor: null, stopCppDays: null, stopRoasBp: null, lifetimeEnvelopeMinor: null,
     expiresAt: new Date(now.getTime() + 30 * 86400_000),
   };
 });
