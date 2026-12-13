@@ -20,7 +20,7 @@ const VERDICTS: BusinessVerdict[] = ["increase_allowed", "hold", "reverse", "no_
 function metrics(e: Record<string, unknown> | null, currency: string | null): Array<[string, string]> {
   if (!e) return [];
   const out: Array<[string, string]> = [];
-  if (typeof e.verdict === "string" && (VERDICTS as string[]).includes(e.verdict)) out.push(["Verdict", verdictLine(verdictWords(e.verdict as BusinessVerdict))]);
+  if (typeof e.verdict === "string" && (VERDICTS as string[]).includes(e.verdict)) out.push(["Verdict", `${verdictLine(verdictWords(e.verdict as BusinessVerdict))}${typeof e.editsChecked === "string" && /^Edits checked by (the activity log|snapshots only)$/.test(e.editsChecked) ? ` · ${e.editsChecked}` : ""}`]);
   for (const [k, label, kind] of METRICS) {
     const v = e[k];
     if (v === null || v === undefined || v === "") continue;

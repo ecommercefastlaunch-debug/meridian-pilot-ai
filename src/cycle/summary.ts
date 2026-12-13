@@ -9,7 +9,7 @@ import { getSettings } from "@/autopilot/settings";
 import { manilaDate, type Routine } from "./clock";
 import { missedSlots } from "./runs";
 import { finishedOutcome } from "./outcome";
-import { recentIncreases, type IncreaseStatus } from "./increases";
+import { editsLabel, recentIncreases, type IncreaseStatus } from "./increases";
 import { MEASURED } from "./moves";
 import { keys as recordKeys, NO_PLAN, noPlanReason, OBSERVED_LABEL, readDaySheet, recordNoPlanDay, safely, writeDaySheet } from "./records";
 import { ownerNumbers, roasShown, untiedLine } from "./numbers";
@@ -196,7 +196,7 @@ export async function publishMorningSummary(tx: Db, brandId: string, now: Date):
     const text = x.status === "unresolved"
       ? `${x.name}: raised ${change}, being measured; review due ${localDate(x.accountTimezone, x.reviewDueAt)}`
       : verdict
-        ? `${x.name}: raised ${change}. ${STATUS_WORDS[x.status]}: ${verdictWords(verdict)}, marginal cost per purchase ${marginalCpp ?? "none (no extra purchases)"}, extra contribution ${extraContribution ?? "unverified"}. ${OBSERVED_LABEL}`
+        ? `${x.name}: raised ${change}. ${STATUS_WORDS[x.status]}: ${verdictWords(verdict)}, marginal cost per purchase ${marginalCpp ?? "none (no extra purchases)"}, extra contribution ${extraContribution ?? "unverified"}. ${OBSERVED_LABEL}${editsLabel(x.editsChecked) ? `. ${editsLabel(x.editsChecked)}` : ""}`
         : `${x.name}: raised ${change}. ${STATUS_WORDS[x.status]}: ${x.statusReason ?? "not measured"}`;
     increases.push({ adsetMetaId: x.budgetOwnerMetaId, name: x.name, status: x.status, verdict, marginalCpp, extraContribution, reviewDueAt: x.reviewDueAt.toISOString(),
       reason: x.status === "unresolved" ? null : x.statusReason, text });

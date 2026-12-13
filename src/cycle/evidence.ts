@@ -12,6 +12,7 @@ import { recentDecisions } from "@/autopilot/decisions";
 import { getSettings, type AutopilotSettings } from "@/autopilot/settings";
 import { loadPromotedMediaBuyerSkill } from "@/audience/skill";
 import { activeAuthorization, type CycleAction, type CycleAuthorization } from "./authorization";
+import { OVERRIDE_DAYS } from "./outside-edits";
 import { allowedMoves, envelopes, exploreOrder, TESTING_HOLD, type AllowedMove, type CandidateLine, type Hold, type MovesInput, type NextUp, type ScalingLine, type StopInput, type TestLine } from "./moves";
 import { manilaDate } from "./clock";
 import { exploreSlots, organicSummary, type OrganicStanding } from "@/autopilot/organic-rank";
@@ -139,7 +140,7 @@ const clip = (t: string, n: number) => (t.length <= n ? t : `${t.slice(0, n - 1)
 const part = (t: string | null | undefined, max: number): string | null => untrustedText(t, max) || null;
 const clean = (t: string) => untrustedText(t, Number.MAX_SAFE_INTEGER);
 
-interface AdsetRow { meta_id: string; campaign_meta_id: string | null; name: string; status: string | null; daily_budget_minor: bigint | null; management: string; end_time: Date | null }
+interface AdsetRow { meta_id: string; campaign_meta_id: string | null; name: string; status: string | null; daily_budget_minor: bigint | null; management: string; end_time: Date | null; manual_override_until: Date | null }
 interface ChangeRow { id: string; target_meta_id: string; action: string; executed_at: Date }
 
 /**
@@ -215,7 +216,7 @@ async function collect(tx: Db, brandId: string, adAccountId: string, now: Date) 
     order by created_at, id`;
   const adsetIds = [...new Set(tests.map((t) => t.adset_meta_id).filter((x): x is string => !!x))];
   const adsets = new Map((await tx<AdsetRow[]>`
-    select meta_id, campaign_meta_id, name, status, daily_budget_minor, management, end_time from meta_objects
+    select meta_id, campaign_meta_id, name, status, daily_budget_minor, management, end_time, manual_override_until from meta_objects
     where brand_id = ${brandId} and ad_account_meta_id = ${adAccountId} and level = 'adset' and meta_id = any(${adsetIds})`).map((r) => [r.meta_id, r]));
   // the last change on each ad set: the latest executed proposal that reached Meta by `now`
   const changes = new Map((await tx<ChangeRow[]>`
@@ -260,7 +261,7 @@ async function collect(tx: Db, brandId: string, adAccountId: string, now: Date) 
   const campaignOf = (t: TestRow) => adsets.get(t.adset_meta_id ?? "")?.campaign_meta_id ?? t.campaign_meta_id;
   const campaignIds = [...new Set(tests.filter((t) => t.adset_meta_id).map(campaignOf).filter((x): x is string => !!x))];
   const campaigns = new Map((await tx<AdsetRow[]>`
-    select meta_id, campaign_meta_id, name, status, daily_budget_minor, management, end_time from meta_objects
+    select meta_id, campaign_meta_id, name, status, daily_budget_minor, management, end_time, manual_override_until from meta_objects
     where brand_id = ${brandId} and ad_account_meta_id = ${adAccountId} and level = 'campaign' and meta_id = any(${campaignIds})`).map((r) => [r.meta_id, r]));
   /**
    * Ads Pilot changes an ad set only when both its own mirror row and its campaign's are managed (the owner opted the
@@ -271,6 +272,11 @@ async function collect(tx: Db, brandId: string, adAccountId: string, now: Date) 
     if (!o) return false;
     const c = campaigns.get(o.campaign_meta_id ?? t.campaign_meta_id ?? "");
     return o.management !== "managed" || c?.management !== "managed";
+  };
+  /** The ad set's 7-day manual override and when the edit that set it was made (the override runs 7 days from the edit). */
+  const override = (o: AdsetRow | undefined): Pick<ScalingLine, "overrideUntil" | "overrideChangedAt"> => {
+    const until = o?.manual_override_until ? new Date(o.manual_override_until) : null;
+    return { overrideUntil: until, overrideChangedAt: until ? new Date(until.getTime() - OVERRIDE_DAYS * 86_400_000) : null };
   };
   const notManaged = (name: string) => `${name} or its campaign is not managed by Ads Pilot, so it is left alone.`;
   // managed scaling ad sets that are not lines still spend from the scaling envelope
@@ -321,12 +327,13 @@ async function collect(tx: Db, brandId: string, adAccountId: string, now: Date) 
     const unrecorded = raise !== null && (last === null || (raise.id !== last.proposalId && raise.executedAt > last.effectiveAt));
     const record: ScalingLine["record"] = last && !unrecorded
       ? { id: last.id, status: last.status, previousBudgetMinor: last.previousBudgetMinor, newBudgetMinor: last.newBudgetMinor, effectiveAt: last.effectiveAt, reviewDueAt: last.reviewDueAt,
-        timezone: last.accountTimezone, statusReason: last.statusReason, assessment: last.assessment }
+        timezone: last.accountTimezone, statusReason: last.statusReason, assessment: last.assessment, editsChecked: last.editsChecked }
       : null;
     scaling.push({
       adsetMetaId: id, campaignMetaId: campaign ?? "", name, dailyBudgetMinor: BigInt(o.daily_budget_minor), neverRaised: raise === null && last === null, record,
       // the change day (or the start day) mixes two states, so the baseline starts after it
       baseline: await baselineFor(id, pivot), lastChangeAt: change ? new Date(change.executed_at) : null, recent, thresholds: await thFor(t.offer_id ?? null),
+      ...override(o),
     });
     await addWindows(id, name, "scaling", afterFrom, change ? new Date(change.executed_at) : null);
   }
@@ -370,6 +377,7 @@ async function collect(tx: Db, brandId: string, adAccountId: string, now: Date) 
       maxDays: t.max_days, evidence: ev, verdict, thresholds: await thFor(t.offer_id ?? null),
       adsetStatus: mirror?.status ?? null, endTime: mirror?.end_time ? new Date(mirror.end_time) : null, baseline,
       lastSpendChangeAt: t.adset_meta_id ? spendChanges.get(t.adset_meta_id) ?? null : null,
+      ...override(mirror),
     });
     if (t.adset_meta_id && !windows.some((w) => w.metaId === t.adset_meta_id)) {
       const change = changes.get(t.adset_meta_id);
@@ -410,6 +418,7 @@ async function collect(tx: Db, brandId: string, adAccountId: string, now: Date) 
     // the brand's most per test, as createTest applies it: only when its settings are in this account's currency
     conversionLagHours: s.conversionLagHours, testMaxSpendCapMinor: s.currency === currency ? s.testMaxSpendMinor : null,
     authorizationExpiresAt: auth?.expires_at ? new Date(auth.expires_at) : null,
+    timezone: tz,
   };
   return { acct: { id: adAccountId, name: acct.name, currency, timezone: tz }, s, auth, th, offerId, input, slots, holds, windows, shownTests, candidates, fmt };
 }

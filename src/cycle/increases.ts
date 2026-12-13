@@ -6,7 +6,9 @@ import type { ProposalRow } from "@/domain/proposals";
 import { adsetWindow } from "@/autopilot/loop";
 import { assessIncrease, BASELINE_DAYS, CurrencyError, currentEconomics, economicsVersion, thresholds, type AssessWindow, type FailedCheck, type IncreaseAssessment, type Thresholds } from "@/autopilot/economics";
 import { getSettings } from "@/autopilot/settings";
+import { ACTIVITY_CHECKED, coverage as activityCoverage, SNAPSHOTS_ONLY } from "@/domain/activity";
 import type { PlanActionRow } from "./plans";
+import { coverageGap, pendingOutsideEdits } from "./outside-edits";
 
 /**
  * The increase record (decision 5): one typed row per confirmed budget increase, so it can be reviewed and, when it lost
@@ -31,6 +33,10 @@ const REFETCH_DAYS = 7;
 const DAY_MS = 86_400_000;
 
 export type IncreaseStatus = "unresolved" | "passed" | "held" | "reversed" | "expired";
+/** How a review checked for edits made outside Ads Pilot (D11): the activity log, or snapshots only. Null: not reviewed that far. */
+export type EditsChecked = "activity" | "snapshots";
+/** The label a stored result carries for how its edits were checked; null when the record does not say. */
+export const editsLabel = (e: EditsChecked | null | undefined): string | null => (e === "activity" ? ACTIVITY_CHECKED : e === "snapshots" ? SNAPSHOTS_ONLY : null);
 
 export interface IncreaseRecord {
   id: string;
@@ -66,6 +72,7 @@ export interface IncreaseRecord {
   assessment: IncreaseAssessment | null;
   resolvedAt: Date | null;
   createdAt: Date;
+  editsChecked: EditsChecked | null;
 }
 
 export const OUTSIDE_EDIT = "Its budget was changed after this increase, so it is not measured or reversed";
@@ -153,6 +160,7 @@ function toRecord(r: any): IncreaseRecord {
     baselineSpendMinor: bigOrNull(r.baseline_spend_minor), baselinePurchases: r.baseline_purchases, baselineValueMinor: bigOrNull(r.baseline_value_minor),
     reviewFrom: ymd(r.review_from)!, reviewTo: ymd(r.review_to)!, reviewDueAt: new Date(r.review_due_at), horizonEndsAt: new Date(r.horizon_ends_at), status: r.status,
     statusReason: r.status_reason, assessment: assessmentIn(r.assessment), resolvedAt: r.resolved_at ? new Date(r.resolved_at) : null, createdAt: new Date(r.created_at),
+    editsChecked: r.edits_checked === "activity" || r.edits_checked === "snapshots" ? r.edits_checked : null,
   };
 }
 /* eslint-enable @typescript-eslint/no-explicit-any */
@@ -438,9 +446,9 @@ export async function reviewIncreases(tx: Db, brandId: string, now: Date): Promi
   if (open.length === 0) return [];
   const s = await getSettings(tx, brandId);
   const out: Array<{ id: string; status: IncreaseStatus; reason: string }> = [];
-  const settle = async (r: IncreaseRecord, status: IncreaseStatus, reason: string, assessment: IncreaseAssessment | null) => {
+  const settle = async (r: IncreaseRecord, status: IncreaseStatus, reason: string, assessment: IncreaseAssessment | null, edits: EditsChecked | null = null) => {
     const [u] = await tx`update increase_records set status = ${status}, status_reason = ${reason}, resolved_at = ${now},
-        assessment = coalesce(${assessment ? tx.json(assessmentOut(assessment) as never) : null}, assessment)
+        assessment = coalesce(${assessment ? tx.json(assessmentOut(assessment) as never) : null}, assessment), edits_checked = coalesce(${edits}, edits_checked)
       where id = ${r.id} and status = 'unresolved' returning id`;
     if (u) out.push({ id: r.id, status, reason });
   };
@@ -455,6 +463,22 @@ export async function reviewIncreases(tx: Db, brandId: string, now: Date): Promi
     }
     // like for like: the purchase event the record was measured with must still be the goal
     if (r.attributionBasis !== null && r.attributionBasis.split(";")[0] !== eventPart(s.goalEvent)) { await settle(r, "held", EVENT_CHANGED, null); continue; }
+    // edits outside Ads Pilot over the increase and its review days (D11): complete -> judged, checked by the activity log;
+    // incomplete (a failed, throttled or partial read, a gap, or an unmatched edit not yet acted on) -> waits, then expires
+    // naming the dates; not available (refused, never read, or before the journal of our own writes) -> snapshots only
+    const reviewEnd = localMidnight(r.accountTimezone, addDaysLocal(r.reviewTo, 1));
+    const ac = await activityCoverage(tx, brandId, r.adAccountMetaId, r.effectiveAt, reviewEnd);
+    let edits: EditsChecked = "snapshots";
+    if (ac.state !== "not_available") {
+      const pending = ac.state === "complete" ? await pendingOutsideEdits(tx, brandId, r.adAccountMetaId, r.budgetOwnerMetaId, r.effectiveAt, now) : [];
+      if (ac.state === "incomplete" || pending.length) {
+        if (now < r.horizonEndsAt) continue;
+        const days = ac.state === "incomplete" ? ac.missingDates : [...new Set(pending.map((d) => localDate(r.accountTimezone, d)))];
+        await settle(r, "expired", coverageGap(days), null);
+        continue;
+      }
+      edits = "activity";
+    }
     const lastMatured = lastMaturedDay(r.accountTimezone, now, s.conversionLagHours);
     const w = await adsetWindow(tx, r.adAccountMetaId, r.budgetOwnerMetaId, s.goalEvent, r.reviewFrom, r.reviewTo, lastMatured);
     const cov = await dayCoverage(tx, r.adAccountMetaId, r.budgetOwnerMetaId, r.reviewFrom, r.reviewTo, s.conversionLagHours);
@@ -475,11 +499,11 @@ export async function reviewIncreases(tx: Db, brandId: string, now: Date): Promi
       const reason = cov.missing.length
         ? `The review horizon ended before these days were confirmed: ${cov.missing.join(", ")}.`
         : "The review horizon ended without enough evidence, so it is held and not raised again.";
-      await settle(r, "expired", reason, a);
+      await settle(r, "expired", reason, a, edits);
       continue;
     }
-    if (a.verdict === "increase_allowed") { await settle(r, "passed", a.explanation, a); continue; }
-    await settle(r, "held", a.explanation, a);
+    if (a.verdict === "increase_allowed") { await settle(r, "passed", a.explanation, a, edits); continue; }
+    await settle(r, "held", a.explanation, a, edits);
   }
   return out;
 }

@@ -15,6 +15,8 @@ import { expireStalePlans } from "./expire";
 import { followUnknownLaunches, reconcileUnknownWrites } from "./unknown-writes";
 import { reviewIncreases } from "./increases";
 import { revalidatePlans } from "./revalidate";
+import { syncActivity } from "@/domain/activity";
+import { applyOutsideEdits } from "./outside-edits";
 
 export { recheckPlans } from "./revalidate";
 
@@ -34,7 +36,7 @@ const defaultFactory: AdapterFactory = (id, p) => adapterForConnection(id, p);
 
 /**
  * Read-only refresh that Duet calls four times a day. It reads back writes whose outcome was unknown (reconcileUnknownWrites),
- * syncs every granted ad account, runs the schedule monitor,
+ * syncs every granted ad account (structure, then Meta's account activity log and the outside edits it shows, then insights), runs the schedule monitor,
  * brings the tests up to date with what that verified (reconcileTests), runs the enqueue-only housekeeping, and at
  * 18:00 Manila revalidates today's plans (revalidate.ts). It never writes to Meta.
  * A cut-short run is stored as partial and the next call for the same slot resumes it.
@@ -69,6 +71,12 @@ export async function refreshData(brandId: string, now: Date, opts: { caller: Ca
     if (outOfTime()) break;
     try {
       await syncStructure(brandId, acct.id, factory);
+      // Meta's account activity log (a read, same factory, lane and call budget): edits outside Ads Pilot, even ones undone
+      // before this read, hold what they touch (D10). It never fails the account: a failed or refused read only leaves
+      // the account's coverage incomplete or off (syncActivity never throws), and acting on it is caught here.
+      await syncActivity(brandId, acct.id, now, factory).catch((e) => log.warn("refresh: activity log not read", { brandId, error: e instanceof Error ? e.message : String(e) }));
+      await withSystem((tx) => applyOutsideEdits(tx, brandId, acct.id, now))
+        .catch((e) => log.warn("refresh: outside edits not applied", { brandId, error: e instanceof Error ? e.message : String(e) }));
       if (outOfTime()) { acct.status = "partial"; break; }
       await syncInsights(brandId, acct.id, {}, factory);
       acct.status = "done";

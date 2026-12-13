@@ -256,7 +256,10 @@ async function estimate(tx: Db, t: Totals, m: Awaited<ReturnType<typeof offerMap
 const minorOf = (v: unknown): bigint | null => (typeof v === "string" && /^-?\d+$/.test(v)) || (typeof v === "number" && Number.isInteger(v)) ? BigInt(v) : null;
 const KIND_WORDS: Record<string, string> = { pause: "Paused", resume: "Resumed", stop_test: "Stopped a test", launch_test: "Started a test", reverse: "Reversed an increase" };
 
-/** The latest change that ran (Ads Pilot) or the latest edit made outside Ads Pilot on a managed object (You), whichever is later. */
+/**
+ * The latest change that ran (Ads Pilot) or the latest edit made outside Ads Pilot on a managed object (You), whichever is later.
+ * Edits come from the account activity log's stored entries when there are any, else from the snapshot hold stamp.
+ */
 async function lastChange(tx: Db, brandId: string, accountId: string, currency: string, now: Date): Promise<LastChange | null> {
   const [ours] = await tx<{ created_at: Date; kind: string; new_value: Record<string, unknown> | null }[]>`
     select created_at, kind, new_value from autopilot_decisions
@@ -277,9 +280,30 @@ async function lastChange(tx: Db, brandId: string, accountId: string, currency: 
     at: new Date(theirs.seen), by: LAST_CHANGE_YOU,
     text: theirs.status === "PAUSED" ? "Paused" : theirs.daily_budget_minor !== null ? perDay(BigInt(theirs.daily_budget_minor), currency) : "Changed",
   } : null;
-  if (!a) return b;
-  if (!b) return a;
-  return b.at > a.at ? b : a;
+  // the account activity log, when it has an entry: who is "Ads Pilot" (a journaled write of ours) or "you" (anyone else);
+  // never a person's name, none is stored
+  const acts = await tx<{ event_at: Date; kind: string; match_state: string; new_value: string | null }[]>`
+    select distinct on (a.match_state) a.event_at, a.kind, a.match_state, a.new_value from meta_activity a
+    join meta_objects o on o.brand_id = a.brand_id and o.ad_account_meta_id = a.ad_account_meta_id and o.meta_id = a.object_meta_id
+    where a.brand_id = ${brandId} and a.ad_account_meta_id = ${accountId} and a.match_state in ('ours', 'unmatched') and a.kind in ('budget', 'status', 'schedule')
+      and o.management = 'managed' and a.event_at <= ${now}
+    order by a.match_state, a.event_at desc, a.id desc`;
+  const fromLog = (state: string): LastChange | null => {
+    const e = acts.find((x) => x.match_state === state);
+    if (!e) return null;
+    const v = e.new_value;
+    const text = e.kind === "budget" && v !== null && /^\d+$/.test(v) ? perDay(BigInt(v), currency)
+      : e.kind === "status" ? (v === "PAUSED" || v === "INACTIVE" ? "Paused" : v === "ACTIVE" ? "Turned on" : "Changed")
+      : e.kind === "schedule" ? "Schedule changed" : "Changed";
+    return { at: new Date(e.event_at), by: state === "ours" ? LAST_CHANGE_US : LAST_CHANGE_YOU, text };
+  };
+  /** The later of two; on the same moment the first (the more specific record). */
+  const later = (x: LastChange | null, y: LastChange | null) => (!x ? y : !y ? x : y.at > x.at ? y : x);
+  const us = later(a, fromLog("ours"));
+  const you = later(fromLog("unmatched"), b);
+  if (!us) return you;
+  if (!you) return us;
+  return you.at > us.at ? you : us;
 }
 
 /**

@@ -3,6 +3,7 @@ import { untrustedText } from "@/lib/untrusted";
 import { CurrencyError, economicsVersion, thresholds } from "@/autopilot/economics";
 import { audienceName } from "@/cycle/audiences";
 import { OBSERVED_LABEL } from "@/cycle/records";
+import { editsLabel, type EditsChecked } from "@/cycle/increases";
 import { localDate } from "@/domain/slots";
 import { amount, clock, perDay, shortDate } from "@/ui/cycle/labels";
 import { manilaDate } from "@/cycle/clock";
@@ -51,6 +52,8 @@ export function lineText(r: {
   budgetMinor: bigint; previousMinor: bigint; raisedOn: string; currency: string;
   extraSpendMinor: bigint | null; extraPurchases: number | null; incrementalCppMinor: bigint | null; maxCppMinor: bigint | null; verdict: string | null;
   audienceName?: string | null;
+  /** How the review checked for edits outside Ads Pilot ("Edits checked by snapshots only"), shown with a measured result. */
+  editsChecked?: string | null;
 }): string {
   const c = r.currency;
   const parts: string[] = [];
@@ -65,6 +68,7 @@ export function lineText(r: {
   }
   if (r.verdict) parts.push(r.verdict);
   if (measured) parts.push(OBSERVED_LABEL);
+  if (measured && r.editsChecked) parts.push(r.editsChecked);
   return parts.join(" · ");
 }
 
@@ -74,6 +78,7 @@ const numOrNull = (v: unknown): number | null => (typeof v === "number" && Numbe
 interface IncreaseRow {
   campaign: string; owner: string; current: bigint | null; previous_budget_minor: bigint; new_budget_minor: bigint; currency: string; effective_at: Date; account_timezone: string;
   status: string; status_reason: string | null; assessment: Record<string, unknown> | null; offer_id: string | null; economics_version: number | null; audience_ref: string | null;
+  edits_checked: EditsChecked | null;
 }
 
 /** The limit the increase was judged against: the cost per purchase limit of the economics version the record names; null without one. */
@@ -127,7 +132,7 @@ export async function campaignLines(tx: Db, brandId: string, accountIds: string[
   // the last increase of each campaign: on the campaign itself (campaign budget) or on one of its own ad sets
   const increases = await tx<IncreaseRow[]>`
     select distinct on (o.campaign_meta_id) o.campaign_meta_id as campaign, r.budget_owner_meta_id as owner, o.daily_budget_minor as current,
-      r.previous_budget_minor, r.new_budget_minor, r.currency, r.effective_at, r.account_timezone, r.status, r.status_reason, r.assessment, r.offer_id, r.economics_version, r.audience_ref
+      r.previous_budget_minor, r.new_budget_minor, r.currency, r.effective_at, r.account_timezone, r.status, r.status_reason, r.assessment, r.offer_id, r.economics_version, r.audience_ref, r.edits_checked
     from increase_records r join meta_objects o on o.brand_id = r.brand_id and o.meta_id = r.budget_owner_meta_id and o.ad_account_meta_id = r.ad_account_meta_id
     where r.brand_id = ${brandId} and r.ad_account_meta_id = any(${accountIds}) and o.level in ('campaign', 'adset') and o.campaign_meta_id is not null
     order by o.campaign_meta_id, r.effective_at desc, r.created_at desc, r.id desc`;
@@ -151,7 +156,7 @@ export async function campaignLines(tx: Db, brandId: string, accountIds: string[
         extraSpendMinor: v.figures ? big(a.extraSpendMinor) : null, extraPurchases: v.figures ? numOrNull(a.extraPurchases) : null,
         incrementalCppMinor: v.figures ? big(a.marginalCppDisplayMinor) ?? big(a.incrementalCppMinor) : null,
         maxCppMinor: v.figures ? await storedLimit(tx, r) : null, verdict: v.words,
-        audienceName: await audienceLabel(tx, brandId, r.audience_ref),
+        audienceName: await audienceLabel(tx, brandId, r.audience_ref), editsChecked: v.figures ? editsLabel(r.edits_checked) : null,
       }),
     });
   }
@@ -191,6 +196,9 @@ const FIGURES: Array<[string, string, "money" | "count" | "ratio"]> = [
   ["minRoas", "ROAS floor", "ratio"], ["amountMinor", "Amount", "money"], ["spendImpactMinor", "Budget effect", "money"],
 ];
 
+/** The labels a stored result may carry for how its edits were checked (never free text). */
+const EDITS_LABELS = new Set([editsLabel("activity"), editsLabel("snapshots")]);
+
 const whenText = (d: Date) => `${shortDate(manilaDate(d))}, ${clock(d)}`;
 
 function figuresText(e: Record<string, unknown>, currency: string | null): string | null {
@@ -206,7 +214,7 @@ function figuresText(e: Record<string, unknown>, currency: string | null): strin
     else { const n = numOrNull(v); if (n !== null) out.push(`${label} ${n.toFixed(2)}`); }
   }
   // a measured result carries its fixed label
-  if (verdict) out.push(`${verdict} · ${OBSERVED_LABEL}`);
+  if (verdict) out.push(`${verdict} · ${OBSERVED_LABEL}${typeof src.editsChecked === "string" && EDITS_LABELS.has(src.editsChecked) ? ` · ${src.editsChecked}` : ""}`);
   return out.length ? out.join(" · ") : null;
 }
 

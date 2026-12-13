@@ -1,6 +1,7 @@
 import { BASELINE_DAYS, performance, pooledChecks, type AssessWindow, type FailedCheck, type IncreaseAssessment, type Thresholds, type Window } from "@/autopilot/economics";
 import type { TestEvidence, Verdict } from "@/autopilot/discovery";
-import type { IncreaseStatus } from "./increases";
+import { editsLabel, type EditsChecked, type IncreaseStatus } from "./increases";
+import { manualHold, OVERRIDE_DAYS } from "./outside-edits";
 import { formatMoney } from "@/lib/money";
 import { bpOf, cashCeilingReason, overdelivered, testWindowDays } from "@/domain/budget";
 import type { CycleAction } from "./authorization";
@@ -87,6 +88,8 @@ export interface ScalingRecord {
   statusReason: string | null;
   /** The stored review; null until reviewed (or when held without one, e.g. after an outside edit). */
   assessment: IncreaseAssessment | null;
+  /** How the review checked for edits outside Ads Pilot (D11); null or absent when it does not say. */
+  editsChecked?: EditsChecked | null;
 }
 
 /** An ad set funded from the scaling envelope (a promoted test, or a managed ad set being scaled). */
@@ -111,6 +114,10 @@ export interface ScalingLine {
   recent: Window & { days: number };
   /** This ad set's own offer economics, in the account currency (evidence.ts resolves them per offer). */
   thresholds: Thresholds;
+  /** The 7-day manual override (meta_objects.manual_override_until): while it is later than now nothing is offered (D13). */
+  overrideUntil?: Date | null;
+  /** When the edit that set the override was made (a snapshot difference or an unmatched activity entry). */
+  overrideChangedAt?: Date | null;
 }
 
 /** One discovery test (discovery_tests row plus its evidence). */
@@ -157,6 +164,9 @@ export interface TestLine {
    * Absent or null: none.
    */
   lastSpendChangeAt?: Date | null;
+  /** As on ScalingLine: the ad set's 7-day manual override and when the edit was made. */
+  overrideUntil?: Date | null;
+  overrideChangedAt?: Date | null;
 }
 
 /** The most characters a move id may have (the plan submission's limit): a longer one is held, never truncated. */
@@ -297,6 +307,8 @@ export interface MovesInput {
   testMaxSpendCapMinor: bigint | null;
   /** The standing authorization's last moment (expires_at). A promotion sets the ad set's end date to it; null: no promotion is offered. */
   authorizationExpiresAt: Date | null;
+  /** The account's time zone, for dates in reasons (default Asia/Manila). */
+  timezone?: string;
 }
 
 /**
@@ -593,12 +605,25 @@ export function allowedMoves(i: MovesInput): { moves: AllowedMove[]; holds: Hold
       extraSpendMinor: s(a?.extraSpendMinor), extraPurchases: a?.extraPurchases ?? null,
       ...(a?.marginalCppDisplayMinor != null ? { incrementalCppMinor: a.marginalCppDisplayMinor.toString() } : {}),
       incrementalContributionMinor: s(a?.extraContributionMinor), maxCppMinor: l.thresholds.currency === c ? s(l.thresholds.maxCppMinor) : null,
+      // how the stored review checked for edits outside Ads Pilot, beside its result (D11)
+      ...(a && rec?.editsChecked ? { editsChecked: editsLabel(rec.editsChecked) } : {}),
     };
+  };
+  /**
+   * The noon hold of an ad set under the 7-day manual override (D13): the 10 PM run refuses any change to it, so nothing is
+   * offered; null when there is no override in force.
+   */
+  const overrideHold = (x: { overrideUntil?: Date | null; overrideChangedAt?: Date | null }): string | null => {
+    if (!x.overrideUntil || x.overrideUntil <= i.now) return null;
+    const tz = i.timezone ?? "Asia/Manila";
+    const changed = x.overrideChangedAt ?? new Date(x.overrideUntil.getTime() - OVERRIDE_DAYS * 86_400_000);
+    return manualHold(localDate(tz, changed), localDate(tz, x.overrideUntil));
   };
 
   // ---------------------------------------------------------------- 1. protective pauses on scaling ad sets (loop.ts scaling_loss)
   const lossPaused = new Set<string>();
   for (const l of i.scaling) {
+    if (overrideHold(l)) continue; // held below: the 10 PM run would refuse the pause
     const lth = l.thresholds;
     const maxCpp = lth.currency === c ? lth.maxCppMinor : null;
     if (maxCpp === null) continue;
@@ -620,6 +645,8 @@ export function allowedMoves(i: MovesInput): { moves: AllowedMove[]; holds: Hold
   const promotions: TestLine[] = [];
   for (const t of i.tests) {
     if (t.state === "scaling") continue; // scaling tests arrive as ScalingLines
+    const manual = overrideHold(t);
+    if (manual) { hold(t.name, "authority", manual, undefined, { metaId: t.adsetMetaId ?? undefined, testId: t.testId }); continue; }
     const effective = t.verdict?.state ?? t.state;
     const spent = t.spendMinor > t.evidence.spendMinor ? t.spendMinor : t.evidence.spendMinor;
     const hours = t.startedAt ? hoursBetween(t.startedAt, i.now) : 0;
@@ -659,6 +686,9 @@ export function allowedMoves(i: MovesInput): { moves: AllowedMove[]; holds: Hold
     const lineHold = (category: HoldCategory, reason: string, m: Record<string, unknown>, more: string[] = []) =>
       hold(l.name, category, reason, m, { metaId: l.adsetMetaId, amountMinor: step(l.dailyBudgetMinor).inc, failedChecks: [...checkLabels((m.failed as string[] | undefined) ?? []), ...more] });
     const rec = l.record;
+    // a person changed it in Ads Manager: left alone until the 7-day override ends (D13), before any other rule
+    const manual = overrideHold(l);
+    if (manual) { lineHold("authority", manual, lm); continue; }
     // this offer's own economics first: without verified costs no record or profit rule can make it scalable. Only increases and
     // promotions are blocked: a reverse its review already called for still reduces spend.
     const econ = econProblem(th, l.name);
