@@ -822,7 +822,12 @@ export function metricValue(v: unknown): bigint | null {
 
 /** Media addresses Meta returns carry no token; refuse one that does rather than pass it on. */
 const safeUrl = (u: unknown): string | null => (typeof u === "string" && u && !/access_token|appsecret_proof/i.test(u) ? u : null);
-const when = (t: unknown): Date | null => (t === undefined || t === null ? null : new Date(typeof t === "number" ? t * 1000 : String(t)));
+/** Meta's time, or null when there is none or it does not parse (one bad item never fails its whole page with an Invalid Date). */
+const when = (t: unknown): Date | null => {
+  if (t === undefined || t === null || t === "") return null;
+  const d = new Date(typeof t === "number" ? t * 1000 : String(t));
+  return Number.isNaN(d.getTime()) ? null : d;
+};
 
 function igFormat(t: unknown): OrganicFormat {
   return t === "VIDEO" ? "video" : t === "IMAGE" ? "image" : t === "CAROUSEL_ALBUM" ? "carousel" : "other";
@@ -866,7 +871,7 @@ function toPagePost(p: Record<string, unknown>, pageId: string): PagePost {
     id: String(p.id),
     pageMetaId: pageId,
     message: (p.message as string | undefined) ?? null,
-    createdTime: created ? new Date(typeof created === "number" ? created * 1000 : String(created)) : null,
+    createdTime: when(created),
     pictureUrl: (p.full_picture as string | undefined) ?? null,
     mediaType,
     videoId,
