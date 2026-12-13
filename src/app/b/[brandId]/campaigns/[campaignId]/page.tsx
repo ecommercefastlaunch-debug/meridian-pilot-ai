@@ -94,8 +94,8 @@ export default async function CampaignDetail({ params, searchParams }: { params:
     // the evidence (D19): the last decision records of this campaign's ad sets, its last increase and where the figures come from
     const now = await appNow(tx);
     const evidence = {
-      items: await campaignEvidence(tx, brandId, campaignId),
-      line: (await campaignLines(tx, brandId, [c.ad_account_meta_id], now)).get(campaignId) ?? null,
+      items: await campaignEvidence(tx, brandId, campaignId, { viewer: { role: ctx.role, userId: user.id } }),
+      line: (await campaignLines(tx, brandId, [c.ad_account_meta_id], now, { viewer: { role: ctx.role, userId: user.id }, campaignMetaId: campaignId })).get(campaignId) ?? null,
       source: await sourceLine(tx, brandId, [c.ad_account_meta_id], now),
     };
     return { c, children, queue, experiments, history, tests, attribution, attrChoices, learnings, evidence };
@@ -246,7 +246,12 @@ export default async function CampaignDetail({ params, searchParams }: { params:
                   {e.figures ? <EvidencePair label="Figures">{e.figures}</EvidencePair> : null}
                   {e.failedChecks ? <EvidencePair label="Checks">{e.failedChecks}</EvidencePair> : null}
                   {e.choice ? <EvidencePair label="Choice">{e.choice}</EvidencePair> : null}
-                  {e.receipt ? <EvidencePair label="Receipt">{e.receipt}</EvidencePair> : null}
+                  {e.receipt ? (
+                    <EvidencePair label="Receipt">
+                      {e.receipt}
+                      {e.adsManagerHref ? <> · <a className="text-steel underline-offset-2 hover:underline" target="_blank" rel="noreferrer" href={e.adsManagerHref}>Open in Ads Manager</a></> : null}
+                    </EvidencePair>
+                  ) : null}
                 </dl>
               </li>
             ))}

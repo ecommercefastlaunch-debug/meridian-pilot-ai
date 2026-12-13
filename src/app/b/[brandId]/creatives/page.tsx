@@ -346,7 +346,7 @@ export default async function CreativeLibrary({ params, searchParams }: { params
         </p>
       ) : null}
 
-      <NextToTest rows={data.next.rows} source={data.next.source} hold={data.next.hold} />
+      <NextToTest rows={data.next.rows} source={data.next.source} hold={data.next.hold} notSetUp={data.next.notSetUp} />
 
       {/* import status: one line, details on demand */}
       <details className="mb-4 rounded-[10px] border border-rule bg-card text-[14px]" open={errors.length > 0 && !coverage.running ? undefined : undefined}>

@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { db, sys } from "./helpers";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { approvedAudience, at, cycleBrand, cycleSeed, setNow } from "./cycle-helpers";
+import { approvedAudience, at, cycleBrand, cycleSeed, secondAccount, setNow } from "./cycle-helpers";
 import { jsonSafe } from "@/lib/json";
 import { NextToTest } from "@/ui/candidates";
 import { creativeRefusedReason, ORGANIC_ACCESS_LOST, ORGANIC_POST_DELETED } from "@/autopilot/discovery";
@@ -14,7 +14,7 @@ import { buildCards, ask } from "@/autopilot/chat";
 import { setAgentProvider } from "@/agents/llm";
 import { resetEnvCache } from "@/lib/env";
 import {
-  blocked, candidateSources, EXPLORE_NOTE, NEXT_TO_TEST, nextToTest, nextToTestView, noNewTest, NO_PREVIEW, RETIRED_LABEL, REVIEW_CANDIDATE, SLOT_EDIT_WAITING, SLOT_NEXT_PLAN,
+  blocked, candidateSources, EXPLORE_NOTE, NEXT_TO_TEST, nextToTest, nextToTestView, noNewTest, notSetUpFor, NO_PREVIEW, RETIRED_LABEL, REVIEW_CANDIDATE, SLOT_EDIT_WAITING, SLOT_NEXT_PLAN,
   SLOT_NOT_SET_UP, SLOT_WAITING, slotTonight, SOURCE_LABEL, sourceLine, STATUS, thumbAttrs, type CandidateRow,
 } from "@/ui/candidates-data";
 
@@ -267,6 +267,18 @@ describe("Next to test", () => {
     expect(rows.some((r) => r.slot === SLOT_NEXT_PLAN)).toBe(false);
     // the plan's candidate selection is not run for an account with no standing authorization
     expect(evidenceSpy).not.toHaveBeenCalled();
+  });
+
+  it("with one account authorized and another not, the other is named once by its name, never its id", async () => {
+    const ash = await secondAccount(brand);
+    const v = await sys((tx) => nextToTestView(tx, brand, [acct, ash], at(D, "13:00")));
+    expect(v.notSetUp).toMatch(/^Testing is not set up for: /);
+    expect(v.notSetUp).not.toContain("act_");
+    expect(notSetUpFor(["Account 2"])).toBe("Testing is not set up for: Account 2");
+    const html = renderToStaticMarkup(createElement(NextToTest, { rows: v.rows, source: "x", notSetUp: v.notSetUp }));
+    expect(html.split(v.notSetUp!).length - 1).toBe(1);
+    // one account alone: its rows already say it, so no separate line
+    expect((await sys((tx) => nextToTestView(tx, brand, [acct], at(D, "13:00")))).notSetUp).toBeNull();
   });
 
   it("a launch with a material edit still waiting for the owner never reads 'Tonight'", async () => {
