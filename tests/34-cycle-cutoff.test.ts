@@ -975,6 +975,9 @@ describe("fix wave (R31)", () => {
     await cutoff(TEN, lane.factory);
     const a = byMove(await actionsNow(), launch);
     expect(a.execStatus).toBe("deferred");
+    const [own] = await db()<{ status: string }[]>`
+      select c.status from discovery_tests t join discovery_candidates c on c.id = t.candidate_id where t.brand_id = ${brand} and t.idempotency_key = ${a.idempotencyKey}`;
+    expect(own.status).toBe("testing");
     // its candidate is now "testing" through this action's own test; the late refresh (still the 18:00 slot) must leave the
     // executing plan alone. Both calls stay before the test's scheduled start (10:30 PM), so the launch can still be sent.
     await setNow(at(D, "22:10"));

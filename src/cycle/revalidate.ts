@@ -168,14 +168,16 @@ async function judge(tx: Db, brandId: string, plan: PlanRow, all: PlanActionRow[
   for (const a of launches) {
     const assetId = a.assetId ?? ((a.proposed ?? {}).assetId as string | null | undefined) ?? null;
     const postId = a.postId ?? ((a.proposed ?? {}).postId as string | null | undefined) ?? null;
-    // noon's rule for offering a candidate; one that is testing through this very action's own test (deferred mid-dispatch) still counts
-    const [c] = await tx<Array<Pick<Candidate, "key" | "status"> & { own: boolean }>>`
+    // noon's rule for offering a candidate, decided over every candidate row of this asset or post (one per copy variant or
+    // offer): any offered row keeps it, and so does one testing through this very action's own test (deferred mid-dispatch)
+    const rows = await tx<Array<Pick<Candidate, "key" | "status"> & { own: boolean }>>`
       select c.key, c.status, exists (select 1 from discovery_tests t where t.brand_id = c.brand_id and t.idempotency_key = ${a.idempotencyKey ?? ""}
         and t.candidate_id = c.id) as own
       from discovery_candidates c where c.brand_id = ${brandId}
         and ((c.source = 'drive' and c.asset_id = ${assetId}) or (c.source = 'post' and c.post_id = ${postId}))
-      order by c.updated_at desc limit 1`;
-    if (!c || (!offeredCandidate(c) && !(c.status === "testing" && c.own))) { ineligible.add(a.id); continue; }
+      order by c.key`;
+    const c = rows.find((r) => offeredCandidate(r) || (r.status === "testing" && r.own));
+    if (!c) { ineligible.add(a.id); continue; }
     const shown = (a.proposed ?? {}).name;
     const name = typeof shown === "string" ? shown : c.key;
     candidates.push({ assetId, postId: assetId ? null : postId, name, rank: candidates.length + 1, why: a.reason ?? "" });

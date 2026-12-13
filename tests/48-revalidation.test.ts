@@ -189,6 +189,41 @@ describe("revalidation", () => {
     }
   });
 
+  it("a launch is judged over every candidate row of its creative, never on one row picked by time", async () => {
+    const p = await published();
+    const launch = byMove(p.actions, `launch_test:${asset}`);
+    const [orig] = await db()<{ key: string; offer_id: string; ad_account_meta_id: string; updated_at: Date }[]>`
+      select key, offer_id, ad_account_meta_id, updated_at from discovery_candidates where brand_id = ${brand} and asset_id = ${asset}`;
+    /** Another row of the same creative (a second copy variant or offer), stamped at the same moment as the planned one. */
+    const sibling = (key: string, status: string) => db()`insert into discovery_candidates (brand_id, key, source, asset_id, offer_id, ad_account_meta_id, hook, rank, reasons, status, updated_at)
+      values (${brand}, ${key}, 'drive', ${asset}, ${orig.offer_id}, ${orig.ad_account_meta_id}, 'Revalidation hook', 10, ${db().json(["Strong hook"])}, ${status}, ${orig.updated_at})`;
+    const reinsertOriginal = async (status: string) => {
+      await db()`delete from discovery_candidates where brand_id = ${brand} and key = ${orig.key}`;
+      await sibling(orig.key, status);
+    };
+    try {
+      // an eligible row and a tested sibling with the same updated_at: noon still offers the creative
+      await sibling(`${orig.key}:variant-2`, "tested");
+      expect(await revalidate(at(D, "18:00"))).toEqual([]);
+
+      // the not-offered row first by key and by insert order, the eligible one after it
+      await db()`delete from discovery_candidates where brand_id = ${brand} and asset_id = ${asset} and key <> ${orig.key}`;
+      await db()`delete from discovery_candidates where brand_id = ${brand} and key = ${orig.key}`;
+      await sibling(`a-first:${asset}`, "blocked");
+      await sibling(orig.key, "eligible");
+      expect(await revalidate(at(D, "18:05"))).toEqual([]);
+
+      // no row of the creative is offered any more: the launch is removed
+      await db()`update discovery_candidates set status = 'tested' where brand_id = ${brand} and key = ${orig.key}`;
+      const removed = await revalidate(at(D, "18:10"));
+      expect(removed.map((r) => r.actionId)).toEqual([launch.id]);
+      expect(removed[0].reason).toMatch(/^No longer qualifies: .* The next plan is made at 12:00 PM on 2026-12-13\.$/);
+    } finally {
+      await db()`delete from discovery_candidates where brand_id = ${brand} and asset_id = ${asset} and key <> ${orig.key}`;
+      await reinsertOriginal("eligible");
+    }
+  });
+
   it("a pause or a decrease is never removed by revalidation", async () => {
     // a scaling ad set whose last increase was held with a "reverse" verdict: the rules offer a decrease back to PHP 1,000
     const DEC = "demo_rv_dec";
