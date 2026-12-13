@@ -556,6 +556,7 @@ export async function executeItem(itemId: string, version: number, factory: Adap
     if (!it) return { done: { status: "stale", detail: "Item no longer exists" } };
     if (it.version !== version) return { done: { status: "stale", detail: `Item changed (v${it.version}); this job was for v${version}` } };
     if (it.status !== "queued") return { done: { status: "stale", detail: `Item is ${it.status}` } };
+    const now = await appNow(tx); // one clock for the whole validation
     const [batch] = await tx<{ status: string; template_version: number }[]>`select status, template_version from schedule_batches where id = ${it.batch_id}`;
     const t = await getTemplate(tx, it.template_id);
     const block = async (reason: string, to: ItemStatus = "held") => {
@@ -571,27 +572,26 @@ export async function executeItem(itemId: string, version: number, factory: Adap
     if (Number(p.params.schedule_version) !== it.version) return block("Approval was for an earlier version of this item");
     const current = await currentInputHash(tx, p, t.ad_account_meta_id);
     if (current.hash !== p.input_hash) return block("Policy changed since approval; approvals do not carry over");
-    const approvedByPerson = await hasValidApproval(tx, p);
+    const approvedByPerson = await hasValidApproval(tx, p, now);
     const coveredByStanding = !approvedByPerson && (p.status_reason ?? "").startsWith("Covered by standing_authorization:");
     if (coveredByStanding) {
       const saId = (p.status_reason ?? "").split(":")[1];
       const [sa] = await tx<{ revoked_at: Date | null; expires_at: Date }[]>`select revoked_at, expires_at from standing_authorizations where id = ${saId}`;
-      if (!sa || sa.revoked_at || sa.expires_at <= new Date()) return block("The standing authorization was revoked or expired");
+      if (!sa || sa.revoked_at || sa.expires_at <= now) return block("The standing authorization was revoked or expired");
     } else if (!approvedByPerson) return block("Approval expired before execution");
     if (it.drive_file_version_id) {
       const [dv] = await tx<{ status: string; file_status: string }[]>`select v.status, f.status as file_status from drive_file_versions v join drive_files f on f.id = v.drive_file_row_id where v.id = ${it.drive_file_version_id}`;
       if (!dv || dv.status === "blocked" || dv.status === "superseded" || ["removed", "access_lost"].includes(dv.file_status)) return block("The Drive source file was removed, replaced or access was lost; review before launching");
     }
     const ctx = await accountContext(tx, it.brand_id, t.ad_account_meta_id);
-    const policy = await effectivePolicy(tx, it.brand_id, t.ad_account_meta_id);
+    const policy = await effectivePolicy(tx, it.brand_id, t.ad_account_meta_id, null, now);
     const actor: Actor = approvedByPerson ? { kind: "user", id: "approval", role: "approver" } : { kind: "agent", id: "scheduler" };
     const auth = coveredByStanding ? authorize(policy, "schedule_delivery", { kind: "agent", id: "scheduler" }, false) : { decision: "execute" as const, reason: "Approved by a person" };
     if (auth.decision !== "execute") return block(`Not authorised now: ${auth.reason}`);
-    const reasons = await preflight(tx, { ctx, action: "schedule_delivery", actor: { kind: "agent", id: "scheduler" }, policy, target: null });
+    const reasons = await preflight(tx, { ctx, action: "schedule_delivery", actor: { kind: "agent", id: "scheduler" }, policy, target: null, now });
     if (reasons.length) return block(reasons.join("; "));
 
     // time: never activate late unless the template explicitly allows delivering within the window
-    const now = await appNow(tx);
     let start = it.slot_start!;
     const end = it.slot_end!;
     if (start.getTime() - now.getTime() < 10 * 60_000) {
@@ -605,7 +605,7 @@ export async function executeItem(itemId: string, version: number, factory: Adap
       tenantId: ctx.tenantId, brandId: it.brand_id, proposalId: p.id, adAccountId: t.ad_account_meta_id, budgetOwnerMetaId: null, currency: it.currency,
       dailyDeltaMinor: it.daily_budget_minor, accountDate: localDate(t.timezone, start), policy, isExperiment: true,
       window: { start, end }, scheduleItemId: it.id, scheduleVersion: it.version,
-    });
+    }, now);
     if (!r.ok) return block(`Budget limits: ${r.reason}`);
     await tx`update proposals set status = 'executing' where id = ${p.id}`;
     return { it, t, p, ctx, start, end };

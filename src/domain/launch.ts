@@ -426,7 +426,8 @@ export async function activateLaunch(proposalId: string, actor: Actor, factory: 
     const [l] = await tx<LaunchRow[]>`select * from launches where id = ${p.launch_id} for update`;
     if (l.status !== "created_paused") return { done: await finishP(tx, p, "blocked", `Launch is ${l.status}; only a verified paused launch can be activated`) };
     const ctx = await accountContext(tx, l.brand_id, l.ad_account_meta_id!);
-    const policy = await effectivePolicy(tx, l.brand_id, l.ad_account_meta_id);
+    const now = await clockOf(tx); // one clock for the whole validation
+    const policy = await effectivePolicy(tx, l.brand_id, l.ad_account_meta_id, null, now);
     // an approval covers one exact proposal version: if the policy changed since, it no longer applies
     const current = await currentInputHash(tx, p, l.ad_account_meta_id);
     if (current.hash !== p.input_hash) {
@@ -434,11 +435,11 @@ export async function activateLaunch(proposalId: string, actor: Actor, factory: 
       await audit(tx, { brandId: p.brand_id, actor: "system:launch", action: "execution.expired", target: p.launch_id, proposalId: p.id });
       return { done: { status: "expired", detail: "Inputs changed since the proposal was made" } as ExecOutcome };
     }
-    const approved = p.status === "approved" && (await hasValidApproval(tx, p));
+    const approved = p.status === "approved" && (await hasValidApproval(tx, p, now));
     const auth = authorize(policy, "launch_test", actor, approved);
     if (auth.decision === "blocked") return { done: await finishP(tx, p, "blocked", auth.reason) };
     if (auth.decision === "needs_approval") return { done: { status: "needs_approval", detail: auth.reason } as ExecOutcome };
-    const reasons = await preflight(tx, { ctx, action: "launch_test", actor, policy, target: null });
+    const reasons = await preflight(tx, { ctx, action: "launch_test", actor, policy, target: null, now });
     if (reasons.length) return { done: await finishP(tx, p, "blocked", reasons.join("; ")) };
     const r = await reserveBudget(tx, {
       tenantId: ctx!.tenantId,
@@ -448,10 +449,10 @@ export async function activateLaunch(proposalId: string, actor: Actor, factory: 
       budgetOwnerMetaId: null,
       currency: l.currency!,
       dailyDeltaMinor: l.daily_budget_minor!,
-      accountDate: accountLocalDate(ctx!.timezone, await clockOf(tx)),
+      accountDate: accountLocalDate(ctx!.timezone, now),
       policy,
       isExperiment: !!l.experiment_id,
-    });
+    }, now);
     if (!r.ok) return { done: await finishP(tx, p, "blocked", r.reason) };
     await tx`update proposals set status = 'executing' where id = ${p.id}`;
     await tx`update launches set status = 'activating', updated_at = now() where id = ${l.id}`;
@@ -485,9 +486,10 @@ export async function activateLaunch(proposalId: string, actor: Actor, factory: 
     if (notActive.length) throw new Error(`Not active after activation: ${notActive.map((s) => s.metaId).join(", ")}`);
     return await withSystem(async (tx) => {
       await settleReservation(tx, p.id, "committed");
-      await tx`update proposals set status = 'executed', executed_at = now(), result = ${tx.json(jsonSafe({ campaign: campaignId, objects: snaps.map((s) => ({ id: s.metaId, status: s.effectiveStatus })) }) as never)} where id = ${p.id}`;
+      const at = await clockOf(tx);
+      await tx`update proposals set status = 'executed', executed_at = ${at}, result = ${tx.json(jsonSafe({ campaign: campaignId, objects: snaps.map((s) => ({ id: s.metaId, status: s.effectiveStatus })) }) as never)} where id = ${p.id}`;
       await tx`update launches set status = 'active', updated_at = now() where id = ${l.id}`;
-      if (l.experiment_id) await tx`update experiments set status = 'running', started_at = now(), ends_at = now() + (duration_days || ' days')::interval where id = ${l.experiment_id}`;
+      if (l.experiment_id) await tx`update experiments set status = 'running', started_at = ${at}, ends_at = ${at}::timestamptz + (duration_days || ' days')::interval where id = ${l.experiment_id}`;
       await audit(tx, { brandId: l.brand_id, actor: actorKey(actor), action: "execution.launch_activated", target: campaignId, proposalId: p.id, detail: { daily_budget: formatMoney(l.daily_budget_minor, l.currency) } });
       return { status: "executed", detail: "Launch activated; Meta review may still be pending" } as ExecOutcome;
     });
