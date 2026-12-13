@@ -72,6 +72,19 @@ export async function instagramSource(tx: Db, brandId: string, mediaId: string):
   };
 }
 
+/**
+ * Meta's own answer on who owns the media (the single media read's optional owner id), against the Instagram account the post
+ * was planned under. Null when Meta returned no owner (judged on the stored record, as before) or the same account; otherwise
+ * the refusal, naming the owner by its granted name when the brand has one, never by its id.
+ */
+export async function igOwnerMismatch(tx: Db, brandId: string, plannedUnder: string, live: OrganicPost | PostGone | null | undefined): Promise<string | null> {
+  const owner = live && !("missing" in live) ? live.metaOwnerId ?? null : null;
+  if (!owner || owner === plannedUnder) return null;
+  const [g] = await tx<{ name: string | null }[]>`
+    select ma.name from asset_grants g join meta_assets ma on ma.id = g.asset_id where g.brand_id = ${brandId} and g.kind = 'ig_account' and g.meta_id = ${owner} limit 1`;
+  return igNotMapped(g?.name ? said(g.name) : "another Instagram account");
+}
+
 /** Meta's own text, as untrusted text: control characters removed, one line, bounded. */
 export const said = (t: string | null | undefined) => (t ?? "").replace(/[\u0000-\u001f\u007f]/g, " ").replace(/\s+/g, " ").trim().slice(0, 200) || "no reason given";
 
@@ -105,6 +118,11 @@ export async function checkInstagramEligibility(
   const granted = (await tx`select 1 from asset_grants where brand_id = ${brandId} and kind = 'ig_account' and meta_id = ${src.igUserId}`).length > 0;
   if (!granted || !s.igId || s.igId !== src.igUserId) reasons.push(igNotMapped(src.igName ?? src.igUserId));
   else if (!src.pageId || src.pageId !== s.pageId) reasons.push(igNotLinked(src.igName ?? src.igUserId));
+  // Meta's own owner of the media, when it reports one, must be the account the post was planned under
+  if (!reasons.length && s.igId) {
+    const owner = await igOwnerMismatch(tx, brandId, s.igId, live);
+    if (owner) reasons.push(owner);
+  }
   if (src.access !== "ok") reasons.push(IG_ACCESS_LOST);
   const gone = src.deleted || (live !== null && "missing" in live);
   if (gone) reasons.push(IG_GONE);

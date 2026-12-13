@@ -28,7 +28,7 @@ import { cycleLock } from "./invalidate";
 import { currentPlans, toAction, toPlan, type PlanActionRow, type PlanRow } from "./plans";
 import { CUTOFF_SYNC_BUDGET_MS, ensureFresh, type Freshness } from "./freshness";
 import { recordAfterExecuted } from "./record-after";
-import { IG_NOT_CHECKED, igMediaReasons, instagramSource, said } from "@/reuse/instagram";
+import { IG_NOT_CHECKED, igMediaReasons, igOwnerMismatch, instagramSource, said } from "@/reuse/instagram";
 import { organicFingerprint } from "@/library/organic";
 import { POST_GONE, recheckPlans, revalidatePlans, SOURCE_CHANGED, sourceCheck } from "./revalidate";
 import { beginRun, finishRun, type Caller } from "./runs";
@@ -628,6 +628,9 @@ async function runLaunch(c: RunCtx, a: PlanActionRow, markSent: () => void): Pro
       // the same media checks as the noon check (igMediaReasons), the first that applies
       const [no] = igMediaReasons({ format: liveMedia.format, productType: liveMedia.productType, eligible: liveMedia.eligibleForPromotion, ineligibleReason: liveMedia.ineligibleReason });
       if (no) return settle(a, { status: "skipped", reason: no });
+      // Meta's owner of the media (when it reports one) must be the account the post was planned under; nothing is made otherwise
+      const owner = await withSystem((tx) => igOwnerMismatch(tx, c.brandId, ig.media.igUserId, liveMedia));
+      if (owner) return settle(a, { status: "skipped", reason: owner });
     }
   }
   const standing: StandingApproval = { authorizationId: c.auth.id, adAccountId: c.plan.adAccountMetaId, approvedBy: c.auth.approved_by!, note: c.note, ruleRef: `cycle:${a.id}` };
