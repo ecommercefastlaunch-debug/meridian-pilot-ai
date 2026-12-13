@@ -21,7 +21,7 @@ import { LaneDeferred } from "@/meta/lanes";
 import type { ObjectLevel } from "@/meta/types";
 import { activeAuthorization, cycleState, type CycleAuthorization } from "./authorization";
 import { MANILA, manilaAt, nextPlanLabel, slotFor } from "./clock";
-import { batchFootprint, FUNDING_DID_NOT_RUN, NOT_RUN_BY_CUTOFF, recoverDispatched, UNCONFIRMED_TITLE, withdrawAction, type ActionRef } from "./expire";
+import { batchFootprint, expiredReason, FUNDING_DID_NOT_RUN, NOT_RUN_BY_CUTOFF, recoverDispatched, UNCONFIRMED_TITLE, withdrawAction, type ActionRef } from "./expire";
 import { finishedOutcome, NOTHING_SENT } from "./outcome";
 import { cycleLock } from "./invalidate";
 import { currentPlans, toAction, toPlan, type PlanActionRow, type PlanRow } from "./plans";
@@ -299,10 +299,10 @@ async function runActionAt(run: RunCtx, a: PlanActionRow): Promise<void> {
       // did not run (Meta asked it to wait, it failed, or it was skipped); when that one simply ran out of time too, so
       // did this one, and it says so (I8)
       const [unfunded] = a.fundedBy.length ? await tx`select 1 from plan_actions where id = any(${a.fundedBy})
-        and exec_status not in ('executed', 'not_dispatched') and not (exec_status = 'expired' and skip_reason = ${NOT_RUN_BY_CUTOFF}) limit 1` : [];
+        and exec_status not in ('executed', 'not_dispatched') and not (exec_status = 'expired' and starts_with(skip_reason, ${NOT_RUN_BY_CUTOFF})) limit 1` : [];
       const why = unfunded ? FUNDING_DID_NOT_RUN : NOT_RUN_BY_CUTOFF;
       const late = await tx<ActionRef[]>`
-        update plan_actions set exec_status = 'expired', skip_reason = ${why}
+        update plan_actions set exec_status = 'expired', skip_reason = ${expiredReason(tx, why)}
         where id = ${a.id} and exec_status in ('not_dispatched', 'deferred') and (coalesce(expires_at, ${deadline}) <= ${now} or ${now}::timestamptz > ${deadline})
         returning ${tx.unsafe(REF_COLS)}`;
       await closeUnclaimed(tx, late, () => why);
@@ -623,7 +623,8 @@ async function prepare(brandId: string, planId: string, now: Date, staleReason: 
     }
     for (const sk of skipped) {
       const status = sk.reason === AUTOMATION_STOPPED ? "cancelled" : sk.reason === NOT_RUN_BY_CUTOFF ? "expired" : "skipped";
-      const rows = await tx<ActionRef[]>`update plan_actions set exec_status = ${status}, skip_reason = ${sk.reason}
+      const reason = status === "expired" ? expiredReason(tx, sk.reason) : tx`${sk.reason}::text`;
+      const rows = await tx<ActionRef[]>`update plan_actions set exec_status = ${status}, skip_reason = ${reason}
         where id = ${sk.id} and exec_status in ('not_dispatched', 'deferred') returning ${tx.unsafe(REF_COLS)}`;
       await closeUnclaimed(tx, rows, () => sk.reason); // a test deferred earlier tonight is withdrawn
     }

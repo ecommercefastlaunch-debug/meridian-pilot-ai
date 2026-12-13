@@ -142,8 +142,10 @@ export async function executeProposal(proposalId: string, actor: Actor, factory:
     if (auth.decision === "needs_approval") return { done: { status: "needs_approval", detail: auth.reason } as ExecOutcome };
 
     const { delta, ownerMetaId } = POSITIVE_SPEND_ACTIONS.has(p.action) ? await spendDelta(tx, p, target) : { delta: 0n, ownerMetaId: null };
-    // a budget decrease adds no exposure: it is never held back for stale data (brief step 6)
-    const reasons = await preflight(tx, { ctx, action: p.action, actor, policy, target, now, addsSpend: p.action !== "change_budget" || delta > 0n });
+    // a budget decrease adds no exposure: it is never held back for stale data (brief step 6). One that also moves the
+    // ad set's end date extends delivery, so it is checked like any change that adds spend.
+    const addsSpend = p.action !== "change_budget" || delta > 0n || newEndTime(p) !== null;
+    const reasons = await preflight(tx, { ctx, action: p.action, actor, policy, target, now, addsSpend });
     if (reasons.length) return { done: await finish(tx, p, "blocked", reasons.join("; "), reasons) };
 
     let reserved = false;

@@ -20,6 +20,7 @@ import { decisionEvidence } from "@/cycle/evidence";
 import { currentPlans, editAction, publishPlans, reviewAction, submitPlan, type PlanActionRow } from "@/cycle/plans";
 import { refreshData } from "@/cycle/refresh";
 import { CUTOFF_DEADLINE_MS, eligibleActions, expireStalePlans, runApprovedNow, runCutoff } from "@/cycle/cutoff";
+import { cutoffSyncFactory, SyncWriteRefused } from "@/cycle/freshness";
 import { withdrawAction } from "@/cycle/expire";
 import { reconcileUnknownWrites } from "@/cycle/unknown-writes";
 import { describeCutoff } from "@/ui/cycle/labels";
@@ -1207,6 +1208,7 @@ describe("freshness at the cutoff (finish-core)", () => {
   const syncedAt = async (kind: string) => (await db()<{ last_success_at: Date }[]>`
     select last_success_at from sync_state where brand_id = ${brand} and ad_account_meta_id = ${acct} and kind = ${kind}`)[0].last_success_at;
   const lists = (reads: string[]) => reads.filter((r) => r.startsWith("listObjects:")).length;
+  const revalidatedAt = async () => (await db()<{ revalidated_at: Date | null }[]>`select revalidated_at from daily_plans where brand_id = ${brand} and cycle_date = ${D}`)[0].revalidated_at;
 
   it("the cutoff refreshes 240-minute-old data itself, then the increase runs", async () => {
     await staleDay();
@@ -1229,6 +1231,73 @@ describe("freshness at the cutoff (finish-core)", () => {
     expect(inc.skipReason).toMatch(/It can still run before 11:59 PM if a refresh succeeds; otherwise the next plan is made at 12:00 PM on 2026-12-13\.$/);
     expect(h.writes.filter((w) => w.endsWith(`:${READY}`))).toEqual([]);
     expect(await syncedAt("insights")).toEqual(at(D, "18:00")); // never stamped by the failed sync
+    expect(await revalidatedAt()).toBeNull(); // the re-derivation is not counted as done on stale data
+    // not sent by 11:59 PM: the expired increase still says which check was missing
+    await sys((tx) => expireStalePlans(tx, brand, at(NEXT, "00:30")));
+    expect(byMove(await actionsNow(), moveOf("budget_increase", READY)).skipReason).toMatch(/^Not run by 11:59 PM\. Before that: Not sent: insights data is 240 minutes old \(limit 180\) and the refresh failed: /);
+  });
+
+  it("stale at 22:00, the refresh fails; a later call that night refreshes successfully: the plan is revalidated and the increase runs", async () => {
+    await staleDay();
+    await cutoff(TEN, insightsDown().factory);
+    expect(byMove(await actionsNow(), moveOf("pause", LOSER)).execStatus).toBe("executed");
+    expect(await revalidatedAt()).toBeNull();
+    const later = countingFactory();
+    await cutoff(at(D, "22:10"), later.factory);
+    expect(lists(later.reads)).toBeGreaterThan(0);
+    expect(await revalidatedAt()).not.toBeNull();
+    const rows = await actionsNow();
+    expect(byMove(rows, moveOf("budget_increase", READY)).execStatus).toBe("executed");
+    expect(later.writes).toContain(`setDailyBudget:${READY}`);
+    expect(later.writes.filter((w) => w.startsWith("setStatus:"))).toEqual([]); // the pauses already ran and are not sent again
+  });
+
+  it("a refresh past its budget while applying a page it already received: the cutoff waits for that, and its own pause is not taken for a manual edit", async () => {
+    await staleDay();
+    const EARLY = "demo_co_aaa"; // listed before LOSER in the ad set page; applying it is slow
+    await db()`insert into demo_meta_state (account_meta_id, kind, meta_id, data) values (${acct}, 'adset', ${EARLY}, ${db().json({
+      id: EARLY, account: acct, level: "adset", name: "Slow to apply", campaign_id: "demo_co_c_test", status: "PAUSED", daily_budget: "10000", optimization_goal: "OFFSITE_CONVERSIONS", updated_time: new Date().toISOString() } as never)})
+      on conflict (account_meta_id, kind, meta_id) do update set data = excluded.data`;
+    await db().unsafe(`create or replace function t34_slow_apply() returns trigger language plpgsql as $$ begin perform pg_sleep(1.5); return new; end $$;
+      create trigger t34_slow_apply before insert or update on meta_objects for each row when (new.meta_id = '${EARLY}') execute function t34_slow_apply();`);
+    await db()`delete from alerts where brand_id = ${brand} and dedupe_key = ${`manual:${LOSER}`}`;
+    try {
+      const c = countingFactory();
+      await setNow(TEN);
+      const started = Date.now();
+      await runCutoff(brand, TEN, { caller: "test", factory: c.factory, syncBudgetMs: 300 });
+      const elapsed = Date.now() - started;
+      // whatever the abandoned sync still had in hand has landed by now
+      await new Promise((r) => setTimeout(r, Math.max(200, 2000 - elapsed)));
+      const [early] = await db()<{ meta_id: string }[]>`select meta_id from meta_objects where meta_id = ${EARLY}`;
+      expect(early).toBeTruthy(); // the ad set page came back in time and was applied
+      const rows = await actionsNow();
+      expect(byMove(rows, moveOf("pause", LOSER)).execStatus).toBe("executed");
+      const inc = byMove(rows, moveOf("budget_increase", READY));
+      expect(inc.execStatus).toBe("deferred");
+      expect(inc.skipReason).toMatch(/and the refresh ran out of time\./);
+      const [o] = await db()<{ status: string; manual_override_until: Date | null; pause_reason: string | null }[]>`
+        select status, manual_override_until, pause_reason from meta_objects where meta_id = ${LOSER}`;
+      expect(o).toEqual({ status: "PAUSED", manual_override_until: null, pause_reason: "agent" });
+      expect(await db()`select 1 from alerts where brand_id = ${brand} and dedupe_key = ${`manual:${LOSER}`}`).toHaveLength(0);
+      expect(elapsed).toBeGreaterThanOrEqual(1500); // it waited for the page being applied before its own writes
+    } finally {
+      await db().unsafe(`drop trigger if exists t34_slow_apply on meta_objects; drop function if exists t34_slow_apply();`);
+      await db()`delete from demo_meta_state where meta_id = ${EARLY}`;
+      await db()`delete from meta_objects where meta_id = ${EARLY}`;
+    }
+  });
+
+  it("the cutoff's refresh adapter refuses every write and still reads", async () => {
+    const c = countingFactory();
+    const [conn] = await db()<{ connection_id: string }[]>`select connection_id from meta_assets where kind = 'ad_account' and meta_id = ${acct}`;
+    const a = await cutoffSyncFactory(c.factory, () => false)(conn.connection_id, "read");
+    await expect(a.setStatus("adset", READY, "PAUSED")).rejects.toThrow(SyncWriteRefused);
+    await expect(a.setDailyBudget("adset", READY, PHP(500))).rejects.toThrow(SyncWriteRefused);
+    await expect(a.setAdSetSchedule(READY, null, null)).rejects.toThrow(SyncWriteRefused);
+    await expect(a.createCampaign(acct, {} as never)).rejects.toThrow(SyncWriteRefused);
+    expect(c.writes).toEqual([]);
+    expect((await a.getObject("adset", READY)).metaId).toBe(READY);
   });
 
   it("a refresh that runs out of time is not counted as fresh", async () => {

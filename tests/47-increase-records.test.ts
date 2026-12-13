@@ -15,6 +15,8 @@ import type { DemoIds } from "@/demo/seed";
 import type { AdapterFactory } from "@/domain/executor";
 import { adapterForConnection } from "@/meta";
 import { MetaApiError } from "@/meta/errors";
+import { createProposal } from "@/domain/proposals";
+import { executeProposal } from "@/domain/executor";
 
 /**
  * The increase record (decision 5) on demo data and the simulated Meta adapter: each confirmed increase is one typed row
@@ -232,7 +234,7 @@ describe("the increase record", () => {
     }
   });
 
-  it("a budget decrease still runs on stale data when the refresh fails", async () => {
+  it("a budget decrease runs on stale data and needs no refresh: it adds no spend", async () => {
     const D = "2026-12-12";
     await demoAdset(brand, acct, owner, { adset: "demo_inc", campaign: "demo_inc_c", name: "Increase case", budget: PHP(1200) });
     await seed.discoveryTest({ adset: "demo_inc", campaign: "demo_inc_c", state: "scaling", daily: PHP(1000), startedAt: at("2026-11-25", "10:00"), key: "inc:demo:stale" });
@@ -249,7 +251,7 @@ describe("the increase record", () => {
       const { rejected } = await sys((tx) => submitPlan(tx, brand, { account: acct, summary: "Reverse the losing increase", actions: [{ move_id: "budget_decrease:demo_inc" }] }, at(D, "12:00"), "test"));
       expect(rejected).toEqual([]);
       await sys((tx) => publishPlans(tx, brand, at(D, "20:00"), "test"));
-      // the data is from the 18:00 refresh (240 minutes old at 10 PM) and Meta fails every insights read
+      // the data is from the 18:00 refresh (240 minutes old at 10 PM); Meta would fail every insights read, were one made
       await stampSync(brand, acct, at(D, "18:00"));
       const insightsDown: AdapterFactory = async (id, p) => {
         const inner = await adapterForConnection(id, p);
@@ -266,11 +268,27 @@ describe("the increase record", () => {
       const [plan] = await sys((tx) => currentPlans(tx, brand, D));
       expect(plan.actions.find((a) => a.moveId === "budget_decrease:demo_inc")).toMatchObject({ execStatus: "executed" });
       expect(c.writes).toEqual(["setDailyBudget:demo_inc"]);
+      expect(c.reads.filter((r) => r.startsWith("listObjects:") || r.startsWith("getInsightsDaily:"))).toEqual([]); // no refresh was needed
     } finally {
       await db()`update discovery_tests set state = 'cancelled' where brand_id = ${brand} and idempotency_key = 'inc:demo:stale'`;
       await db()`delete from daily_plans where brand_id = ${brand}`;
       await db()`delete from cycle_runs where brand_id = ${brand}`;
     }
+  });
+
+  it("a decrease that also moves the end date extends delivery, so stale data still blocks it", async () => {
+    // no successful sync on record (beforeEach clears sync_state)
+    const target = (await db()<{ daily_budget_minor: bigint }[]>`select daily_budget_minor from meta_objects where meta_id = ${INC}`)[0];
+    const lower = (BigInt(target.daily_budget_minor) - PHP(200)).toString();
+    const mk = (params: Record<string, unknown>) => sys((tx) => createProposal(tx, { brandId: brand, action: "change_budget", targetMetaId: INC, adAccountId: acct,
+      params, rationale: "t", evidence: {}, dataWindow: {}, spendAtRiskMinor: 0n, currency: "PHP", ruleRef: "t", proposedBy: "user:test" }));
+    const withEnd = (await mk({ new_daily_budget_minor: lower, new_end_time: "2026-12-31T15:59:59.000Z" })).proposal;
+    const r = await executeProposal(withEnd.id, { kind: "user", id: owner.id, role: "owner" });
+    expect(r.status === "blocked" ? r.reasons.some((x) => /^No successful (structure|insights) sync yet$/.test(x)) : r).toBe(true);
+    const plain = (await mk({ new_daily_budget_minor: lower })).proposal;
+    const p = await executeProposal(plain.id, { kind: "user", id: owner.id, role: "owner" });
+    expect(p.status === "blocked" ? p.reasons.filter((x) => /sync/.test(x)) : []).toEqual([]);
+    await db()`delete from proposals where id in (${withEnd.id}, ${plain.id})`;
   });
 
   it("legacy increases are adopted only with one agreeing, verified old amount", async () => {

@@ -9,6 +9,12 @@ import { manilaDate } from "./clock";
 const OPEN_PLAN = ["draft", "published", "review_closed", "executing", "no_authority"];
 export const NOT_RUN_BY_CUTOFF = "Not run by 11:59 PM";
 export const FUNDING_DID_NOT_RUN = "Its funding action did not run";
+/**
+ * The expiry reason of a plan action, as SQL over the row being updated: `why`, followed by the check that held it back when
+ * it was deferred for stale data or a failed recheck (its "Not sent: …" reason), so the missing check stays visible.
+ */
+export const expiredReason = (tx: Db, why: Parameters<Db>[1] | string) =>
+  tx`(${why}::text || case when exec_status = 'deferred' and skip_reason like 'Not sent:%' then '. Before that: ' || skip_reason else '' end)`;
 export const UNCONFIRMED_TITLE = "A planned change may or may not have reached Meta; check it";
 /** A claimed action still dispatched this long after its claim was interrupted (the Mac slept or the run died). */
 const STALE_DISPATCH_MS = 10 * 60_000;
@@ -125,8 +131,8 @@ export async function expireStalePlans(tx: Db, brandId: string, now: Date): Prom
   if (plans.length === 0) return 0;
   const ids = plans.map((p) => p.id);
   // an action whose funding action never ran says so; the rest simply were not run by 11:59 PM
-  await tx`update plan_actions a set exec_status = 'expired', skip_reason = case when exists (
-      select 1 from plan_actions f where f.id = any(a.funded_by) and f.exec_status <> 'executed') then ${FUNDING_DID_NOT_RUN} else ${NOT_RUN_BY_CUTOFF} end
+  await tx`update plan_actions a set exec_status = 'expired', skip_reason = ${expiredReason(tx, tx`case when exists (
+      select 1 from plan_actions f where f.id = any(a.funded_by) and f.exec_status <> 'executed') then ${FUNDING_DID_NOT_RUN} else ${NOT_RUN_BY_CUTOFF} end`)}
     where a.plan_id = any(${ids}) and a.exec_status in ('not_dispatched', 'deferred')`;
   const unrun = await tx<ActionRef[]>`select id, brand_id, kind, idempotency_key, proposal_id from plan_actions
     where plan_id = any(${ids}) and exec_status in ('expired', 'skipped', 'cancelled')`;

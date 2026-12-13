@@ -56,18 +56,63 @@ class SyncTimedOut extends Error {
   constructor() { super("The cutoff's refresh ran out of time"); }
 }
 
-/** The factory's adapters, cut off at the budget: once it passes, no call starts and no answer is used. */
-function bounded(factory: AdapterFactory, expired: () => boolean): AdapterFactory {
+/** Raised when anything tries to write to Meta through the cutoff's refresh. */
+export class SyncWriteRefused extends Error {
+  constructor(method: string) { super(`The cutoff's refresh only reads Meta; ${method} was refused`); }
+}
+
+/**
+ * Every adapter method, read or write. The record is keyed by the adapter interface, so a method added to MetaAdapter must
+ * be classified here before this compiles; anything not listed as a read is refused.
+ */
+const ADAPTER_METHODS: Record<Exclude<keyof MetaAdapter, "kind">, "read" | "write"> = {
+  debugToken: "read", discoverAssets: "read", getAccount: "read", verifyIdentity: "read", verifyDataset: "read",
+  listObjects: "read", getObject: "read", findByClientRef: "read", getInsightsDaily: "read", getWindowReach: "read",
+  uploadVideo: "write", getVideoStatus: "read", createCampaign: "write", createAdSet: "write", createCreative: "write", uploadImage: "write",
+  getCreative: "read", createAd: "write", setStatus: "write", setDailyBudget: "write", setAdSetSchedule: "write", getPreview: "read",
+  listAdsHistory: "read", listCreatives: "read", listAdImages: "read", listAdVideos: "read", listPagePosts: "read", getPost: "read",
+  listCustomAudiences: "read", getCustomAudience: "read", searchInterests: "read", validateInterests: "read", createLookalike: "write",
+  createWebsiteAudience: "write", findAudienceByClientRef: "read", getTargetingSentence: "read", deliveryEstimate: "read", mediaSource: "read",
+};
+const isRead = (prop: string) => (ADAPTER_METHODS as Record<string, string>)[prop] === "read";
+
+/**
+ * Whether the sync is working on an answer Meta already gave in time (applying it to our own tables). Set when an answer
+ * is handed back, cleared when the sync makes its next Meta call or settles. While it is set the work is local database
+ * work only, so the cutoff may wait for it; while it is clear the sync is waiting on Meta (or done), and nothing waits.
+ */
+class Applying {
+  private busy = false;
+  private waiters: Array<() => void> = [];
+  set(): void { this.busy = true; }
+  clear(): void {
+    this.busy = false;
+    for (const w of this.waiters.splice(0)) w();
+  }
+  /** Resolves once no answer is being applied. */
+  idle(): Promise<void> {
+    return this.busy ? new Promise((r) => this.waiters.push(r)) : Promise.resolve();
+  }
+}
+
+/**
+ * The cutoff's refresh adapters: reads only (every write method is refused), cut off at the budget (once it passes, no
+ * call starts and no late answer is used), and marking when an answer that came back in time is being applied.
+ */
+export function cutoffSyncFactory(factory: AdapterFactory, expired: () => boolean, applying = new Applying()): AdapterFactory {
   return async (connectionId, priority) => {
     const inner = await factory(connectionId, priority);
     return new Proxy(inner, {
       get(target, prop, receiver) {
         const v = Reflect.get(target, prop, receiver);
-        if (typeof v !== "function") return v;
+        if (typeof v !== "function" || typeof prop !== "string") return v;
         return async (...args: unknown[]) => {
+          applying.clear(); // the previous answer is applied: the sync is asking Meta again
+          if (!isRead(prop)) throw new SyncWriteRefused(prop);
           if (expired()) throw new SyncTimedOut();
           const out = await v.apply(target, args);
           if (expired()) throw new SyncTimedOut();
+          applying.set();
           return out;
         };
       },
@@ -76,12 +121,13 @@ function bounded(factory: AdapterFactory, expired: () => boolean): AdapterFactor
 }
 
 /** One sync per account at a time in this process: a second cutoff call waits for the one already running. */
-const inFlight = new Map<string, Promise<void>>();
+const inFlight = new Map<string, { run: Promise<void>; applying: Applying; deadline: number }>();
 
 /**
  * Makes the account's data fresh if it is not, once and within `budgetMs`: a structure sync, then an insights sync, reads
  * only. Returns the freshness read afterwards. `error` says why the refresh failed; it is null when it ran out of time
- * (or did not need to run).
+ * (or did not need to run). After a timeout it returns only once the sync is no longer applying an answer it already
+ * received, so nothing it fetched before the cutoff's own writes can land after them; it never waits on Meta itself.
  */
 export async function ensureFresh(
   brandId: string, adAccountId: string, now: Date, o: { factory: AdapterFactory; planId?: string; budgetMs?: number },
@@ -93,26 +139,37 @@ export async function ensureFresh(
   if (budget <= 0) return { ...before, synced: false, error: null };
 
   const key = `${brandId}:${adAccountId}`;
-  let run = inFlight.get(key);
+  let flight = inFlight.get(key);
   let error: string | null = null;
   const started = Date.now();
   let deadline = started + budget;
-  if (!run) {
-    const factory = bounded(o.factory, () => Date.now() >= deadline);
-    run = (async () => {
+  if (!flight) {
+    const applying = new Applying();
+    const mine = { run: Promise.resolve(), applying, deadline };
+    const factory = cutoffSyncFactory(o.factory, () => Date.now() >= mine.deadline, applying);
+    const run = (async () => {
       await syncStructure(brandId, adAccountId, factory);
       await syncInsights(brandId, adAccountId, {}, factory);
     })();
-    const mine = run;
+    mine.run = run;
     inFlight.set(key, mine);
+    flight = mine;
     // the sync may outlive this call (past its budget it is cut off at its next Meta call): never an unhandled rejection
-    mine.catch(() => undefined).finally(() => { if (inFlight.get(key) === mine) inFlight.delete(key); });
+    run.catch(() => undefined).finally(() => {
+      applying.clear();
+      if (inFlight.get(key) === mine) inFlight.delete(key);
+    });
   }
   let timer: ReturnType<typeof setTimeout> | undefined;
   const timeout = new Promise<"timeout">((r) => { timer = setTimeout(() => r("timeout"), budget); });
   try {
-    const out = await Promise.race([run.then(() => "done" as const), timeout]);
-    if (out === "timeout") deadline = Math.min(deadline, Date.now());
+    const out = await Promise.race([flight.run.then(() => "done" as const), timeout]);
+    if (out === "timeout") {
+      // the sync is cut off at its next Meta call, also when another call started it with a later deadline
+      deadline = Math.min(deadline, Date.now());
+      flight.deadline = Math.min(flight.deadline, deadline);
+      await flight.applying.idle();
+    }
   } catch (e) {
     error = e instanceof SyncTimedOut ? null : e instanceof Error ? e.message : String(e);
   } finally {
