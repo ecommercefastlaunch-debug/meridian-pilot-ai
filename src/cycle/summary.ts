@@ -2,9 +2,8 @@ import type { Db } from "@/lib/db";
 import { jsonSafe } from "@/lib/json";
 import { formatMoney } from "@/lib/money";
 import { effectivePolicy } from "@/domain/policy";
-import { EVENT_ACTION_TYPE } from "@/domain/measurement";
 import { addDaysLocal, localDate } from "@/domain/slots";
-import { CurrencyError, currentEconomics, performance, thresholds, verdictWords, type BusinessVerdict, type Thresholds, type Window as EconWindow } from "@/autopilot/economics";
+import { performance, verdictWords, type BusinessVerdict, type Thresholds, type Window as EconWindow } from "@/autopilot/economics";
 import { queueNotion } from "@/autopilot/notion-outbox";
 import { getSettings } from "@/autopilot/settings";
 import { manilaAt, manilaDate, type Routine } from "./clock";
@@ -12,7 +11,8 @@ import { missedSlots } from "./runs";
 import { finishedOutcome } from "./outcome";
 import { recentIncreases, type IncreaseStatus } from "./increases";
 import { MEASURED } from "./moves";
-import { keys as recordKeys, readDaySheet, recordNoPlanDay, safely, writeDaySheet } from "./records";
+import { keys as recordKeys, OBSERVED_LABEL, readDaySheet, recordNoPlanDay, safely, writeDaySheet } from "./records";
+import { ownerNumbers, untiedLine } from "./numbers";
 
 /**
  * The 8 AM summary. It tells RD what happened since yesterday: whether the data is fresh, what each account
@@ -49,7 +49,8 @@ export interface MorningSummary {
   date: string;
   generatedAt: string;
   coverage: Array<{ accountId: string; name: string; synced: boolean; dataAgeMinutes: number | null; lastSyncAt: string | null }>;
-  yesterday: Array<{ accountId: string; name: string; currency: string; date: string } & Omit<WindowFigures, "from" | "to" | "days"> & { note: string }>;
+  /** Each account's yesterday, from the one reader (numbers.ts); an account Meta reported nothing for is named in `exceptions` instead. */
+  yesterday: Array<{ accountId: string; name: string; currency: string; date: string } & Omit<WindowFigures, "from" | "to" | "days"> & { note: string; untied: string | null; source: string }>;
   receipts: Array<{ planId: string; account: string; version: number; result: string; summary: string | null; actions: Array<{ kind: string; status: string; reason: string | null; outcome: string | null }> }>;
   missedSlots: Array<{ routine: string; slot: string; account?: string }>;
   exceptions: string[];
@@ -84,18 +85,6 @@ export async function accountFacts(tx: Db, brandId: string): Promise<AccountFact
     where g.brand_id = ${brandId} and g.kind = 'ad_account' order by g.meta_id`).map((r) => ({ id: r.meta_id, name: r.name ?? r.meta_id, currency: r.currency, timezone: r.timezone_name }));
 }
 
-/** Thresholds of the first offer in scope, or null when there are none or they are in another currency. */
-export async function offerThresholds(tx: Db, brandId: string, currency: string): Promise<Thresholds | null> {
-  const s = await getSettings(tx, brandId);
-  const offerId = s.offerIds[0];
-  if (!offerId) return null;
-  const econ = await currentEconomics(tx, offerId);
-  try { return thresholds(econ, currency); } catch (e) {
-    if (e instanceof CurrencyError) return null;
-    throw e;
-  }
-}
-
 /** A window as owner-facing figures: spend, purchases, CPP, attributed revenue, ROAS and contribution (null when costs are unknown). */
 export function windowFigures(w: { from: string; to: string; days: number; spendMinor: bigint; purchases: number; valueMinor: bigint }, th: Thresholds | null, currency: string): WindowFigures {
   const econ: EconWindow = { spendMinor: w.spendMinor, purchases: w.purchases, valueMinor: w.valueMinor, matured: true };
@@ -106,18 +95,6 @@ export function windowFigures(w: { from: string; to: string; days: number; spend
     cppMinor: p.cppMinor?.toString() ?? null, cpp: f(p.cppMinor), revenueMinor: w.valueMinor.toString(), revenue: formatMoney(w.valueMinor, currency), roas: p.roas,
     contributionMinor: p.contributionMinor?.toString() ?? null, contribution: f(p.contributionMinor),
   };
-}
-
-/** One account-local day: the account-level row when Meta gave one, else the ad sets added up. */
-async function accountDay(tx: Db, acct: string, goalEvent: string, date: string) {
-  const action = EVENT_ACTION_TYPE[goalEvent.toLowerCase()] ?? "purchase";
-  for (const level of ["account", "adset"]) {
-    const [r] = await tx<{ spend: bigint | null; purchases: string | null; value: string | null; days: number }[]>`
-      select sum(spend_minor)::bigint as spend, sum(coalesce((actions->>${action})::numeric, 0))::text as purchases, sum(coalesce((action_values->>${action})::numeric, 0))::text as value, count(distinct date)::int as days
-      from insights_daily where ad_account_meta_id = ${acct} and level = ${level} and date = ${date}::date`;
-    if (r.days > 0) return { from: date, to: date, days: 1, spendMinor: BigInt(r.spend ?? 0), purchases: Number(r.purchases ?? 0), valueMinor: BigInt(Math.round(Number(r.value ?? 0))) };
-  }
-  return { from: date, to: date, days: 0, spendMinor: 0n, purchases: 0, valueMinor: 0n };
 }
 
 /**
@@ -151,11 +128,20 @@ export async function publishMorningSummary(tx: Db, brandId: string, now: Date):
       continue;
     }
     const day = addDaysLocal(localDate(a.timezone, now), -1);
-    const w = await accountDay(tx, a.id, s.goalEvent, day);
-    const th = await offerThresholds(tx, brandId, a.currency);
-    const { from: _f, to: _t, days: _d, ...figures } = windowFigures(w, th, a.currency);
-    yesterday.push({ accountId: a.id, name: a.name, currency: a.currency, date: day, ...figures, note: th?.contributionBeforeAdsMinor != null ? CONTRIBUTION_NOTE : UNVERIFIED_NOTE });
-    if (w.days === 0) exceptions.push(`${a.name} reported no spend data for ${day}`);
+    // the same figures every surface shows (numbers.ts); a day with no data has none, never zeros
+    const n = await ownerNumbers(tx, brandId, a.id, { from: day, to: day }, now);
+    if (n.spendMinor === null || n.purchases === null || n.valueMinor === null) {
+      exceptions.push(`${a.name} reported no spend data for ${day}`);
+      continue;
+    }
+    const f = (v: bigint | null) => (v === null ? null : formatMoney(v, a.currency!));
+    const contributionMinor = n.est.kind === "estimate" && n.est.basis === "verified" ? n.est.minor : null;
+    yesterday.push({
+      accountId: a.id, name: a.name, currency: a.currency, date: day, spendMinor: n.spendMinor.toString(), spend: formatMoney(n.spendMinor, a.currency), purchases: n.purchases,
+      cppMinor: n.cppMinor?.toString() ?? null, cpp: f(n.cppMinor), revenueMinor: n.valueMinor.toString(), revenue: formatMoney(n.valueMinor, a.currency), roas: n.roas,
+      contributionMinor: contributionMinor?.toString() ?? null, contribution: f(contributionMinor), note: contributionMinor !== null ? CONTRIBUTION_NOTE : UNVERIFIED_NOTE,
+      untied: n.untiedPurchases > 0 ? untiedLine(n.untiedPurchases) : null, source: n.source,
+    });
   }
 
   // last night's plan and what the 10 PM cutoff did with it
@@ -208,7 +194,7 @@ export async function publishMorningSummary(tx: Db, brandId: string, now: Date):
     const text = x.status === "unresolved"
       ? `${x.name}: raised ${change}, being measured; review due ${localDate(x.accountTimezone, x.reviewDueAt)}`
       : verdict
-        ? `${x.name}: raised ${change}. ${STATUS_WORDS[x.status]}: ${verdictWords(verdict)}, marginal cost per purchase ${marginalCpp ?? "none (no extra purchases)"}, extra contribution ${extraContribution ?? "unverified"}`
+        ? `${x.name}: raised ${change}. ${STATUS_WORDS[x.status]}: ${verdictWords(verdict)}, marginal cost per purchase ${marginalCpp ?? "none (no extra purchases)"}, extra contribution ${extraContribution ?? "unverified"}. ${OBSERVED_LABEL}`
         : `${x.name}: raised ${change}. ${STATUS_WORDS[x.status]}: ${x.statusReason ?? "not measured"}`;
     increases.push({ adsetMetaId: x.budgetOwnerMetaId, name: x.name, status: x.status, verdict, marginalCpp, extraContribution, reviewDueAt: x.reviewDueAt.toISOString(),
       reason: x.status === "unresolved" ? null : x.statusReason, text });
@@ -236,7 +222,7 @@ export async function publishMorningSummary(tx: Db, brandId: string, now: Date):
 function summaryText(date: string, yesterday: MorningSummary["yesterday"], receipts: MorningSummary["receipts"], exceptions: string[], increases: MorningSummary["increases"]): string {
   const lines = [`Morning summary for ${date}`];
   for (const y of yesterday) {
-    lines.push(`${y.name}, ${y.date}: spend ${y.spend}, ${y.purchases} purchase(s), CPP ${y.cpp ?? "n/a"}, ROAS ${y.roas ?? "n/a"}, contribution ${y.contribution ?? "unverified"}`);
+    lines.push(`${y.name}, ${y.date}: spend ${y.spend}, ${y.purchases} purchase(s), CPP ${y.cpp ?? "n/a"}, ROAS ${y.roas ?? "n/a"}, contribution ${y.contribution ?? "unverified"}${y.untied ? `. ${y.untied}` : ""} (${y.source})`);
   }
   if (receipts.length === 0) lines.push("Last night: no plan ran.");
   for (const p of receipts) lines.push(`Last night, ${p.account}: ${p.result}. ${p.actions.map((a) => `${a.kind} ${a.status.toLowerCase()}`).join(", ") || "No actions"}`);

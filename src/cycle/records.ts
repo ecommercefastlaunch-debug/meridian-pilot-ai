@@ -350,7 +350,7 @@ export interface DaySheet { date: string; writtenAt: string; accounts: DaySheetA
 const TONIGHT_EXEC = ["not_dispatched", "deferred", "dispatched", "executed", "ambiguous"];
 
 /** Today's room left in the account's general budget (the 10 PM run's own check); null when it cannot be read. */
-async function roomLeft(tx: Db, brandId: string, accountId: string, currency: string): Promise<bigint | null> {
+export async function roomLeft(tx: Db, brandId: string, accountId: string, currency: string): Promise<bigint | null> {
   try {
     // its own savepoint: a failed read here leaves the day sheet's other figures standing
     return await savepoint(tx, async (sp) => {

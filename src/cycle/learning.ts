@@ -15,8 +15,9 @@ import { cycleLock } from "./invalidate";
 import { beginRun, finishRun, type Caller } from "./runs";
 import { increaseByProposal, recordThresholds, reviewIncreases, type IncreaseRecord, type IncreaseStatus } from "./increases";
 import { MEASURED } from "./moves";
-import { safely, writeDaySheet } from "./records";
-import { accountFacts, windowFigures, CONTRIBUTION_NOTE, offerThresholds, type AccountFacts, type WindowFigures } from "./summary";
+import { OBSERVED_LABEL, safely, writeDaySheet } from "./records";
+import { adsetThresholds } from "./numbers";
+import { accountFacts, windowFigures, CONTRIBUTION_NOTE, type AccountFacts, type WindowFigures } from "./summary";
 
 /**
  * The 23:00 learning pass. Decisions the daily cycle made are looked at again after the conversion lag: the days
@@ -148,7 +149,8 @@ async function revisit(tx: Db, d: DecisionRow, s: AutopilotSettings, accounts: M
     return { label: "observational", after: null, outcome: { ...base, explanation: "There is no ad set in a synced account to compare before and after this change.", note: "Nothing to compare" } };
   }
   const currency = acct.currency;
-  const th = await offerThresholds(tx, d.brand_id, currency);
+  // the offer this ad set sells (numbers.ts), never the first offer of the brand's settings
+  const th = await adsetThresholds(tx, d.brand_id, accountId!, adset, currency);
 
   // days are account-local; conversions are counted through the last day the lag has passed
   const today = localDate(acct.timezone, now);
@@ -239,8 +241,10 @@ async function dailySummary(tx: Db, brandId: string, cycleDate: string, now: Dat
     t.contribution = t.contribution !== null && r.after.contributionMinor !== null ? t.contribution + BigInt(r.after.contributionMinor) : null;
     byCurrency.set(d.currency, t);
   }
-  const cost = [...byCurrency].map(([c, t]) => `${formatMoney(t.spend, c)} spend in the compared days`).join("; ") || "Nothing revisited";
-  const earned = [...byCurrency].map(([c, t]) => `${formatMoney(t.revenue, c)} attributed revenue${t.contribution !== null ? `, contribution ${formatMoney(t.contribution, c)}` : ", contribution unverified"}`).join("; ") || "Nothing revisited";
+  // measured results are labelled for what they are (D17): no controlled study, so "Observed before and after"
+  const observed = (x: string) => (x ? `${x}. ${OBSERVED_LABEL}` : "Nothing revisited");
+  const cost = observed([...byCurrency].map(([c, t]) => `${formatMoney(t.spend, c)} spend in the compared days`).join("; "));
+  const earned = observed([...byCurrency].map(([c, t]) => `${formatMoney(t.revenue, c)} attributed revenue${t.contribution !== null ? `, contribution ${formatMoney(t.contribution, c)}` : ", contribution unverified"}`).join("; "));
 
   const counts = (l: Label) => labelled.filter((x) => x.r.label === l).length;
   const needs = [waiting ? `${waiting} decision(s) still inside the conversion lag` : "", counts("inconclusive") ? `${counts("inconclusive")} inconclusive` : "", unreadable ? `${unreadable} could not be compared` : ""].filter(Boolean).join("; ") || "Nothing waiting";
@@ -249,7 +253,7 @@ async function dailySummary(tx: Db, brandId: string, cycleDate: string, now: Dat
 
   const line = labelled.length === 0
     ? `Revisited 0 decisions. ${waiting ? `${waiting} still inside the conversion lag.` : "None were due."}`
-    : `Revisited ${labelled.length} decision${labelled.length === 1 ? "" : "s"}: ${counts("supported")} supported, ${counts("contradicted")} contradicted, ${counts("inconclusive")} inconclusive, ${counts("observational")} observational.${waiting ? ` ${waiting} still inside the conversion lag.` : ""}`;
+    : `Revisited ${labelled.length} decision${labelled.length === 1 ? "" : "s"}: ${counts("supported")} supported, ${counts("contradicted")} contradicted, ${counts("inconclusive")} inconclusive, ${counts("observational")} observational. ${OBSERVED_LABEL}.${waiting ? ` ${waiting} still inside the conversion lag.` : ""}`;
 
   // records that did not run are not queued one by one (D4): the day entry carries their counts
   const [notRun] = await tx<{ held: number; omitted: number }[]>`
