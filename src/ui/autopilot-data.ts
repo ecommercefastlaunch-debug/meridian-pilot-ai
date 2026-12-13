@@ -17,7 +17,7 @@ export interface AutopilotTest {
   id: string;
   state: string;
   state_reason: string | null;
-  source: "drive" | "post";
+  source: "drive" | "post" | "instagram";
   source_ref: string;
   hypothesis: string;
   daily_budget_minor: bigint;

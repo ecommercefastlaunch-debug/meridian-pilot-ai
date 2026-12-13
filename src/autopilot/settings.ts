@@ -92,6 +92,9 @@ export type SettingsPatch = Partial<Pick<AutopilotSettings,
 export class SettingsError extends Error {}
 
 /** Which patch fields change spending authority (they need the owner's confirmation and a new policy version). */
+/** The creative sources an owner can switch on; "instagram" starts off (task J2). */
+export const CREATIVE_SOURCES = ["drive", "posts", "instagram"] as const;
+
 export const AUTHORITY_FIELDS: Array<keyof SettingsPatch> = ["accountIds", "campaignIds", "offerIds", "currency", "dailyBudgetMinor", "reserveMinor", "testDailyMinor", "testAllocationMinor", "testMaxSpendMinor", "testMaxDays", "scaleStepPct", "allowReverse", "markets", "stopAt"];
 
 export function validate(s: AutopilotSettings): string[] {
@@ -115,6 +118,8 @@ export function validate(s: AutopilotSettings): string[] {
 export async function saveSettings(db: Db, brandId: string, patch: SettingsPatch, actor: string): Promise<AutopilotSettings> {
   const cur = await getSettings(db, brandId);
   const next = { ...cur, ...patch };
+  // only known sources are stored; Instagram is never on unless the patch names it (the default stays Drive and posts)
+  if (patch.creativeSources) next.creativeSources = [...new Set(patch.creativeSources)].filter((x) => (CREATIVE_SOURCES as readonly string[]).includes(x));
   const touchesAuthority = AUTHORITY_FIELDS.some((f) => f in patch && JSON.stringify(String(patch[f])) !== JSON.stringify(String(cur[f])));
   // when the daily cycle owns the brand (turned on, or an account authorization exists) limits take effect at the next
   // noon plan, so saving them must not mark Autopilot paused while the cycle keeps running (I8)

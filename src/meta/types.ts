@@ -147,6 +147,11 @@ export interface CreativeSpec {
   imageHash?: string | null;
   /** Reuse an existing Page post as the ad (keeps the post's id and engagement). Copy fields are then ignored. */
   objectStoryId?: string | null;
+  /**
+   * Reuse an Instagram post as the ad from its own media id; needs `instagramUserId`. Never together with `objectStoryId`,
+   * `videoId` or `imageHash` (no Facebook id is derived from it, nothing is uploaded). Copy fields are then ignored.
+   */
+  sourceInstagramMediaId?: string | null;
   thumbnailUrl?: string | null;
   primaryText: string;
   headline: string;
@@ -192,6 +197,8 @@ export interface CreativeInfo {
   linkUrl: string | null;
   objectStoryId: string | null;
   effectiveObjectStoryId: string | null;
+  /** The Instagram media the creative reuses (source_instagram_media_id), when it reuses one. */
+  sourceInstagramMediaId?: string | null;
   /**
    * The Page the story belongs to, when the adapter knows it. Meta's story ids are "<page id>_<post id>" with numeric
    * ids, so the part before the first "_" is the Page; the demo's Page ids contain "_" themselves and say it here.

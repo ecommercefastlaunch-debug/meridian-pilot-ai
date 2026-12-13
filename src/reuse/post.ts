@@ -3,6 +3,7 @@ import type { Db } from "@/lib/db";
 import { audit } from "@/domain/audit";
 import type { MetaAdapter, PagePost, PostGone } from "@/meta/types";
 import { LaunchError, refreshReadiness } from "@/launch/batch";
+import { recheckInstagram } from "./instagram";
 
 /**
  * Reusing an existing post: a published, hidden or dark (ad-created) Page post becomes new ads,
@@ -162,9 +163,11 @@ export async function createReuseBatch(tx: Db, i: { brandId: string; userId: str
 }
 
 /** Re-check every post row of a batch against its saved settings (after settings change, and before sending). Each row is its own post. */
-export async function recheckPosts(tx: Db, brandId: string, batchId: string, adapter: Pick<MetaAdapter, "getPost"> | null): Promise<Eligibility[]> {
+export async function recheckPosts(tx: Db, brandId: string, batchId: string, adapter: (Pick<MetaAdapter, "getPost"> & Partial<Pick<MetaAdapter, "getInstagramMedia">>) | null): Promise<Eligibility[]> {
+  // an Instagram row is its own media, read with its own call (reuse/instagram.ts); it has no library row
+  const ig = await recheckInstagram(tx, brandId, batchId, adapter?.getInstagramMedia ? { getInstagramMedia: adapter.getInstagramMedia.bind(adapter) } : null);
   const [b] = await tx<{ template_id: string | null; source_asset_id: string | null; offer_id: string }[]>`select template_id, source_asset_id, offer_id from schedule_batches where id = ${batchId}`;
-  if (!b?.template_id || !b.source_asset_id) return [];
+  if (!b?.template_id || !b.source_asset_id) return ig;
   const [t] = await tx<{ ad_account_meta_id: string; page_meta_id: string; destination_url: string; optimization_goal: string; placements: unknown; ig_meta_id: string | null }[]>`select * from launch_templates where id = ${b.template_id}`;
   const [o] = await tx<{ special_ad_category: string }[]>`select special_ad_category from offers where id = ${b.offer_id}`;
   const items = await tx<{ id: string; status: string; source_post_id: string }[]>`select id, status, source_post_id from schedule_items where batch_id = ${batchId} and source_post_id is not null`;

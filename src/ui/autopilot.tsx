@@ -21,7 +21,7 @@ export function TestLine({ t, maxCppMinor, compact = false }: { t: AutopilotTest
   return (
     <li className="border-t border-rule py-3 first:border-t-0">
       <p className="flex items-baseline gap-3">
-        <span className="min-w-0 flex-1 truncate font-medium">{t.name ?? (t.source === "post" ? `Post ${t.source_ref}` : "Drive creative")}</span>
+        <span className="min-w-0 flex-1 truncate font-medium">{t.name ?? (t.source === "post" ? `Post ${t.source_ref}` : t.source === "instagram" ? "Instagram post" : "Drive creative")}</span>
         <Tag tone={TEST_TONE[t.state] ?? "neutral"}>{TEST_STATE_LABEL[t.state] ?? t.state}</Tag>
       </p>
       <p className="mt-0.5 text-[13px] text-ink-soft tabular-nums">

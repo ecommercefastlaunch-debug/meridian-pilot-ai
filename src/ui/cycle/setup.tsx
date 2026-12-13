@@ -221,6 +221,8 @@ export function Setup({ c, v, ctx, offers, videos, tactics, hidden, canChangeGui
                 <legend className="text-sm font-medium">Creatives to test</legend>
                 <label className="mt-1 flex min-h-11 items-center gap-2 text-[14px]"><input type="checkbox" name="creativeSources" value="drive" defaultChecked={s.creativeSources.includes("drive")} /> Approved files from Drive</label>
                 <label className="flex min-h-11 items-center gap-2 text-[14px]"><input type="checkbox" name="creativeSources" value="posts" defaultChecked={s.creativeSources.includes("posts")} /> Existing Page posts</label>
+                {/* off until the owner ticks it: an Instagram post runs as it is, from its own media id, after Meta confirms it can be promoted */}
+                <label className="flex min-h-11 items-center gap-2 text-[14px]"><input type="checkbox" name="creativeSources" value="instagram" defaultChecked={s.creativeSources.includes("instagram")} /> Instagram posts (reused as they are)</label>
               </fieldset>
               <div className="grid grid-cols-2 gap-3 md:grid-cols-3">
                 <Field label="Currency"><input name="currency" defaultValue={s.currency ?? ""} className={inputCls} /></Field>

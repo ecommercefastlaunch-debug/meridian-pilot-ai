@@ -166,7 +166,7 @@ export function launchMoveId(key: string, audienceRef = "broad"): string {
 export interface CandidateLine {
   /** Its immutable candidate key (discovery_candidates.key): one per creative version and offer, the launch move's id. */
   key: string;
-  sourceType: "drive" | "post";
+  sourceType: "drive" | "post" | "instagram";
   /** The video id (Drive) or the Page post id (post). */
   sourceRef: string;
   /** The version of the creative it stands for (candidateVersion). */

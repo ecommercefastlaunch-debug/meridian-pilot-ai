@@ -35,9 +35,9 @@ export interface FolderPlan extends LaunchPlan {
   budget_basis: "daily" | "lifetime";
   lifetime_budget_minor: string | null;
   existing_adset_meta_id: string | null;
-  /** one entry per row: its copy and media, or the existing post it reuses; adset is the ad set key */
-  ads: Array<{ item_id: string; variant_id: string | null; video_id: string | null; kind: "video" | "image" | "post"; cover_key: string | null; name: string;
-    post_id?: string | null; reuse_creative_id?: string | null; adset: string }>;
+  /** one entry per row: its copy and media, the existing post it reuses, or the Instagram media it reuses; adset is the ad set key */
+  ads: Array<{ item_id: string; variant_id: string | null; video_id: string | null; kind: "video" | "image" | "post" | "instagram"; cover_key: string | null; name: string;
+    post_id?: string | null; reuse_creative_id?: string | null; ig_media_id?: string | null; adset: string }>;
   /** ad sets to create: "shared" uses the batch settings; an audience test has one per approved audience */
   adsets: Array<{ key: string; name: string; targeting: Record<string, unknown> | null; daily_budget_minor: string | null; lifetime_budget_minor: string | null; audience_row_id: string | null }>;
 }
@@ -57,7 +57,7 @@ interface BatchCtx {
   p: ProposalRow;
   launchId: string;
   connectionId: string;
-  items: Array<{ id: string; version: number; variant_id: string | null; video_id: string | null; cover_key: string | null; source_post_id: string | null; source_creative_id: string | null;
+  items: Array<{ id: string; version: number; variant_id: string | null; video_id: string | null; cover_key: string | null; source_post_id: string | null; source_creative_id: string | null; source_ig_media_id: string | null;
     audience_row_id: string | null; daily_budget_minor: bigint }>;
   audiences: Array<{ id: string; version: number; name: string; targeting: Record<string, unknown>; budget_minor: bigint | null }>;
 }
@@ -70,7 +70,7 @@ export async function executeFolderBatch(batchId: string, version: number, facto
     if (batch.version !== version) return { done: { status: "stale", detail: `Batch changed (v${batch.version}); this job was for v${version}` } };
     if (!["approved", "scheduling"].includes(batch.status)) return { done: { status: "stale", detail: `Batch is ${batch.status}` } };
     const [t] = await tx<BatchCtx["t"][]>`select * from launch_templates where id = ${batch.template_id}`;
-    const items = await tx<BatchCtx["items"]>`select id, version, variant_id, video_id, cover_key, source_post_id, source_creative_id, audience_row_id, daily_budget_minor
+    const items = await tx<BatchCtx["items"]>`select id, version, variant_id, video_id, cover_key, source_post_id, source_creative_id, source_ig_media_id, audience_row_id, daily_budget_minor
       from schedule_items where batch_id = ${batchId} and status = 'queued' order by created_at`;
     const audiences = await tx<BatchCtx["audiences"]>`select id, version, name, targeting, budget_minor from launch_audiences where batch_id = ${batchId} and included and status <> 'removed' order by created_at`;
     const block = async (reason: string): Promise<{ done: Outcome }> => {
@@ -325,6 +325,10 @@ async function ensureLaunchRow(tx: Db, batch: BatchCtx["batch"], t: BatchCtx["t"
     existing_adset_meta_id: t.existing_adset_meta_id,
     ads: items.map((i) => {
       const aud = audiences.find((a) => a.id === i.audience_row_id);
+      if (i.source_ig_media_id) {
+        return { item_id: i.id, variant_id: null, video_id: null, kind: "instagram" as const, cover_key: null, ig_media_id: i.source_ig_media_id,
+          adset: i.audience_row_id ?? "shared", name: `${name.slice(0, 80)} · ${aud ? aud.name.slice(0, 40) : "Instagram post"}` };
+      }
       if (i.source_post_id) {
         return { item_id: i.id, variant_id: null, video_id: null, kind: "post" as const, cover_key: null, post_id: i.source_post_id, reuse_creative_id: i.source_creative_id,
           adset: i.audience_row_id ?? "shared", name: `${name.slice(0, 80)} · ${aud ? aud.name.slice(0, 40) : "existing post"}` };
@@ -511,6 +515,9 @@ export async function createSharedLaunch(launchId: string, adapter: MetaAdapter)
       if (a.kind === "post") {
         creativeId = postCreatives.get(a.post_id!) ?? (await postCreative(l, adapter, a));
         postCreatives.set(a.post_id!, creativeId);
+      } else if (a.kind === "instagram") {
+        creativeId = postCreatives.get(`ig:${a.ig_media_id}`) ?? (await instagramCreative(l, adapter, a));
+        postCreatives.set(`ig:${a.ig_media_id}`, creativeId);
       } else {
         const v = variants.find((x) => x.id === a.variant_id)!;
         const m = media.find((x) => x.id === a.video_id)!;
@@ -617,5 +624,24 @@ async function postCreative(l: LaunchRow, adapter: MetaAdapter, a: FolderPlan["a
   const info = await adapter.getCreative(account, creativeId);
   const story = info.effectiveObjectStoryId ?? info.objectStoryId;
   if (story !== a.post_id) throw new MetaApiError("invalid", `Meta's creative points at ${story ?? "no post"}, not the chosen post ${a.post_id}`);
+  return creativeId;
+}
+
+/**
+ * The creative for an Instagram post: the media must still exist and Meta must say it can be promoted right now (read
+ * again here), then one creative names the media and its account (never a Facebook post id, never an upload), and it is read
+ * back: a creative that does not reuse the chosen media fails the row.
+ */
+async function instagramCreative(l: LaunchRow, adapter: MetaAdapter, a: FolderPlan["ads"][number]): Promise<string> {
+  const igId = l.ig_meta_id;
+  if (!igId) throw new MetaApiError("invalid", "An Instagram post needs the Instagram account it belongs to");
+  const media = await adapter.getInstagramMedia(igId, l.page_meta_id!, a.ig_media_id!);
+  if ("missing" in media) throw new MetaApiError("invalid", "The Instagram post no longer exists on Meta (deleted or removed); nothing was created for it");
+  if (media.eligibleForPromotion !== true) throw new MetaApiError("invalid", "Meta does not confirm this Instagram post can be promoted right now; nothing was created for it");
+  const account = l.ad_account_meta_id!;
+  const creativeId = await runStep(l, adapter, `creative:ig:${a.ig_media_id}`, "creative", (ref) =>
+    adapter.createCreative(account, { name: a.name, pageId: l.page_meta_id!, instagramUserId: igId, sourceInstagramMediaId: a.ig_media_id, ctaType: "LEARN_MORE", linkUrl: l.destination_url!, primaryText: "", headline: "", description: "", clientRef: ref }).then((r) => r.id));
+  const info = await adapter.getCreative(account, creativeId);
+  if (info.sourceInstagramMediaId !== a.ig_media_id) throw new MetaApiError("invalid", "Meta's creative does not reuse the chosen Instagram post");
   return creativeId;
 }

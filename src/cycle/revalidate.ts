@@ -1,3 +1,4 @@
+import { INSTAGRAM_OFF } from "@/reuse/instagram";
 import type { Db } from "@/lib/db";
 import { UserError } from "@/lib/errors";
 import { overdelivered } from "@/domain/budget";
@@ -58,8 +59,10 @@ export const CLAIMS_FAILED = "The copy no longer passes the claims check";
  * organic record it is compared like any post (candidateVersion).
  */
 export async function sourceCheck(tx: Db, brandId: string, c: Pick<Candidate, "source" | "asset_id" | "video_id" | "variant_id" | "post_id">, stored: string | null): Promise<string | null> {
+  // an Instagram post is used only while the owner keeps the source switched on in Setup
+  if (c.source === "instagram" && !(await getSettings(tx, brandId)).creativeSources.includes("instagram")) return INSTAGRAM_OFF;
   const version = await candidateVersion(tx, brandId, c);
-  if (version === null) return c.source === "post" ? POST_GONE : await driveGone(tx, c);
+  if (version === null) return c.source !== "drive" ? POST_GONE : await driveGone(tx, c);
   const unversioned = !versionComparable(stored) || !versionComparable(version) || (c.source === "drive" && !c.video_id && stored === `asset:${c.asset_id}`);
   return unversioned || version === stored ? null : SOURCE_CHANGED;
 }
@@ -219,7 +222,7 @@ async function judge(tx: Db, brandId: string, plan: PlanRow, all: PlanActionRow[
     const shown = (a.proposed ?? {}).name;
     // the action's own key, source and version, so the re-derived move id is the stored one
     candidates.push({
-      key: a.candidateKey, sourceType: a.sourceType === "post" ? "post" : "drive", sourceRef: a.sourceRef ?? (assetId ?? postId)!,
+      key: a.candidateKey, sourceType: a.sourceType === "post" || a.sourceType === "instagram" ? a.sourceType : "drive", sourceRef: a.sourceRef ?? (assetId ?? postId)!,
       assetVersion: a.assetVersion ?? "", offerId: ((a.proposed ?? {}).offerId as string | null | undefined) ?? null,
       assetId, postId: assetId ? null : postId, name: typeof shown === "string" ? shown : a.candidateKey, rank: candidates.length + 1, why: a.reason ?? "",
       hypothesis: a.hypothesis ?? "",
@@ -273,7 +276,7 @@ async function driveGone(tx: Db, c: Pick<Candidate, "video_id" | "variant_id">):
  * offered candidate must still be the version planned. An action stored before audiences is broad.
  */
 async function launchVerdict(tx: Db, brandId: string, plan: PlanRow, a: PlanActionRow, c: Candidate | null): Promise<string | AudienceOption> {
-  const goneReason = a.sourceType === "post" ? POST_GONE : CREATIVE_GONE;
+  const goneReason = a.sourceType === "post" || a.sourceType === "instagram" ? POST_GONE : CREATIVE_GONE;
   if (!c) return goneReason;
   const ref = a.audienceRef ?? "broad";
   let audience: AudienceOption = BROAD;

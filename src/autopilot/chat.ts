@@ -1004,7 +1004,7 @@ async function buildCards(tx: Db, brandId: string, show: "candidates" | "activit
     const rows = (await rankedCandidates(tx, brandId, 12)).filter((c) => c.status === "eligible").slice(0, 5);
     const names = rows.length ? await tx<{ id: string; name: string | null }[]>`select id, name from library_assets where id = any(${rows.map((r) => r.asset_id).filter(Boolean) as string[]}::uuid[])` : [];
     const nm = new Map(names.map((n) => [n.id, n.name]));
-    return { kind: "candidates", items: rows.map((c) => ({ assetId: c.asset_id, name: (c.asset_id && nm.get(c.asset_id)) || c.hook || c.key, source: c.source === "post" ? "Existing post" : "From Drive", hook: c.hook, rank: Math.round(c.rank), evidence: c.reasons, href: c.asset_id ? `${base}/creatives?open=${c.asset_id}` : `${base}/creatives` })) };
+    return { kind: "candidates", items: rows.map((c) => ({ assetId: c.asset_id, name: (c.asset_id && nm.get(c.asset_id)) || c.hook || c.key, source: c.source === "post" ? "Existing post" : c.source === "instagram" ? "Instagram post" : "From Drive", hook: c.hook, rank: Math.round(c.rank), evidence: c.reasons, href: c.asset_id ? `${base}/creatives?open=${c.asset_id}` : `${base}/creatives` })) };
   }
   if (show === "routines") {
     return { kind: "routines", items: (await listRoutines(tx, brandId)).map((r) => routineCard(r, s.currency, s.testDailyMinor)) };

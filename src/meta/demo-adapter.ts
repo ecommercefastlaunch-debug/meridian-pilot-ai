@@ -479,7 +479,16 @@ export class DemoAdapter implements MetaAdapter {
 
   async createCreative(adAccountId: string, spec: CreativeSpec) {
     return this.writeGate("createCreative", adAccountId, async () => {
-      if (spec.objectStoryId) {
+      if (spec.sourceInstagramMediaId) {
+        // Meta's rules as this build assumes them (UNVERIFIED live): the media as it is, of the account named, nothing else
+        if (spec.objectStoryId || spec.videoId || spec.imageHash) throw new MetaApiError("invalid", "Invalid parameter: source_instagram_media_id cannot be combined with a post, video or image (DEMO)", { code: 100 });
+        if (!spec.instagramUserId) throw new MetaApiError("invalid", "An Instagram post needs the Instagram account it belongs to", { code: 100 });
+        const m = await this.byId(spec.sourceInstagramMediaId);
+        if (!m || m.level !== "ig_media" || m.unavailable) throw new MetaApiError("invalid", "Invalid parameter: source_instagram_media_id does not exist or is not available (DEMO)", { code: 100 });
+        if (m.eligible === false) throw new MetaApiError("invalid", "This Instagram post can't be used in an ad (not eligible for promotion) (DEMO)", { code: 100 });
+        if (m.account !== spec.instagramUserId) throw new MetaApiError("invalid", "Invalid parameter: the media does not belong to instagram_user_id (DEMO)", { code: 100 });
+        if (DEMO_WORLD.pages.find((p) => p.id === spec.pageId)?.ig !== spec.instagramUserId) throw new MetaApiError("invalid", "Invalid parameter: the Instagram account is not linked to this Page (DEMO)", { code: 100 });
+      } else if (spec.objectStoryId) {
         const post = await this.byId(spec.objectStoryId);
         if (!post || post.level !== "post" || post.unavailable) throw new MetaApiError("invalid", "Invalid parameter: object_story_id does not exist or is not available", { code: 100 });
         if (post.eligible === false) throw new MetaApiError("invalid", "This post can't be used in an ad (not eligible for promotion) (DEMO)", { code: 100 });
@@ -492,6 +501,13 @@ export class DemoAdapter implements MetaAdapter {
         video_id: spec.videoId ?? post?.video_id ?? null, image_hash: spec.videoId ? null : (spec.imageHash ?? post?.image_hash ?? null), cover_hash: spec.videoId ? (spec.imageHash ?? null) : null,
         story_id: spec.objectStoryId ?? null, link: post?.link ?? post?.cta_link ?? spec.linkUrl, headline: post ? (post.headline ?? null) : spec.headline, message: post ? (post.message ?? null) : spec.primaryText, cta: post?.cta ?? post?.cta_type ?? spec.ctaType,
         object_type: spec.objectStoryId ? "SHARE" : spec.videoId ? "VIDEO" : "SHARE",
+        ig_media_id: spec.sourceInstagramMediaId ?? null,
+        // the exact payload, as sent (null for what was not sent)
+        sent: {
+          objectStoryId: spec.objectStoryId ?? null, sourceInstagramMediaId: spec.sourceInstagramMediaId ?? null, instagramUserId: spec.instagramUserId ?? null, pageId: spec.pageId,
+          videoId: spec.videoId ?? null, imageHash: spec.imageHash ?? null, ctaType: spec.ctaType, linkUrl: spec.linkUrl,
+        },
+        updated_time: new Date().toISOString(),
       });
       return { id };
     });
@@ -1131,6 +1147,7 @@ function demoCreativeInfo(adAccountId: string, c: Record<string, unknown> & { id
     linkUrl: (c.link as string) ?? null,
     objectStoryId: (c.story_id as string) ?? null,
     effectiveObjectStoryId: (c.story_id as string) ?? `${c.page_id ?? "demo_page"}_${c.id}`,
+    sourceInstagramMediaId: (c.ig_media_id as string | undefined) ?? null,
     storyPageId: (c.page_id as string | undefined) ?? (c.story_id ? null : "demo_page"),
     videoId: (c.video_id as string) ?? null,
     imageHash: (c.image_hash as string) ?? null,

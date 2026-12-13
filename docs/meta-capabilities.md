@@ -123,6 +123,7 @@ Other limits, the same on both tiers:
 | Create campaign | `POST act_x/campaigns` with `status=PAUSED` and `special_ad_categories` (required; `[]` when none) | ads_management | **Since v24:** `is_adset_budget_sharing_enabled` is required when budgets sit on ad sets (error 4834011) | |
 | Create ad set | `POST act_x/adsets` with `status=PAUSED`, `promoted_object`, `targeting` | ads_management | Special-ad-category ad sets must set `targeting_automation.advantage_audience` explicitly (v26) | |
 | Create creative | `POST act_x/adcreatives` (`object_story_spec.video_data`) | ads_management, pages_manage_ads | | |
+| Create creative from an Instagram post | `POST act_x/adcreatives` with `object_id` (the Page), `instagram_user_id`, `source_instagram_media_id` and `call_to_action {type, value.link}`; read back with `source_instagram_media_id`, `instagram_user_id` in `CREATIVE_FIELDS` | ads_management, pages_manage_ads, instagram_basic | **UNVERIFIED:** the whole body (field names, that `object_id` is the Page, that copy fields are ignored), and that the media must be `boost_eligibility_info.eligible_to_boost`. Off by default: the owner ticks "Instagram posts" in Setup. `instagram_actor_id` is never used. The simulated adapter enforces the assumed rules | None: an Instagram post is never re-uploaded or turned into a Facebook post id. A refused creative fails that launch once |
 | Create ad | `POST act_x/ads` with `status=PAUSED` | ads_management | Only ACTIVE or PAUSED are valid on create | |
 | Previews | `{creative}/previews?ad_format=MOBILE_FEED_STANDARD` | ads_read | Full list of `ad_format` values is **UNVERIFIED** | Internal mock preview with the actual Page name, labelled "not Meta's preview" |
 | Activate / pause | `POST {id}` with `status=ACTIVE` or `PAUSED` | ads_management | One edit per object per 30 s | Pause failure shows an Ads Manager link |
@@ -200,6 +201,11 @@ The internal checklist (`src/domain/compliance.ts`) links each check to the rele
   - The insights metric names: Page posts `post_impressions_unique`, `post_video_views`, `post_reactions_by_type_total`, `post_clicks`; Instagram media `reach`, `views`, `total_interactions`, `saved`, `shares`. Also that they need `read_insights` and `instagram_manage_insights`: both names are kept in one place, `NUMBERS_PERMISSION` in `src/library/organic.ts`, and asked for by the OAuth scope set `organic` (`SCOPE_SETS.organic` in `src/server/meta-oauth.ts`).
   - That `published_posts` and `{ig-user}/media` list newest first. A regular refresh within 7 days of a complete pass stops only at a page whose every dated post is older than 90 days, so one pinned or back-dated post (or a different order) costs about one extra page read rather than hiding recent posts; the weekly complete pass reads every page whatever the order.
   - With `META_LOGIN_CONFIG_ID` set (Facebook Login for Business), the OAuth dialog sends the configuration and no `scope`: the owner must add `read_insights` and `instagram_manage_insights` to that Meta login configuration. The "Allow organic numbers" reconnect link cannot add them.
+- Instagram post reuse (task J2, not verified live; exercised only against the simulated adapter). **Check it live with one owned account before an owner ticks "Instagram posts" for a real account:**
+  - The creative body `{ object_id: <page>, instagram_user_id, source_instagram_media_id, call_to_action }` on `act_x/adcreatives`, and that reading the creative back returns `source_instagram_media_id`.
+  - That the Instagram account must be the one linked to the Page named in `object_id` (the app refuses any other before sending).
+  - That a media whose `boost_eligibility_info` says not eligible is refused by Meta, and with which error (the app never sends one).
+  - Which product types can be reused (the app refuses stories and anything not an image, video/reel or carousel).
 
 
 ## Scheduling

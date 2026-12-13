@@ -107,7 +107,7 @@ export interface DecisionEvidence {
    * route: "ranked" or "explore" (the slot route); organic: a post's score, reach (null when not fetched) and one sentence,
    * never a caption beyond its hook, a link or a Meta address; null for Drive.
    */
-  candidates: Array<{ key: string; sourceType: "drive" | "post"; assetId: string | null; postId: string | null; name: string; rank: number; why: string; route: "ranked" | "explore"; organic: CandidateLine["organic"] }>;
+  candidates: Array<{ key: string; sourceType: "drive" | "post" | "instagram"; assetId: string | null; postId: string | null; name: string; rank: number; why: string; route: "ranked" | "explore"; organic: CandidateLine["organic"] }>;
   /** Ranked candidates beyond today's open test slots (at most 5), for tomorrow's earliest slot. Information only: never a move. */
   nextUp: NextUp[];
   priorLessons: Array<{ kind: string; when: string; outcome: string; lesson: string }>;
@@ -373,7 +373,10 @@ async function collect(tx: Db, brandId: string, adAccountId: string, now: Date) 
   const ranked: Ranked[] = [];
   // the exploration route's own candidates are read apart (newest first), so a large Page's ranked posts never push them out
   // of the 200 read
-  const offeredNow = [...new Map([...(await rankedCandidates(tx, brandId, 200)), ...(await exploreCandidates(tx, brandId, 200))].map((c) => [c.id, c])).values()].filter(offeredCandidate);
+  const igOn = (await getSettings(tx, brandId)).creativeSources.includes("instagram");
+  const offeredNow = [...new Map([...(await rankedCandidates(tx, brandId, 200)), ...(await exploreCandidates(tx, brandId, 200))].map((c) => [c.id, c])).values()].filter(offeredCandidate)
+    // Instagram is offered only while the owner has it switched on (a row stored while it was on is never offered after)
+    .filter((c) => c.source !== "instagram" || igOn);
   const testingNow = !secondAudienceAllowed(auth) ? [] : await tx<Candidate[]>`select id, key, source, asset_id, video_id, variant_id, post_id, offer_id, hook, rank::float as rank, reasons, status, blocked_reason, organic
     from discovery_candidates c where brand_id = ${brandId} and status = 'testing'
       and exists (select 1 from discovery_tests t where t.candidate_id = c.id and t.ad_account_meta_id = ${adAccountId} and t.audience_ref = 'broad' and t.state = any(${[...OPEN_STATES]}))`;
@@ -403,12 +406,12 @@ async function collect(tx: Db, brandId: string, adAccountId: string, now: Date) 
   const assetRows = new Map((await tx<{ id: string; name: string | null; kind: string; at: Date | null }[]>`
     select id, name, kind, coalesce(meta_created_at, created_at) as at from library_assets where id = any(${ranked.map((c) => c.asset_id).filter((x): x is string => !!x)})`).map((r) => [r.id, r]));
   const assetNames = new Map([...assetRows].flatMap(([id, r]) => { const n = ownAssetName(r.name); return n ? [[id, n] as const] : []; }));
-  const neutral = (c: Candidate) => { const r = c.asset_id ? assetRows.get(c.asset_id) : undefined; return neutralAssetName(r?.kind ?? (c.source === "post" ? "post" : null), r?.at ?? null); };
+  const neutral = (c: Candidate) => { const r = c.asset_id ? assetRows.get(c.asset_id) : undefined; return neutralAssetName(r?.kind ?? (c.source === "drive" ? null : c.source), r?.at ?? null); };
   const offerNames = new Map((await tx<{ id: string; name: string }[]>`
     select id, name from offers where brand_id = ${brandId} and id = any(${[...new Set(ranked.map((c) => c.offer_id).filter((x): x is string => !!x))]})`).map((r) => [r.id, r.name]));
   const candidates: CandidateLine[] = ranked.map((c, k) => ({
     key: c.key, sourceType: c.source, sourceRef: c.ref, assetVersion: c.version, offerId: c.offer_id,
-    assetId: c.source === "drive" ? c.asset_id : null, postId: c.source === "post" ? c.post_id : null,
+    assetId: c.source === "drive" ? c.asset_id : null, postId: c.source !== "drive" ? c.post_id : null,
     name: clip(clean((c.asset_id && assetNames.get(c.asset_id)) || c.hook || neutral(c)), 120), rank: k + 1, why: clip(clean((c.reasons ?? []).join("; ")), LESSON_MAX),
     // the server's own sentence from the candidate's fields (createTest stores the same on the test), never the model's. It names
     // the creative as its card does (the asset's name, else its hook), never by an internal id; each untrusted part is cleaned

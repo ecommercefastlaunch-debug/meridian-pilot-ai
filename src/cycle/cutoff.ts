@@ -19,7 +19,7 @@ import { executeFolderBatch } from "@/launch/publish";
 import { adapterForConnection } from "@/meta";
 import { MetaApiError } from "@/meta/errors";
 import { LaneDeferred } from "@/meta/lanes";
-import type { ObjectLevel, PagePost, PostGone } from "@/meta/types";
+import type { ObjectLevel, OrganicPost, PagePost, PostGone } from "@/meta/types";
 import { postSource } from "@/reuse/post";
 import { activeAuthorization, cycleState, NO_STANDING_AUTHORIZATION, type CycleAuthorization } from "./authorization";
 import { MANILA, manilaAt, nextPlanLabel, slotFor } from "./clock";
@@ -29,6 +29,8 @@ import { cycleLock } from "./invalidate";
 import { currentPlans, toAction, toPlan, type PlanActionRow, type PlanRow } from "./plans";
 import { CUTOFF_SYNC_BUDGET_MS, ensureFresh, type Freshness } from "./freshness";
 import { recordAfterExecuted } from "./record-after";
+import { IG_STORY, IG_UNCONFIRMED, instagramSource } from "@/reuse/instagram";
+import { organicFingerprint } from "@/library/organic";
 import { POST_GONE, recheckPlans, revalidatePlans, SOURCE_CHANGED, sourceCheck } from "./revalidate";
 import { beginRun, finishRun, type Caller } from "./runs";
 import { calendarFrom, earliestStart, maxCommitment, MIN_START_LEAD_MINUTES, START_PASSED } from "./calendar";
@@ -548,11 +550,40 @@ async function runLaunch(c: RunCtx, a: PlanActionRow, markSent: () => void): Pro
       if (versionComparable(a.assetVersion) && now !== a.assetVersion) return settle(a, { status: "skipped", reason: SOURCE_CHANGED });
     }
   }
+  // an Instagram post is read the same way, once, with its own media read: gone, changed, a story, or not promotable now
+  // skips the launch with the reason (nothing is made); a throttled or unavailable read defers it
+  let liveMedia: OrganicPost | PostGone | undefined;
+  const ig = await withSystem(async (tx) => {
+    const cand = pre.cand;
+    if (cand?.source !== "instagram" || !cand.post_id) return null;
+    const media = await instagramSource(tx, c.brandId, cand.post_id);
+    const ctx = await accountContext(tx, c.brandId, c.plan.adAccountMetaId);
+    return media && ctx && media.pageId ? { media, connectionId: ctx.connectionId } : null;
+  });
+  if (pre.cand?.source === "instagram" && !ig && !pre.sent) return settle(a, { status: "skipped", reason: POST_GONE });
+  if (ig) {
+    try {
+      const adapter = await c.factory(ig.connectionId, "read");
+      liveMedia = await adapter.getInstagramMedia(ig.media.igUserId, ig.media.pageId, ig.media.mediaId);
+    } catch (e) {
+      if (e instanceof LaneDeferred || (e instanceof MetaApiError && (e.errorClass === "throttled" || e.errorClass === "transient"))) return settle(a, { status: "deferred", reason: (e as Error).message });
+      if (e instanceof MetaApiError) return settle(a, { status: "skipped", reason: `The Instagram post could not be checked with Meta: ${e.message}` });
+      throw e;
+    }
+    if (!pre.sent) {
+      if ("missing" in liveMedia) return settle(a, { status: "skipped", reason: POST_GONE, receipt: { outcome: "skipped", missing: liveMedia.missing, detail: liveMedia.detail.slice(0, 300), at: c.now.toISOString() } });
+      const now = `instagram:${organicFingerprint(liveMedia)}`;
+      if (versionComparable(a.assetVersion) && now !== a.assetVersion) return settle(a, { status: "skipped", reason: SOURCE_CHANGED });
+      if (liveMedia.format === "other" || liveMedia.productType?.toUpperCase() === "STORY") return settle(a, { status: "skipped", reason: IG_STORY });
+      if (liveMedia.eligibleForPromotion === false) return settle(a, { status: "skipped", reason: `Meta says this Instagram post can't be promoted: ${(liveMedia.ineligibleReason ?? "no reason given").replace(/\s+/g, " ").trim().slice(0, 200)}` });
+      if (liveMedia.eligibleForPromotion !== true) return settle(a, { status: "skipped", reason: IG_UNCONFIRMED });
+    }
+  }
   const standing: StandingApproval = { authorizationId: c.auth.id, adAccountId: c.plan.adAccountMetaId, approvedBy: c.auth.approved_by!, note: c.note, ruleRef: `cycle:${a.id}` };
   let made;
   try {
     made = await withSystem((tx) => testCreative(tx, c.brandId, {
-      candidateKey: key, dailyMinor: daily, key: testKey, actor: "agent:cycle", startAt: start, endAt: cal.endAt, maxSpendMinor: cal.maxSpendMinor, hypothesis: a.hypothesis ?? undefined, standing, livePost,
+      candidateKey: key, dailyMinor: daily, key: testKey, actor: "agent:cycle", startAt: start, endAt: cal.endAt, maxSpendMinor: cal.maxSpendMinor, hypothesis: a.hypothesis ?? undefined, standing, livePost, liveMedia,
       // the reviewed audience (an action stored before audiences is broad); re-checked there as still approved and not taken
       audienceRef: a.audienceRef ?? "broad",
     }));

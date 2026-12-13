@@ -1,0 +1,215 @@
+import { beforeAll, describe, expect, it } from "vitest";
+import { db, DemoAdapter, drain, sys } from "./helpers";
+import { grantScopes, ORGANIC_KINDS } from "./organic-helpers";
+import { at, countingFactory, cycleBrand, setNow, stampSync } from "./cycle-helpers";
+import { refreshCandidates } from "@/autopilot/discovery";
+import { saveSettings } from "@/autopilot/settings";
+import { startLibrarySync } from "@/library/sync";
+import { decisionEvidence } from "@/cycle/evidence";
+import { manilaDate } from "@/cycle/clock";
+import { addDaysLocal } from "@/domain/slots";
+import { currentPlans, publishPlans, submitPlan, toAction, type PlanActionRow } from "@/cycle/plans";
+import { revalidatePlans } from "@/cycle/revalidate";
+import { runCutoff } from "@/cycle/cutoff";
+import { checkInstagramEligibility, instagramSource, INSTAGRAM_OFF } from "@/reuse/instagram";
+import type { DemoIds } from "@/demo/seed";
+import { GraphAdapter } from "@/meta/graph-adapter";
+
+/**
+ * An Instagram post becomes an ad from its own media id (brief steps 7 and 9; decision 7). The source starts switched off;
+ * once the owner ticks it, the brand's Instagram media are candidates, checked for identity, access, format, Meta's own
+ * "can be promoted" answer, landing page and pixel, offered on the same calendar and slots as any test, read again once at
+ * 10 PM, and launched with a creative that names the media and the account: never a Facebook id, never a re-upload.
+ * Demo data only: the simulated adapter and the local test database.
+ */
+
+const TODAY = manilaDate(new Date());
+const NOON = at(TODAY, "12:00");
+const NEXT = addDaysLocal(TODAY, 1);
+const NEXT2 = addDaysLocal(TODAY, 2);
+const NEXT3 = addDaysLocal(TODAY, 3);
+const NEXT4 = addDaysLocal(TODAY, 4);
+const NEXT5 = addDaysLocal(TODAY, 5);
+const SOURCES = ["drive", "posts", "instagram"];
+
+let brand: string;
+let acct: string;
+let ids: DemoIds;
+
+async function sync(when: Date) {
+  await setNow(when);
+  await sys((tx) => startLibrarySync(tx, brand, { reason: "manual" }));
+  await drain(undefined, 200, ORGANIC_KINDS);
+}
+
+beforeAll(async () => {
+  const c = await cycleBrand();
+  brand = c.brand; acct = c.acct; ids = c.ids;
+  await DemoAdapter.seedOrganicFixture(db());
+  await db()`delete from demo_meta_state where kind = 'post' and meta_id in ('demo_page_rd_hidden_1', 'demo_page_rd_ineligible_1')`;
+  await sys((tx) => saveSettings(tx, brand, { creativeSources: ["drive", "posts"] }, "test"));
+  await grantScopes("read_insights", "instagram_manage_insights");
+  await sync(NOON);
+  await stampSync(brand, acct, new Date(NOON.getTime() - 30 * 60_000));
+}, 120_000);
+
+const key = (media: string) => `instagram:${media}:${ids.offers.masterclass}`;
+
+/** Plans exactly this candidate at noon on `day` (other sources set aside, so the Instagram media take the open slots). */
+async function planned(candidateKey: string, day: string): Promise<PlanActionRow> {
+  await setNow(at(day, "12:00"));
+  await sys((tx) => refreshCandidates(tx, brand));
+  await db()`update discovery_candidates set status = 'excluded' where brand_id = ${brand} and source <> 'instagram' and status = 'eligible'`;
+  await stampSync(brand, acct, at(day, "11:30"));
+  const e = await sys((tx) => decisionEvidence(tx, brand, acct, at(day, "12:00")));
+  const m = e.allowedMoves.find((x) => x.candidateKey === candidateKey);
+  expect(m, `${candidateKey} offered`).toBeTruthy();
+  const { rejected } = await sys((tx) => submitPlan(tx, brand, { account: acct, summary: "Instagram case", actions: [{ move_id: m!.moveId }] }, at(day, "12:00"), "test"));
+  expect(rejected).toEqual([]);
+  const [p] = await sys((tx) => currentPlans(tx, brand, day));
+  return p.actions.find((a) => a.kind === "launch_test" && a.candidateKey === candidateKey)!;
+}
+
+const actionOf = async (id: string) => toAction((await db()`select * from plan_actions where id = ${id}`)[0] as never);
+
+/** Publishes at 8 PM and runs the 10 PM cutoff on `day`, counting every adapter call. */
+async function cutoffOn(day: string) {
+  await sys((tx) => publishPlans(tx, brand, at(day, "20:00"), "test"));
+  await stampSync(brand, acct, at(day, "21:30"));
+  await setNow(at(day, "22:00"));
+  const counting = countingFactory();
+  await runCutoff(brand, at(day, "22:00"), { caller: "test", factory: counting.factory });
+  return counting;
+}
+
+async function planAndRun(candidateKey: string, day = TODAY) {
+  const p = await planned(candidateKey, day);
+  const counting = await cutoffOn(day);
+  return { action: await actionOf(p.id), writes: counting.writes, reads: counting.reads };
+}
+
+describe("an Instagram post becomes an ad from its own media id", () => {
+  it("Instagram is off until the owner ticks it", async () => {
+    await sys((tx) => refreshCandidates(tx, brand));
+    expect((await db()`select count(*)::int as n from discovery_candidates where source = 'instagram'`)[0].n).toBe(0);
+  });
+
+  it("a reel is offered, and a carousel Meta will not promote stays visible with its reason", async () => {
+    await sys((tx) => saveSettings(tx, brand, { creativeSources: SOURCES }, "test"));
+    await sys((tx) => refreshCandidates(tx, brand));
+    const rows = await db()`select post_id, status, blocked_reason, asset_id from discovery_candidates where source = 'instagram' order by post_id`;
+    expect(rows).toEqual([
+      { post_id: "demo_ig_rd_carousel_1", status: "blocked", blocked_reason: "Meta says this Instagram post can't be promoted: This carousel has a product tag that can't be used in an ad (DEMO)", asset_id: null },
+      { post_id: "demo_ig_rd_image_1", status: "eligible", blocked_reason: null, asset_id: null }, { post_id: "demo_ig_rd_reel_1", status: "eligible", blocked_reason: null, asset_id: null }]);
+    const e = await sys((tx) => decisionEvidence(tx, brand, acct, NOON));
+    expect(e.allowedMoves.some((m) => m.proposed.sourceRef === "demo_ig_rd_carousel_1")).toBe(false);
+    // the planner never sees an Instagram address (permalink or thumbnail) or an internal media id as a name
+    const text = JSON.stringify(e);
+    expect(text).not.toMatch(/instagram\.example|fixture:\/\/thumb|permalink|thumbnail/i);
+    const reel = e.candidates.find((x) => x.key === key("demo_ig_rd_reel_1"))!;
+    expect(reel).toMatchObject({ sourceType: "instagram", route: "explore", name: "60 seconds: how i check a deal." });
+    // an Instagram reel is compared only with Instagram videos: none to compare with yet
+    expect(reel.why).toMatch(/Organic: fewer than 3 comparable posts, so it is tried on the exploration route/);
+  });
+
+  it("the reel becomes an ad from its own media id: no Facebook id is made up and nothing is uploaded", async () => {
+    const a = await planAndRun(key("demo_ig_rd_reel_1"));
+    expect(a.action.execStatus, JSON.stringify([a.action.skipReason, a.action.receipt, a.writes])).toBe("executed");
+    const [cr] = await db()`select data->'sent' as sent from demo_meta_state where kind = 'creative' order by data->>'updated_time' desc nulls last limit 1`;
+    expect(cr.sent).toEqual({ objectStoryId: null, sourceInstagramMediaId: "demo_ig_rd_reel_1", instagramUserId: "demo_ig_rd", pageId: "demo_page_rd", videoId: null, imageHash: null, ctaType: "LEARN_MORE", linkUrl: "https://rdmorales.example/masterclass" });
+    expect(a.writes.some((w) => /^upload(Video|Image):/.test(w))).toBe(false);
+    // read once before anything was made, and the creative read back before switch-on
+    expect(a.reads.filter((r) => r.startsWith("getInstagramMedia:")).length).toBeGreaterThanOrEqual(1);
+    expect(a.reads.some((r) => r.startsWith("getCreative:"))).toBe(true);
+    // the test's hypothesis names the post by its words, never an id
+    const [t] = await db()<{ hypothesis: string; source: string; source_ref: string }[]>`select hypothesis, source, source_ref from discovery_tests where brand_id = ${brand} and source = 'instagram'`;
+    expect(t).toMatchObject({ source: "instagram", source_ref: "demo_ig_rd_reel_1" });
+    expect(t.hypothesis).toMatch(/^Instagram post \("60 seconds: how i check a deal\."\) can sell/);
+    expect(t.hypothesis).not.toMatch(/demo_ig/);
+  });
+
+  it("denied reuse: Meta refuses the creative, the launch fails once and nothing replaces the post", async () => {
+    await DemoAdapter.injectFault(db(), "deny", { type: "write_invalid", op: "createCreative", times: 1, message: "This media can't be used in an ad" });
+    const a = await planAndRun(key("demo_ig_rd_image_1"), NEXT);
+    expect(a.action.execStatus).toBe("failed");
+    expect(a.writes.filter((w) => w.startsWith("createCreative:"))).toHaveLength(1);
+    expect(a.writes.some((w) => /^(upload(Video|Image)|createAd):/.test(w))).toBe(false);
+    expect((await db()`select state from discovery_tests where id = ${(a.action.receipt as { test_id: string }).test_id}`)[0].state).toBe("failed");
+  });
+
+  it("another brand's Instagram account, and access lost after the plan, are both refused", async () => {
+    const src = (await sys((tx) => instagramSource(tx, brand, "demo_ig_rd_reel_1")))!;
+    const e = await sys((tx) => checkInstagramEligibility(tx, brand, { ...src, igUserId: "ig_other", igName: "@other" }, { adAccountId: acct, pageId: "demo_page_rd", igId: "demo_ig_rd", offerId: ids.offers.masterclass, destinationUrl: "https://rdmorales.example/masterclass" }, null));
+    expect(e.reasons[0]).toBe("This Instagram post belongs to @other, which is not the Instagram account mapped to this brand");
+    // an Instagram account that is not the one linked to the Page the ad runs under is refused the same way
+    const page = await sys((tx) => checkInstagramEligibility(tx, brand, src, { adAccountId: acct, pageId: "demo_page_shop", igId: "demo_ig_rd", offerId: ids.offers.masterclass, destinationUrl: "https://rdmorales.example/masterclass" }, null));
+    expect(page.reasons[0]).toBe("This Instagram post belongs to @rdmorales.demo, which is not the Instagram account mapped to this brand");
+    // the failed image test is closed: plan it again, then lose access
+    await db()`update discovery_candidates set status = 'eligible', blocked_reason = null where brand_id = ${brand} and key = ${key("demo_ig_rd_image_1")}`;
+    await db()`update discovery_tests set state = 'cancelled' where brand_id = ${brand} and source_ref = 'demo_ig_rd_image_1'`;
+    const p = await planned(key("demo_ig_rd_image_1"), NEXT2);
+    await DemoAdapter.injectFault(db(), "token_revoked", { type: "token_revoked" });
+    await sync(at(NEXT2, "17:00"));
+    await setNow(at(NEXT2, "18:00"));
+    expect((await sys((tx) => revalidatePlans(tx, brand, at(NEXT2, "18:00")))).removed).toEqual([{ actionId: p.id, reason: expect.stringContaining("The post is no longer available") }]);
+    await DemoAdapter.clearFaults(db());
+    await db()`update meta_connections set status = 'active' where status <> 'active'`;
+    await sync(at(NEXT2, "19:00"));
+  });
+
+  it("Meta says no at 10 PM: the launch is skipped with the reason and nothing is made; a throttled read defers it", async () => {
+    await db()`update organic_sources set access = 'ok' where brand_id = ${brand}`;
+    await db()`update discovery_tests set state = 'cancelled' where brand_id = ${brand} and source_ref = 'demo_ig_rd_image_1'`;
+    await db()`update discovery_candidates set status = 'eligible', blocked_reason = null where brand_id = ${brand} and key = ${key("demo_ig_rd_image_1")}`;
+    const p = await planned(key("demo_ig_rd_image_1"), NEXT3);
+    // Meta's answer changes after the plan (the organic record still says eligible)
+    await db()`update demo_meta_state set data = data || '{"eligible": false, "ineligible_reason": "Branded content without a partner (DEMO)"}'::jsonb where kind = 'ig_media' and meta_id = 'demo_ig_rd_image_1'`;
+    const c = await cutoffOn(NEXT3);
+    expect(await actionOf(p.id)).toMatchObject({ execStatus: "skipped", skipReason: expect.stringContaining("Meta says this Instagram post can't be promoted: Branded content without a partner (DEMO)") });
+    expect(c.writes).toEqual([]);
+    await db()`update demo_meta_state set data = data || '{"eligible": true}'::jsonb - 'ineligible_reason' where kind = 'ig_media' and meta_id = 'demo_ig_rd_image_1'`;
+    // a throttle on the media read: deferred, nothing written
+    const q = await planned(key("demo_ig_rd_image_1"), NEXT4);
+    await DemoAdapter.injectFault(db(), "media_busy", { type: "throttle", path: "demo_ig_rd_image_1", times: 1, regainSeconds: 60 });
+    const d = await cutoffOn(NEXT4);
+    expect(await actionOf(q.id)).toMatchObject({ execStatus: "deferred" });
+    expect(d.writes).toEqual([]);
+    await DemoAdapter.clearFaults(db());
+  });
+
+  it("switched off again: the planned Instagram launch is removed at the re-check, and skipped at 10 PM if it was not", async () => {
+    await db()`update discovery_tests set state = 'cancelled' where brand_id = ${brand} and source_ref = 'demo_ig_rd_image_1'`;
+    await db()`update discovery_candidates set status = 'eligible', blocked_reason = null where brand_id = ${brand} and key = ${key("demo_ig_rd_image_1")}`;
+    const p = await planned(key("demo_ig_rd_image_1"), NEXT5);
+    await sys((tx) => saveSettings(tx, brand, { creativeSources: ["drive", "posts"] }, "test"));
+    await setNow(at(NEXT5, "18:00"));
+    expect((await sys((tx) => revalidatePlans(tx, brand, at(NEXT5, "18:00")))).removed).toEqual([{ actionId: p.id, reason: expect.stringContaining(INSTAGRAM_OFF) }]);
+    // the next refresh keeps the rows visible, set aside with the reason
+    await sys((tx) => refreshCandidates(tx, brand));
+    expect((await db()`select distinct blocked_reason from discovery_candidates where brand_id = ${brand} and source = 'instagram' and status = 'blocked' and post_id <> 'demo_ig_rd_carousel_1'`).map((r) => r.blocked_reason)).toEqual([INSTAGRAM_OFF]);
+  });
+});
+
+describe("the live creative body for an Instagram post (UNVERIFIED against Meta: docs/meta-capabilities.md)", () => {
+  const spec = { name: "IG", pageId: "111", instagramUserId: "222", sourceInstagramMediaId: "333", ctaType: "LEARN_MORE", linkUrl: "https://shop.example/x", primaryText: "", headline: "", description: "", clientRef: "ig-test" };
+  it("names the media and its account, never a story, a video or an image", async () => {
+    const posts: Array<{ path: string; form: URLSearchParams }> = [];
+    const g = new GraphAdapter("TOKEN", undefined, async (u, init) => {
+      posts.push({ path: new URL(String(u)).pathname, form: new URLSearchParams(String(init?.body ?? "")) });
+      return new Response(JSON.stringify({ id: "999" }));
+    });
+    await g.createCreative("act_1", spec);
+    expect(posts).toHaveLength(1);
+    const f = Object.fromEntries([...posts[0].form].filter(([k]) => k !== "access_token" && k !== "appsecret_proof"));
+    expect(posts[0].path).toMatch(/\/act_1\/adcreatives$/);
+    expect(f).toEqual({ object_id: "111", instagram_user_id: "222", source_instagram_media_id: "333", call_to_action: JSON.stringify({ type: "LEARN_MORE", value: { link: "https://shop.example/x" } }), name: f.name });
+    expect(Object.keys(f)).not.toContain("instagram_actor_id");
+  });
+  it("refuses a body without the account, with a non-numeric id, or mixed with another source", async () => {
+    const g = new GraphAdapter("TOKEN", undefined, async () => { throw new Error("must not be sent"); });
+    await expect(g.createCreative("act_1", { ...spec, instagramUserId: null })).rejects.toThrow("An Instagram post needs the Instagram account it belongs to");
+    await expect(g.createCreative("act_1", { ...spec, sourceInstagramMediaId: "demo_ig_rd_reel_1" })).rejects.toThrow("Refused a Meta id that is not a numeric Graph id");
+    await expect(g.createCreative("act_1", { ...spec, objectStoryId: "111_444" })).rejects.toThrow(/reused as it is/);
+  });
+});
+

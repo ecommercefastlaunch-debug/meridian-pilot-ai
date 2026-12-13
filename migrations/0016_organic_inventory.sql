@@ -107,3 +107,16 @@ end $$;
 -- goes to the exploration route. Null for Drive creatives and for rows stored before it. Organic signal earns a test,
 -- never a budget.
 alter table discovery_candidates add column if not exists organic jsonb;
+
+-- Instagram reuse (task J2): an Instagram post can be tested as an ad from its own media id. A new creative source that
+-- starts switched off: the default stays {drive,posts}, and only the owner adds 'instagram' in Setup.
+alter table autopilot_settings drop constraint if exists autopilot_settings_creative_sources_check;
+alter table autopilot_settings add constraint autopilot_settings_creative_sources_check check (creative_sources <@ array['drive', 'posts', 'instagram']::text[]);
+alter table discovery_candidates drop constraint if exists discovery_candidates_source_check;
+alter table discovery_candidates add constraint discovery_candidates_source_check check (source in ('drive', 'post', 'instagram'));
+alter table discovery_tests drop constraint if exists discovery_tests_source_check;
+alter table discovery_tests add constraint discovery_tests_source_check check (source in ('drive', 'post', 'instagram'));
+-- a launch row that reuses an Instagram media: the media id itself (never a Facebook id derived from it)
+alter table schedule_items add column if not exists source_ig_media_id text;
+alter table schedule_items drop constraint if exists schedule_items_media_source;
+alter table schedule_items add constraint schedule_items_media_source check (video_id is not null or source_post_id is not null or source_creative_id is not null or source_ig_media_id is not null);

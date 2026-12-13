@@ -354,7 +354,14 @@ export class GraphAdapter implements MetaAdapter {
   async createCreative(adAccountId: string, spec: CreativeSpec) {
     const cta = { type: spec.ctaType, value: { link: spec.linkUrl } };
     let body: Record<string, unknown>;
-    if (spec.objectStoryId) {
+    if (spec.sourceInstagramMediaId) {
+      // an Instagram post as it is, from its own media id with the account it belongs to (UNVERIFIED body: see
+      // docs/meta-capabilities.md). Never with a Facebook story, a video or an image: nothing is derived or uploaded
+      if (spec.objectStoryId || spec.videoId || spec.imageHash) throw new MetaApiError("invalid", "An Instagram post is reused as it is: no Facebook post, video or image goes with it");
+      if (!spec.instagramUserId) throw new MetaApiError("invalid", "An Instagram post needs the Instagram account it belongs to");
+      requireMetaIds(spec.pageId, spec.instagramUserId, spec.sourceInstagramMediaId);
+      body = { object_id: spec.pageId, instagram_user_id: spec.instagramUserId, source_instagram_media_id: spec.sourceInstagramMediaId, call_to_action: cta };
+    } else if (spec.objectStoryId) {
       // reuse an existing post as-is: Meta keeps its id, copy and eligible engagement
       body = { object_story_id: spec.objectStoryId };
     } else if (spec.videoId) {
@@ -892,7 +899,7 @@ function toAudience(a: Record<string, unknown>): CustomAudienceInfo {
 
 const CREATIVE_FIELDS = [
   "id", "name", "status", "object_type", "body", "title", "call_to_action_type", "link_url", "image_hash", "video_id", "thumbnail_url",
-  "object_story_id", "effective_object_story_id",
+  "object_story_id", "effective_object_story_id", "source_instagram_media_id", "instagram_user_id",
   "object_story_spec{link_data{message,name,description,link,image_hash,call_to_action,child_attachments{image_hash,video_id,link,name}},video_data{video_id,image_hash,message,title,call_to_action}}",
   "asset_feed_spec{images{hash},videos{video_id},bodies{text},titles{text},link_urls{website_url},call_to_action_types}",
 ].join(",");
@@ -934,6 +941,7 @@ export function toCreativeInfo(accountId: string, c: Record<string, unknown>): C
     linkUrl: (ctaLink ?? link.link ?? c.link_url ?? feed?.link_urls?.[0]?.website_url ?? null) as string | null,
     objectStoryId: (c.object_story_id as string | undefined) ?? null,
     effectiveObjectStoryId: (c.effective_object_story_id as string | undefined) ?? null,
+    sourceInstagramMediaId: (c.source_instagram_media_id as string | undefined) ?? null,
     videoId,
     imageHash,
     coverHash: (video.image_hash as string | undefined) ?? null,

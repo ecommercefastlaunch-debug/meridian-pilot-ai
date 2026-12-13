@@ -17,6 +17,6 @@ const DATE = new Intl.DateTimeFormat("en-US", { timeZone: "Asia/Manila", month: 
 
 /** A neutral name for a creative without one: "a video from Dec 1, 2026", "a post from Dec 1, 2026" (no date: "a video"). */
 export function neutralAssetName(kind: string | null | undefined, at: Date | null | undefined): string {
-  const what = kind === "video" ? "a video" : kind === "image" ? "an image" : "a post";
+  const what = kind === "video" ? "a video" : kind === "image" ? "an image" : kind === "instagram" ? "an Instagram post" : "a post";
   return at ? `${what} from ${DATE.format(new Date(at))}` : what;
 }
