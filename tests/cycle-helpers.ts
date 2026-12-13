@@ -66,18 +66,18 @@ export async function cycleBrand(): Promise<{ brand: string; owner: { id: string
 
 /**
  * The owner's "Increase per step" saved through their own settings path, and the brand's per-change cap ("Largest single
- * increase") set to match. At the default 20% a PHP 300 test's step adds PHP 180 over the 3 review days, less than the
+ * increase") set to match, unless `capBp` says otherwise. At the default 20% a PHP 300 test's step adds PHP 180 over the 3 review days, less than the
  * PHP 400 max cost per purchase a review needs, so the planner holds every such step (final wave I2): files whose cases
- * promote the PHP 300 ready test use a step that can be measured.
+ * promote the PHP 300 ready test use a step that can be measured. `capBp` sets the cap apart from the step (basis points).
  */
-export async function measurableStep(brand: string, owner: { id: string }, pct = 50): Promise<void> {
+export async function measurableStep(brand: string, owner: { id: string }, pct = 50, capBp = pct * 100): Promise<void> {
   await sys(async (tx) => {
     await saveSettings(tx, brand, { scaleStepPct: pct }, `user:${owner.id}`);
     const cur = (await loadPolicyVersion(tx, brand, "brand"))!;
     await savePolicyVersion(tx, brand, "brand", null, {
       mode: cur.mode, autopilotActions: cur.autopilot_actions, currency: cur.currency, dailyEnvelopeMinor: cur.daily_envelope_minor, reserveMinor: cur.reserve_minor,
       experimentAllocationMinor: cur.experiment_allocation_minor, outcomeMetric: cur.outcome_metric, targetCostMinor: cur.target_cost_minor, targetRoasBp: cur.target_roas_bp,
-      lifetimeEnvelopeMinor: cur.lifetime_envelope_minor, maxIncreaseMinor: cur.max_increase_minor, maxIncreasePctBp: pct * 100, cooldownHours: cur.cooldown_hours,
+      lifetimeEnvelopeMinor: cur.lifetime_envelope_minor, maxIncreaseMinor: cur.max_increase_minor, maxIncreasePctBp: capBp, cooldownHours: cur.cooldown_hours,
       minSpendMinor: cur.min_spend_minor, minConversions: cur.min_conversions, attributionMaturityHours: cur.attribution_maturity_hours, maxDataAgeMinutes: cur.max_data_age_minutes,
       allowedOfferIds: cur.allowed_offer_ids, allowedPageIds: cur.allowed_page_ids, allowedIgIds: cur.allowed_ig_ids, allowedDestinations: cur.allowed_destinations, expiresAt: cur.expires_at,
     }, owner.id);

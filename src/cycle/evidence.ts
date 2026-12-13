@@ -357,6 +357,8 @@ async function collect(tx: Db, brandId: string, adAccountId: string, now: Date) 
     currency, authorized, dailyBudgetMinor: auth?.daily_budget_minor != null ? BigInt(auth.daily_budget_minor) : 0n, reserveMinor: big(auth?.reserve_minor), testDailyMinor: big(auth?.test_daily_minor),
     scaling, tests: testLines, candidates: testsStopped ? [] : candidates, committedTestMinor: slots.committedMinor,
     otherScalingCommittedMinor: otherScaling, scalingExposureUnknown: exposureUnknown, scaleStepPct: s.scaleStepPct,
+    // the brand's per-change limits, as the 10 PM run enforces them (budgetHeadroom): no step is offered above them
+    maxIncreasePctBp: policy.brand?.max_increase_pct_bp ?? null, maxIncreaseMinor: big(policy.brand?.max_increase_minor),
     scaleCooldownHours: s.scaleCooldownHours, allowReverse: s.allowReverse, minPurchases: s.minPurchases, now, stop, cash, testMaxDays: s.testMaxDays,
     authorizationExpiresAt: auth?.expires_at ? new Date(auth.expires_at) : null,
   };

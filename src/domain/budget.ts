@@ -1,6 +1,9 @@
 import type { Db, Tx } from "@/lib/db";
 import { clockOf } from "@/lib/clock";
 import { bpOf, formatMoney, minorUnitDigits, UnknownCurrencyError } from "@/lib/money";
+
+/** Basis points of a minor-unit amount: the per-change percent limit as the executor applies it (also used by the planner). */
+export { bpOf };
 import { activeAuthorization } from "@/cycle/authorization";
 import { effectivePolicy, type EffectivePolicy } from "./policy";
 import { localDate } from "./slots";

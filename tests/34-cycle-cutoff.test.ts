@@ -644,6 +644,20 @@ describe("the 10 PM cutoff", () => {
     await cutoff(TEN, c.factory);
     expect((await actionsNow())[0].execStatus).toBe("executed");
   });
+
+  it("what noon offers under a smaller per-change limit, 10 PM accepts", async () => {
+    try {
+      await measurableStep(brand, owner, 50, 2000);                          // step 50%, limit 20%: PHP 60 a day on the PHP 300 winner cannot be measured
+      const e = await sys((tx) => decisionEvidence(tx, brand, acct, NOON));
+      expect(e.allowedMoves.some((m) => m.moveId === moveOf("budget_increase", READY))).toBe(false);
+      expect(e.holds.some((h) => h.reason.startsWith("Increase per step is 50%, but Largest single increase in Settings, Automation is 20%"))).toBe(true);
+      await measurableStep(brand, owner, 50, 4500);                          // limit 45%: PHP 135 a day, PHP 405 over 3 days
+      const p = await published([moveOf("pause", LOSER), moveOf("budget_increase", READY)]);
+      expect(byMove(p.actions, moveOf("budget_increase", READY)).proposed).toMatchObject({ dailyBudgetMinor: "43500" });
+      await cutoff(TEN, countingFactory().factory);
+      expect(byMove(await actionsNow(), moveOf("budget_increase", READY))).toMatchObject({ execStatus: "executed", skipReason: null });
+    } finally { await measurableStep(brand, owner); }
+  });
 });
 
 describe("run approved actions now", () => {

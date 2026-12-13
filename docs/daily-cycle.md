@@ -325,10 +325,12 @@ from Meta. The record keeps:
   reviewed by the 12:00 AM refresh on the 13th. If the numbers for those days never arrive, the record
   expires with the reason, unmeasured.
 
-A review needs at least your maximum cost per purchase in extra spend over those three days. A step that
-cannot add that much is never offered: the plan holds it, says by how much it falls short, and asks you to
-raise **Increase per step** or the budget. For example, 20% of a PHP 300 test adds PHP 180 over three days,
-less than a PHP 400 limit; 50% adds PHP 450.
+A step is the smaller of **Increase per step** and **Largest single increase** (Settings, Automation),
+because the 10 PM run refuses any change above the second. When no Largest single increase is set, no
+increase or promotion is offered. A review needs at least your maximum cost per purchase in extra spend over
+those three days. A step too small to measure is never offered: the plan holds it, says by how much it falls
+short, and names both settings. For example, 20% of a PHP 300 test adds PHP 180 over three days, less than a
+PHP 400 limit; 50% adds PHP 450, which barely clears it, so a larger test amount is the more reliable route.
 
 While an increase is being measured, nothing else changes that ad set's budget. The review gives one of
 five verdicts. The plan, the 11 PM learning, the morning summary and the action card all show this same

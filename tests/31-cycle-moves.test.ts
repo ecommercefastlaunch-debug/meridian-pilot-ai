@@ -65,6 +65,7 @@ function input(o: {
   currency?: string; revenue?: number; desired?: number; before?: W; after?: W; matured?: boolean; scaling?: ScalingLine[]; tests?: TestLine[]; candidates?: CandidateLine[];
   authorized?: CycleAction[]; dailyBudget?: number; reserve?: number | null; testDaily?: number | null; committed?: number; allowReverse?: boolean; minPurchases?: number;
   otherScaling?: number; exposureUnknown?: boolean; cash?: MovesInput["cash"]; authorizationExpiresAt?: Date | null; step?: number;
+  maxIncreasePctBp?: number | null; maxIncreaseMinor?: bigint | null;
 } = {}): MovesInput {
   const currency = o.currency ?? "PHP";
   const revenue = o.revenue ?? 600;
@@ -74,6 +75,7 @@ function input(o: {
     scaling: o.scaling ?? (o.before || o.after || o.matured !== undefined
       ? [reviewed({ before: o.before, after: o.after, matured: o.matured, revenue, allowReverse: o.allowReverse, thresholds: th600(revenue, o.desired ?? 200, currency) })] : []),
     tests: o.tests ?? [], candidates: o.candidates ?? [], committedTestMinor: m(o.committed ?? 0), otherScalingCommittedMinor: m(o.otherScaling ?? 0), scalingExposureUnknown: o.exposureUnknown ?? false, scaleStepPct: o.step ?? 20, scaleCooldownHours: 48,
+    maxIncreasePctBp: o.maxIncreasePctBp === undefined ? (o.step ?? 20) * 100 : o.maxIncreasePctBp, maxIncreaseMinor: o.maxIncreaseMinor ?? null,
     allowReverse: o.allowReverse ?? false, minPurchases: o.minPurchases ?? 3, now: NOW, cash: o.cash ?? null,
     authorizationExpiresAt: o.authorizationExpiresAt === undefined ? new Date("2027-01-12T15:59:59Z") : o.authorizationExpiresAt,
   };
@@ -490,7 +492,7 @@ describe("a step too small to be measured (final wave I2)", () => {
     const r = allowedMoves(input({ tests: [test(ready)] }));
     expect(r.moves.filter((x) => x.kind === "budget_increase" || x.kind === "resume")).toEqual([]);
     expect(r.holds.find((h) => h.subject === "Test 1")).toEqual({ subject: "Test 1", category: "capacity",
-      reason: "A 20% step on PHP 300.00 adds PHP 180.00 over the 3 review days, less than the PHP 400.00 needed to judge it. Raise Increase per step or the budget." });
+      reason: "A 20% step on PHP 300.00 adds PHP 180.00 over the 3 review days, less than the PHP 400.00 needed to judge it. Raise Increase per step and Largest single increase in Settings, Automation together, or use a larger test amount." });
     // the owner's 50% step can be measured (PHP 450), and is offered
     expect(allowedMoves(input({ step: 50, tests: [test(ready)] })).moves.map((x) => x.kind)).toEqual(["budget_increase"]);
   });
@@ -500,9 +502,20 @@ describe("a step too small to be measured (final wave I2)", () => {
     const r = allowedMoves(input({ scaling: [small] }));
     expect(r.moves).toEqual([]);
     expect(r.holds.find((h) => h.subject === "Ad set as_win")).toMatchObject({ category: "capacity",
-      reason: "A 20% step on PHP 600.00 adds PHP 360.00 over the 3 review days, less than the PHP 400.00 needed to judge it. Raise Increase per step or the budget." });
+      reason: "A 20% step on PHP 600.00 adds PHP 360.00 over the 3 review days, less than the PHP 400.00 needed to judge it. Raise Increase per step and Largest single increase in Settings, Automation together, or use a larger test amount." });
     const winner = test({ ...ready, adsetStatus: "PAUSED", pausedAt: daysAgo(1) });
     expect(allowedMoves(input({ tests: [winner] })).moves.map((x) => x.kind)).toEqual(["resume"]);
+  });
+
+  it("the step is never more than the executor allows, and a hold names both settings", () => {
+    const capped = allowedMoves(input({ step: 50, maxIncreasePctBp: 2000, scaling: [line({ budget: 1200 })] }));
+    expect(capped.moves[0]).toMatchObject({ kind: "budget_increase", proposed: { dailyBudgetMinor: "144000" }, spendImpactMinor: 24000n, metrics: { stepMinor: "24000", cappedBy: "policy_pct" } });
+    expect(capped.moves[0].reason).toContain("Increase per step is 50%, but Largest single increase in Settings, Automation is 20%");
+    const small = allowedMoves(input({ step: 50, maxIncreasePctBp: 2000, scaling: [line({ budget: 300, baseline: { spend: 900, purchases: 9 } })] }));
+    expect(small.moves).toEqual([]);
+    expect(small.holds.find((h) => h.subject === "Ad set as_win")!.reason).toBe("Increase per step is 50%, but Largest single increase in Settings, Automation is 20%, so the step on PHP 300.00 adds PHP 180.00 over the 3 review days, less than the PHP 400.00 needed to judge it. Raise both, or use a larger test amount.");
+    const none = allowedMoves(input({ step: 50, maxIncreasePctBp: null, scaling: [line({ budget: 1200 })] }));
+    expect(none.holds.find((h) => h.subject === "Ad set as_win")).toMatchObject({ category: "authority", reason: "No Largest single increase is set in Settings, Automation, so no increase can be sent" });
   });
 
   it("the unused scaling room says when steps were too small to measure (after waiting, before every step taken or none passed)", () => {
