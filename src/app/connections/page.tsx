@@ -13,7 +13,7 @@ import { BrandAssetSetup } from "@/ui/brand-assets";
 import { GoogleDrivePanel, MacWorkerPanel, type GoogleConnRow } from "@/ui/google-mac-panels";
 import { googleSignInAvailable } from "@/server/google-oauth";
 import { workerStatus } from "@/ui/worker-status";
-import { activityState, LOG_ON, logOff, REASON_UNSUPPORTED } from "@/domain/activity";
+import { activityLine, activityState } from "@/domain/activity";
 import { untrustedText } from "@/lib/untrusted";
 
 interface Conn {
@@ -39,7 +39,7 @@ export default async function Connections({ searchParams }: { searchParams: Prom
       where ag.kind = 'ad_account' and ma.tenant_id = ${user.tenantId} and ag.brand_id = any(${brands.map((b) => b.id)}) order by ma.name`;
     return Promise.all(rows.map(async (a) => {
       const st = await activityState(tx, a.brand_id, a.meta_id);
-      return { connectionId: a.connection_id, key: `${a.brand_id}:${a.meta_id}`, name: untrustedText(a.name, 80) || "Ad account", line: st.capability === "on" ? LOG_ON : logOff(st.reason ?? REASON_UNSUPPORTED) };
+      return { connectionId: a.connection_id, key: `${a.brand_id}:${a.meta_id}`, name: untrustedText(a.name, 80) || "Ad account", line: activityLine(st) };
     }));
   }) : [];
   const appEnv = env().APP_ENV;
