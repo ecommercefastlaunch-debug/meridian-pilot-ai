@@ -17,6 +17,10 @@ import { libraryCoverage, libraryDetail, listLibrary, PURCHASE_LABEL, ratio, SOR
 import { storageInfo } from "@/library/media";
 import { createReuseAction } from "@/app/actions-launch";
 import { postSource } from "@/reuse/post";
+import { appNow } from "@/lib/clock";
+import { manilaDate } from "@/cycle/clock";
+import { candidatesSyncedAt, nextToTest, sourceLine } from "@/ui/candidates-data";
+import { NextToTest } from "@/ui/candidates";
 
 const PAGE_SIZE = 50;
 const MANILA = "Asia/Manila";
@@ -144,7 +148,10 @@ export default async function CreativeLibrary({ params, searchParams }: { params
       ? await tx<{ video_id: string; n: number }[]>`select video_id, count(*)::int as n from variants where video_id = any(${videoIds}) and internal_screening = 'passed' and meta_review <> 'rejected' group by video_id`
       : [];
     const [dl] = await tx<{ active: number; paused: number }[]>`select count(*) filter (where status in ('queued','downloading'))::int as active, count(*) filter (where status = 'paused')::int as paused from media_downloads where brand_id = ${brandId}`;
-    return { lib, coverage, campaigns, ready: new Map(ready.map((r) => [r.video_id, r.n])), dl };
+    // "Next to test": the stored candidates as the noon plan reads them, read only (decision D20)
+    const now = await appNow(tx);
+    const next = { rows: await nextToTest(tx, brandId, scope.accountIds, now), source: sourceLine(await candidatesSyncedAt(tx, brandId, scope.accountIds), manilaDate(now)) };
+    return { lib, coverage, campaigns, ready: new Map(ready.map((r) => [r.video_id, r.n])), dl, next };
   });
   const { lib, coverage } = data;
   const cur = lib.currency;
@@ -338,6 +345,8 @@ export default async function CreativeLibrary({ params, searchParams }: { params
           Meta is disconnected. The library shows what was imported before; refreshing and new campaigns need Meta. <Link className="font-medium text-steel underline" href="/connections">Reconnect Meta</Link>
         </p>
       ) : null}
+
+      <NextToTest rows={data.next.rows} source={data.next.source} />
 
       {/* import status: one line, details on demand */}
       <details className="mb-4 rounded-[10px] border border-rule bg-card text-[14px]" open={errors.length > 0 && !coverage.running ? undefined : undefined}>
