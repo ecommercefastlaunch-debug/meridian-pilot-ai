@@ -37,11 +37,16 @@ export function accountLocalDate(tz: string | null, now = new Date()): string {
   return new Intl.DateTimeFormat("en-CA", { timeZone: tz ?? "UTC", year: "numeric", month: "2-digit", day: "2-digit" }).format(now);
 }
 
-/** Additional daily spend an action would authorise. */
-async function spendDelta(db: Db, p: ProposalRow, target: StoredObject | null): Promise<{ delta: bigint; ownerMetaId: string | null }> {
+/**
+ * Additional daily spend an action would authorise. A budget change that also moves the end date of an ad set that is paused or
+ * already past its end revives spend that is counted nowhere: its whole new budget is the delta.
+ */
+async function spendDelta(db: Db, p: ProposalRow, target: StoredObject | null, now: Date): Promise<{ delta: bigint; ownerMetaId: string | null }> {
   if (!target) return { delta: 0n, ownerMetaId: null };
   if (p.action === "change_budget") {
     const next = BigInt(String(p.params.new_daily_budget_minor));
+    const notSpending = target.status !== "ACTIVE" || (target.end_time !== null && target.end_time <= now);
+    if (newEndTime(p) !== null && target.level === "adset" && notSpending) return { delta: next, ownerMetaId: target.meta_id };
     return { delta: next - (target.daily_budget_minor ?? 0n), ownerMetaId: target.meta_id };
   }
   if (p.action === "resume" || p.action === "activate") {
@@ -64,6 +69,14 @@ async function spendDelta(db: Db, p: ProposalRow, target: StoredObject | null): 
 
 /** The ad set end date a change also sets (a promotion), as an ISO string; null when it sets none. */
 const newEndTime = (p: ProposalRow): string | null => (typeof p.params.new_end_time === "string" ? p.params.new_end_time : null);
+
+/** A promotion's end-date move, for the cash ceiling: the ad set's budget after the change, and its new end. */
+function extensionOf(p: ProposalRow, target: StoredObject): { nextDailyMinor: bigint; newEnd: Date } | null {
+  const end = target.level === "adset" ? newEndTime(p) : null;
+  if (end === null) return null;
+  const next = p.action === "change_budget" ? BigInt(String(p.params.new_daily_budget_minor)) : (target.daily_budget_minor ?? 0n);
+  return { nextDailyMinor: next, newEnd: new Date(end) };
+}
 
 /** True when the object read back from Meta is in the state the proposal asked for (including its new end date, if any). */
 export function desiredMatches(p: ProposalRow, snap: MetaObjectSnapshot): boolean {
@@ -141,7 +154,7 @@ export async function executeProposal(proposalId: string, actor: Actor, factory:
     if (auth.decision === "blocked") return { done: await finish(tx, p, "blocked", auth.reason, [auth.reason]) };
     if (auth.decision === "needs_approval") return { done: { status: "needs_approval", detail: auth.reason } as ExecOutcome };
 
-    const { delta, ownerMetaId } = POSITIVE_SPEND_ACTIONS.has(p.action) ? await spendDelta(tx, p, target) : { delta: 0n, ownerMetaId: null };
+    const { delta, ownerMetaId } = POSITIVE_SPEND_ACTIONS.has(p.action) ? await spendDelta(tx, p, target, now) : { delta: 0n, ownerMetaId: null };
     // a budget decrease adds no exposure: it is never held back for stale data (brief step 6). One that also moves the
     // ad set's end date extends delivery, so it is checked like any change that adds spend.
     const addsSpend = p.action !== "change_budget" || delta > 0n || newEndTime(p) !== null;
@@ -162,6 +175,9 @@ export async function executeProposal(proposalId: string, actor: Actor, factory:
           dailyDeltaMinor: delta,
           accountDate: accountLocalDate(ctx!.timezone, now),
           policy,
+          extension: extensionOf(p, target),
+          // the per-change limits judge the raise itself, whatever the reservation counts
+          ...(p.action === "change_budget" ? { increaseMinor: BigInt(String(p.params.new_daily_budget_minor)) - (target.daily_budget_minor ?? 0n) } : {}),
         }, now);
         if (!r.ok) return { done: await finish(tx, p, "blocked", r.reason, [r.reason]) };
         reserved = true;

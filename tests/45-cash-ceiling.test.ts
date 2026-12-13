@@ -1,7 +1,9 @@
 import { beforeAll, describe, expect, it } from "vitest";
 import { db, sys } from "./helpers";
-import { at, cycleBrand, cycleSeed } from "./cycle-helpers";
-import { cashCeiling, overdelivered, remainingDays, reserveBudget, testWindowDays, worstCaseLiability } from "@/domain/budget";
+import { at, cycleBrand, cycleSeed, measurableStep, setNow, stampSync } from "./cycle-helpers";
+import { budgetHeadroom, cashCeiling, overdelivered, remainingDays, reserveBudget, testWindowDays, worstCaseLiability } from "@/domain/budget";
+import { createProposal } from "@/domain/proposals";
+import { executeProposal } from "@/domain/executor";
 import { effectivePolicy } from "@/domain/policy";
 import { movesInputFor } from "@/cycle/evidence";
 import { allowedMoves } from "@/cycle/moves";
@@ -145,5 +147,68 @@ describe("cashCeiling (database)", () => {
     } finally {
       await setCeiling(null);
     }
+  });
+
+  describe("a promotion that also moves the end date (final wave I4)", () => {
+    const actor = () => ({ kind: "user" as const, id: ids.users.owner, role: "owner" as const });
+    /** A budget change that moves the ad set's end date to the authorization's last day, as a promotion does. */
+    const promotion = async (adset: string, next: bigint, end: Date) => (await sys((tx) => createProposal(tx, {
+      brandId: brand, action: "change_budget", targetMetaId: adset, adAccountId: acct,
+      params: { new_daily_budget_minor: next.toString(), new_end_time: end.toISOString() }, rationale: "promotion", evidence: {}, dataWindow: {},
+      spendAtRiskMinor: next, currency: "PHP", ruleRef: "t", proposedBy: `user:${ids.users.owner}`,
+    }))).proposal;
+
+    beforeAll(async () => {
+      await measurableStep(brand, { id: ids.users.owner }, 50); // a 50% raise is within the per-change limit
+      const seed = cycleSeed(brand, acct, ids, at("2026-12-12", "06:00"));
+      // a running test that ends in two days, and one whose end has already passed (Meta no longer delivers it)
+      await seed.adset("cc_promo", "cc_promo_c", "Promoted test", 30_000n);
+      await db()`update meta_objects set end_time = ${at("2026-12-14", "12:00")} where meta_id = 'cc_promo'`;
+      await seed.adset("cc_ended", "cc_ended_c", "Ended test", 30_000n);
+      await db()`update meta_objects set end_time = ${at("2026-12-11", "12:00")} where meta_id = 'cc_ended'`;
+      await setNow(now);
+      await stampSync(brand, acct, now);
+    });
+
+    it("the executor charges the cash ceiling for the longer run, not only the increment", async () => {
+      await setCeiling(100_000_000n);
+      const cc = await sys((tx) => cashCeiling(tx, brand, acct, now));
+      const end = cc.expiresAt!;
+      const increment = overdelivered(15_000n, cc.daysToExpiry!);
+      const longer = overdelivered(45_000n, remainingDays({ startTime: null, endTime: end }, now, end, tz)!)
+        - overdelivered(30_000n, remainingDays({ startTime: null, endTime: at("2026-12-14", "12:00") }, now, end, tz)!);
+      expect(longer).toBeGreaterThan(increment);
+      try {
+        // room for the increment to the last day, but not for the PHP 450 budget it will run at until then
+        await setCeiling(cc.liabilityMinor + increment);
+        const p = await promotion("cc_promo", 45_000n, end);
+        const r = await executeProposal(p.id, actor());
+        expect(r.status).toBe("blocked");
+        expect(r.detail).toMatch(/^Cash ceiling:/);
+        expect((await db()<{ n: number }[]>`select count(*)::int as n from budget_reservations where proposal_id = ${p.id}`)[0].n).toBe(0);
+      } finally {
+        await setCeiling(null);
+      }
+    });
+
+    it("an ad set past its end is revived at its whole new budget against the daily limits", async () => {
+      const [{ limit }] = await db()<{ limit: bigint }[]>`select daily_limit_minor as limit from portfolio_limits where tenant_id = ${ids.tenantId} and currency = 'PHP'`;
+      const used = await sys(async (tx) => {
+        const h = await budgetHeadroom(tx, { tenantId: ids.tenantId, brandId: brand, adAccountId: acct, budgetOwnerMetaId: "cc_ended", currency: "PHP", policy: await effectivePolicy(tx, brand, acct, null, now) }, now);
+        if (!h.ok) throw new Error(h.reason);
+        return h.checks.find((c) => c.scope === "portfolio")!.used;
+      });
+      try {
+        // the portfolio has room for the PHP 150 increment, not for the PHP 450 a day the ad set spends again once its end moves
+        await db()`update portfolio_limits set daily_limit_minor = ${used + 20_000n} where tenant_id = ${ids.tenantId} and currency = 'PHP'`;
+        const [{ expires }] = await db()<{ expires: Date }[]>`select expires_at as expires from cycle_authorizations where brand_id = ${brand} and revoked_at is null`;
+        const p = await promotion("cc_ended", 45_000n, expires);
+        const r = await executeProposal(p.id, actor());
+        expect(r.status).toBe("blocked");
+        expect(r.detail).toMatch(/^portfolio limit: .* \+ PHP 450\.00 new/);
+      } finally {
+        await db()`update portfolio_limits set daily_limit_minor = ${limit} where tenant_id = ${ids.tenantId} and currency = 'PHP'`;
+      }
+    });
   });
 });

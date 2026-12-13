@@ -42,6 +42,16 @@ export interface ReservationRequest {
   window?: { start: Date; end: Date } | null;
   scheduleItemId?: string | null;
   scheduleVersion?: number | null;
+  /**
+   * A change that also moves the budget owner's end date (a promotion). The cash ceiling is then charged for the new budget
+   * through min(new end, the authorization's last day), less what the owner is already counted for while it can spend.
+   */
+  extension?: { nextDailyMinor: bigint; newEnd: Date } | null;
+  /**
+   * The budget increase the per-change limits judge, when it differs from dailyDeltaMinor: a budget change that revives an ad
+   * set past its end reserves its whole new budget, but it raises the budget only by the difference.
+   */
+  increaseMinor?: bigint;
 }
 
 export type ReservationResult =
@@ -136,7 +146,8 @@ export async function reserveBudget(tx: Tx, r: ReservationRequest, at?: Date): P
     const w = windowOf(r);
     const days = w ? remainingDays({ startTime: w.start, endTime: w.end }, now, cash.expiresAt, cash.tz) : cash.daysToExpiry;
     if (days === null) return { ok: false, reason: "The cash ceiling cannot be guaranteed: this change has no end date and the authorization has no last day", exposure };
-    const need = overdelivered(r.dailyDeltaMinor, days);
+    const need = r.extension ? await extensionNeed(tx, r, r.extension, now, cash.expiresAt, cash.tz) : overdelivered(r.dailyDeltaMinor, days);
+    if (need === null) return { ok: false, reason: "The cash ceiling cannot be guaranteed: this change has no end date and the authorization has no last day", exposure };
     if (need > cash.roomMinor) return { ok: false, reason: cashCeilingReason(need, cash.roomMinor, cash.ceilingMinor, r.currency), exposure };
   }
 
@@ -152,6 +163,25 @@ export async function reserveBudget(tx: Tx, r: ReservationRequest, at?: Date): P
 }
 
 const windowOf = (r: { window?: { start: Date; end: Date } | null }) => r.window ?? null;
+
+/**
+ * What a change that moves an owner's end date adds to the worst case: its new budget through min(new end, last day), less what
+ * the owner is already counted for (its current budget to its current end) when it can spend now. A paused or ended owner is
+ * counted for nothing, so the whole new budget is charged. Null when neither the new end nor the last day bounds it.
+ */
+async function extensionNeed(tx: Db, r: ReservationRequest, x: { nextDailyMinor: bigint; newEnd: Date }, now: Date, expiresAt: Date | null, tz: string): Promise<bigint | null> {
+  const owner = r.budgetOwnerMetaId ? (await liveOwners(tx, r.tenantId, r.currency, now)).find((o) => o.meta_id === r.budgetOwnerMetaId) ?? null : null;
+  const newDays = remainingDays({ startTime: owner?.start_time ?? null, endTime: x.newEnd }, now, expiresAt, tz);
+  if (newDays === null) return null;
+  let counted = 0n;
+  if (owner) {
+    const daily = dailyExposure(owner, now) ?? 0n;
+    const oldDays = remainingDays({ startTime: owner.start_time, endTime: owner.end_time }, now, expiresAt, tz) ?? 0;
+    counted = overdelivered(daily, oldDays);
+  }
+  const need = overdelivered(x.nextDailyMinor, newDays) - counted;
+  return need > 0n ? need : 0n;
+}
 
 // ---------------------------------------------------------------- the hard cash ceiling (finish-core decision 2)
 
@@ -332,8 +362,9 @@ async function ledgerChecks(tx: Db, r: HeadroomRequest, now: Date): Promise<{ ok
     const capAbs = p.brand?.max_increase_minor ?? null;
     const capPct = p.brand?.max_increase_pct_bp ?? null;
     if (capAbs === null && capPct === null) return { ok: false, reason: "No increase limit set: blank limits never grant spend authority" };
-    if (capAbs !== null && r.dailyDeltaMinor > capAbs) return { ok: false, reason: `Increase exceeds the absolute per-change limit` };
-    if (capPct !== null && base > 0n && r.dailyDeltaMinor > bpOf(base, capPct)) return { ok: false, reason: `Increase exceeds the ${capPct / 100}% per-change limit` };
+    const increase = r.increaseMinor ?? r.dailyDeltaMinor;
+    if (capAbs !== null && increase > capAbs) return { ok: false, reason: `Increase exceeds the absolute per-change limit` };
+    if (capPct !== null && base > 0n && increase > bpOf(base, capPct)) return { ok: false, reason: `Increase exceeds the ${capPct / 100}% per-change limit` };
   }
 
   const w = r.window ?? null;

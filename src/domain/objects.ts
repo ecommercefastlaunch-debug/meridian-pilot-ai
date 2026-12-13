@@ -31,6 +31,8 @@ export interface StoredObject {
   effective_status: string | null;
   daily_budget_minor: bigint | null;
   lifetime_budget_minor: bigint | null;
+  start_time: Date | null;
+  end_time: Date | null;
   is_budget_owner: boolean;
   management: "monitor_only" | "managed";
   managed_by_policy_id: string | null;
