@@ -2,19 +2,20 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { db, sys } from "./helpers";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { at, cycleBrand, cycleSeed, setNow } from "./cycle-helpers";
+import { approvedAudience, at, cycleBrand, cycleSeed, setNow } from "./cycle-helpers";
 import { jsonSafe } from "@/lib/json";
 import { NextToTest } from "@/ui/candidates";
 import { creativeRefusedReason, ORGANIC_ACCESS_LOST, ORGANIC_POST_DELETED } from "@/autopilot/discovery";
 import { INSTAGRAM_OFF, said } from "@/reuse/instagram";
+import { NO_LAST_DAY } from "@/cycle/calendar";
 import { decisionEvidence, movesInputFor, offeredCandidates } from "@/cycle/evidence";
 import { allowedMoves } from "@/cycle/moves";
 import { buildCards, ask } from "@/autopilot/chat";
 import { setAgentProvider } from "@/agents/llm";
 import { resetEnvCache } from "@/lib/env";
 import {
-  blocked, candidateSources, EXPLORE_NOTE, NEXT_TO_TEST, nextToTest, NO_PREVIEW, RETIRED_LABEL, REVIEW_CANDIDATE, SLOT_NEXT_PLAN, SLOT_NOT_SET_UP, SLOT_WAITING, slotTonight, SOURCE_LABEL,
-  sourceLine, STATUS, thumbAttrs, type CandidateRow,
+  blocked, candidateSources, EXPLORE_NOTE, NEXT_TO_TEST, nextToTest, nextToTestView, noNewTest, NO_PREVIEW, RETIRED_LABEL, REVIEW_CANDIDATE, SLOT_EDIT_WAITING, SLOT_NEXT_PLAN,
+  SLOT_NOT_SET_UP, SLOT_WAITING, slotTonight, SOURCE_LABEL, sourceLine, STATUS, thumbAttrs, type CandidateRow,
 } from "@/ui/candidates-data";
 
 /**
@@ -73,6 +74,14 @@ beforeEach(async () => {
 });
 
 afterEach(() => vi.restoreAllMocks());
+
+/** Counts the plan's candidate selection calls (the real function runs). */
+const evidenceSpy = vi.fn();
+vi.mock("@/cycle/evidence", async (importOriginal) => {
+  const m = await importOriginal<typeof import("@/cycle/evidence")>();
+  return { ...m, offeredCandidates: async (...a: Parameters<typeof m.offeredCandidates>) => { evidenceSpy(...a); return m.offeredCandidates(...a); } };
+});
+beforeEach(() => evidenceSpy.mockClear());
 
 describe("Next to test", () => {
   it("lists ranked candidates from Drive, Facebook and Instagram with their status and next slot", async () => {
@@ -234,8 +243,13 @@ describe("Next to test", () => {
     const [tpl] = await db()<{ id: string }[]>`insert into launch_templates (brand_id, offer_id, name, objective, optimization_goal, custom_event_type, conversion_event, ad_account_meta_id, page_meta_id,
       destination_url, test_daily_budget_minor, currency, timezone) values (${brand}, ${offer}, 'Demo template 59', 'OUTCOME_SALES', 'OFFSITE_CONVERSIONS', 'PURCHASE', 'purchase', ${acct}, 'demo_page_rd',
       'https://rdmorales.example/masterclass', ${PHP(300)}, 'PHP', 'Asia/Manila') returning id`;
-    await db()`insert into drive_mappings (tenant_id, brand_id, offer_id, connection_id, template_id, folder_id, status) values (${t.tenant_id}, ${brand}, ${offer}, ${g.id}, ${tpl.id}, 'fld59', 'active')`;
-    await db()`insert into drive_cursors (connection_id, drive_key, page_token, updated_at) values (${g.id}, 'user', 'tok59', ${at(D, "18:02")})`;
+    await db()`insert into drive_mappings (tenant_id, brand_id, offer_id, connection_id, template_id, folder_id, status, created_at)
+      values (${t.tenant_id}, ${brand}, ${offer}, ${g.id}, ${tpl.id}, 'fld59', 'active', ${at("2026-12-10", "09:00")})`;
+    // mapping the folder creates its cursor in the same transaction, before any page is read: not a sync
+    await db()`insert into drive_cursors (connection_id, drive_key, page_token, updated_at) values (${g.id}, 'user', 'tok59', ${at("2026-12-10", "09:00")})`;
+    expect((await sys((tx) => candidateSources(tx, brand, D)))[0]).toEqual({ label: "Drive", text: "not read yet" });
+    // the first page applied moves the cursor: now it is a read
+    await db()`update drive_cursors set page_token = 'tok59b', updated_at = ${at(D, "18:02")} where connection_id = ${g.id}`;
     await db()`insert into organic_sources (brand_id, platform, owner_meta_id, access, completeness, last_success_at) values (${brand}, 'facebook', 'demo_page_rd', 'ok', 'complete', ${at("2026-12-11", "12:01")})`;
     await db()`update organic_sources set access = 'revoked', last_success_at = ${at(D, "18:30")} where brand_id = ${brand} and platform = 'instagram'`;
     const line = sourceLine(await sys((tx) => candidateSources(tx, brand, D)));
@@ -250,6 +264,9 @@ describe("Next to test", () => {
     const rows = await view(at(D, "13:00"));
     expect(rows.filter((r) => r.group === "offered").map((r) => r.slot)).toEqual([SLOT_NOT_SET_UP, SLOT_NOT_SET_UP, SLOT_NOT_SET_UP]);
     expect(SLOT_NOT_SET_UP).toBe("Testing is not set up for this account yet");
+    expect(rows.some((r) => r.slot === SLOT_NEXT_PLAN)).toBe(false);
+    // the plan's candidate selection is not run for an account with no standing authorization
+    expect(evidenceSpy).not.toHaveBeenCalled();
   });
 
   it("a launch with a material edit still waiting for the owner never reads 'Tonight'", async () => {
@@ -257,6 +274,22 @@ describe("Next to test", () => {
     await db()`update plan_actions set material_edit = true, review_status = 'pending' where candidate_key = ${`cand:${driveAsset}`}`;
     const rows = await view(at(D, "21:00"));
     expect(rows.some((r) => (r.slot ?? "").startsWith("Tonight"))).toBe(false);
+    // it does not disappear: it is listed with what it waits for
+    expect(rows.find((r) => r.key === `cand:${driveAsset}`)).toMatchObject({ group: "tonight", slot: SLOT_EDIT_WAITING });
+    expect(SLOT_EDIT_WAITING).toBe("Waiting for your approval of the edited launch");
+  });
+
+  it("a creative already testing that the plan offers a second audience for says so, never 'Eligible'", async () => {
+    await db()`update cycle_authorizations set actions = array_append(actions, 'test_audience') where brand_id = ${brand} and revoked_at is null and not ('test_audience' = any(actions))`;
+    const id = await seed.discoveryTest({ adset: "adset59_aud", campaign: "camp59_aud", state: "testing", daily: PHP(300), startedAt: at("2026-12-10", "22:30"), key: "t59-aud" });
+    await db()`update discovery_tests set candidate_id = (select id from discovery_candidates where key = ${`cand:${driveAsset}`}), audience_ref = 'broad' where id = ${id}`;
+    await db()`update discovery_candidates set status = 'testing' where key = ${`cand:${driveAsset}`}`;
+    await approvedAudience(brand, acct, { key: "interest", strategy: "interest", funnel: "prospecting", name: "Interest: Personal finance", targeting: { geo_locations: { countries: ["PH"] } } });
+    const plan = await sys((tx) => offeredCandidates(tx, brand, acct, at(D, "13:00")));
+    expect(plan.lines.find((l) => l.key === `cand:${driveAsset}`)?.audienceRef).toBe("interest:interest");
+    const row = (await view(at(D, "13:00"))).find((r) => r.key === `cand:${driveAsset}`)!;
+    expect(row).toMatchObject({ group: "offered", status: "Testing: a second audience can be tried" });
+    expect(STATUS.secondAudience).toBe("Testing: a second audience can be tried");
   });
 
   it("the risky blocked cases read their stored reasons", async () => {
@@ -348,18 +381,43 @@ describe("Next to test is the plan's own answer", () => {
     const offered = rows.filter((r) => r.group === "offered");
     const plan = await sys((tx) => offeredCandidates(tx, brand, acct, now));
     const ev = await sys((tx) => decisionEvidence(tx, brand, acct, now));
+    const order = (k: string) => plan.lines.findIndex((l) => l.key === k);
     expect(offered.map((r) => r.key)).toEqual(plan.lines.map((l) => l.key));
     expect(offered.map((r) => r.key)).toEqual(ev.candidates.map((c) => c.key));
     expect(offered.length).toBeGreaterThan(12);
     // the plan's exclusions hold on the page: taken, no version and the switched-off source are not offered
     for (const k of [`cand:${drives[1]}`, `cand:${drives[2]}`, `post:demo_page_rd_59_off:${offer}`]) expect(offered.map((r) => r.key)).not.toContain(k);
     expect(rows.find((r) => r.key === `post:demo_page_rd_59_off:${offer}`)?.status).toBe(blocked("\"Existing Page posts\" is switched off in Limits"));
-    // "Next plan" on exactly the candidates the plan's moves launch today; the rest of the offer waits
+    // "Next plan" on exactly the plan's launchKeys (candidate and audience), the same as the moves it launches today; the rest waits
     const launches = allowedMoves(await sys((tx) => movesInputFor(tx, brand, acct, now))).moves.filter((m) => m.kind === "launch_test").map((m) => m.candidateKey);
     expect(plan.openSlots).toBe(3);
-    expect(offered.filter((r) => r.slot === SLOT_NEXT_PLAN).map((r) => r.key).sort()).toEqual([...launches].sort());
+    expect(plan.launchKeys.map((k) => k.candidateKey).sort()).toEqual([...launches].sort());
+    const audienceOf = new Map(plan.lines.map((l) => [l.key, l.audienceRef]));
+    expect(offered.filter((r) => r.slot === SLOT_NEXT_PLAN).map((r) => ({ candidateKey: r.key, audienceRef: audienceOf.get(r.key) })))
+      .toEqual(plan.launchKeys.map((k) => ({ candidateKey: k.candidateKey, audienceRef: k.audienceRef })).sort((a, b) => order(a.candidateKey) - order(b.candidateKey)));
     expect(launches).toContain(`instagram:demo_ig_media_59_new:${offer}`);
     expect(offered.filter((r) => r.slot !== SLOT_NEXT_PLAN).every((r) => r.slot === SLOT_WAITING)).toBe(true);
+  });
+
+  it("when the plan would launch nothing, no row says 'Next plan' and the reason is shown once above the list", async () => {
+    const now = at(D, "13:00");
+    await db()`update cycle_authorizations set expires_at = null where brand_id = ${brand} and revoked_at is null`;
+    const plan = await sys((tx) => offeredCandidates(tx, brand, acct, now));
+    expect(plan.openSlots).toBeGreaterThan(0);
+    expect(plan.launchKeys).toEqual([]);
+    expect(plan.launchHold).toBe(NO_LAST_DAY);
+    const v = await sys((tx) => nextToTestView(tx, brand, [acct], now));
+    expect(v.rows.some((r) => r.slot === SLOT_NEXT_PLAN)).toBe(false);
+    expect(v.rows.filter((r) => r.group === "offered").every((r) => r.slot === SLOT_WAITING)).toBe(true);
+    expect(v.hold).toBe(NO_LAST_DAY);
+    const html = renderToStaticMarkup(createElement(NextToTest, { rows: v.rows, source: "Drive: synced 6:02 PM", hold: v.hold }));
+    const text = noNewTest(NO_LAST_DAY);
+    expect(text).toBe("No new test can start right now: A new test needs the last day of your authorization, so it ends on time. Set one in Setup");
+    expect(html.split(text).length - 1).toBe(1);
+    expect(html.indexOf(text)).toBeLessThan(html.indexOf("<ol"));
+    // with a launch offered, no reason is shown
+    await db()`update cycle_authorizations set expires_at = ${at("2027-02-28", "00:00")} where brand_id = ${brand} and revoked_at is null`;
+    expect((await sys((tx) => nextToTestView(tx, brand, [acct], now))).hold).toBeNull();
   });
 
   it("the default list keeps the exploration post the plan picks, though it ranks below the top 12", async () => {

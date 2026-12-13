@@ -1,4 +1,4 @@
-import { EXPLORE_NOTE, NEXT_TO_TEST, NO_PREVIEW, REVIEW_CANDIDATE, SOURCE_LABEL, STATUS, thumbAttrs, type CandidateRow } from "@/ui/candidates-data";
+import { EXPLORE_NOTE, NEXT_TO_TEST, NO_PREVIEW, noNewTest, REVIEW_CANDIDATE, SOURCE_LABEL, STATUS, thumbAttrs, type CandidateRow } from "@/ui/candidates-data";
 
 /**
  * "Next to test" (decision D20): the stored candidates in the noon plan's order, read only. One row each: its picture, then
@@ -7,11 +7,12 @@ import { EXPLORE_NOTE, NEXT_TO_TEST, NO_PREVIEW, REVIEW_CANDIDATE, SOURCE_LABEL,
  * sits behind it, so it shows when there is no picture or the picture fails to load (an image with an empty alt draws
  * nothing when broken), with no script and no copy of the picture kept by us.
  */
-export function NextToTest({ rows, source }: { rows: CandidateRow[]; source?: string }) {
+export function NextToTest({ rows, source, hold }: { rows: CandidateRow[]; source?: string; hold?: string | null }) {
   return (
     <section aria-labelledby="next-to-test" className="mb-6 rounded-[10px] border border-rule bg-card px-4 py-3">
       <h2 id="next-to-test" className="text-[18px] font-semibold">{NEXT_TO_TEST}</h2>
       {source ? <p className="mt-0.5 text-[13px] text-ink-soft">{source}</p> : null}
+      {hold ? <p className="mt-2 break-words text-[14px] text-amber">{noNewTest(hold)}</p> : null}
       {rows.length === 0 ? (
         <p className="mt-2 text-[14px] text-ink-soft">Nothing is ranked to test yet.</p>
       ) : (
