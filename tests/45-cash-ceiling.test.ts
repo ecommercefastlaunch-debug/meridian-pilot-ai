@@ -191,6 +191,45 @@ describe("cashCeiling (database)", () => {
       }
     });
 
+    it("a resume raises no budget, so the per-change limit passes it; its whole budget must still fit the daily limits and the cash ceiling", async () => {
+      await cycleSeed(brand, acct, ids, at("2026-12-12", "06:00")).adset("cc_paused", "cc_paused_c", "Paused winner", 30_000n);
+      await db()`update meta_objects set status = 'PAUSED', effective_status = 'PAUSED', pause_reason = 'agent' where meta_id = 'cc_paused'`;
+      const [{ expires }] = await db()<{ expires: Date }[]>`select expires_at as expires from cycle_authorizations where brand_id = ${brand} and revoked_at is null`;
+      const resume = async (n: number) => (await sys((tx) => createProposal(tx, {
+        brandId: brand, action: "resume", targetMetaId: "cc_paused", adAccountId: acct, params: { new_end_time: expires.toISOString(), n }, rationale: "promotion",
+        evidence: {}, dataWindow: {}, spendAtRiskMinor: 30_000n, currency: "PHP", ruleRef: "t", proposedBy: `user:${ids.users.owner}`,
+      }))).proposal;
+      const [{ limit }] = await db()<{ limit: bigint }[]>`select daily_limit_minor as limit from portfolio_limits where tenant_id = ${ids.tenantId} and currency = 'PHP'`;
+      const used = await sys(async (tx) => {
+        const h = await budgetHeadroom(tx, { tenantId: ids.tenantId, brandId: brand, adAccountId: acct, budgetOwnerMetaId: "cc_paused", currency: "PHP", policy: await effectivePolicy(tx, brand, acct, null, now) }, now);
+        if (!h.ok) throw new Error(h.reason);
+        return h.checks.find((c) => c.scope === "portfolio")!.used;
+      });
+      try {
+        // the whole PHP 300 is more than the 50% per-change limit of a PHP 300 budget, yet the limit is not what stops it
+        const fits = await executeProposal((await resume(1)).id, actor());
+        expect(fits.detail).not.toMatch(/per-change limit/);
+        expect(fits.status).toBe("failed"); // past every check: the write is attempted (this mirror-only ad set is not on Meta)
+        // room for PHP 200 a day: the PHP 300 it adds when switched on does not fit
+        await db()`update portfolio_limits set daily_limit_minor = ${used + 20_000n} where tenant_id = ${ids.tenantId} and currency = 'PHP'`;
+        const envelope = await executeProposal((await resume(2)).id, actor());
+        expect(envelope).toMatchObject({ status: "blocked" });
+        expect(envelope.detail).toMatch(/^portfolio limit: .* \+ PHP 300\.00 new/);
+        await db()`update portfolio_limits set daily_limit_minor = ${limit} where tenant_id = ${ids.tenantId} and currency = 'PHP'`;
+        // the cash ceiling: room for less than its whole budget to the new end date
+        await setCeiling(100_000_000n);
+        const cc = await sys((tx) => cashCeiling(tx, brand, acct, now));
+        const need = overdelivered(30_000n, remainingDays({ startTime: null, endTime: expires }, now, expires, tz)!);
+        await setCeiling(cc.liabilityMinor + need - 1n);
+        const cash = await executeProposal((await resume(3)).id, actor());
+        expect(cash).toMatchObject({ status: "blocked" });
+        expect(cash.detail).toMatch(/^Cash ceiling:/);
+      } finally {
+        await db()`update portfolio_limits set daily_limit_minor = ${limit} where tenant_id = ${ids.tenantId} and currency = 'PHP'`;
+        await setCeiling(null);
+      }
+    });
+
     it("an ad set past its end is revived at its whole new budget against the daily limits", async () => {
       const [{ limit }] = await db()<{ limit: bigint }[]>`select daily_limit_minor as limit from portfolio_limits where tenant_id = ${ids.tenantId} and currency = 'PHP'`;
       const used = await sys(async (tx) => {

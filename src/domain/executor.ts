@@ -176,8 +176,9 @@ export async function executeProposal(proposalId: string, actor: Actor, factory:
           accountDate: accountLocalDate(ctx!.timezone, now),
           policy,
           extension: extensionOf(p, target),
-          // the per-change limits judge the raise itself, whatever the reservation counts
-          ...(p.action === "change_budget" ? { increaseMinor: BigInt(String(p.params.new_daily_budget_minor)) - (target.daily_budget_minor ?? 0n) } : {}),
+          // the per-change limits judge the change in the object's budget, whatever the reservation counts: a resume or an
+          // activation at an unchanged budget raises nothing (its whole budget still counts against every envelope and the cash ceiling)
+          increaseMinor: p.action === "change_budget" ? BigInt(String(p.params.new_daily_budget_minor)) - (target.daily_budget_minor ?? 0n) : 0n,
         }, now);
         if (!r.ok) return { done: await finish(tx, p, "blocked", r.reason, [r.reason]) };
         reserved = true;

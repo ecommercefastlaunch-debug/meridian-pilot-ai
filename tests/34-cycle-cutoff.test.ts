@@ -1707,16 +1707,14 @@ describe("test lifecycle (finish-core)", () => {
     await pausedWinner(async () => undefined, false);
   });
 
-  // NEEDS_CONTEXT (final wave, item 4): the resume is refused at the cutoff by the brand's per-change limit ("Increase exceeds
-  // the 20% per-change limit": a resume adds the ad set's whole budget). Everything after it passes once that cap does not apply
-  // to a resume. Kept as an expected failure until the controller rules on it.
-  it.fails("C2: that resume runs at the cutoff: end date then switch-on, the test scaling, no cooldown or person skip", async () => {
+  // the per-change limit judges the change in the ad set's budget (none for a resume); its whole budget still counts everywhere else
+  it("C2: that resume runs at the cutoff: end date then switch-on, the test scaling, no cooldown or person skip", async () => {
     await pausedWinner(async ({ adset, writes }) => {
       const [a] = (await sys((tx) => currentPlans(tx, brand, "2026-12-14")))[0].actions;
       expect({ exec: a.execStatus, skip: a.skipReason }).toEqual({ exec: "executed", skip: null });
       expect(writes).toEqual([`setAdSetSchedule:${adset}`, `setStatus:${adset}:ACTIVE`]);
       expect((await cycleTest()).state).toBe("scaling");
-      const skips = await db()<{ n: number }[]>`select count(*)::int as n from plan_actions where brand_id = ${brand} and (skip_reason like '%Cooldown%' or skip_reason like '%Paused by a person%')`;
+      const skips = await db()<{ n: number }[]>`select count(*)::int as n from plan_actions where brand_id = ${brand} and (skip_reason like '%Cooldown%' or skip_reason like '%Paused by a person%' or skip_reason like '%per-change limit%')`;
       expect(skips[0].n).toBe(0);
     }, true);
   });
