@@ -1,4 +1,5 @@
 import type { Db } from "@/lib/db";
+import { clockOf } from "@/lib/clock";
 import { hashObject } from "@/lib/crypto";
 import { jsonSafe } from "@/lib/json";
 import { audit } from "./audit";
@@ -123,17 +124,19 @@ export async function decideProposal(
     await db`update proposals set status = 'expired', status_reason = 'Inputs changed since the proposal was made (object or policy version)' where id = ${p.id}`;
     throw new ApprovalError("Inputs changed since this proposal was made. It has expired; a fresh proposal is needed.");
   }
-  const expiresAt = new Date(Date.now() + ttlHours * 3_600_000);
+  const decidedAt = await clockOf(db);
+  const expiresAt = new Date(decidedAt.getTime() + ttlHours * 3_600_000);
   await db`insert into approvals (brand_id, proposal_id, proposal_version, input_hash, decision, decided_by, note, expires_at)
     values (${p.brand_id}, ${p.id}, ${p.version}, ${p.input_hash}, ${decision}, ${user.id}, ${note}, ${expiresAt})`;
-  const [updated] = await db<ProposalRow[]>`update proposals set status = ${decision === "approve" ? "approved" : "rejected"}, decided_at = now()
+  const [updated] = await db<ProposalRow[]>`update proposals set status = ${decision === "approve" ? "approved" : "rejected"}, decided_at = ${decidedAt}
     where id = ${p.id} and status = 'pending' returning *`;
   await audit(db, { brandId: p.brand_id, actor: `user:${user.id}`, action: `proposal.${decision}d`, target: p.target_meta_id, proposalId: p.id, detail: { input_hash: p.input_hash, note } });
   return updated;
 }
 
 /** True when a person approved this exact proposal version and the approval has not expired. */
-export async function hasValidApproval(db: Db, p: ProposalRow, now = new Date()): Promise<boolean> {
+export async function hasValidApproval(db: Db, p: ProposalRow, at?: Date): Promise<boolean> {
+  const now = await clockOf(db, at);
   const [a] = await db<{ input_hash: string; expires_at: Date }[]>`
     select input_hash, expires_at from approvals where proposal_id = ${p.id} and decision = 'approve' order by created_at desc limit 1`;
   return !!a && a.input_hash === p.input_hash && a.expires_at > now;

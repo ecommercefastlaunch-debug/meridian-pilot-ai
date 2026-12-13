@@ -1,4 +1,5 @@
 import type { Db, Tx } from "@/lib/db";
+import { clockOf } from "@/lib/clock";
 import { bpOf, formatMoney, minorUnitDigits, UnknownCurrencyError } from "@/lib/money";
 import type { EffectivePolicy } from "./policy";
 
@@ -80,7 +81,7 @@ interface OwnerRow {
  * Objects that can spend: budget owners that are active, or scheduled to start, in accounts of
  * the given currency within the tenant. Includes unmanaged (imported, monitor-only) objects.
  */
-async function liveOwners(tx: Db, tenantId: string, currency: string): Promise<OwnerRow[]> {
+async function liveOwners(tx: Db, tenantId: string, currency: string, now: Date): Promise<OwnerRow[]> {
   return tx<OwnerRow[]>`
     select o.id, o.brand_id, o.ad_account_meta_id, o.meta_id, o.campaign_meta_id, o.management, o.daily_budget_minor,
       o.lifetime_budget_minor, o.budget_remaining_minor, o.end_time, o.start_time, o.effective_status, o.status, a.currency
@@ -90,12 +91,13 @@ async function liveOwners(tx: Db, tenantId: string, currency: string): Promise<O
     where b.tenant_id = ${tenantId} and o.is_budget_owner and coalesce(a.currency, '') = ${currency}
       and coalesce(o.status, '') = 'ACTIVE'
       and coalesce(o.effective_status, '') not in ('DELETED','ARCHIVED','DISAPPROVED','CAMPAIGN_PAUSED')
-      and (o.end_time is null or o.end_time > now())
+      and (o.end_time is null or o.end_time > ${now})
       -- an ad set cannot spend while its campaign is off, whatever its own status says
       and not exists (select 1 from meta_objects c where c.meta_id = o.campaign_meta_id and c.meta_id <> o.meta_id and coalesce(c.status, '') <> 'ACTIVE')`;
 }
 
-export async function reserveBudget(tx: Tx, r: ReservationRequest, now = new Date()): Promise<ReservationResult> {
+export async function reserveBudget(tx: Tx, r: ReservationRequest, at?: Date): Promise<ReservationResult> {
+  const now = await clockOf(tx, at);
   try {
     minorUnitDigits(r.currency);
   } catch (e) {
@@ -148,7 +150,8 @@ export interface LedgerCheck { scope: string; limit: bigint; used: bigint }
  * account and campaign envelopes, portfolio), each with what is already committed. Takes no lock and
  * writes nothing; a later reservation still decides. Used to re-price a plan before it runs.
  */
-export async function budgetHeadroom(tx: Db, r: HeadroomRequest, now = new Date()): Promise<{ ok: true; checks: LedgerCheck[] } | { ok: false; reason: string }> {
+export async function budgetHeadroom(tx: Db, r: HeadroomRequest, at?: Date): Promise<{ ok: true; checks: LedgerCheck[] } | { ok: false; reason: string }> {
+  const now = await clockOf(tx, at);
   try {
     minorUnitDigits(r.currency);
   } catch (e) {
@@ -179,7 +182,7 @@ async function ledgerChecks(tx: Db, r: HeadroomRequest, now: Date): Promise<{ ok
 
   const w = r.window ?? null;
   const overlaps = (start: Date | null, end: Date | null) => !w || ((start === null || start < w.end) && (end === null || end > w.start));
-  const owners = (await liveOwners(tx, r.tenantId, r.currency)).filter((o) => overlaps(o.start_time, o.end_time));
+  const owners = (await liveOwners(tx, r.tenantId, r.currency, now)).filter((o) => overlaps(o.start_time, o.end_time));
   for (const o of owners) {
     if (dailyExposure(o, now) === null && (o.ad_account_meta_id === r.adAccountId || o.brand_id === r.brandId)) {
       return { ok: false, reason: `Shared exposure unknown: ${o.meta_id} has a lifetime budget without a known end date or remaining amount. Increases are blocked until it is known.` };
@@ -257,5 +260,5 @@ async function ledgerChecks(tx: Db, r: HeadroomRequest, now: Date): Promise<{ ok
 }
 
 export async function settleReservation(db: Db, proposalId: string, outcome: "committed" | "released"): Promise<void> {
-  await db`update budget_reservations set status = ${outcome}, settled_at = now() where proposal_id = ${proposalId} and status = 'held'`;
+  await db`update budget_reservations set status = ${outcome}, settled_at = ${await clockOf(db)} where proposal_id = ${proposalId} and status = 'held'`;
 }

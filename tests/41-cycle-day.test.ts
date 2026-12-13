@@ -10,7 +10,7 @@ import { createGoogleConnection } from "@/drive/inbox";
 import { createFolderBatch } from "@/launch/batch";
 import { syncLocalAssets } from "@/library/sync";
 import { refreshCandidates } from "@/autopilot/discovery";
-import { syncStructure } from "@/domain/sync";
+import { syncInsights, syncStructure } from "@/domain/sync";
 import { optInManagement } from "@/domain/workflow";
 import { exchange, issueCode, principalFor, registerClient, type McpPrincipal, type Scope } from "@/mcp/oauth";
 import { handleRpc } from "@/mcp/server";
@@ -27,10 +27,6 @@ import { addDaysLocal } from "@/domain/slots";
  *
  * Simulated Meta only (APP_ENV=demo, DemoAdapter): no money moves. The cycle tools build their own adapters, so
  * "@/meta" is wrapped here to count every Meta read and write the day makes (countingFactory around the real adapter).
- *
- * The day is 2026-12-01, which lies before the wall clock. In demo the executor's data-age check reads the wall clock
- * while the cycle reads the simulated one (Ruling R18); syncs stamp the wall clock, so with the simulated day in the past
- * both checks see fresh data and the real checks run unchanged. docs/daily-cycle.md explains this limitation.
  */
 
 const meta = vi.hoisted(() => ({ factory: null as AdapterFactory | null }));
@@ -45,7 +41,7 @@ vi.mock("@/meta", async (importOriginal) => {
 
 const { adapterForConnection: realAdapter } = await vi.importActual<typeof import("@/meta")>("@/meta");
 
-// a day before the wall clock (see the note at the top): the 1st of December 2026, a Tuesday
+// the 1st of December 2026, a Tuesday
 const D = "2026-12-01";
 const day = (n: number) => addDaysLocal(D, n);
 const PREV = day(-1);
@@ -329,6 +325,7 @@ describe("a Manila day", () => {
 
     // 21:59 too early; 22:00 the cutoff runs what RD did not disapprove, inside the standing authorization
     expect(await refused("21:59", "run_cutoff")).toBe("The cutoff opens at 10:00 PM Manila time.");
+    await syncStructure(brand, acct); await syncInsights(brand, acct);
     const cut = await routine("22:00", "run_cutoff");
     expect(cut).toMatchObject({ slot: at(D, "22:00").toISOString() });
     [plan] = await plans();
@@ -426,18 +423,25 @@ describe("a Manila day", () => {
   it("the midnight boundary: a 23:50 cutoff runs on today's account day, a 00:10 refresh on tomorrow's", async () => {
     const m = countMeta();
     let launch = "";
-    await noonPlan((e) => [PAUSE_TEST, (launch = launchMoveOf(e))]);
+    await noonPlan((e) => [PAUSE_TEST, PAUSE_LOSER, RAISE_READY, (launch = launchMoveOf(e))]);
     // published late (9:50 PM), so review lasts until 11:50 PM; the 10 PM call does nothing for it
     await routine("21:50", "publish_evening_review");
     const early = await routine("22:00", "run_cutoff");
+    await syncStructure(brand, acct); await syncInsights(brand, acct);
     expect((early.plans as Array<{ result: string }>)[0].result).toBe("Review still open until 11:50 PM");
     expect(m.writes).toEqual([]);
     // Duet's retry at 23:50 resumes the same 10 PM slot of today's cycle date
     await routine("23:50", "run_cutoff");
     const [plan] = await plans();
     expect(plan.status).toBe("done");
-    expect(plan.actions.map((a) => a.execStatus)).toEqual(["executed", "executed"]);
+    expect(plan.actions.map((a) => a.execStatus)).toEqual(["executed", "executed", "executed", "executed"]);
     expectOneWriteEach(m.writes, plan.actions);
+    // the increase the 23:50 cutoff ran: reserved on the account day the cutoff ran in, executed at the cycle's clock
+    const increase = byMove(plan.actions, RAISE_READY);
+    const [reservation] = await db()<{ account_date: string }[]>`select account_date::text from budget_reservations where proposal_id = ${increase.proposalId}`;
+    expect(reservation.account_date).toBe(D);
+    const [proposal] = await db()<{ executed_at: Date }[]>`select executed_at from proposals where id = ${increase.proposalId}`;
+    expect(Math.abs(proposal.executed_at.getTime() - at(D, "23:50").getTime())).toBeLessThan(5 * 60_000);
     const [cutRun] = await db()<{ slot: Date; status: string }[]>`select slot, status from cycle_runs where brand_id = ${brand} and routine = 'cutoff'`;
     expect(cutRun).toEqual({ slot: at(D, "22:00"), status: "done" });
     // the test starts 30 minutes later, 00:20 Manila on the 2nd (still the 1st in UTC): its money is reserved on the
@@ -451,10 +455,12 @@ describe("a Manila day", () => {
     // 00:10: the refresh belongs to tomorrow's midnight slot and syncs tomorrow's account day; the learning call still
     // belongs to last night's 11 PM slot
     const writes = m.writes.length;
-    const before = new Date();
+    // the refresh stamps fetched_at on the application clock; rows the setup synced on the real clock are not this refresh's
+    const before = at(NEXT, "00:10");
     const ref = await routine("00:10", "refresh_data", {}, NEXT);
     expect(ref).toMatchObject({ slot: at(NEXT, "00:00").toISOString(), partial: false });
-    const [day] = await db()<{ max: string }[]>`select max(date)::text as max from insights_daily where brand_id = ${brand} and ad_account_meta_id = ${acct} and fetched_at >= ${before}`;
+    const [day] = await db()<{ max: string }[]>`select max(date)::text as max from insights_daily where brand_id = ${brand} and ad_account_meta_id = ${acct}
+      and fetched_at >= ${before} and fetched_at < ${at(NEXT, "01:00")}`;
     expect(day.max).toBe(NEXT);
     await routine("00:10", "run_daily_learning", {}, NEXT);
     const [learnRun] = await db()<{ slot: Date }[]>`select slot from cycle_runs where brand_id = ${brand} and routine = 'learning'`;
@@ -496,6 +502,7 @@ describe("a Manila day", () => {
     // the first two 10 PM calls arrive at the same moment, on a plan nothing has been sent for yet (two overlapping
     // deliveries of one routine): a genuine race, in which exactly one call sends each action, once
     await setNow(at(D, "22:00"));
+    await syncStructure(brand, acct); await syncInsights(brand, acct);
     const [x, y] = await Promise.all([rpc(duet, "run_cutoff"), rpc(duet, "run_cutoff")]);
     expect(x.result?.isError).toBeFalsy();
     expect(y.result?.isError).toBeFalsy();
@@ -575,6 +582,7 @@ describe("a Manila day", () => {
     }));
 
     await setNow(at(D, "22:00"));
+    await syncStructure(brand, acct); await syncInsights(brand, acct);
     const cutoff = rpc(duet, "run_cutoff");
     const waiting = async (sql: string) => (await db().unsafe<{ n: number }[]>(sql))[0].n > 0;
     await until("the cutoff to wait inside its closing step, holding the cycle lock", () => waiting(

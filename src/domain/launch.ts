@@ -1,4 +1,5 @@
 import { withSystem, type Db } from "@/lib/db";
+import { clockOf } from "@/lib/clock";
 import { jsonSafe } from "@/lib/json";
 import { formatMoney } from "@/lib/money";
 import { MetaApiError } from "@/meta/errors";
@@ -447,7 +448,7 @@ export async function activateLaunch(proposalId: string, actor: Actor, factory: 
       budgetOwnerMetaId: null,
       currency: l.currency!,
       dailyDeltaMinor: l.daily_budget_minor!,
-      accountDate: accountLocalDate(ctx!.timezone),
+      accountDate: accountLocalDate(ctx!.timezone, await clockOf(tx)),
       policy,
       isExperiment: !!l.experiment_id,
     });

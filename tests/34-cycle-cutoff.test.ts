@@ -1,6 +1,6 @@
 import { beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { db, drain, DemoAdapter, sys } from "./helpers";
-import { at, countingFactory, cycleBrand, cycleSeed, setNow } from "./cycle-helpers";
+import { at, countingFactory, cycleBrand, cycleSeed, setNow, stampSync } from "./cycle-helpers";
 import { makeDemoVideo } from "@/demo/seed";
 import type { DemoIds } from "@/demo/seed";
 import { FixtureDriveClient } from "@/drive/fixture";
@@ -73,12 +73,8 @@ async function resetMeta() {
   }
   // the re-sync above is our own reset, not a person's edit on Meta
   await db()`update meta_objects set manual_override_until = null, pause_reason = null where brand_id = ${brand}`;
-  // fresh data for both clocks the guards use: the wall clock (executor, executeFolderBatch; syncs stamp the
-  // wall clock too) and the simulated 10 PM (the launch approval checks). See the fix-round-1 report, item 4.
-  for (const kind of ["structure", "insights"]) {
-    await db()`insert into sync_state (brand_id, ad_account_meta_id, kind, last_success_at) values (${brand}, ${acct}, ${kind}, greatest(now(), ${TEN}))
-      on conflict (brand_id, ad_account_meta_id, kind) do update set last_success_at = excluded.last_success_at`;
-  }
+  // fresh data for the 10 PM cutoff, on the application clock the guards read
+  await stampSync(brand, acct, at(D, "21:30"));
 }
 
 const plans = () => sys((tx) => currentPlans(tx, brand, D));

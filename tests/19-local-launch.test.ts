@@ -14,6 +14,7 @@ import { localDate, addDaysLocal } from "@/domain/slots";
 import { approvalSummary, approveFolderBatch, chooseCover, createFolderBatch, saveFolderSettings, saveItemCopy, setExcluded, rescanRemembered, type FolderSettings } from "@/launch/batch";
 import { setDriveDesktopForTests } from "@/launch/sources";
 import { putObject } from "@/media/storage";
+import { syncInsights, syncStructure } from "@/domain/sync";
 
 /**
  * Launch from folder against the simulated Drive and simulated Meta (APP_ENV=demo). No money moves:
@@ -311,7 +312,11 @@ describe("recovery", () => {
     const b = await batch(batchId);
     await sys((tx) => approveFolderBatch(tx, ids.brands.masterclass, batchId, b.version, owner));
     const adsBefore = (await demoObjs("ad")).length;
-    await db()`insert into sim_clock (id, offset_ms) values (1, ${3 * 86_400_000}) on conflict (id) do update set offset_ms = ${3 * 86_400_000}`;
+    // the Mac wakes 5 minutes after the approved start, while the approval (valid until a day after the start) still holds
+    const s0 = await settings();
+    const missedBy = new Date(`${s0.startDate}T${s0.startTime}:00+08:00`).getTime() - Date.now() + 5 * 60_000;
+    await db()`insert into sim_clock (id, offset_ms) values (1, ${missedBy}) on conflict (id) do update set offset_ms = ${missedBy}`;
+    await syncStructure(ids.brands.masterclass, "act_demo_ph"); await syncInsights(ids.brands.masterclass, "act_demo_ph");
     await drain(undefined, 10, ["launch_batch_execute"]);
     await db()`delete from sim_clock`;
     expect((await batch(batchId)).status).toBe("awaiting_approval");

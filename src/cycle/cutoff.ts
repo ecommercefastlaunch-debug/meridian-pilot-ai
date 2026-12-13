@@ -381,7 +381,7 @@ async function runChange(c: RunCtx, a: PlanActionRow, markSent: () => void): Pro
     throw made.error;
   }
   const p = made.proposal;
-  if (p.status === "executed") return settle(a, { status: "executed", reason: null, proposalId: p.id, receipt: receiptOf(a, p, "executed", "Already executed") });
+  if (p.status === "executed") return settle(a, { status: "executed", reason: null, proposalId: p.id, receipt: receiptOf(c, a, p, "executed", "Already executed") });
   if (p.status !== "approved") return settle(a, { status: "skipped", reason: p.status_reason ?? `The proposal is ${p.status}`, proposalId: p.id });
 
   const stopAgain = await stopReason(c.brandId, c.plan.adAccountMetaId, c.auth.id, c.now);
@@ -390,12 +390,12 @@ async function runChange(c: RunCtx, a: PlanActionRow, markSent: () => void): Pro
   const outcome = await executeProposal(p.id, { kind: "agent", id: "cycle" }, c.factory);
   const after = (await withSystem((tx) => getProposal(tx, p.id)))!;
   const f = fromOutcome(outcome);
-  await settle(a, { ...f, proposalId: p.id, receipt: receiptOf(a, after, outcome.status, outcome.detail) });
+  await settle(a, { ...f, proposalId: p.id, receipt: receiptOf(c, a, after, outcome.status, outcome.detail) });
   if (f.status === "executed") await decide(c, a, p.id, null);
 }
 
-function receiptOf(a: PlanActionRow, p: ProposalRow, outcome: string, detail: string): Record<string, unknown> {
-  return { proposal_id: p.id, outcome, detail, meta_id: a.metaId, level: a.level, readback: p.result ?? null, at: new Date().toISOString() };
+function receiptOf(c: RunCtx, a: PlanActionRow, p: ProposalRow, outcome: string, detail: string): Record<string, unknown> {
+  return { proposal_id: p.id, outcome, detail, meta_id: a.metaId, level: a.level, readback: p.result ?? null, at: c.now.toISOString() };
 }
 
 async function runLaunch(c: RunCtx, a: PlanActionRow, markSent: () => void): Promise<void> {
@@ -417,7 +417,7 @@ async function runLaunch(c: RunCtx, a: PlanActionRow, markSent: () => void): Pro
     const [it] = await withSystem((tx) => tx<{ campaign_meta_id: string | null; adset_meta_id: string | null; ad_meta_id: string | null; status: string; slot_start: Date | null }[]>`
       select campaign_meta_id, adset_meta_id, ad_meta_id, status, slot_start from schedule_items where batch_id = ${b.id} order by created_at limit 1`);
     return { proposal_id: b.proposal_id, test_id: t.id, batch_id: b.id, campaign: it?.campaign_meta_id ?? null, adset: it?.adset_meta_id ?? null, ad: it?.ad_meta_id ?? null,
-      item_status: it?.status ?? null, start: it?.slot_start?.toISOString() ?? null, outcome, detail, at: new Date().toISOString() };
+      item_status: it?.status ?? null, start: it?.slot_start?.toISOString() ?? null, outcome, detail, at: c.now.toISOString() };
   };
   if (["scheduled", "partially_failed"].includes(b.status)) return settle(a, { status: "executed", reason: null, proposalId: b.proposal_id, receipt: await receipt(b.status, "Already sent") });
   if (!["approved", "scheduling"].includes(b.status)) return settle(a, { status: "skipped", reason: `The launch is ${b.status}`, proposalId: b.proposal_id });
@@ -485,7 +485,7 @@ async function recordCycleDecision(c: RunCtx, a: PlanActionRow, proposalId: stri
       brandId: c.brandId, key: `cycle:${a.id}`, kind: DECISION_KIND[a.kind] ?? "no_action", adAccountId: c.plan.adAccountMetaId, campaignMetaId: a.campaignMetaId, adsetMetaId: a.adsetMetaId,
       postId: a.postId, testId, rationale: a.reason ?? a.kind, evidence: { ...(a.evidence ?? {}), plan_id: c.plan.id, plan_version: c.plan.version, move_id: a.moveId },
       oldValue: a.previous, newValue: a.proposed, budgetChangeMinor: a.spendImpactMinor, currency: c.plan.currency, ruleRef: `cycle:${a.moveId ?? a.kind}`,
-      policyVersion: c.plan.policyVersionId, source: "loop", status: "executed", proposalId, nextEvaluationAt: new Date(c.now.getTime() + s.conversionLagHours * 3_600_000),
+      policyVersion: c.plan.policyVersionId, source: "loop", status: "executed", proposalId, nextEvaluationAt: new Date(c.now.getTime() + s.conversionLagHours * 3_600_000), createdAt: c.now,
     });
   });
 }

@@ -2,6 +2,7 @@ import { readFileSync } from "node:fs";
 import path from "node:path";
 import { beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { db, drain, freshDemo, sys } from "./helpers";
+import { stampSync } from "./cycle-helpers";
 import type { DemoIds } from "@/demo/seed";
 import { withBrandScope } from "@/lib/db";
 import { localDate, addDaysLocal } from "@/domain/slots";
@@ -268,6 +269,7 @@ describe("audience tests", () => {
     // Meta finishes filling it two hours later
     await db()`insert into sim_clock (id, offset_ms) values (1, ${3 * 3_600_000}) on conflict (id) do update set offset_ms = ${3 * 3_600_000}`;
     try {
+      await stampSync(ids.brands.masterclass, "act_demo_ph", new Date(Date.now() + 3 * 3_600_000)); // a refresh ran after the clock moved
       await db()`update jobs set run_after = now() where kind = 'launch_batch_execute' and status = 'queued'`;
       await drain(undefined, 5, ["launch_batch_execute"]);
       expect((await batchRow(id)).status).toBe("scheduled");

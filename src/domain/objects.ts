@@ -1,4 +1,5 @@
 import type { Db } from "@/lib/db";
+import { clockOf } from "@/lib/clock";
 import { hashObject } from "@/lib/crypto";
 import { jsonSafe } from "@/lib/json";
 import type { MetaObjectSnapshot } from "@/meta/types";
@@ -55,7 +56,8 @@ export type SyncOrigin = { kind: "sync" } | { kind: "own_write"; proposalId: str
  *   - a status change to PAUSED records pause_reason 'human' (never auto-resumed)
  *   - DISAPPROVED records 'rejected'; WITH_ISSUES records 'restricted'
  */
-export async function applySnapshot(db: Db, brandId: string, s: MetaObjectSnapshot, origin: SyncOrigin): Promise<{ changed: boolean; external: boolean }> {
+export async function applySnapshot(db: Db, brandId: string, s: MetaObjectSnapshot, origin: SyncOrigin, at?: Date): Promise<{ changed: boolean; external: boolean }> {
+  const now = await clockOf(db, at);
   const hash = stateHash(s);
   const prev = await getStoredObject(db, s.metaId);
   const isBudgetOwner = (s.level === "campaign" || s.level === "adset") && (s.dailyBudgetMinor !== null || s.lifetimeBudgetMinor !== null);
@@ -79,7 +81,7 @@ export async function applySnapshot(db: Db, brandId: string, s: MetaObjectSnapsh
         ${s.effectiveStatus}, ${s.dailyBudgetMinor}, ${s.lifetimeBudgetMinor}, ${s.budgetRemainingMinor ?? null}, ${s.spendCapMinor ?? null}, ${isBudgetOwner},
         ${s.bidStrategy ?? null}, ${s.optimizationGoal ?? null}, ${s.conversionEvent ?? null}, ${s.specialAdCategories ?? []}, ${json(s.placements ?? {})},
         ${s.startTime ?? null}, ${s.endTime ?? null}, ${json(s.reviewFeedback)}, ${json(s.issuesInfo)}, ${s.pageMetaId ?? null}, ${s.linkUrl ?? null},
-        ${pauseReason}, ${hash}, ${s.updatedTime ?? null}, now(), ${origin.kind === "own_write" ? "managed" : "monitor_only"},
+        ${pauseReason}, ${hash}, ${s.updatedTime ?? null}, ${now}, ${origin.kind === "own_write" ? "managed" : "monitor_only"},
         ${s.creativeMetaId ?? null}, ${s.createdTime ?? null})`;
     return { changed: true, external: false };
   }
@@ -92,10 +94,10 @@ export async function applySnapshot(db: Db, brandId: string, s: MetaObjectSnapsh
       special_ad_categories = ${s.specialAdCategories ?? []}, placements = ${json(s.placements ?? {})}, start_time = ${s.startTime ?? null}, end_time = ${s.endTime ?? null},
       review_feedback = ${json(s.reviewFeedback)}, issues_info = ${json(s.issuesInfo)}, page_meta_id = coalesce(${s.pageMetaId ?? null}, page_meta_id),
       link_url = coalesce(${s.linkUrl ?? null}, link_url), pause_reason = ${pauseReason}, state_hash = ${hash}, meta_updated_time = ${s.updatedTime ?? null},
-      last_synced_at = now(),
+      last_synced_at = ${now},
       creative_meta_id = coalesce(${s.creativeMetaId ?? null}, creative_meta_id), meta_created_time = coalesce(${s.createdTime ?? null}, meta_created_time),
       local_version = local_version + ${changed ? 1 : 0},
-      manual_override_until = case when ${external} and management = 'managed' then now() + interval '7 days' else manual_override_until end,
+      manual_override_until = case when ${external} and management = 'managed' then ${now}::timestamptz + interval '7 days' else manual_override_until end,
       manual_override_note = case when ${external} and management = 'managed' then 'Edited outside this app; automation respects the edit until released' else manual_override_note end
     where id = ${prev.id}`;
   if (statusChanged && s.level === "ad")

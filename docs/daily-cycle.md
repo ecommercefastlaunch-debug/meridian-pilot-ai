@@ -307,13 +307,6 @@ account, no spend.
 
 ## Known limits of the demo
 
-- In the demo, the app's own clock can be moved (the simulated clock). The send step's "is the data fresh"
-  check still reads the real clock, and syncs stamp the real clock. So in the demo, a data-age check can
-  pass that would fail in simulated time. Production is not affected: there both clocks are the real clock.
-  The full-day test runs on a simulated day before today, so both checks see the data the day's refreshes
-  just read; the checks themselves are unchanged.
-- For the same reason, in the demo a budget increase's reservation is dated by the real clock's Manila
-  date. A test launch is dated by its start in the account's time zone.
 - The media-buyer guidance (`skill_versions`) is one set for the whole installation, not one per tenant: a
   version promoted by one workspace admin is used by every brand's noon plan. With a single tenant (RD's
   setup) this changes nothing; a second tenant would share it.

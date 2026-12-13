@@ -1,4 +1,5 @@
 import { withSystem, type Db } from "@/lib/db";
+import { clockOf } from "@/lib/clock";
 import { jsonSafe } from "@/lib/json";
 import { log } from "@/lib/log";
 import { formatMoney } from "@/lib/money";
@@ -106,20 +107,21 @@ export async function executeProposal(proposalId: string, actor: Actor, factory:
     const target = p.target_meta_id ? await getStoredObject(tx, p.target_meta_id) : null;
     if (!target) return { done: await finish(tx, p, "failed", "Target object is not in the local mirror") };
     if (target.brand_id !== p.brand_id) return { done: await finish(tx, p, "blocked", "Target belongs to another brand") };
-    const policy = await effectivePolicy(tx, p.brand_id, adAccountId, target.campaign_meta_id);
+    const now = await clockOf(tx);
+    const policy = await effectivePolicy(tx, p.brand_id, adAccountId, target.campaign_meta_id, now);
 
     const current = await currentInputHash(tx, p, adAccountId);
     if (current.hash !== p.input_hash) {
       return { done: await finish(tx, p, "expired", "Inputs changed since the proposal was made (object edited or policy changed). Approvals do not carry over.") };
     }
-    const approved = p.status === "approved" && (await hasValidApproval(tx, p));
+    const approved = p.status === "approved" && (await hasValidApproval(tx, p, now));
     if (p.status === "approved" && !approved) return { done: await finish(tx, p, "expired", "Approval expired or no longer matches this version") };
 
     const auth = authorize(policy, p.action, actor, approved);
     if (auth.decision === "blocked") return { done: await finish(tx, p, "blocked", auth.reason, [auth.reason]) };
     if (auth.decision === "needs_approval") return { done: { status: "needs_approval", detail: auth.reason } as ExecOutcome };
 
-    const reasons = await preflight(tx, { ctx, action: p.action, actor, policy, target });
+    const reasons = await preflight(tx, { ctx, action: p.action, actor, policy, target, now });
     if (reasons.length) return { done: await finish(tx, p, "blocked", reasons.join("; "), reasons) };
 
     let reserved = false;
@@ -135,9 +137,9 @@ export async function executeProposal(proposalId: string, actor: Actor, factory:
           campaignMetaId: target.campaign_meta_id,
           currency: ctx!.currency!,
           dailyDeltaMinor: delta,
-          accountDate: accountLocalDate(ctx!.timezone),
+          accountDate: accountLocalDate(ctx!.timezone, now),
           policy,
-        });
+        }, now);
         if (!r.ok) return { done: await finish(tx, p, "blocked", r.reason, [r.reason]) };
         reserved = true;
       }
@@ -208,7 +210,7 @@ async function readBackAndFinish(adapter: MetaAdapter, p: ProposalRow, target: S
     }
     if (p.action === "resume" || p.action === "activate") await tx`update meta_objects set pause_reason = null where meta_id = ${target.meta_id}`;
     if (reserved) await settleReservation(tx, p.id, "committed");
-    await tx`update proposals set status = 'executed', executed_at = now(), result = ${tx.json(jsonSafe({ status: snap.status, effective_status: snap.effectiveStatus, daily_budget_minor: snap.dailyBudgetMinor }) as never)} where id = ${p.id}`;
+    await tx`update proposals set status = 'executed', executed_at = ${await clockOf(tx)}, result = ${tx.json(jsonSafe({ status: snap.status, effective_status: snap.effectiveStatus, daily_budget_minor: snap.dailyBudgetMinor }) as never)} where id = ${p.id}`;
     await audit(tx, {
       brandId: p.brand_id,
       actor: actorKey(actor),

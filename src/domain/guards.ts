@@ -1,4 +1,5 @@
 import type { Db } from "@/lib/db";
+import { clockOf } from "@/lib/clock";
 import type { Action, Actor, EffectivePolicy } from "./policy";
 import { POSITIVE_SPEND_ACTIONS } from "./policy";
 import type { StoredObject } from "./objects";
@@ -60,7 +61,7 @@ export interface PreflightInput {
  * These apply to humans and agents alike unless noted.
  */
 export async function preflight(db: Db, i: PreflightInput): Promise<string[]> {
-  const now = i.now ?? new Date();
+  const now = await clockOf(db, i.now);
   const reasons: string[] = [];
   const isAgent = i.actor.kind !== "user";
   const positive = POSITIVE_SPEND_ACTIONS.has(i.action);

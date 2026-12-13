@@ -12,6 +12,7 @@ import { advanceTests, judge, refreshCandidates, rankedCandidates, slotView, sta
 import { runCycle, acquireLease } from "@/autopilot/loop";
 import { thresholds } from "@/autopilot/economics";
 import { advanceSimClock, appNow } from "@/lib/clock";
+import { syncInsights, syncStructure } from "@/domain/sync";
 import { localDate, localTime, addDaysLocal } from "@/domain/slots";
 
 /**
@@ -198,6 +199,7 @@ describe("the Autopilot cycle over simulated days (no money moves)", () => {
     // I9: keep the promotion out of the last hour before Manila midnight, so the review five days later
     // lands on the same simulated date whatever time of day the suite runs
     if (localTime("Asia/Manila", await now()) >= "23:00") await advanceSimClock(db(), 2 * H);
+    await syncStructure(brand, "act_demo_ph"); await syncInsights(brand, "act_demo_ph");
     const t0 = await today();
     for (const d of [3, 2, 1]) {
       const date = addDaysLocal(t0, -d);

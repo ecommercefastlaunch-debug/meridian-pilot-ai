@@ -89,9 +89,9 @@ export async function saveCycleAuthorization(tx: Db, brandId: string, i: CycleAu
 
   const [row] = await tx<{ id: string }[]>`
     insert into cycle_authorizations (brand_id, ad_account_meta_id, actions, campaign_ids, daily_budget_minor, currency, stop_cpp_minor, stop_cpp_days,
-      stop_roas_bp, expires_at, policy_version_id, approved_by)
+      stop_roas_bp, expires_at, policy_version_id, approved_by, created_at)
     values (${brandId}, ${i.adAccountId}, ${i.actions}, ${i.campaignIds}, ${i.dailyBudgetMinor}, ${i.currency}, ${i.stopCppMinor}, ${i.stopCppDays},
-      ${i.stopRoasBp}, ${i.expiresAt}, ${accountVersion.id}, ${user.id})
+      ${i.stopRoasBp}, ${i.expiresAt}, ${accountVersion.id}, ${user.id}, ${now})
     returning id`;
 
   // the brand envelope is the sum over this brand's active authorizations in this currency (including the new one)

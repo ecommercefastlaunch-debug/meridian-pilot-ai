@@ -68,6 +68,14 @@ export async function setNow(d: Date): Promise<void> {
   await advanceSimClock(db(), d.getTime() - Date.now());
 }
 
+/** Records a successful structure and insights sync of the account at `when` (what a refresh at that time leaves behind). */
+export async function stampSync(brand: string, acct: string, when: Date): Promise<void> {
+  for (const kind of ["structure", "insights"]) {
+    await db()`insert into sync_state (brand_id, ad_account_meta_id, kind, last_success_at) values (${brand}, ${acct}, ${kind}, ${when})
+      on conflict (brand_id, ad_account_meta_id, kind) do update set last_success_at = excluded.last_success_at`;
+  }
+}
+
 /**
  * Seeding for evidence and plans: ad sets in the local mirror, daily insights and discovery tests, so
  * allowedMoves returns real moves. Demo data only; nothing here reads or writes Meta.
