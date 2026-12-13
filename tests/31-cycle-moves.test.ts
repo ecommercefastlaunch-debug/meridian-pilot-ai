@@ -4,7 +4,7 @@ import { allowedMoves, CONFIRM_RESERVE, NEEDS_BASELINE, type BaselineWindow, typ
 import type { IncreaseStatus } from "@/cycle/increases";
 import type { CycleAction } from "@/cycle/authorization";
 import { endDateLine } from "@/ui/cycle/labels";
-import { earliestStart } from "@/cycle/calendar";
+import { calendarFrom, earliestStart } from "@/cycle/calendar";
 import { manilaDate } from "@/cycle/clock";
 
 /** Major units (PHP, USD) to minor units. */
@@ -156,6 +156,29 @@ describe("allowed moves and the profit rule", () => {
       expect(r.nextUp).toEqual([]);
       expect(r.holds.some((h) => /new test\(s\) are offered/.test(h.reason))).toBe(false);
     }
+  });
+
+  it("a last day saved to the second (as Setup saves 11:59:59 PM) caps the end at that whole minute, inside the authorization", () => {
+    const last = new Date(START.getTime() + 4 * 86_400_000 + 89 * 60_000 + 59_000);
+    const floored = new Date(START.getTime() + 4 * 86_400_000 + 89 * 60_000);
+    const cal = calendarFrom(START, { dailyMinor: m(300), testMaxDays: 5, maxSpendCapMinor: m(1200), authorizationExpiresAt: last, conversionLagHours: 72 });
+    expect("blocked" in cal ? null : [cal.endAt, cal.days]).toEqual([floored, 5]);
+    const r = allowedMoves(input({ candidates: cands(1), authorizationExpiresAt: last }));
+    expect(r.moves[0].proposed.endAt).toBe(floored.toISOString());
+    // an end the test's own days give is left as it is
+    const full = calendarFrom(START, { dailyMinor: m(300), testMaxDays: 5, maxSpendCapMinor: null, authorizationExpiresAt: new Date(START.getTime() + 30 * 86_400_000 + 1_000), conversionLagHours: 72 });
+    expect("blocked" in full ? null : full.endAt).toEqual(new Date(START.getTime() + 5 * 86_400_000));
+  });
+
+  it("with no slot open today, a blocked calendar still lists nothing for tomorrow and says why", () => {
+    for (const exp of [null, new Date(START.getTime() + 2 * 86_400_000)]) {
+      const r = allowedMoves(input({ candidates: cands(3), committed: 1000, authorizationExpiresAt: exp }));
+      expect(r.moves).toEqual([]);
+      expect(r.nextUp).toEqual([]);
+      expect(r.holds.some((h) => h.subject === "Testing" && h.category === "authority")).toBe(true);
+    }
+    // the same with a last day far enough away lists them
+    expect(allowedMoves(input({ candidates: cands(3), committed: 1000 })).nextUp.map((n) => n.rank)).toEqual([1, 2, 3]);
   });
 
   it("wrong currency gives no tests", () => {

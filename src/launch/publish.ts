@@ -155,9 +155,9 @@ export async function executeFolderBatch(batchId: string, version: number, facto
 
     let activated = false;
     const problems = [...res.problems];
-    // the paused read-back (budget, start, end, status, targeting) did not match what was approved: nothing is switched on,
-    // and the batch fails saying why, never reported as scheduled (the drafts stay paused on Meta for correction)
-    if (activationEnabled() && problems.length) return await failBatch(batch, p, items, `Read-back before switching on did not match: ${problems.join(", ")}. Nothing was switched on.`, false, res, adapter);
+    // part of the batch was not created, or the paused read-back (budget, start, end, status, targeting) did not match what was
+    // approved: nothing is switched on, and the batch fails saying which, never reported as scheduled (the drafts stay paused)
+    if (activationEnabled() && problems.length) return await failBatch(batch, p, items, `${notSwitchedOn(problems, res)} Nothing was switched on.`, false, res, adapter);
     if (activationEnabled() && problems.length === 0) {
       switchingOn = true;
       // ads first, then the ad set and campaign we created. Meta holds delivery until the start time.
@@ -284,6 +284,23 @@ async function failBatch(batch: BatchCtx["batch"], p: ProposalRow, items: BatchC
     await raiseAlert(tx, { brandId: batch.brand_id, severity: pausedBack ? "warning" : "critical", kind: "launch_failed", title: "Meta did not accept a launch batch", body: message, dedupeKey: `launch_failed:${batch.id}:${batch.version}`, link: `/b/${batch.brand_id}/creatives/launch/${batch.id}` });
   });
   return lost ? { status: "failed", detail: message, ambiguous: true } : { status: "failed", detail: message };
+}
+
+const NOT_CREATED = "an ad set was not created";
+
+/**
+ * Why a batch is not switched on, in true words: what Meta did not create (with each refused ad's own error) is named apart
+ * from what was created but read back differently, the first real problem first.
+ */
+function notSwitchedOn(problems: string[], res: SharedResult): string {
+  const created = problems.filter((x) => x.startsWith(NOT_CREATED));
+  const readBack = problems.filter((x) => !x.startsWith(NOT_CREATED));
+  const adErrors = Object.values(res.ads).filter((r) => !r.ok && r.error).map((r) => r.error!);
+  const parts: string[] = [];
+  if (created.length) parts.push(`Not everything was created on Meta: ${created.join(", ")}`);
+  if (adErrors.length) parts.push(`Meta did not accept ${adErrors.length} ad(s): ${adErrors.join("; ")}`);
+  if (readBack.length) parts.push(`Read-back before switching on did not match: ${readBack.join(", ")}`);
+  return parts.map((x) => (/[.!?]$/.test(x) ? x : `${x}.`)).join(" ");
 }
 
 /** New daily spend this batch adds: one budget per new ad set (rows in the same ad set share it). */

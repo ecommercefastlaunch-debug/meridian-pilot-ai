@@ -9,7 +9,7 @@ import { localTime } from "@/domain/slots";
 import { activeAuthorization } from "./authorization";
 import { MANILA, manilaAt, manilaDate, reviewClose, slotFor } from "./clock";
 import { decisionEvidence, type DecisionEvidence, type EvidenceMove } from "./evidence";
-import { calendarFrom, earliestStart, maxCommitment, MIN_START_LEAD_MINUTES, withCalendarSentence } from "./calendar";
+import { calendarFrom, earliestStart, launchReason, maxCommitment, withCalendarSentence } from "./calendar";
 import { getSettings } from "@/autopilot/settings";
 import { expireStalePlans } from "./expire";
 import { cycleLock } from "./invalidate";
@@ -118,7 +118,7 @@ export const NOT_ALLOWED = "Not an allowed move today";
 export const FUNDING_MISSING = "Its funding action was not included";
 export const DISAPPROVED_TODAY = "You disapproved this today.";
 const ALREADY_SUBMITTED = "Today's plan for this account was already submitted.";
-export const START_TOO_EARLY = "A test cannot start before 10:15 PM, after tonight's 10:00 PM run";
+export const START_TOO_EARLY = "A test cannot start before 10:30 PM, 30 minutes after tonight's 10:00 PM run";
 const NOT_OPEN = "This plan is no longer open for review";
 const SUPERSEDED = "A newer version of this plan exists; review that one.";
 const DEFAULT_DATA_AGE_MINUTES = 180;
@@ -447,9 +447,9 @@ export async function editAction(tx: Db, brandId: string, user: User, actionId: 
   if (change.startAt !== undefined) {
     if (action.kind !== "launch_test") throw new UserError("Only a new test can have a start time");
     if (change.startAt && change.startAt <= now) throw new UserError("Pick a start time in the future");
-    // the plan's 10:00 PM run sends it, at least MIN_START_LEAD_MINUTES before its start: an earlier start could never run
-    const earliest = new Date(manilaAt(plan.cycleDate, "22:00").getTime() + MIN_START_LEAD_MINUTES * 60_000);
-    if (change.startAt && change.startAt < earliest) throw new UserError(START_TOO_EARLY);
+    // the plan's 10:00 PM run sends it at least MIN_START_LEAD_MINUTES before its start, at whatever minute it reaches it: the
+    // earliest start that run can reliably keep is the plan day's earliest slot, so nothing earlier is accepted
+    if (change.startAt && change.startAt < earliestStart(plan.cycleDate)) throw new UserError(START_TOO_EARLY);
     const auth = await activeAuthorization(tx, brandId, plan.adAccountMetaId, now);
     if (!auth) throw new UserError("This account has no standing authorization");
     // a later start never stretches the owner's grant: the test must start while the authorization still lasts (M7)
@@ -473,8 +473,15 @@ export async function editAction(tx: Db, brandId: string, user: User, actionId: 
   }
   let reason = action.reason;
   if (action.kind === "launch_test" && cal.endAt && startAt && cal.maxCommitmentMinor !== null) {
-    // the reason the owner reviews states the same calendar as the card's line: rewritten with the noon move's own builder
-    reason = withCalendarSentence(action.reason, { startAt, endAt: cal.endAt, maxCommitmentMinor: cal.maxCommitmentMinor }, plan.currency ?? "");
+    // the reason the owner reviews is rebuilt whole by the noon move's own builder from the action's values (its daily amount
+    // and calendar), so it states the same figures as the card's line; one stored without the parts keeps its text up to the
+    // calendar sentence, which is rewritten
+    const ev = action.evidence ?? {};
+    const name = (action.proposed ?? {}).name;
+    const c = { startAt, endAt: cal.endAt, maxCommitmentMinor: cal.maxCommitmentMinor };
+    reason = typeof ev.why === "string" && typeof ev.rank === "number" && typeof name === "string" && daily !== null
+      ? launchReason({ name, dailyMinor: daily, rank: ev.rank, why: ev.why }, c, plan.currency ?? "")
+      : withCalendarSentence(action.reason, c, plan.currency ?? "");
   }
   if (action.kind === "launch_test" && cal.endAt) {
     // the action's own copy of what it was offered stays in step with its columns

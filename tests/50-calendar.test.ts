@@ -207,8 +207,11 @@ describe("the cutoff sends the stored calendar and never moves a start", () => {
   });
 
   it("a test whose window would outlive the authorization ends on its last day", async () => {
+    // the last day as Setup saves it (the day's 24:00 Manila less one second); the test ends at that day's 11:59 PM, a whole
+    // minute the account's settings hold exactly
+    const setupLast = new Date(at("2026-12-16", "24:00").getTime() - 1000);
     const last = at("2026-12-16", "23:59");
-    await sys((tx) => saveCycleAuthorization(tx, brand, { ...baseAuthorization(acct), expiresAt: last }, owner));
+    await sys((tx) => saveCycleAuthorization(tx, brand, { ...baseAuthorization(acct), expiresAt: setupLast }, owner));
     try {
       const a = await plannedLaunch();
       expect(a).toMatchObject({ endAt: last, maxCommitmentMinor: PHP(1200) });
@@ -302,16 +305,36 @@ describe("the reviewed card states one calendar", () => {
     const v3 = await sys((tx) => editAction(tx, brand, owner, b.id, { dailyBudgetMinor: PHP(200) }, at(DAY, "20:35")));
     const [c] = (await sys((tx) => currentPlans(tx, brand, DAY))).find((p) => p.id === v3.id)!.actions;
     expect(c.reason!.endsWith(" At most PHP 1,000.00.")).toBe(true);
+    // every amount the reason states is the stored action's: its daily amount and the most it can spend, nothing from noon
+    expect(c.reason!.match(/PHP [\d,]+\.\d{2}/g)).toEqual(["PHP 200.00", "PHP 1,000.00"]);
+    expect([c.proposed?.dailyBudgetMinor, c.maxCommitmentMinor]).toEqual(["20000", PHP(1000)]);
     expect(c.reason!.endsWith(` ${sentence(c)}`)).toBe(true);
     expect(c.reason!.match(/Starts /g)?.length).toBe(1); // the old sentence was replaced, not kept beside the new one
   });
 
-  it("an owner cannot start a test before 10:15 PM of the plan's day", async () => {
+  it("an owner cannot start a test before 10:30 PM of the plan's day, its earliest slot", async () => {
     const a = await plannedLaunch("2026-12-30");
-    await expect(sys((tx) => editAction(tx, brand, owner, a.id, { startAt: at("2026-12-30", "22:10") }, at("2026-12-30", "20:30")))).rejects.toThrow(START_TOO_EARLY);
-    expect(START_TOO_EARLY).toBe("A test cannot start before 10:15 PM, after tonight's 10:00 PM run");
-    // 10:15 PM itself is allowed
-    await expect(sys((tx) => editAction(tx, brand, owner, a.id, { startAt: at("2026-12-30", "22:15") }, at("2026-12-30", "20:30")))).resolves.toBeTruthy();
+    for (const hhmm of ["22:10", "22:15", "22:29"]) {
+      await expect(sys((tx) => editAction(tx, brand, owner, a.id, { startAt: at("2026-12-30", hhmm) }, at("2026-12-30", "20:30")))).rejects.toThrow(START_TOO_EARLY);
+    }
+    expect(START_TOO_EARLY).toBe("A test cannot start before 10:30 PM, 30 minutes after tonight's 10:00 PM run");
+    // 10:30 PM itself is allowed
+    await expect(sys((tx) => editAction(tx, brand, owner, a.id, { startAt: at("2026-12-30", "22:30") }, at("2026-12-30", "20:30")))).resolves.toBeTruthy();
+  });
+
+  it("an owner's start edit under a last day saved to the second ends on that day's whole minute", async () => {
+    const day = "2027-01-01";
+    const setupLast = new Date(at("2027-01-05", "24:00").getTime() - 1000);
+    await sys((tx) => saveCycleAuthorization(tx, brand, { ...baseAuthorization(acct), expiresAt: setupLast }, owner));
+    try {
+      const a = await plannedLaunch(day);
+      expect(a.endAt).toEqual(at("2027-01-05", "23:59"));
+      const v2 = await sys((tx) => editAction(tx, brand, owner, a.id, { startAt: at("2027-01-01", "23:00") }, at(day, "20:30")));
+      const [b] = (await sys((tx) => currentPlans(tx, brand, day))).find((p) => p.id === v2.id)!.actions;
+      expect(b).toMatchObject({ startAt: at(day, "23:00"), endAt: at("2027-01-05", "23:59") });
+    } finally {
+      await sys((tx) => saveCycleAuthorization(tx, brand, baseAuthorization(acct), owner));
+    }
   });
 
   it("a per-test maximum of 0 is not set: the commitment is the days at the daily amount", () => {

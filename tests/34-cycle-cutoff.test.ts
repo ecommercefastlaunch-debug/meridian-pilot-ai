@@ -1061,6 +1061,26 @@ describe("fix wave (R31)", () => {
     }
   });
 
+  it("a PENDING launch deferred mid-dispatch is left alone by a late 18:00-slot refresh, and the next call in time sends it", async () => {
+    const launch = await launchMove();
+    await published([moveOf("pause", TEST), launch]); // never reviewed: the launch stays pending at its noon start (10:30 PM)
+    const lane = countingFactory({ fail: { [acct]: () => new LaneDeferred(`meta:${acct}`, Date.now() + 60_000, "Meta asked us to wait") } });
+    await cutoff(TEN, lane.factory);
+    const a = byMove(await actionsNow(), launch);
+    expect({ review: a.reviewStatus, exec: a.execStatus }).toEqual({ review: "pending", exec: "deferred" });
+    await setNow(at(D, "22:10"));
+    const r = await refreshData(brand, at(D, "22:10"), { caller: "test", factory: countingFactory().factory });
+    expect(r.flagged).toEqual([]);
+    const mid = byMove(await actionsNow(), launch);
+    expect({ review: mid.reviewStatus, exec: mid.execStatus }).toEqual({ review: "pending", exec: "deferred" });
+    const [t] = await db()<{ state: string }[]>`select state from discovery_tests where brand_id = ${brand} and idempotency_key = ${a.idempotencyKey}`;
+    expect(t.state).not.toBe("cancelled");
+    // 10:14 PM is still more than 15 minutes before 10:30 PM: Meta answers again and the pending launch is sent
+    await cutoff(at(D, "22:14"), countingFactory().factory);
+    const done = byMove(await actionsNow(), launch);
+    expect({ review: done.reviewStatus, exec: done.execStatus }).toEqual({ review: "pending", exec: "executed" });
+  });
+
   it("a launch deferred mid-dispatch survives an 18:00-slot refresh after 10 PM and the next cutoff call", async () => {
     const launch = await launchMove();
     const p = await published([moveOf("pause", TEST), launch]);

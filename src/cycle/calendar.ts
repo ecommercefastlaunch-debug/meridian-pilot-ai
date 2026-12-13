@@ -43,6 +43,15 @@ export function calendarSentence(c: { startAt: Date; endAt: Date; maxCommitmentM
   return `Starts ${manilaStamp(c.startAt)}, ends ${manilaStamp(c.endAt)} (Manila). At most ${formatMoney(c.maxCommitmentMinor, currency)}.`;
 }
 
+/**
+ * The whole reason of a launch: the creative, its daily amount, its rank and why, then the calendar sentence. The noon move
+ * and an owner's edit both build it here from the action's own values, so no amount in it can go stale after an edit.
+ */
+export function launchReason(r: { name: string; dailyMinor: bigint; rank: number; why: string }, c: { startAt: Date; endAt: Date; maxCommitmentMinor: bigint }, currency: string): string {
+  const why = r.why.trim();
+  return `Test ${r.name} at ${formatMoney(r.dailyMinor, currency)} a day (rank ${r.rank}): ${why}${/[.!?]$/.test(why) ? "" : "."} ${calendarSentence(c, currency)}`;
+}
+
 /** A launch's reason with its trailing calendar sentence rewritten from `c` (added when it has none). */
 export function withCalendarSentence(reason: string | null, c: { startAt: Date; endAt: Date; maxCommitmentMinor: bigint }, currency: string): string {
   const stamp = "[A-Z][a-z]{2} \\d{1,2}, \\d{1,2}:\\d{2} [AP]M";
@@ -51,15 +60,18 @@ export function withCalendarSentence(reason: string | null, c: { startAt: Date; 
 }
 
 /**
- * The calendar of a test starting at `startAt`: it ends after the test's days, or on the authorization's last day when that
- * comes first. An authorization with no last day cannot bound a test, and one that leaves fewer than MIN_TEST_DAYS cannot
+ * The calendar of a test starting at `startAt`: it ends after the test's days, or on the authorization's last day (floored to
+ * the minute) when that comes first. An authorization with no last day cannot bound a test, and one that leaves fewer than MIN_TEST_DAYS cannot
  * finish one: both are blocked with the reason. `maxSpendCapMinor` is the brand's per-test maximum, only when it is in the
  * account's currency (null otherwise; 0 is "not set").
  */
 export function calendarFrom(startAt: Date, i: { dailyMinor: bigint; testMaxDays: number; maxSpendCapMinor: bigint | null; authorizationExpiresAt: Date | null; conversionLagHours: number }): LaunchCalendar | { blocked: string } {
   if (i.authorizationExpiresAt === null) return { blocked: NO_LAST_DAY };
   const full = startAt.getTime() + i.testMaxDays * DAY;
-  const end = Math.min(full, i.authorizationExpiresAt.getTime());
+  // an end capped by the last day is floored to the whole minute (still inside the authorization; Setup saves 23:59:59), so
+  // the reviewed end is one the account's settings hold exactly, and what the owner reviews is what is sent
+  const last = i.authorizationExpiresAt.getTime();
+  const end = last < full ? Math.floor(last / 60_000) * 60_000 : full;
   if (end - startAt.getTime() < MIN_TEST_DAYS * DAY) return { blocked: TOO_CLOSE };
   const days = Math.ceil((end - startAt.getTime()) / DAY);
   return {

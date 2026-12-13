@@ -5,7 +5,7 @@ import { formatMoney } from "@/lib/money";
 import { bpOf, cashCeilingReason, overdelivered, testWindowDays } from "@/domain/budget";
 import type { CycleAction } from "./authorization";
 import { manilaDate } from "./clock";
-import { calendarFrom, calendarSentence, earliestStart, START_REASON } from "./calendar";
+import { calendarFrom, earliestStart, launchReason, START_REASON } from "./calendar";
 import { addDaysLocal, localDate } from "@/domain/slots";
 
 /**
@@ -761,12 +761,18 @@ export function allowedMoves(i: MovesInput): { moves: AllowedMove[]; holds: Hold
     // with no timing evidence (results are daily) every test starts at the earliest slot after tonight's run
     const cycleDate = manilaDate(i.now);
     const calendarHeld = new Set<string>();
+    // an input read from JSON without a last day (the skill's decision scenarios) has none: no launch, never an assumed one
+    const calendarAt = (start: Date) => calendarFrom(start, {
+      dailyMinor: testDaily, testMaxDays: i.testMaxDays, maxSpendCapMinor: i.testMaxSpendCapMinor, authorizationExpiresAt: i.authorizationExpiresAt ?? null, conversionLagHours: i.conversionLagHours,
+    });
+    // decided before any slot is looked at: a calendar the authorization blocks today blocks tomorrow's slot too, so nothing is
+    // listed as next up, even when no slot is open today
+    const todays = calendarAt(earliestStart(cycleDate));
+    const blocked = "blocked" in todays ? todays.blocked : null;
+    if (blocked && ranked.length && authorized.has("launch_test")) { calendarHeld.add(blocked); hold("Testing", "authority", blocked); }
     let offered = 0;
     for (const cd of picked) {
-      // an input read from JSON without a last day (the skill's decision scenarios) has none: no launch, never an assumed one
-      const cal = calendarFrom(cd.startAt ?? earliestStart(cycleDate), {
-        dailyMinor: testDaily, testMaxDays: i.testMaxDays, maxSpendCapMinor: i.testMaxSpendCapMinor, authorizationExpiresAt: i.authorizationExpiresAt ?? null, conversionLagHours: i.conversionLagHours,
-      });
+      const cal = calendarAt(cd.startAt ?? earliestStart(cycleDate));
       if ("blocked" in cal) {
         // the authorization cannot bound or finish a test: no launch is offered (once per reason)
         if (authorized.has("launch_test") && !calendarHeld.has(cal.blocked)) { calendarHeld.add(cal.blocked); hold("Testing", "authority", cal.blocked); }
@@ -784,15 +790,16 @@ export function allowedMoves(i: MovesInput): { moves: AllowedMove[]; holds: Hold
         },
         spendImpactMinor: testDaily, fundedBy: [],
         priority: PRIORITY.launch_test + cd.rank,
-        reason: `Test ${cd.name} at ${fmt(testDaily)} a day (rank ${cd.rank}): ${cd.why}${/[.!?]$/.test(cd.why) ? "" : "."} ${calendarSentence(cal, c)}`,
-        metrics: { rule: "test_slots", rank: cd.rank, ...ledger, days: cal.days, startReason: START_REASON },
+        reason: launchReason({ name: cd.name, dailyMinor: testDaily, rank: cd.rank, why: cd.why }, cal, c),
+        // name, rank and why are kept so an owner's edit rebuilds the whole reason with the same builder
+        metrics: { rule: "test_slots", rank: cd.rank, why: cd.why, ...ledger, days: cal.days, startReason: START_REASON },
       }, cd.name);
       if (launched) { chargeCash(testDaily, testDays); offered++; }
     }
     // the next ranked candidates, for tomorrow's earliest slot: listed only, no action and no reservation (decision 16). A
-    // calendar blocked by the authorization blocks tomorrow's slot the same way, so none is listed then
+    // calendar blocked by the authorization (today's slot, or a picked candidate's own start) blocks tomorrow's the same way
     const tomorrow = earliestStart(addDaysLocal(cycleDate, 1)).toISOString();
-    if (calendarHeld.size === 0) for (const cd of ranked.slice(picked.length, picked.length + NEXT_UP_MAX)) nextUp.push({ candidateKey: cd.key, name: cd.name, rank: cd.rank, earliestStartAt: tomorrow });
+    if (!blocked && calendarHeld.size === 0) for (const cd of ranked.slice(picked.length, picked.length + NEXT_UP_MAX)) nextUp.push({ candidateKey: cd.key, name: cd.name, rank: cd.rank, earliestStartAt: tomorrow });
     if (ranked.length > picked.length) {
       hold("Testing", "capacity", `${ranked.length - picked.length} more candidate(s) wait for a funded test slot: ${fmt(i.committedTestMinor)} of the ${fmt(allocation)} testing budget is committed${offered ? ` and ${offered} new test(s) are offered` : ""}; ${fmt(unassigned)} is left, less than one ${fmt(testDaily)} test.`);
     }

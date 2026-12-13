@@ -299,6 +299,25 @@ describe("a changed or missing source removes the launch", () => {
     expect(kept.state).not.toBe("cancelled");
     expect(kept.batch).not.toBe("cancelled");
     expect((await db()`select count(*)::int as n from budget_reservations where proposal_id = ${u.proposal_id} and status = 'held'`)[0].n).toBe(1);
+
+    // the test's state is unknown (an earlier attempt may have reached Meta): a failed retry never withdraws it, money stays held
+    const DAY3 = "2026-12-28";
+    const d = await planned("demo_page_rd_918", DAY3);
+    await cutoff(at(DAY3, "22:00"), lane().factory);
+    expect((await actionOf(d.id)).execStatus).toBe("deferred");
+    const w = await testOf(d.idempotencyKey);
+    const [l3] = await db()<{ launch_id: string; tenant_id: string }[]>`select b.launch_id, br.tenant_id from schedule_batches b join brands br on br.id = b.brand_id where b.id = ${w.batch_id}`;
+    // what makes a test unknown: an earlier attempt's write whose answer was lost (its campaign may be on Meta)
+    await db()`update discovery_tests set state = 'unknown', state_reason = 'seeded: an earlier attempt may be on Meta' where id = ${w.id}`;
+    await db()`insert into launch_steps (launch_id, brand_id, step_key, status, meta_id, client_ref) values (${l3.launch_id}, ${brand}, 'campaign', 'done', 'demo_c_unknown', 'seed')`;
+    await db()`insert into budget_reservations (brand_id, tenant_id, proposal_id, ad_account_meta_id, currency, daily_delta_minor, account_date, status)
+      values (${brand}, ${l3.tenant_id}, ${w.proposal_id}, ${acct}, 'PHP', ${PHP(300)}, ${DAY3}, 'held')`;
+    await cutoff(at(DAY3, "22:05"), bug().factory);
+    expect((await actionOf(d.id)).execStatus).toBe("failed");
+    const unknown = await testOf(d.idempotencyKey);
+    expect({ state: unknown.state, batch: unknown.batch }).toEqual({ state: "unknown", batch: w.batch });
+    expect((await db()`select status from proposals where id = ${w.proposal_id}`)[0].status).not.toBe("cancelled");
+    expect((await db()`select count(*)::int as n from budget_reservations where proposal_id = ${w.proposal_id} and status = 'held'`)[0].n).toBe(1);
   });
 
   it("a queued post test whose post left its library row fails with the reason, not a crash", async () => {
