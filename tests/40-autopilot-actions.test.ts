@@ -123,7 +123,7 @@ describe("Autopilot page actions refuse on the server", () => {
   it("saving an authorization says tonight's plan is skipped because its limits changed (I8)", async () => {
     await signInAs(users.owner);
     const r = await post(actions.saveAuthorizationAction, {
-      adAccountId: "act_demo_ph", actions: ["pause", "budget_decrease", "resume", "budget_increase", "launch_test", "schedule_test"], dailyBudget: "5000", testDaily: "300", expiresOn: "2099-01-01",
+      adAccountId: "act_demo_ph", actions: ["pause", "budget_decrease", "resume", "budget_increase", "launch_test", "schedule_test"], dailyBudget: "5000", testDaily: "300", reserve: "100", expiresOn: "2099-01-01",
     });
     expect(r.error).toBeNull();
     expect(r.msg).toMatch(/^Standing authorization saved \(policy version [0-9a-f]{8}\)\. Tonight's plan, if one was already made, is skipped at 10 PM because its limits changed; the next noon plan uses the new limits\.$/);
@@ -133,7 +133,7 @@ describe("Autopilot page actions refuse on the server", () => {
     await signInAs(users.owner);
     const before = await db()<{ n: number }[]>`select count(*)::int as n from cycle_authorizations where brand_id = ${brand}`;
     const r = await post(actions.saveAuthorizationAction, {
-      adAccountId: "act_demo_ph", actions: ["pause"], dailyBudget: "5000", testDaily: "300", stopCppDays: "3", expiresOn: "2099-01-01",
+      adAccountId: "act_demo_ph", actions: ["pause"], dailyBudget: "5000", testDaily: "300", reserve: "100", stopCppDays: "3", expiresOn: "2099-01-01",
     });
     expect(r.error).toBe("Set the cost per purchase to stop above, or leave the number of days empty");
     const after = await db()<{ n: number }[]>`select count(*)::int as n from cycle_authorizations where brand_id = ${brand}`;

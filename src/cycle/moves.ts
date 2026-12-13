@@ -125,9 +125,9 @@ export interface MovesInput {
   authorized: CycleAction[];
   /** The standing authorization's daily budget (everything managed in this account). */
   dailyBudgetMinor: bigint;
-  /** autopilot_settings.reserve_minor: never assigned. */
-  reserveMinor: bigint;
-  /** Per-test daily budget; null means unset (PHP falls back to PHP 300, other currencies get no tests). */
+  /** The authorization's reserve, never assigned. Null: not confirmed, so no budget increase, promotion or resume. */
+  reserveMinor: bigint | null;
+  /** The authorization's per-test daily budget. Null: not confirmed, so no new test. */
   testDailyMinor: bigint | null;
   thresholds: Thresholds;
   scaling: ScalingLine[];
@@ -176,8 +176,9 @@ export interface StopInput {
 export interface Hold { subject: string; reason: string }
 
 export const TEST_ALLOCATION_PCT = 20n;
-/** Constraint: each test is PHP 300 a day unless the owner set another amount. */
-export const PHP_TEST_DAILY_MINOR = 30_000n;
+/** Hold reasons when the account's standing authorization has no confirmed amount. */
+export const CONFIRM_TEST_AMOUNT = "Confirm the test amount for this account";
+export const CONFIRM_RESERVE = "Confirm the reserve for this account";
 const PRIORITY: Record<PlanActionKind, number> = { pause: 10, resume: 25, budget_decrease: 20, budget_increase: 30, launch_test: 40 };
 export const OTHER_OFFER = "Economics for this offer differ from the plan's offer; set them per offer first.";
 export const EXPOSURE_UNKNOWN = "Spending on some managed ad sets is unknown; sync first.";
@@ -244,7 +245,9 @@ export function allowedMoves(i: MovesInput): { moves: AllowedMove[]; holds: Hold
 
   // ---------------------------------------------------------------- envelopes (copied from slotView / scalingEnvelope)
   const allocation = (i.dailyBudgetMinor * TEST_ALLOCATION_PCT) / 100n;
-  const scalingTotalRaw = i.dailyBudgetMinor - i.reserveMinor - allocation;
+  // an unconfirmed reserve funds nothing (every increase, promotion and resume is held below); 0 only keeps the metrics defined
+  const reserveMinor = i.reserveMinor ?? 0n;
+  const scalingTotalRaw = i.dailyBudgetMinor - reserveMinor - allocation;
   const scalingTotal = scalingTotalRaw > 0n ? scalingTotalRaw : 0n;
   const scalingCommitted = i.scaling.reduce((a, l) => a + l.dailyBudgetMinor, i.otherScalingCommittedMinor);
   /** Budgets freed by pause moves on scaling ad sets; an increase drawing on one lists it in fundedBy. */
@@ -259,7 +262,7 @@ export function allowedMoves(i: MovesInput): { moves: AllowedMove[]; holds: Hold
    */
   const base = () => scalingTotal - scalingCommitted + consumedFromPauses - reserved;
   const freeNow = () => (base() > 0n ? base() : 0n);
-  const envelopeMetrics = () => ({ scalingMinor: scalingTotal.toString(), scalingCommittedMinor: scalingCommitted.toString(), scalingFreeMinor: freeNow().toString(), reserveMinor: i.reserveMinor.toString(), testAllocationMinor: allocation.toString() });
+  const envelopeMetrics = () => ({ scalingMinor: scalingTotal.toString(), scalingCommittedMinor: scalingCommitted.toString(), scalingFreeMinor: freeNow().toString(), reserveMinor: reserveMinor.toString(), testAllocationMinor: allocation.toString() });
 
   /** Reserve `need` from the free scaling envelope, then from pauses. Returns the funding pause ids, or null (nothing reserved). */
   const fund = (need: bigint): string[] | null => {
@@ -398,6 +401,7 @@ export function allowedMoves(i: MovesInput): { moves: AllowedMove[]; holds: Hold
   for (const { l, m, inc } of increases) {
     const next = l.dailyBudgetMinor + inc;
     const reason = `Raise ${l.name} from ${fmt(l.dailyBudgetMinor)} to ${fmt(next)} a day (+${i.scaleStepPct}%): ${m.explanation}`;
+    if (i.reserveMinor === null) { holds.push({ subject: l.name, reason: CONFIRM_RESERVE }); continue; }
     if (i.scalingExposureUnknown) { holds.push({ subject: l.name, reason: `${EXPOSURE_UNKNOWN} It would scale otherwise (${m.explanation})` }); continue; }
     if (!authorized.has("budget_increase")) { offer({ kind: "budget_increase", level: "adset", metaId: l.adsetMetaId, assetId: null, postId: null, previous: {}, proposed: {}, spendImpactMinor: inc, fundedBy: [], reason, metrics: {} }, l.name); continue; }
     const envBefore = envelopeMetrics();
@@ -425,6 +429,7 @@ export function allowedMoves(i: MovesInput): { moves: AllowedMove[]; holds: Hold
     // a winner that cannot be promoted stops at its approved exposure, unless it is already paused
     const pauseInstead = () => { if (atLimit && !paused) offer(testPause(t, true, spent, hours, fmt), subject); };
     const waiting = paused ? "It stays paused until there is room." : atLimit ? "It reached its approved test limit, so it waits until there is room." : `It keeps running at ${fmt(t.dailyBudgetMinor)} as a test.`;
+    if (i.reserveMinor === null) { holds.push({ subject, reason: CONFIRM_RESERVE }); pauseInstead(); continue; }
     if (t.otherOffer) { holds.push({ subject, reason: OTHER_OFFER }); pauseInstead(); continue; }
     if (thProblem) { holds.push({ subject, reason: thProblem }); pauseInstead(); continue; }
     if (i.scalingExposureUnknown) { holds.push({ subject, reason: `${EXPOSURE_UNKNOWN} ${t.name} is ready to scale. ${waiting}` }); pauseInstead(); continue; }
@@ -475,9 +480,9 @@ export function allowedMoves(i: MovesInput): { moves: AllowedMove[]; holds: Hold
   }
 
   // ---------------------------------------------------------------- 5. launch tests into fully funded slots (slotView)
-  const testDaily = i.testDailyMinor ?? (c === "PHP" ? PHP_TEST_DAILY_MINOR : null);
+  const testDaily = i.testDailyMinor;
   if (testDaily === null || testDaily <= 0n) {
-    if (i.candidates.length) holds.push({ subject: "Testing", reason: `Set a test amount in ${c} first` });
+    if (i.candidates.length) holds.push({ subject: "Testing", reason: CONFIRM_TEST_AMOUNT });
   } else {
     const free = allocation - i.committedTestMinor;
     const open = free > 0n ? free / testDaily : 0n;

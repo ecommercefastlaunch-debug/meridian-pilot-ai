@@ -1,0 +1,96 @@
+import { readFile } from "node:fs/promises";
+import path from "node:path";
+import { beforeEach, describe, expect, it } from "vitest";
+import { db, sys } from "./helpers";
+import { at, baseAuthorization, cycleBrand, cycleSeed, secondAccount, setNow } from "./cycle-helpers";
+import { saveCycleAuthorization, type CycleAuthorizationInput } from "@/cycle/authorization";
+import { decisionEvidence } from "@/cycle/evidence";
+import { effectivePolicy } from "@/domain/policy";
+
+/**
+ * The per-test daily amount and the reserve belong to each account's standing authorization, not to the brand.
+ * Demo data only; nothing here reads or writes Meta.
+ */
+const D = "2026-12-12";
+const NOW = at(D, "12:00");
+const PHP = (n: number) => BigInt(Math.round(n * 100));
+const MIGRATIONS = path.join(process.cwd(), "migrations");
+let brand: string;
+let acct: string;
+let B: string;
+let owner: { id: string; role: "owner" };
+let base: CycleAuthorizationInput;
+
+beforeEach(async () => {
+  const c = await cycleBrand();
+  ({ brand, acct, owner } = c);
+  B = await secondAccount(brand);
+  base = baseAuthorization(acct);
+  await setNow(NOW);
+  const seed = cycleSeed(brand, acct, c.ids, at(D, "11:30"));
+  for (let k = 1; k <= 5; k++) await seed.candidate(`Hook ${k}`, 10 - k);
+  await sys((tx) => saveCycleAuthorization(tx, brand, { ...base, adAccountId: B, testDailyMinor: PHP(500), reserveMinor: PHP(400) }, owner));
+});
+
+describe("per-account test amount and reserve", () => {
+  it("saving account B does not change account A's test amount or the brand settings", async () => {
+    await db()`update autopilot_settings set test_daily_minor = 77700 where brand_id = ${brand}`;
+    await sys((tx) => saveCycleAuthorization(tx, brand, { ...base, adAccountId: B, testDailyMinor: PHP(500), reserveMinor: PHP(400) }, owner));
+    const [a] = await db()`select test_daily_minor, reserve_minor from cycle_authorizations where brand_id = ${brand} and ad_account_meta_id = ${acct} and revoked_at is null`;
+    expect([BigInt(a.test_daily_minor), BigInt(a.reserve_minor)]).toEqual([PHP(300), PHP(100)]);
+    const [s] = await db()`select test_daily_minor from autopilot_settings where brand_id = ${brand}`;
+    expect(BigInt(s.test_daily_minor)).toBe(77700n);
+  });
+
+  it("two accounts with different test amounts each fill their own slots", async () => {
+    const ea = await sys((tx) => decisionEvidence(tx, brand, acct, NOW));
+    const eb = await sys((tx) => decisionEvidence(tx, brand, B, NOW));
+    expect(ea.allowedMoves.filter((m) => m.kind === "launch_test").map((m) => m.proposed.dailyBudgetMinor)).toEqual(["30000", "30000", "30000"]);
+    expect(eb.allowedMoves.filter((m) => m.kind === "launch_test").map((m) => m.proposed.dailyBudgetMinor)).toEqual(["50000", "50000"]);
+    expect(ea.ledger.unassignedMinor).toBe("10000");
+    expect(eb.ledger.unassignedMinor).toBe("0");
+  });
+
+  it("the reserve is counted once per account", async () => {
+    expect((await sys((tx) => decisionEvidence(tx, brand, acct, NOW))).settings.reserveMinor).toBe("10000");
+    expect((await sys((tx) => decisionEvidence(tx, brand, B, NOW))).settings.reserveMinor).toBe("40000");
+    expect(BigInt((await effectivePolicy(db(), brand, acct)).brand!.reserve_minor)).toBe(50000n);
+  });
+
+  it("an account without a confirmed test amount gets no new test", async () => {
+    await db()`update cycle_authorizations set test_daily_minor = null where brand_id = ${brand} and ad_account_meta_id = ${B} and revoked_at is null`;
+    const e = await sys((tx) => decisionEvidence(tx, brand, B, NOW));
+    expect(e.allowedMoves.filter((m) => m.kind === "launch_test")).toEqual([]);
+    expect(e.holds).toContainEqual(expect.objectContaining({ subject: "Testing", reason: "Confirm the test amount for this account" }));
+  });
+
+  it("the backfill fills only a brand with one active authorization in the settings' currency", async () => {
+    const body = await readFile(path.join(MIGRATIONS, "0014_finish_core.sql"), "utf8");
+    const backfill = `${body.split("-- backfill")[1].split(";")[0]};`;
+    await db()`update autopilot_settings set test_daily_minor = 77700 where brand_id = ${brand}`;
+    await db()`update cycle_authorizations set test_daily_minor = null, reserve_minor = null where brand_id = ${brand}`;
+    await sys((tx) => tx.unsafe(backfill));
+    const both = await db()<{ t: string | null; r: string | null }[]>`
+      select test_daily_minor::text t, reserve_minor::text r from cycle_authorizations where brand_id = ${brand} and revoked_at is null`;
+    expect(both).toEqual([{ t: null, r: null }, { t: null, r: null }]);
+
+    await db()`update cycle_authorizations set revoked_at = now() where brand_id = ${brand} and ad_account_meta_id = ${B} and revoked_at is null`;
+    await sys((tx) => tx.unsafe(backfill));
+    const [a] = await db()<{ t: string | null; r: string | null }[]>`
+      select test_daily_minor::text t, reserve_minor::text r from cycle_authorizations where brand_id = ${brand} and ad_account_meta_id = ${acct} and revoked_at is null`;
+    expect(a).toEqual({ t: "77700", r: "10000" });
+  });
+
+  it("rollback drops what 0014 added", async () => {
+    const down = (await readFile(path.join(MIGRATIONS, "rollback", "0014_down.sql"), "utf8")).replace(/^\s*(begin|commit);\s*$/gim, "");
+    const COLS = "select count(*)::int n from information_schema.columns where table_name = 'cycle_authorizations' and column_name in ('test_daily_minor', 'reserve_minor')";
+    expect((await db().unsafe<{ n: number }[]>(COLS))[0].n).toBe(2);
+    class Rollback extends Error {}
+    await expect(db().begin(async (tx) => {
+      await tx.unsafe(down);
+      expect((await tx.unsafe<{ n: number }[]>(COLS))[0].n).toBe(0);
+      throw new Rollback();
+    })).rejects.toBeInstanceOf(Rollback);
+    expect((await db().unsafe<{ n: number }[]>(COLS))[0].n).toBe(2);
+  });
+});

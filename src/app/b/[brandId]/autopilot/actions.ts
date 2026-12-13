@@ -217,6 +217,7 @@ export async function saveAuthorizationAction(fd: FormData) {
       return saveCycleAuthorization(tx, brandId, {
         adAccountId, actions, campaignIds: campaignIds.length ? campaignIds : null, currency,
         dailyBudgetMinor: amountOf(fd, "dailyBudget", currency, "Daily budget", true)!, testDailyMinor: amountOf(fd, "testDaily", currency, "Daily amount per test", true)!,
+        reserveMinor: amountOf(fd, "reserve", currency, "Reserve", true)!,
         stopCppMinor: amountOf(fd, "stopCpp", currency, "Stop above cost per purchase", false), stopCppDays: daysNum, stopRoasBp: roasNum === null ? null : Math.round(roasNum * 10_000),
         expiresAt,
       }, who(u, brandId));

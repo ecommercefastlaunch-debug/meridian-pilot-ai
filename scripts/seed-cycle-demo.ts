@@ -97,7 +97,7 @@ async function main() {
     if (!auth) {
       await saveCycleAuthorization(tx, B, {
         adAccountId: ACCOUNT, actions: ["pause", "resume", "budget_decrease", "budget_increase", "launch_test", "schedule_test"], campaignIds: null,
-        dailyBudgetMinor: 500_000n, currency: "PHP", testDailyMinor: 30_000n, stopCppMinor: null, stopCppDays: null, stopRoasBp: null,
+        dailyBudgetMinor: 500_000n, currency: "PHP", testDailyMinor: 30_000n, reserveMinor: 10_000n, stopCppMinor: null, stopCppDays: null, stopRoasBp: null,
         expiresAt: at("23:59", addDaysLocal(date, 30)),
       }, owner);
       auth = (await activeAuthorization(tx, B, ACCOUNT, now))!;

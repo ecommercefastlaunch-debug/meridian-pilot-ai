@@ -95,6 +95,11 @@ function Authorization({ c, a, isOwner, hidden }: { c: CycleView; a: CycleView["
                   <span className="font-medium">Each test, a day, in {cur}</span>
                   <input id={fid("test")} name="testDaily" inputMode="decimal" required autoComplete="off" className={`${inputCls} mt-1`} />
                 </label>
+                <label className="block text-sm" htmlFor={fid("reserve")}>
+                  <span className="font-medium">Keep unassigned, a day, in {cur}</span>
+                  <input id={fid("reserve")} name="reserve" inputMode="decimal" required autoComplete="off" className={`${inputCls} mt-1`} />
+                  <span className="mt-0.5 block text-xs text-ink-soft">Part of the daily budget no change may use. Enter 0 to keep nothing back.</span>
+                </label>
                 <label className="block text-sm" htmlFor={fid("cpp")}>
                   <span className="font-medium">Stop above cost per purchase, in {cur}</span>
                   <input id={fid("cpp")} name="stopCpp" inputMode="decimal" autoComplete="off" className={`${inputCls} mt-1`} />

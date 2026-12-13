@@ -10,7 +10,7 @@ import { recentDecisions } from "@/autopilot/decisions";
 import { getSettings, type AutopilotSettings } from "@/autopilot/settings";
 import { loadPromotedMediaBuyerSkill } from "@/audience/skill";
 import { activeAuthorization, type CycleAction, type CycleAuthorization } from "./authorization";
-import { allowedMoves, OTHER_OFFER, PHP_TEST_DAILY_MINOR, TEST_ALLOCATION_PCT, type AllowedMove, type CandidateLine, type Hold, type MovesInput, type ScalingLine, type StopInput, type TestLine } from "./moves";
+import { allowedMoves, OTHER_OFFER, TEST_ALLOCATION_PCT, type AllowedMove, type CandidateLine, type Hold, type MovesInput, type ScalingLine, type StopInput, type TestLine } from "./moves";
 import { manilaDate } from "./clock";
 import { EVENT_ACTION_TYPE } from "@/domain/measurement";
 
@@ -73,9 +73,10 @@ export interface DecisionEvidence {
     expiresAt: string | null;
   } | null;
   economics: EvidenceThresholds;
+  /** reserveMinor and testDailyMinor are the account authorization's (null: not confirmed for this account); the rest are the brand's. */
   settings: {
-    reserveMinor: string;
-    reserve: string;
+    reserveMinor: string | null;
+    reserve: string | null;
     testDailyMinor: string | null;
     testDaily: string | null;
     scaleStepPct: number;
@@ -298,7 +299,7 @@ async function collect(tx: Db, brandId: string, adAccountId: string, now: Date) 
     where brand_id = ${brandId} and ad_account_meta_id = ${adAccountId} and currency = ${currency} and state = any(${FUNDED_STATES})`;
   const stop = auth ? await stopInput(tx, auth, adAccountId, tz, maturedBy, s.goalEvent) : null;
   const input: MovesInput = {
-    currency, authorized, dailyBudgetMinor: auth?.daily_budget_minor != null ? BigInt(auth.daily_budget_minor) : 0n, reserveMinor: s.reserveMinor, testDailyMinor: s.testDailyMinor,
+    currency, authorized, dailyBudgetMinor: auth?.daily_budget_minor != null ? BigInt(auth.daily_budget_minor) : 0n, reserveMinor: big(auth?.reserve_minor), testDailyMinor: big(auth?.test_daily_minor),
     thresholds: th, scaling, tests: testLines, candidates: testsStopped ? [] : candidates, committedTestMinor: BigInt(committed),
     otherScalingCommittedMinor: otherScaling, scalingExposureUnknown: exposureUnknown, scaleStepPct: s.scaleStepPct,
     scaleCooldownHours: s.scaleCooldownHours, allowReverse: s.allowReverse, minPurchases: s.minPurchases, now, stop,
@@ -355,7 +356,7 @@ export async function decisionEvidence(tx: Db, brandId: string, adAccountId: str
 
   // the ledger uses the same numbers as the launch rule in allowedMoves
   const allocation = (input.dailyBudgetMinor * TEST_ALLOCATION_PCT) / 100n;
-  const testDaily = input.testDailyMinor ?? (input.currency === "PHP" ? PHP_TEST_DAILY_MINOR : null);
+  const testDaily = input.testDailyMinor;
   const free = allocation - input.committedTestMinor;
   const open = testDaily && testDaily > 0n && free > 0n ? free / testDaily : 0n;
   const unassigned = free > 0n ? free - open * (testDaily ?? 0n) : 0n;
@@ -383,7 +384,7 @@ export async function decisionEvidence(tx: Db, brandId: string, adAccountId: str
       contributionBeforeAds: th.contributionBeforeAdsMinor !== null ? formatMoney(th.contributionBeforeAdsMinor, cur) : null,
       maxCppMinor: th.maxCppMinor?.toString() ?? null, maxCpp: th.maxCppMinor !== null ? formatMoney(th.maxCppMinor, cur) : null, minRoas: th.minRoas, basis: th.basis, note: th.note,
     },
-    settings: settingsOut(s, fmt),
+    settings: settingsOut(s, input, fmt),
     windows: c.windows,
     tests: c.shownTests,
     ledger: {
@@ -407,9 +408,11 @@ function authorizationOut(a: CycleAuthorization): NonNullable<DecisionEvidence["
   };
 }
 
-function settingsOut(s: AutopilotSettings, fmt: (v: bigint) => string): DecisionEvidence["settings"] {
+function settingsOut(s: AutopilotSettings, input: MovesInput, fmt: (v: bigint) => string): DecisionEvidence["settings"] {
+  const { reserveMinor, testDailyMinor } = input;
   return {
-    reserveMinor: s.reserveMinor.toString(), reserve: fmt(s.reserveMinor), testDailyMinor: s.testDailyMinor?.toString() ?? null, testDaily: s.testDailyMinor !== null ? fmt(s.testDailyMinor) : null,
+    reserveMinor: reserveMinor?.toString() ?? null, reserve: reserveMinor !== null ? fmt(reserveMinor) : null,
+    testDailyMinor: testDailyMinor?.toString() ?? null, testDaily: testDailyMinor !== null ? fmt(testDailyMinor) : null,
     scaleStepPct: s.scaleStepPct, scaleCooldownHours: s.scaleCooldownHours, conversionLagHours: s.conversionLagHours, minPurchases: s.minPurchases, allowReverse: s.allowReverse, goalEvent: s.goalEvent,
   };
 }

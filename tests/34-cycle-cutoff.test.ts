@@ -527,7 +527,7 @@ describe("the 10 PM cutoff", () => {
   it("limits changed after publish skip everything", async () => {
     await published([moveOf("pause", TEST), moveOf("pause", LOSER)]);
     await sys((tx) => saveCycleAuthorization(tx, brand, {
-      adAccountId: acct, actions: [...CYCLE_ACTIONS], campaignIds: null, dailyBudgetMinor: PHP(5000), currency: "PHP", testDailyMinor: PHP(300),
+      adAccountId: acct, actions: [...CYCLE_ACTIONS], campaignIds: null, dailyBudgetMinor: PHP(5000), currency: "PHP", testDailyMinor: PHP(300), reserveMinor: PHP(100),
       stopCppMinor: null, stopCppDays: null, stopRoasBp: null, expiresAt: new Date(Date.now() + 30 * 86_400_000),
     }, owner));
     const c = countingFactory();

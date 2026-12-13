@@ -4,7 +4,7 @@ import type { MetaAdapter } from "@/meta/types";
 import type { AdapterFactory } from "@/domain/executor";
 import { saveEconomics } from "@/autopilot/economics";
 import { saveSettings } from "@/autopilot/settings";
-import { CYCLE_ACTIONS, enableCycle, saveCycleAuthorization } from "@/cycle/authorization";
+import { CYCLE_ACTIONS, enableCycle, saveCycleAuthorization, type CycleAuthorizationInput } from "@/cycle/authorization";
 import { manilaAt } from "@/cycle/clock";
 import { advanceSimClock, resetSimClock } from "@/lib/clock";
 import type { DemoIds } from "@/demo/seed";
@@ -53,11 +53,16 @@ export async function cycleBrand(): Promise<{ brand: string; owner: { id: string
   await db()`insert into portfolio_limits (tenant_id, currency, daily_limit_minor) values (${ids.tenantId}, 'PHP', ${PHP(50_000)}) on conflict (tenant_id, currency) do update set daily_limit_minor = excluded.daily_limit_minor`;
   await sys((tx) => saveSettings(tx, brand, { accountIds: [acct], offerIds: [ids.offers.masterclass], currency: "PHP", markets: ["PH"], creativeSources: ["drive"], dailyBudgetMinor: PHP(5000), reserveMinor: PHP(100), testAllocationMinor: PHP(1000), testDailyMinor: PHP(300), testMaxSpendMinor: PHP(1200), testMaxDays: 5 }, "test"));
   await sys((tx) => enableCycle(tx, brand, owner));
-  await sys((tx) => saveCycleAuthorization(tx, brand, {
-    adAccountId: acct, actions: [...CYCLE_ACTIONS], campaignIds: null, dailyBudgetMinor: PHP(5000), currency: "PHP", testDailyMinor: PHP(300),
-    stopCppMinor: null, stopCppDays: null, stopRoasBp: null, expiresAt: new Date(Date.now() + 30 * 86_400_000),
-  }, owner));
+  await sys((tx) => saveCycleAuthorization(tx, brand, baseAuthorization(acct), owner));
   return { brand, owner, acct, ids };
+}
+
+/** The standing authorization cycleBrand() saves: every action, PHP 5,000 a day, PHP 300 per test, PHP 100 kept unassigned, 30 days. */
+export function baseAuthorization(acct: string): CycleAuthorizationInput {
+  return {
+    adAccountId: acct, actions: [...CYCLE_ACTIONS], campaignIds: null, dailyBudgetMinor: PHP(5000), currency: "PHP", testDailyMinor: PHP(300), reserveMinor: PHP(100),
+    stopCppMinor: null, stopCppDays: null, stopRoasBp: null, expiresAt: new Date(Date.now() + 30 * 86_400_000),
+  };
 }
 
 export const at = (date: string, hhmm: string): Date => manilaAt(date, hhmm);

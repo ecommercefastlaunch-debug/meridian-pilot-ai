@@ -177,7 +177,7 @@ test("the authorization form is never prefilled and the old stop date is gone", 
   await page.waitForLoadState("networkidle"); // hydrated first, so opening the sections is not a server/client mismatch
   await page.locator("details").evaluateAll((ds) => ds.forEach((d) => ((d as HTMLDetailsElement).open = true)));
   const form = page.locator("form").filter({ has: page.getByRole("button", { name: "Save authorization" }) }).first();
-  for (const name of ["dailyBudget", "testDaily", "stopCpp", "stopCppDays", "stopRoas", "expiresOn"]) await expect(form.locator(`input[name="${name}"]`)).toHaveValue("");
+  for (const name of ["dailyBudget", "testDaily", "reserve", "stopCpp", "stopCppDays", "stopRoas", "expiresOn"]) await expect(form.locator(`input[name="${name}"]`)).toHaveValue("");
   await expect(form.locator('input[name="actions"]:checked')).toHaveCount(0);
   await expect(form.getByText(/^The authorization.s last day is when the 10 PM run stops\.$/)).toBeVisible();
   await expect(page.locator('input[name="stopAt"]')).toHaveCount(0);

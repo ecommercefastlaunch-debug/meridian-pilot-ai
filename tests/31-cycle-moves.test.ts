@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { thresholds, type Economics } from "@/autopilot/economics";
-import { allowedMoves, type CandidateLine, type MovesInput, type ScalingLine, type TestLine } from "@/cycle/moves";
+import { allowedMoves, CONFIRM_RESERVE, type CandidateLine, type MovesInput, type ScalingLine, type TestLine } from "@/cycle/moves";
 import type { CycleAction } from "@/cycle/authorization";
 
 /** Major units (PHP, USD) to minor units. */
@@ -29,13 +29,13 @@ function line(o: { id?: string; budget?: number; before?: W; after?: W; recent?:
 
 function input(o: {
   currency?: string; revenue?: number; desired?: number; before?: W; after?: W; matured?: boolean; scaling?: ScalingLine[]; tests?: TestLine[]; candidates?: CandidateLine[];
-  authorized?: CycleAction[]; dailyBudget?: number; reserve?: number; testDaily?: number | null; committed?: number; allowReverse?: boolean; minPurchases?: number;
+  authorized?: CycleAction[]; dailyBudget?: number; reserve?: number | null; testDaily?: number | null; committed?: number; allowReverse?: boolean; minPurchases?: number;
   otherScaling?: number; exposureUnknown?: boolean;
 } = {}): MovesInput {
   const currency = o.currency ?? "PHP";
   const revenue = o.revenue ?? 600;
   return {
-    currency, authorized: o.authorized ?? ALL, dailyBudgetMinor: m(o.dailyBudget ?? 5000), reserveMinor: m(o.reserve ?? 0),
+    currency, authorized: o.authorized ?? ALL, dailyBudgetMinor: m(o.dailyBudget ?? 5000), reserveMinor: o.reserve === null ? null : m(o.reserve ?? 0),
     testDailyMinor: o.testDaily === null ? null : m(o.testDaily ?? 300), thresholds: thresholds(econ(currency, revenue, o.desired ?? 200), currency),
     scaling: o.scaling ?? (o.before || o.after || o.matured !== undefined ? [line({ before: o.before, after: o.after, matured: o.matured, revenue })] : []),
     tests: o.tests ?? [], candidates: o.candidates ?? [], committedTestMinor: m(o.committed ?? 0), otherScalingCommittedMinor: m(o.otherScaling ?? 0), scalingExposureUnknown: o.exposureUnknown ?? false, scaleStepPct: 20, scaleCooldownHours: 48,
@@ -96,7 +96,7 @@ describe("allowed moves and the profit rule", () => {
   it("wrong currency gives no tests", () => {
     const r = allowedMoves(input({ currency: "USD", testDaily: null, candidates: cands(3) }));
     expect(r.moves.find((x) => x.kind === "launch_test")).toBeUndefined();
-    expect(r.holds.map((h) => h.reason)).toContain("Set a test amount in USD first");
+    expect(r.holds.map((h) => h.reason)).toContain("Confirm the test amount for this account");
   });
 
   it("a pause that funds an increase is linked", () => {
@@ -181,6 +181,16 @@ describe("fix round 1: paused winners, purchase volume, over-committed scaling",
     const r = allowedMoves(input({ scaling: [full(3000)], tests: [pausedWinner()], authorized: ["pause", "budget_increase"] }));
     expect(r.moves.filter((x) => x.metaId === "as_tw")).toEqual([]);
     expect(r.holds.some((h) => h.subject === "Winner test" && /Not in your standing authorization: resume/.test(h.reason))).toBe(true);
+  });
+
+  it("an unconfirmed reserve holds every increase, promotion and resume; the protective pause is still offered", () => {
+    const loser = line({ id: "as_lose", budget: 1000, recent: { spend: 3000, purchases: 0 } });
+    const winner = line({ id: "as_win", budget: 1000, previous: 800 });
+    const r = allowedMoves(input({ reserve: null, scaling: [loser, winner], tests: [pausedWinner()] }));
+    expect(r.moves.filter((x) => x.kind === "budget_increase" || x.kind === "resume")).toEqual([]);
+    expect(r.moves.map((x) => x.moveId)).toContain("pause:as_lose");
+    expect(r.holds).toContainEqual({ subject: winner.name, reason: CONFIRM_RESERVE });
+    expect(r.holds).toContainEqual({ subject: "Winner test", reason: CONFIRM_RESERVE });
   });
 
   it("a paused winner without room gets a hold, never a pause", () => {
