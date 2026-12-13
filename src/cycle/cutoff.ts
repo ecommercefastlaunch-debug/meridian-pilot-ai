@@ -26,7 +26,7 @@ import { finishedOutcome, NOTHING_SENT } from "./outcome";
 import { cycleLock } from "./invalidate";
 import { currentPlans, toAction, toPlan, type PlanActionRow, type PlanRow } from "./plans";
 import { recheckPlans } from "./refresh";
-import { settleIncrease, unrecordedAlert } from "./increases";
+import { recordAfterExecuted } from "./record-after";
 import { beginRun, finishRun, type Caller } from "./runs";
 
 export { expireStalePlans } from "./expire";
@@ -492,25 +492,8 @@ async function runLaunch(c: RunCtx, a: PlanActionRow, markSent: () => void): Pro
   return settle(a, { status: "skipped", reason: out.detail, proposalId: b.proposal_id });
 }
 
-/**
- * After a budget change ran: an increase is recorded with its frozen baseline (increases.ts), and a reverse marks the
- * increase it undid. The change already ran: a record that cannot be written is told to the owner, the action stays
- * executed, and the planner holds that ad set until a person looks ("no verified record").
- */
-async function afterExecuted(c: RunCtx, a: PlanActionRow, proposalId: string): Promise<void> {
-  if (a.kind !== "budget_increase" && a.kind !== "budget_decrease") return;
-  let refused: string | null = null;
-  try {
-    refused = await withSystem(async (tx) => {
-      const [row] = await tx`select * from plan_actions where id = ${a.id}`;
-      const p = await getProposal(tx, proposalId);
-      return row && p ? settleIncrease(tx, c.brandId, toAction(row), p, c.now) : "The executed action or its proposal is missing";
-    });
-  } catch (e) {
-    refused = e instanceof Error ? e.message : String(e);
-  }
-  if (refused) await withSystem((tx) => unrecordedAlert(tx, c.brandId, c.plan.adAccountMetaId, a, refused!)).catch(() => undefined);
-}
+/** After a budget change ran: its increase record, in its own transaction (record-after.ts). */
+const afterExecuted = (c: RunCtx, a: PlanActionRow, proposalId: string) => recordAfterExecuted(c.brandId, a, proposalId, c.now);
 
 const DECISION_KIND: Record<string, DecisionInput["kind"]> = { pause: "pause", resume: "resume", budget_decrease: "reduce", budget_increase: "increase", launch_test: "launch_test" };
 

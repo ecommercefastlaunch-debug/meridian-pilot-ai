@@ -205,7 +205,8 @@ beforeAll(async () => {
 
   await setNow(at(D, "00:00"));
   await resetMeta();
-  const seed = cycleSeed(brand, acct, ids, at(PREV, "23:30"));
+  // the insights were fetched just after midnight, once the days before D had matured (a row fetched earlier is not covered)
+  const seed = cycleSeed(brand, acct, ids, at(D, "00:05"));
   await seed.discoveryTest({ adset: TEST, campaign: "demo_day_c_test", state: "testing", daily: PHP(300), startedAt: at(day(-6), "10:00"), key: "day:test" });
   for (const n of [-5, -4, -3, -2, -1]) await seed.insight(TEST, day(n), PHP(200), 0);
   await seed.discoveryTest({ adset: LOSER, campaign: "demo_day_c_lose", state: "scaling", daily: PHP(3700), startedAt: at(day(-22), "10:00"), key: "day:lose" });

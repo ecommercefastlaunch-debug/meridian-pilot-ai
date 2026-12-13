@@ -4,7 +4,8 @@ import { at, countingFactory, cycleBrand, cycleSeed, demoAdset, setNow, stampSyn
 import { assessIncrease, thresholds, type Economics } from "@/autopilot/economics";
 import { recordDecision } from "@/autopilot/decisions";
 import { audit } from "@/domain/audit";
-import { adoptLegacyIncreases, dayCoverage, latestIncrease, readBudgetMinor, reviewIncreases } from "@/cycle/increases";
+import { getSettings } from "@/autopilot/settings";
+import { adoptLegacyIncreases, baselineWindow, dayCoverage, EVENT_CHANGED, latestIncrease, readBudgetMinor, reviewIncreases } from "@/cycle/increases";
 import { decisionEvidence, movesInputFor } from "@/cycle/evidence";
 import { allowedMoves } from "@/cycle/moves";
 import { currentPlans, publishPlans, submitPlan } from "@/cycle/plans";
@@ -114,14 +115,57 @@ describe("the increase record", () => {
   });
 
   it("a day with no row is zero only when a later sync confirms it", async () => {
+    // lag 24 h: Dec 8 matures at 00:00 on Dec 9
+    const cover = () => sys((tx) => dayCoverage(tx, acct, INC, "2026-12-07", "2026-12-09", 24));
     await db()`delete from insights_daily where brand_id = ${brand} and object_meta_id = ${INC} and date = '2026-12-08'`;
     await stampSync(brand, acct, at("2026-12-08", "18:00"));
-    expect(await sys((tx) => dayCoverage(tx, acct, INC, "2026-12-07", "2026-12-09"))).toEqual({ covered: false, missing: ["2026-12-08"] });
+    expect(await cover()).toEqual({ covered: false, missing: ["2026-12-08"] });
     await stampSync(brand, acct, at("2026-12-09", "06:00"));
-    expect(await sys((tx) => dayCoverage(tx, acct, INC, "2026-12-07", "2026-12-09"))).toEqual({ covered: true, missing: [] });
+    expect(await cover()).toEqual({ covered: true, missing: [] });
+    // a sync after the day ended but before it matured confirms nothing (lag 72 h: Dec 8 matures on Dec 11)
+    expect(await sys((tx) => dayCoverage(tx, acct, INC, "2026-12-07", "2026-12-09", 72))).toEqual({ covered: false, missing: ["2026-12-08"] });
     // a sync more than the refetch window after the day does not confirm it
     await stampSync(brand, acct, at("2026-12-17", "06:00"));
-    expect((await sys((tx) => dayCoverage(tx, acct, INC, "2026-12-07", "2026-12-09"))).covered).toBe(false);
+    expect((await cover()).covered).toBe(false);
+  });
+
+  it("a review day fetched before it matured is unknown: the record waits until a sync after maturity", async () => {
+    // lag 24 h: the review is due at 00:00 on Dec 10. The last good sync ran at 18:00 on Dec 9 (the last review day) and
+    // every sync since failed, so Dec 9 is partial and its late purchases are missing.
+    await db()`update autopilot_settings set conversion_lag_hours = 24 where brand_id = ${brand}`;
+    await db()`update increase_records set review_due_at = ${at("2026-12-10", "00:00")} where brand_id = ${brand} and budget_owner_meta_id = ${INC}`;
+    await db()`update insights_daily set fetched_at = ${at("2026-12-09", "18:00")} where brand_id = ${brand} and object_meta_id = ${INC} and date between '2026-12-07' and '2026-12-09'`;
+    await stampSync(brand, acct, at("2026-12-09", "18:00"));
+    expect(await sys((tx) => dayCoverage(tx, acct, INC, "2026-12-07", "2026-12-09", 24))).toEqual({ covered: false, missing: ["2026-12-09"] });
+    expect(await sys((tx) => reviewIncreases(tx, brand, at("2026-12-10", "00:00")))).toEqual([]);
+    expect(await sys((tx) => reviewIncreases(tx, brand, at("2026-12-11", "12:00")))).toEqual([]);
+    expect(await record()).toMatchObject({ status: "unresolved", assessment: null });
+    // a sync after the due time refetches the days: now they are known and the review resolves
+    await db()`update insights_daily set fetched_at = ${at("2026-12-11", "13:00")} where brand_id = ${brand} and object_meta_id = ${INC} and date between '2026-12-07' and '2026-12-09'`;
+    await stampSync(brand, acct, at("2026-12-11", "13:00"));
+    expect((await sys((tx) => reviewIncreases(tx, brand, at("2026-12-11", "13:05"))))[0]).toMatchObject({ status: "held" });
+  });
+
+  it("a baseline is never frozen from days fetched before they matured", async () => {
+    const { goalEvent } = await sys((tx) => getSettings(tx, brand));
+    const base = () => sys((tx) => baselineWindow(tx, { adAccountId: acct, adsetMetaId: INC, tz: "Asia/Manila", goalEvent, lagHours: 72, now: at("2026-12-12", "12:00"), after: "2026-12-06" }));
+    expect(await base()).toMatchObject({ from: "2026-12-07", to: "2026-12-09", days: 3, covered: true });
+    // Dec 9 matures at 00:00 on Dec 12; a fetch at 20:00 on Dec 11 missed its late purchases
+    await db()`update insights_daily set fetched_at = ${at("2026-12-11", "20:00")} where brand_id = ${brand} and object_meta_id = ${INC} and date = '2026-12-09'`;
+    expect(await base()).toBeNull();
+  });
+
+  it("a review after the purchase event changed holds the record, unmeasured", async () => {
+    try {
+      await db()`update autopilot_settings set goal_event = 'COMPLETE_REGISTRATION' where brand_id = ${brand}`;
+      expect(await sys((tx) => reviewIncreases(tx, brand, at("2026-12-12", "00:00")))).toEqual([{ id: (await record()).id, status: "held", reason: EVENT_CHANGED }]);
+      expect(await record()).toMatchObject({ status: "held", statusReason: "The purchase event changed after this increase, so it is not measured", assessment: null });
+      // the plan shows the record's own reason
+      const r = await moves(at("2026-12-12", "12:00"));
+      expect(r.holds).toContainEqual({ subject: NAME, reason: EVENT_CHANGED });
+    } finally {
+      await db()`update autopilot_settings set goal_event = 'PURCHASE' where brand_id = ${brand}`;
+    }
   });
 
   it("an intervening edit: a budget changed outside Ads Pilot holds the record and offers no reverse", async () => {

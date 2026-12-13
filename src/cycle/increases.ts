@@ -4,7 +4,7 @@ import { raiseAlert } from "@/domain/audit";
 import { addDaysLocal, localDate, resolveLocal } from "@/domain/slots";
 import type { ProposalRow } from "@/domain/proposals";
 import { adsetWindow } from "@/autopilot/loop";
-import { assessIncrease, CurrencyError, currentEconomics, thresholds, type AssessWindow, type FailedCheck, type IncreaseAssessment, type Thresholds } from "@/autopilot/economics";
+import { assessIncrease, CurrencyError, currentEconomics, economicsVersion, thresholds, type AssessWindow, type FailedCheck, type IncreaseAssessment, type Thresholds } from "@/autopilot/economics";
 import { getSettings } from "@/autopilot/settings";
 import type { PlanActionRow } from "./plans";
 
@@ -17,9 +17,9 @@ import type { PlanActionRow } from "./plans";
  *   amounts are refused, never guessed.
  * - The baseline is frozen at noon (the reviewed action's `evidence.baseline`): the last 3 complete, matured, covered
  *   account-local days before the increase. The change day mixes both budgets, so the review window starts the day after.
- * - Reviewed once the last review day has matured (00:00 account time, the conversion lag after it). A day with no
- *   insights row counts as zero only when a later sync confirms it; otherwise it is unknown and the review waits, until
- *   the horizon ends and the record expires with the reason.
+ * - Reviewed once the last review day has matured (00:00 account time, the conversion lag after it). A day counts only
+ *   when its data was fetched after it matured, or, with no row, when a sync after it matured confirms no delivery;
+ *   otherwise it is unknown and the review waits, until the horizon ends and the record expires with the reason.
  * - At most one unresolved increase per budget owner (a partial unique index).
  *
  * Reads and writes this database only; it never calls Meta. Every time comes from an explicit `now` or the receipt.
@@ -70,6 +70,7 @@ export interface IncreaseRecord {
 
 export const OUTSIDE_EDIT = "Its budget was changed outside Ads Pilot after this increase, so it is not measured or reversed";
 export const NO_BASELINE_ADOPTED = "Adopted without a frozen baseline; not measured";
+export const EVENT_CHANGED = "The purchase event changed after this increase, so it is not measured";
 
 // ------------------------------------------------------------------------------------------ pure pieces
 
@@ -97,6 +98,11 @@ export function localMidnight(tz: string, date: string): Date {
 
 /** Whole days a conversion lag covers, at least one: the last review day must have ended. */
 const lagDays = (lagHours: number) => Math.max(1, Math.ceil(lagHours / 24));
+
+/** When an account-local day's purchases are mature: 00:00 account time, the conversion lag (whole days, at least one) after the day. */
+export function matureAt(tz: string, day: string, lagHours: number): Date {
+  return localMidnight(tz, addDaysLocal(day, lagDays(lagHours)));
+}
 
 /** The last complete, matured account-local day at `now`. */
 export function lastMaturedDay(tz: string, now: Date, lagHours: number): string {
@@ -161,23 +167,28 @@ async function accountOf(tx: Db, adAccountId: string): Promise<{ tz: string | nu
 }
 
 /**
- * Whether every account-local day in [from, to] is known for this ad set: it has an insights row, or the account's last
- * successful insights sync finished after the day ended and within the sync's refetch window (no delivery, confirmed).
- * A day with neither is unknown, never zero.
+ * Whether every account-local day in [from, to] is known, with mature purchases, for this ad set. A day is covered only
+ * when (a) its insights row was fetched at or after the day matured (`matureAt`), or (b) it has no row and the account's
+ * last successful insights sync finished at or after the day matured and within the sync's refetch window: no delivery,
+ * confirmed. A row fetched before the day matured, or a day with neither, is unknown, never zero.
  */
-export async function dayCoverage(tx: Db, adAccountId: string, adsetMetaId: string, from: string, to: string): Promise<{ covered: boolean; missing: string[] }> {
+export async function dayCoverage(tx: Db, adAccountId: string, adsetMetaId: string, from: string, to: string, lagHours: number): Promise<{ covered: boolean; missing: string[] }> {
   const days = daysOf(from, to);
   const { tz } = await accountOf(tx, adAccountId);
   if (!tz) return { covered: days.length === 0, missing: days };
-  const rows = new Set((await tx<{ d: string }[]>`
-    select distinct to_char(date, 'YYYY-MM-DD') as d from insights_daily
-    where ad_account_meta_id = ${adAccountId} and level = 'adset' and object_meta_id = ${adsetMetaId} and date between ${from}::date and ${to}::date`).map((r) => r.d));
+  // the oldest fetch of a day's rows: every row of the day must have been fetched after it matured
+  const rows = new Map((await tx<{ d: string; fetched: Date }[]>`
+    select to_char(date, 'YYYY-MM-DD') as d, min(fetched_at) as fetched from insights_daily
+    where ad_account_meta_id = ${adAccountId} and level = 'adset' and object_meta_id = ${adsetMetaId} and date between ${from}::date and ${to}::date
+    group by date`).map((r) => [r.d, new Date(r.fetched)]));
   const [s] = await tx<{ at: Date | null }[]>`select max(last_success_at) as at from sync_state where ad_account_meta_id = ${adAccountId} and kind = 'insights'`;
   const synced = s?.at ? new Date(s.at) : null;
   const missing = days.filter((d) => {
-    if (rows.has(d)) return false;
+    const mature = matureAt(tz, d, lagHours);
+    const fetched = rows.get(d);
+    if (fetched) return fetched < mature;
     const end = localMidnight(tz, addDaysLocal(d, 1));
-    return !(synced && synced >= end && synced.getTime() <= end.getTime() + REFETCH_DAYS * DAY_MS);
+    return !(synced && synced >= mature && synced.getTime() <= end.getTime() + REFETCH_DAYS * DAY_MS);
   });
   return { covered: missing.length === 0, missing };
 }
@@ -190,7 +201,8 @@ export async function baselineWindow(tx: Db, a: { adAccountId: string; adsetMeta
   const to = lastMaturedDay(a.tz, a.now, a.lagHours);
   const from = addDaysLocal(to, -(BASELINE_DAYS - 1));
   if (a.after !== null && from <= a.after) return null;
-  const cov = await dayCoverage(tx, a.adAccountId, a.adsetMetaId, from, to);
+  // never frozen from days whose data was fetched before they matured
+  const cov = await dayCoverage(tx, a.adAccountId, a.adsetMetaId, from, to, a.lagHours);
   if (!cov.covered) return null;
   const w = await adsetWindow(tx, a.adAccountId, a.adsetMetaId, a.goalEvent, from, to, to);
   return { from, to, days: BASELINE_DAYS, spendMinor: w.spendMinor, purchases: w.purchases, valueMinor: w.valueMinor, matured: true, covered: true };
@@ -218,6 +230,9 @@ function baselineIn(v: unknown): { from: string; to: string; days: number; spend
 
 // ------------------------------------------------------------------------------------------ writing a record
 
+/** The purchase event part of an attribution basis (`event=<goal event>`). */
+const eventPart = (goalEvent: string) => `event=${goalEvent.toLowerCase()}`;
+
 interface TestFacts { id: string; offer_id: string | null; ad_meta_id: string | null; source: string; source_ref: string }
 
 async function auditBefore(tx: Db, proposalId: string): Promise<bigint | null> {
@@ -236,7 +251,7 @@ async function context(tx: Db, brandId: string, adsetMetaId: string, testId: str
   const econ = offerId ? await currentEconomics(tx, offerId) : null;
   return {
     testId: t?.id ?? null, offerId, economicsVersion: econ?.version ?? null,
-    attributionBasis: `event=${goalEvent.toLowerCase()};revenue=${econ?.revenueBasis ?? "unknown"};lag_hours=${lagHours}`,
+    attributionBasis: `${eventPart(goalEvent)};revenue=${econ?.revenueBasis ?? "unknown"};lag_hours=${lagHours}`,
     creativeRef: t ? (t.ad_meta_id ?? `${t.source}:${t.source_ref}`) : null, audienceRef: adsetMetaId,
   };
 }
@@ -302,7 +317,10 @@ export async function recordIncrease(tx: Db, i: { brandId: string; action: PlanA
     brandId: i.brandId, adAccountId: a.adAccountMetaId, owner, proposalId: p.id, planActionId: a.id, kind, previous, next, currency: acct.currency, effectiveAt: new Date(p.executed_at),
     tz: acct.tz, ctx, baseline, lagHours: i.lagHours, horizonDays: i.horizonDays, status: "unresolved", statusReason: null, now: null,
   });
-  return rec ?? { refused: "Another increase on this budget is still being measured" };
+  if (rec) return rec;
+  // a racing call for the same proposal inserted it first: that row is the record
+  const [raced] = await tx`select * from increase_records where proposal_id = ${p.id}`;
+  return raced ? toRecord(raced) : { refused: "Another increase on this budget is still being measured" };
 }
 
 /** The increase was reversed by an executed decrease back to its previous amount. */
@@ -402,25 +420,29 @@ export async function reviewIncreases(tx: Db, brandId: string, now: Date): Promi
       await settle(r, "held", NO_BASELINE_ADOPTED, null);
       continue;
     }
+    // like for like: the purchase event the record was measured with must still be the goal
+    if (r.attributionBasis !== null && r.attributionBasis.split(";")[0] !== eventPart(s.goalEvent)) { await settle(r, "held", EVENT_CHANGED, null); continue; }
     const lastMatured = lastMaturedDay(r.accountTimezone, now, s.conversionLagHours);
     const w = await adsetWindow(tx, r.adAccountMetaId, r.budgetOwnerMetaId, s.goalEvent, r.reviewFrom, r.reviewTo, lastMatured);
-    const cov = await dayCoverage(tx, r.adAccountMetaId, r.budgetOwnerMetaId, r.reviewFrom, r.reviewTo);
-    const after: AssessWindow = { days: daysOf(r.reviewFrom, r.reviewTo).length, spendMinor: w.spendMinor, purchases: w.purchases, valueMinor: w.valueMinor, matured: w.matured, covered: cov.covered };
+    const cov = await dayCoverage(tx, r.adAccountMetaId, r.budgetOwnerMetaId, r.reviewFrom, r.reviewTo, s.conversionLagHours);
+    const after: AssessWindow = { days: daysOf(r.reviewFrom, r.reviewTo).length, spendMinor: w.spendMinor, purchases: w.purchases, valueMinor: w.valueMinor, matured: w.matured && cov.covered, covered: cov.covered };
     const baseline: AssessWindow = { days: r.baselineDays, spendMinor: r.baselineSpendMinor, purchases: r.baselinePurchases, valueMinor: r.baselineValueMinor ?? 0n, matured: true, covered: true };
-    const econ = r.offerId ? await currentEconomics(tx, r.offerId) : null;
+    // the economics the increase was decided with, when that version is still on record; else the current one
+    const econ = r.offerId ? ((r.economicsVersion !== null ? await economicsVersion(tx, r.offerId, r.economicsVersion) : null) ?? await currentEconomics(tx, r.offerId)) : null;
     let th: Thresholds;
     try { th = thresholds(econ, r.currency); } catch (e) {
       if (!(e instanceof CurrencyError) || !econ) throw e;
       th = thresholds(econ, econ.currency); // assessIncrease reports the currency mismatch
     }
     const a = assessIncrease({ baseline, after, thresholds: th, currency: r.currency, minPurchases: s.minPurchases, allowReverse: s.allowReverse });
-    if (a.verdict === "increase_allowed") { await settle(r, "passed", a.explanation, a); continue; }
-    if (a.failed.length > 0 && a.failed.every((f) => WAITING.includes(f))) {
+    // a review day not fetched after it matured is never judged: the record waits, then expires at its horizon
+    if (!cov.covered || (a.failed.length > 0 && a.failed.every((f) => WAITING.includes(f)))) {
       if (now < r.horizonEndsAt) continue;
       const missing = cov.missing.length ? ` No data was confirmed for ${cov.missing.join(", ")}.` : "";
       await settle(r, "expired", `The review horizon ended without enough evidence, so it is held and not raised again. ${a.explanation}${missing}`, a);
       continue;
     }
+    if (a.verdict === "increase_allowed") { await settle(r, "passed", a.explanation, a); continue; }
     await settle(r, "held", a.explanation, a);
   }
   return out;

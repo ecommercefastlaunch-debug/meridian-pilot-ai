@@ -5,6 +5,7 @@ import { formatMoney } from "@/lib/money";
 import { cashCeilingReason, overdelivered, testWindowDays } from "@/domain/budget";
 import type { CycleAction } from "./authorization";
 import { manilaDate } from "./clock";
+import { localDate } from "@/domain/slots";
 
 /**
  * What the noon plan may pick from. Pure and deterministic: the same evidence always gives the same
@@ -65,6 +66,10 @@ export interface ScalingRecord {
   newBudgetMinor: bigint;
   effectiveAt: Date;
   reviewDueAt: Date;
+  /** The account's time zone: review dates are shown in it. */
+  timezone: string;
+  /** Why the record was settled (held, reversed, expired), as stored; null while unresolved. */
+  statusReason: string | null;
   /** The stored review; null until reviewed (or when held without one, e.g. after an outside edit). */
   assessment: IncreaseAssessment | null;
 }
@@ -221,7 +226,7 @@ export const NO_END_DATE = "Promotion needs the last day of your authorization, 
 export const NEEDS_BASELINE = "Needs 3 full matured days at the current budget before an increase.";
 export const NOT_RESTORED = "Its budget is no longer what the increase set, so the old amount is not restored.";
 export const noRecord = (name: string) => `No verified record of the last increase on ${name}, so it is not raised or reversed automatically.`;
-export const measuring = (name: string, due: Date) => `The last increase on ${name} is still being measured; review due ${manilaDate(due)}.`;
+export const measuring = (name: string, due: Date, tz: string) => `The last increase on ${name} is still being measured; review due ${localDate(tz, due)}.`;
 const KIND_WORDS: Record<PlanActionKind, string> = { pause: "pause", resume: "resume", budget_decrease: "budget decrease", budget_increase: "budget increase", launch_test: "launch a test" };
 
 const s = (v: bigint | null | undefined) => (v === null || v === undefined ? null : v.toString());
@@ -414,7 +419,7 @@ export function allowedMoves(i: MovesInput): { moves: AllowedMove[]; holds: Hold
     if (thProblem) { holds.push({ subject: l.name, reason: thProblem }); continue; }
     const rec = l.record;
     // one unresolved increase per budget owner: nothing moves this budget until its review (it outlasts the cooldown)
-    if (rec?.status === "unresolved") { holds.push({ subject: l.name, reason: measuring(l.name, rec.reviewDueAt) }); continue; }
+    if (rec?.status === "unresolved") { holds.push({ subject: l.name, reason: measuring(l.name, rec.reviewDueAt, rec.timezone) }); continue; }
     if (l.lastChangeAt && hoursBetween(l.lastChangeAt, i.now) < i.scaleCooldownHours) {
       holds.push({ subject: l.name, reason: `Its budget changed ${Math.floor(hoursBetween(l.lastChangeAt, i.now))} h ago; the next change waits for the ${i.scaleCooldownHours}-hour cooldown.` });
       continue;
@@ -434,7 +439,8 @@ export function allowedMoves(i: MovesInput): { moves: AllowedMove[]; holds: Hold
         }, l.name);
         continue;
       }
-      const stored = rec.assessment?.explanation ?? null;
+      // the record's own reason first (an outside edit, an expired horizon, a changed purchase event), then its review
+      const stored = rec.statusReason ?? rec.assessment?.explanation ?? null;
       holds.push({ subject: l.name, reason: stored ?? (l.dailyBudgetMinor !== rec.newBudgetMinor ? NOT_RESTORED : `The last increase on ${l.name} was not measured, so it is not raised again automatically.`) });
       continue;
     }

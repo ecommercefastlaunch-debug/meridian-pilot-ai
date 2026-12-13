@@ -26,7 +26,7 @@ const assess = (before: W, after: W, o: { allowReverse?: boolean; revenue?: numb
   currency: "PHP", minPurchases: 3, allowReverse: o.allowReverse ?? false,
 });
 
-interface Rec { status: IncreaseStatus; assessment?: IncreaseAssessment | null; previous?: number; next?: number }
+interface Rec { status: IncreaseStatus; assessment?: IncreaseAssessment | null; previous?: number; next?: number; reason?: string }
 
 /**
  * A scaling line. By default its last increase passed review and the last 3 full days at its budget (`baseline`) were
@@ -42,7 +42,7 @@ function line(o: { id?: string; budget?: number; recent?: W; previous?: number; 
     adsetMetaId: id, campaignMetaId: "c_win", name: `Ad set ${id}`, dailyBudgetMinor: budget, neverRaised: o.neverRaised ?? false,
     record: rec === null ? null : {
       id: `rec_${id}`, status: rec.status, previousBudgetMinor: m(rec.previous ?? o.previous ?? 1000), newBudgetMinor: rec.next !== undefined ? m(rec.next) : budget,
-      effectiveAt: lastChange ?? daysAgo(5), reviewDueAt: new Date("2026-12-11T16:00:00Z"), assessment: rec.assessment ?? null,
+      effectiveAt: lastChange ?? daysAgo(5), reviewDueAt: new Date("2026-12-11T16:00:00Z"), timezone: "Asia/Manila", statusReason: rec.reason ?? null, assessment: rec.assessment ?? null,
     },
     baseline: o.baseline === null ? null : baseline(o.baseline ?? { spend: 4000, purchases: 15 }, revenue),
     lastChangeAt: lastChange, recent: win(o.recent ?? o.baseline ?? { spend: 4000, purchases: 15 }, revenue),

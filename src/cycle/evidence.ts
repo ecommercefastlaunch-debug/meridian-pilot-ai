@@ -256,7 +256,8 @@ async function collect(tx: Db, brandId: string, adAccountId: string, now: Date) 
     const raise = raises.get(id) ?? null;
     const unrecorded = raise !== null && (last === null || (raise.id !== last.proposalId && raise.executedAt > last.effectiveAt));
     const record: ScalingLine["record"] = last && !unrecorded
-      ? { id: last.id, status: last.status, previousBudgetMinor: last.previousBudgetMinor, newBudgetMinor: last.newBudgetMinor, effectiveAt: last.effectiveAt, reviewDueAt: last.reviewDueAt, assessment: last.assessment }
+      ? { id: last.id, status: last.status, previousBudgetMinor: last.previousBudgetMinor, newBudgetMinor: last.newBudgetMinor, effectiveAt: last.effectiveAt, reviewDueAt: last.reviewDueAt,
+        timezone: last.accountTimezone, statusReason: last.statusReason, assessment: last.assessment }
       : null;
     scaling.push({
       adsetMetaId: id, campaignMetaId: campaign ?? "", name, dailyBudgetMinor: BigInt(o.daily_budget_minor), neverRaised: raise === null && last === null, record,

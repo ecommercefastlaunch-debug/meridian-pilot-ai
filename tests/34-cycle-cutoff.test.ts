@@ -1529,6 +1529,75 @@ describe("promotion end date and unknown writes (task 8)", () => {
     expect((await readyTest()).state).toBe("scaling");
   });
 
+  const unrecorded = async (actionId: string) => (await db()<{ body: string }[]>`
+    select body from alerts where brand_id = ${brand} and kind = 'cycle_increase_unrecorded' and dedupe_key = ${`cycle_increase_unrecorded:${actionId}`}`)[0];
+  const recordsOf = async (metaId: string) => db()<{ id: string; proposal_id: string }[]>`select id, proposal_id from increase_records where brand_id = ${brand} and budget_owner_meta_id = ${metaId}`;
+
+  it("a settled unknown increase gets its audit row and its increase record exactly once", async () => {
+    await published([moveOf("pause", LOSER), moveOf("budget_increase", READY)]);
+    await cutoff(TEN, timeoutOn("setAdSetSchedule", true).factory);
+    const a = byMove(await actionsNow(), moveOf("budget_increase", READY));
+    expect(a.execStatus).toBe("ambiguous");
+    expect(await recordsOf(READY)).toEqual([]);
+    const c = countingFactory();
+    expect((await reconcileUnknownWrites(brand, at(NEXT, "00:05"), c.factory)).settled).toEqual([{ proposalId: a.proposalId, outcome: "executed" }]);
+    const audits = await db()<{ detail: { before: { daily_budget_minor: unknown }; reconciled?: boolean } }[]>`
+      select detail from audit_log where proposal_id = ${a.proposalId} and action = 'execution.change_budget' and actor = 'system:reconcile'`;
+    expect(audits).toHaveLength(1);
+    expect(audits[0].detail).toMatchObject({ reconciled: true });
+    expect(await recordsOf(READY)).toEqual([{ id: expect.any(String), proposal_id: a.proposalId }]);
+    expect(await unrecorded(a.id)).toBeUndefined();
+    // a second reconcile adds nothing
+    expect(await reconcileUnknownWrites(brand, at(NEXT, "00:06"), c.factory)).toEqual({ settled: [], stillUnknown: 0 });
+    expect(await recordsOf(READY)).toHaveLength(1);
+    expect(await db()`select id from audit_log where proposal_id = ${a.proposalId} and actor = 'system:reconcile'`).toHaveLength(1);
+    expect(c.writes).toEqual([]);
+  });
+
+  it("a record that fails after a read-back never undoes the settlement, and the next unknown write is still settled", async () => {
+    await published([moveOf("pause", LOSER), moveOf("budget_increase", READY)]);
+    await cutoff(TEN, timeoutOn("setAdSetSchedule", true).factory);
+    const a = byMove(await actionsNow(), moveOf("budget_increase", READY));
+    expect(a.execStatus).toBe("ambiguous");
+    // a second unknown write, after it in the same run: a pause of TEST that never reached Meta
+    const [other] = await db()<{ id: string }[]>`
+      insert into proposals (brand_id, action, target_level, target_meta_id, params, rationale, rule_ref, proposed_by, input_hash, idempotency_key, status)
+      values (${brand}, 'pause', 'adset', ${TEST}, ${db().json({ ad_account_id: acct })}, 'Pause', 'cycle:pause', 'agent:cycle', 'h-second', ${`second-unknown:${a.id}`}, 'ambiguous')
+      returning id`;
+    // writing the increase record fails (a database error), for this ad set only
+    await db().unsafe(`create or replace function test_fail_increase_record() returns trigger language plpgsql as $$
+      begin if new.budget_owner_meta_id = '${READY}' then raise exception 'simulated record failure'; end if; return new; end $$`);
+    await db().unsafe(`create trigger test_fail_increase_record before insert on increase_records for each row execute function test_fail_increase_record()`);
+    try {
+      const r = await reconcileUnknownWrites(brand, at(NEXT, "00:05"), countingFactory().factory);
+      expect(r.settled).toEqual([{ proposalId: a.proposalId, outcome: "executed" }, { proposalId: other.id, outcome: "failed" }]);
+    } finally {
+      await db().unsafe(`drop trigger if exists test_fail_increase_record on increase_records`);
+      await db().unsafe(`drop function if exists test_fail_increase_record()`);
+    }
+    expect((await db()<{ status: string }[]>`select status from proposals where id = ${a.proposalId}`)[0].status).toBe("executed");
+    expect(await reservationOf(a.proposalId)).toBe("committed");
+    expect(byMove(await actionsNow(), moveOf("budget_increase", READY)).execStatus).toBe("executed");
+    expect(await recordsOf(READY)).toEqual([]);
+    expect((await unrecorded(a.id))?.body).toMatch(/simulated record failure/);
+  });
+
+  it("an increase whose record is refused at the cutoff stays executed, the owner is told, and the next plan holds it", async () => {
+    const p = await published([moveOf("pause", LOSER), moveOf("budget_increase", READY)]);
+    const inc = byMove(p.actions, moveOf("budget_increase", READY));
+    // the budget before the change on record disagrees with what was on Meta when it ran (the executor's audit row)
+    await db()`update plan_actions set previous = ${db().json({ dailyBudgetMinor: "29000" })} where id = ${inc.id}`;
+    await cutoff(TEN, countingFactory().factory);
+    const a = byMove(await actionsNow(), moveOf("budget_increase", READY));
+    expect(a.execStatus).toBe("executed");
+    expect(await recordsOf(READY)).toEqual([]);
+    expect((await unrecorded(a.id))?.body).toMatch(/does not match what was on Meta when it ran/);
+    // past the cooldown, the next plan holds the ad set: no verified record
+    const e = await sys((tx) => decisionEvidence(tx, brand, acct, at("2026-12-15", "12:00")));
+    expect(e.allowedMoves.some((m) => m.metaId === READY && (m.kind === "budget_increase" || m.kind === "budget_decrease"))).toBe(false);
+    expect(e.holds).toContainEqual({ subject: "Cutoff ready test", reason: "No verified record of the last increase on Cutoff ready test, so it is not raised or reversed automatically." });
+  });
+
   it("an unknown write that did not apply is released", async () => {
     await published([moveOf("pause", LOSER), moveOf("budget_increase", READY)]);
     const t = timeoutOn("setDailyBudget", false);

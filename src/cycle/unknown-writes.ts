@@ -9,8 +9,8 @@ import { applySnapshot, getStoredObject } from "@/domain/objects";
 import type { ProposalRow } from "@/domain/proposals";
 import type { MetaObjectSnapshot, ObjectLevel } from "@/meta/types";
 import { batchFootprint } from "./expire";
-import { settleIncrease, unrecordedAlert } from "./increases";
-import { toAction } from "./plans";
+import { toAction, type PlanActionRow } from "./plans";
+import { recordAfterExecuted } from "./record-after";
 
 /**
  * Settles writes whose outcome was unknown (decision 4) by reading Meta again later. It only reads (getObject,
@@ -64,7 +64,19 @@ export async function reconcileUnknownWrites(brandId: string, now: Date, factory
       continue;
     }
     const outcome = desiredMatches(p, snap) ? "executed" : "failed";
-    if (await withSystem((tx) => settleProposal(tx, p, snap, outcome, now))) result.settled.push({ proposalId: p.id, outcome });
+    // each proposal settles on its own: one that fails is left for the next call and never skips the rest
+    let executed: PlanActionRow[] | null;
+    try {
+      executed = await withSystem((tx) => settleProposal(tx, p, snap, outcome, now));
+    } catch (e) {
+      log.warn("reconcileUnknownWrites: settling failed, left unknown", { brandId, proposal: p.id, error: e instanceof Error ? e.message : String(e) });
+      result.stillUnknown += 1;
+      continue;
+    }
+    if (!executed) continue;
+    result.settled.push({ proposalId: p.id, outcome });
+    // after the settlement committed: a settled increase is recorded like one the cutoff confirmed (never throws)
+    for (const a of executed) await recordAfterExecuted(brandId, a, p.id, now);
   }
 
   // ---------------------------------------------------------------- launch steps of cycle tests left without an answer
@@ -101,13 +113,13 @@ export async function reconcileUnknownWrites(brandId: string, now: Date, factory
  * Settles one ambiguous proposal from its read-back, once (guarded by its status): the mirror takes what Meta has, the
  * proposal, its held reservation and its plan action follow the outcome. Returns false when another call settled it first.
  */
-async function settleProposal(tx: Db, p: ProposalRow, snap: MetaObjectSnapshot, outcome: "executed" | "failed", now: Date): Promise<boolean> {
+async function settleProposal(tx: Db, p: ProposalRow, snap: MetaObjectSnapshot, outcome: "executed" | "failed", now: Date): Promise<PlanActionRow[] | null> {
   const readback = { status: snap.status, effective_status: snap.effectiveStatus, daily_budget_minor: snap.dailyBudgetMinor, end_time: snap.endTime?.toISOString() ?? null };
   const [row] = outcome === "executed"
     ? await tx`update proposals set status = 'executed', executed_at = ${now}, status_reason = null, result = ${tx.json(jsonSafe(readback) as never)}
         where id = ${p.id} and status = 'ambiguous' returning id`
     : await tx`update proposals set status = 'failed', status_reason = ${NOT_ON_META} where id = ${p.id} and status = 'ambiguous' returning id`;
-  if (!row) return false;
+  if (!row) return null;
   if (outcome === "executed") {
     // what the mirror held before the write is the verified "before" of this change, as the executor records it
     const [before] = await tx<{ status: string | null; daily_budget_minor: bigint | null }[]>`select status, daily_budget_minor from meta_objects where brand_id = ${p.brand_id} and meta_id = ${snap.metaId}`;
@@ -127,17 +139,9 @@ async function settleProposal(tx: Db, p: ProposalRow, snap: MetaObjectSnapshot, 
   const actions = await tx`update plan_actions set exec_status = ${outcome}, skip_reason = ${outcome === "executed" ? null : NOT_ON_META},
       receipt = coalesce(receipt, '{}'::jsonb) || ${tx.json(jsonSafe(receipt) as never)}
     where brand_id = ${p.brand_id} and proposal_id = ${p.id} and exec_status = 'ambiguous' returning *`;
-  if (outcome === "executed") {
-    // a settled increase is recorded like one the cutoff confirmed; a settled reverse marks the increase it undid
-    const [settled] = await tx<ProposalRow[]>`select * from proposals where id = ${p.id}`;
-    for (const r of actions) {
-      const a = toAction(r);
-      const why = await settleIncrease(tx, p.brand_id, a, settled, now);
-      if (why) await unrecordedAlert(tx, p.brand_id, a.adAccountMetaId, a, why);
-    }
-  }
   await resolveAlert(tx, p.brand_id, `ambiguous:${p.id}`);
-  return true;
+  // the executed plan actions: their increase records are written by the caller, after this commits
+  return outcome === "executed" ? actions.map(toAction) : [];
 }
 
 /**

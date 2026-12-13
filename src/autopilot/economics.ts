@@ -255,6 +255,12 @@ export async function currentEconomics(db: Db, offerId: string): Promise<Economi
   return r ? toEcon(r) : null;
 }
 
+/** One version of an offer's economics, superseded or not (kept so past decisions stay explainable). Null when it is not on record. */
+export async function economicsVersion(db: Db, offerId: string, version: number): Promise<Economics | null> {
+  const [r] = await db<EconRow[]>`select *, effective_date::text from offer_economics where offer_id = ${offerId} and version = ${version} order by created_at desc limit 1`;
+  return r ? toEcon(r) : null;
+}
+
 export interface EconomicsInput {
   currency: string;
   market?: string | null;
