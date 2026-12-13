@@ -2,7 +2,7 @@ import { beforeAll, describe, expect, it } from "vitest";
 import { db, DemoAdapter, drain, sys } from "./helpers";
 import { grantScopes, ORGANIC_KINDS } from "./organic-helpers";
 import { approvedAudience, at, baseAuthorization, countingFactory, cycleBrand, setNow, stampSync } from "./cycle-helpers";
-import { DRIVE_OFF, POSTS_OFF, refreshCandidates } from "@/autopilot/discovery";
+import { candidateByKey, creativeRefusedReason, DRIVE_OFF, POSTS_OFF, refreshCandidates } from "@/autopilot/discovery";
 import { saveSettings } from "@/autopilot/settings";
 import { startLibrarySync } from "@/library/sync";
 import { decisionEvidence } from "@/cycle/evidence";
@@ -169,7 +169,27 @@ describe("an Instagram post becomes an ad from its own media id", () => {
     expect(a.writes.filter((w) => w.startsWith("createCreative:"))).toHaveLength(1);
     expect(a.writes.some((w) => /^(upload(Video|Image)|createAd):/.test(w))).toBe(false);
     expect((await db()`select state from discovery_tests where id = ${(a.action.receipt as { test_id: string }).test_id}`)[0].state).toBe("failed");
+    // M6: nothing it created is left switched on
+    const r = a.action.receipt as { batch_id: string; creativeRefused?: boolean; at: string };
+    expect(r.creativeRefused).toBe(true);
+    const made = (await db()<{ meta_id: string }[]>`select s.meta_id from launch_steps s join schedule_batches b on b.launch_id = s.launch_id where b.id = ${r.batch_id} and s.meta_id is not null`).map((x) => x.meta_id);
+    expect(made.length).toBeGreaterThan(0);
+    expect(await db()`select meta_id, data->>'status' as status from demo_meta_state where meta_id = any(${made}) and coalesce(data->>'status', 'PAUSED') <> 'PAUSED'`).toEqual([]);
+    // the second night: the same media (the version Meta refused) is not offered again, and says why
+    await setNow(at(NEXT2, "12:00"));
+    await sys((tx) => refreshCandidates(tx, brand));
+    const why = creativeRefusedReason(new Date(r.at));
+    expect(why).toMatch(/^Meta refused this creative on [A-Z][a-z]{2} \d{1,2}, \d{4}; it is not offered again until its source changes$/);
+    expect(await sys((tx) => candidateByKey(tx, brand, key("demo_ig_rd_image_1")))).toMatchObject({ status: "blocked", blocked_reason: why });
+    const e = await sys((tx) => decisionEvidence(tx, brand, acct, at(NEXT2, "12:00")));
+    expect(e.allowedMoves.some((m) => m.candidateKey === key("demo_ig_rd_image_1"))).toBe(false);
+    // its source changes (a new caption): offered again
+    await db()`update demo_meta_state set data = jsonb_set(data, '{caption}', to_jsonb(coalesce(data->>'caption', '') || ' (edited)')) where kind = 'ig_media' and meta_id = 'demo_ig_rd_image_1'`;
+    await sync(at(NEXT2, "12:00"));
+    await sys((tx) => refreshCandidates(tx, brand));
+    expect(await sys((tx) => candidateByKey(tx, brand, key("demo_ig_rd_image_1")))).toMatchObject({ status: "eligible" });
   });
+
 
   it("another brand's Instagram account, and access lost after the plan, are both refused", async () => {
     const src = (await sys((tx) => instagramSource(tx, brand, "demo_ig_rd_reel_1")))!;

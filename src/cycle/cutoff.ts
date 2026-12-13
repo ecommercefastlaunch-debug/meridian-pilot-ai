@@ -695,7 +695,8 @@ async function runLaunch(c: RunCtx, a: PlanActionRow, markSent: () => void): Pro
     if (made.ids.length) return unconfirmed(made, out.detail, out.stillOn);
   }
   // the owner reads a fixed sentence when the failure carries Meta's own words (out.owner); the full detail is in the receipt
-  if (out.status === "failed") return settleLaunch({ status: "failed", reason: out.owner ?? out.detail, proposalId: b.proposal_id, receipt: await receipt(out.status, out.detail) });
+  // a creative Meta refused is marked on the receipt: the next candidate refresh sets that version of it aside (M6)
+  if (out.status === "failed") return settleLaunch({ status: "failed", reason: out.owner ?? out.detail, proposalId: b.proposal_id, receipt: { ...(await receipt(out.status, out.detail)), ...(out.creativeRefused ? { creativeRefused: true } : {}) } });
   // held, stale or missed: nothing reached Meta; settle withdraws the test so nothing else sends it later
   return settle(a, { status: "skipped", reason: out.detail, proposalId: b.proposal_id });
 }

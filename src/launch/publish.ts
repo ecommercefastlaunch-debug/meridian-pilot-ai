@@ -47,7 +47,17 @@ export interface FolderPlan extends LaunchPlan {
  * `ambiguous`: the failure was a lost answer (MetaApiError class ambiguous), or pausing back a launch that was switched on
  * failed, so something may be live. `stillOn` names the objects a failed pause-back may have left on.
  */
-type Outcome = { status: string; detail: string; ambiguous?: boolean; stillOn?: string[]; owner?: string };
+type Outcome = { status: string; detail: string; ambiguous?: boolean; stillOn?: string[]; owner?: string; creativeRefused?: boolean };
+
+/**
+ * Errors Meta returned when asked to create a creative that are a refusal of that creative (not a wait, an outage, a lost
+ * answer or an expired sign-in): the daily cycle does not offer the same version of that creative again (M6).
+ */
+const refusedCreatives = new WeakSet<object>();
+const creativeRefusal = (e: unknown): never => {
+  if (e instanceof MetaApiError && !["throttled", "transient", "ambiguous", "auth"].includes(e.errorClass)) refusedCreatives.add(e);
+  throw e;
+};
 
 /**
  * Fixed sentences the daily cycle shows the owner when a failure's detail carries Meta's own words (Part 2 final M5); the
@@ -194,7 +204,8 @@ export async function executeFolderBatch(batchId: string, version: number, facto
     const res = await createSharedLaunch(launchId, adapter);
     created = res;
     const okAds = Object.entries(res.ads).filter(([, r]) => r.ok);
-    if (!okAds.length) return owned(await failBatch(batch, p, items, `Meta accepted none of the ads: ${Object.values(res.ads).map((r) => r.error).filter(Boolean).join("; ") || res.problems.join("; ")}`, false, res, adapter), LAUNCH_AD_REFUSED);
+    const creativeRefused = Object.values(res.ads).some((r) => r.creativeRefused) ? { creativeRefused: true } : {};
+    if (!okAds.length) return { ...owned(await failBatch(batch, p, items, `Meta accepted none of the ads: ${Object.values(res.ads).map((r) => r.error).filter(Boolean).join("; ") || res.problems.join("; ")}`, false, res, adapter), LAUNCH_AD_REFUSED), ...creativeRefused };
 
     let activated = false;
     const problems = [...res.problems];
@@ -204,7 +215,7 @@ export async function executeFolderBatch(batchId: string, version: number, facto
       const out = await failBatch(batch, p, items, `${notSwitchedOn(problems, res)} Nothing was switched on.`, false, res, adapter);
       // Meta's own words (a refused ad or ad set) go to the receipt; a read-back difference is our own sentence and is shown
       const metaWords = problems.some((x) => x.startsWith(NOT_CREATED)) || Object.values(res.ads).some((r) => !r.ok && r.error);
-      return metaWords ? owned(out, LAUNCH_PART_REFUSED) : out;
+      return { ...(metaWords ? owned(out, LAUNCH_PART_REFUSED) : out), ...creativeRefused };
     }
     if (activationEnabled() && problems.length === 0) {
       // a stop pressed while the launch was being created wins: everything stays paused and the batch fails saying why (I2)
@@ -455,7 +466,7 @@ export interface SharedResult {
   /** ad set key ("shared" or an audience row id) -> Meta id */
   adsets: Record<string, string>;
   /** keyed by schedule item id */
-  ads: Record<string, { ok: boolean; adId?: string; creativeId?: string; coverHash?: string | null; postId?: string | null; adsetId?: string; error?: string }>;
+  ads: Record<string, { ok: boolean; adId?: string; creativeId?: string; coverHash?: string | null; postId?: string | null; adsetId?: string; error?: string; creativeRefused?: boolean }>;
   problems: string[];
 }
 
@@ -621,7 +632,7 @@ export async function createSharedLaunch(launchId: string, adapter: MetaAdapter)
         } else imageHash = await ensureImage(l, adapter, `image:${a.video_id}`, m.storage_key, m.original_filename);
         const hash = imageHash;
         creativeId = await runStep(l, adapter, `creative:${a.variant_id}`, "creative", (ref) =>
-          adapter.createCreative(account, { name: a.name, pageId: l.page_meta_id!, instagramUserId: l.ig_meta_id, videoId: videoMetaId, imageHash: hash, primaryText: v.primary_text, headline: v.headline, description: v.description, ctaType: v.cta_type, linkUrl: l.destination_url!, urlTags: plan.url_tags, clientRef: ref }).then((r) => r.id));
+          adapter.createCreative(account, { name: a.name, pageId: l.page_meta_id!, instagramUserId: l.ig_meta_id, videoId: videoMetaId, imageHash: hash, primaryText: v.primary_text, headline: v.headline, description: v.description, ctaType: v.cta_type, linkUrl: l.destination_url!, urlTags: plan.url_tags, clientRef: ref }).then((r) => r.id, creativeRefusal));
         // the cover (or image) Meta stored must be the one that was approved; never silently replaced
         const info = await adapter.getCreative(account, creativeId);
         const stored = a.kind === "video" ? (info.coverHash ?? null) : info.imageHash;
@@ -642,7 +653,7 @@ export async function createSharedLaunch(launchId: string, adapter: MetaAdapter)
     } catch (err) {
       // waits and outages retry the whole batch later (finished steps are reused); a refusal fails only this ad
       if (err instanceof LaneDeferred || err instanceof VideoNotReadyError || (err instanceof MetaApiError && (err.errorClass === "throttled" || err.errorClass === "transient" || err.errorClass === "ambiguous"))) throw err;
-      ads[a.item_id] = { ok: false, error: (err as Error).message.slice(0, 300), adsetId };
+      ads[a.item_id] = { ok: false, error: (err as Error).message.slice(0, 300), adsetId, ...(refusedCreatives.has(err as object) ? { creativeRefused: true } : {}) };
     }
   }
 
@@ -712,7 +723,7 @@ async function postCreative(l: LaunchRow, adapter: MetaAdapter, a: FolderPlan["a
     if (info && (info.effectiveObjectStoryId === a.post_id || info.objectStoryId === a.post_id)) return a.reuse_creative_id;
   }
   const creativeId = await runStep(l, adapter, `creative:post:${a.post_id}`, "creative", (ref) =>
-    adapter.createCreative(account, { name: a.name, pageId: l.page_meta_id!, instagramUserId: l.ig_meta_id, objectStoryId: a.post_id, primaryText: "", headline: "", description: "", ctaType: "LEARN_MORE", linkUrl: l.destination_url!, clientRef: ref }).then((r) => r.id));
+    adapter.createCreative(account, { name: a.name, pageId: l.page_meta_id!, instagramUserId: l.ig_meta_id, objectStoryId: a.post_id, primaryText: "", headline: "", description: "", ctaType: "LEARN_MORE", linkUrl: l.destination_url!, clientRef: ref }).then((r) => r.id, creativeRefusal));
   const info = await adapter.getCreative(account, creativeId);
   const story = info.effectiveObjectStoryId ?? info.objectStoryId;
   if (story !== a.post_id) throw new MetaApiError("invalid", `Meta's creative points at ${story ?? "no post"}, not the chosen post ${a.post_id}`);
@@ -732,7 +743,7 @@ async function instagramCreative(l: LaunchRow, adapter: MetaAdapter, a: FolderPl
   if (media.eligibleForPromotion !== true) throw new MetaApiError("invalid", "Meta does not confirm this Instagram post can be promoted right now; nothing was created for it");
   const account = l.ad_account_meta_id!;
   const creativeId = await runStep(l, adapter, `creative:ig:${a.ig_media_id}`, "creative", (ref) =>
-    adapter.createCreative(account, { name: a.name, pageId: l.page_meta_id!, instagramUserId: igId, sourceInstagramMediaId: a.ig_media_id, ctaType: "LEARN_MORE", linkUrl: l.destination_url!, primaryText: "", headline: "", description: "", clientRef: ref }).then((r) => r.id));
+    adapter.createCreative(account, { name: a.name, pageId: l.page_meta_id!, instagramUserId: igId, sourceInstagramMediaId: a.ig_media_id, ctaType: "LEARN_MORE", linkUrl: l.destination_url!, primaryText: "", headline: "", description: "", clientRef: ref }).then((r) => r.id, creativeRefusal));
   const info = await adapter.getCreative(account, creativeId);
   if (info.sourceInstagramMediaId !== a.ig_media_id) throw new MetaApiError("invalid", "Meta's creative does not reuse the chosen Instagram post");
   return creativeId;

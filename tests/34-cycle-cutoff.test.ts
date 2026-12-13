@@ -7,7 +7,7 @@ import { FixtureDriveClient } from "@/drive/fixture";
 import { createGoogleConnection } from "@/drive/inbox";
 import { approveFolderBatch, approveStandingBatch, chooseCover, createFolderBatch, getFolderBatch, redraftCopy, saveFolderSettings, saveItemCopy, setExcluded } from "@/launch/batch";
 import { syncLocalAssets } from "@/library/sync";
-import { accountSlots, reconcileTests, refreshCandidates, testCreative } from "@/autopilot/discovery";
+import { accountSlots, candidateByKey, creativeRefusedReason, reconcileTests, refreshCandidates, testCreative } from "@/autopilot/discovery";
 import { stopAutomation, resumeAutomation } from "@/domain/emergency";
 import { syncStructure } from "@/domain/sync";
 import { adapterForConnection } from "@/meta";
@@ -1663,6 +1663,34 @@ describe("test lifecycle (finish-core)", () => {
     expect((await sys((tx) => reconcileTests(tx, brand, at(D, "22:10")))).changed).toEqual([]);
     expect(await committed()).toBe(after);
     const n = c.writes.length; await cutoff(at(D, "22:20"), c.factory); expect(c.writes.length).toBe(n);
+  });
+
+  it("M6: a creative Meta refuses is set aside until its source changes, and the next plan does not offer it", async () => {
+    const move = await launchMove();
+    await published([moveOf("pause", TEST), move]);
+    await DemoAdapter.injectFault(db(), "creative_refused", { type: "write_invalid", op: "createCreative", times: 1, message: "Creative rejected (DEMO)" });
+    await cutoff(TEN, countingFactory().factory);
+    const a = byMove(await actionsNow(), move);
+    expect(a).toMatchObject({ execStatus: "failed", receipt: { creativeRefused: true } });
+    await sys((tx) => refreshCandidates(tx, brand));
+    const why = creativeRefusedReason(new Date((a.receipt as { at: string }).at));
+    expect(why).toBe(`Meta refused this creative on ${new Intl.DateTimeFormat("en-US", { timeZone: "Asia/Manila", month: "short", day: "numeric", year: "numeric" }).format(TEN)}; it is not offered again until its source changes`);
+    expect(await sys((tx) => candidateByKey(tx, brand, a.candidateKey!))).toMatchObject({ status: "blocked", blocked_reason: why });
+    const ev = await sys((tx) => decisionEvidence(tx, brand, acct, at(NEXT, "12:00")));
+    expect(ev.allowedMoves.some((m) => m.candidateKey === a.candidateKey)).toBe(false);
+  });
+
+  it("M6: Meta asking to wait at creative creation is not a refusal: the creative is never set aside for it", async () => {
+    const move = await launchMove();
+    await published([moveOf("pause", TEST), move]);
+    const h = hookFactory((prop) => { if (prop === "createCreative") throw new MetaApiError("throttled", "(#80004) too many calls", { code: 80004 }); });
+    await cutoff(TEN, h.factory);
+    const a = byMove(await actionsNow(), move);
+    // part of it was created before the wait, so it is unconfirmed, never marked refused
+    expect(a.execStatus).toBe("ambiguous");
+    expect((a.receipt ?? {}) as Record<string, unknown>).not.toHaveProperty("creativeRefused");
+    await sys((tx) => refreshCandidates(tx, brand));
+    expect((await sys((tx) => candidateByKey(tx, brand, a.candidateKey!)))!.blocked_reason ?? "").not.toMatch(/Meta refused this creative/);
   });
 
   it("an expired test moves to awaiting attribution at its confirmed end", async () => {
