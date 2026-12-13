@@ -15,7 +15,7 @@ import { handleRpc } from "@/mcp/server";
 import { currentPlans, type PlanActionRow } from "@/cycle/plans";
 import { manilaDate } from "@/cycle/clock";
 import { addDaysLocal } from "@/domain/slots";
-import { sha256Hex } from "@/lib/crypto";
+import { decryptSecret, encryptSecret, sha256Hex } from "@/lib/crypto";
 
 /**
  * Each valid creative source traced through the connector only (brief step 7; decision 8): a Drive video, a published
@@ -64,6 +64,10 @@ let brand: string;
 let acct: string;
 let ids: DemoIds;
 let duet: McpPrincipal;
+/** The connector's own bearer and refresh tokens, as Duet holds them: never in a reply. */
+const duetTokens: string[] = [];
+/** The second, newer passed copy variant of the traced Drive video: a substitution would send its text. */
+let siblingVariant: string;
 
 // ------------------------------------------------------------------------------------------ the connector
 
@@ -86,6 +90,7 @@ async function connect(userId: string, scopes: Scope[]): Promise<McpPrincipal> {
   const verifier = randomBytes(32).toString("base64url");
   const code = await sys((tx) => issueCode(tx, { clientId: c.client_id, userId, tenantId: ids.tenantId, brandIds: [brand], scopes, codeChallenge: createHash("sha256").update(verifier).digest("base64url"), redirectUri: REDIRECT, resource: null }));
   const t = await exchange(new URLSearchParams({ grant_type: "authorization_code", code, code_verifier: verifier, client_id: c.client_id, redirect_uri: REDIRECT }));
+  duetTokens.push(...[t.access_token, (t as { refresh_token?: string }).refresh_token].filter((x): x is string => !!x));
   return (await principalFor(`Bearer ${t.access_token}`))!;
 }
 
@@ -146,14 +151,25 @@ beforeAll(async () => {
   await sys((tx) => createFolderBatch(tx, { brandId: brand, userId: ids.users.owner, offerId: ids.offers.masterclass, links: ["https://drive.google.com/drive/folders/fld_traces"], paths: [], remember: false }));
   await drain(undefined, 60, ["launch_scan", "launch_import", "launch_covers"]);
   await db()`update variants set internal_screening = 'passed' where offer_id = ${ids.offers.masterclass} and internal_screening = 'needs_review'`;
+  // a second passed copy of the same video and offer, newer than the first, with its own text: the launch must still send the
+  // planned variant's copy (a launch that took the newest copy of the video would send this one). Its own candidate is set
+  // aside below, like the file's other siblings
+  const [sib] = await db()<{ id: string }[]>`insert into variants (brand_id, video_id, offer_id, label, primary_text, headline, description, cta_type, language, claim_ids, internal_screening, screening, created_by, created_at)
+    select va.brand_id, va.video_id, va.offer_id, 'Sibling copy', 'Sibling copy text that must never reach this ad.', 'Sibling headline', va.description, va.cta_type, va.language, va.claim_ids, 'passed', va.screening, va.created_by, va.created_at + interval '1 hour'
+    from variants va join videos v on v.id = va.video_id where v.original_filename = 'trace-a.mp4' and va.offer_id = ${ids.offers.masterclass} returning id`;
+  siblingVariant = sib.id;
   // fixture data only: the demo brand's other Drive video is set aside (excluded stays excluded at every refresh), so
   // the two ranked slots of a day are this file's sources
   await libraryRefresh(TODAY, "09:00");
   await sys((tx) => refreshCandidates(tx, brand));
   await db()`update discovery_candidates c set status = 'excluded', blocked_reason = 'Set aside for this file' where brand_id = ${brand} and source = 'drive'
-    and not exists (select 1 from videos v where v.id = c.video_id and v.original_filename = 'trace-a.mp4')`;
+    and (not exists (select 1 from videos v where v.id = c.video_id and v.original_filename = 'trace-a.mp4') or c.variant_id = ${siblingVariant})`;
   expect((await db()`select count(*)::int as n from discovery_candidates where brand_id = ${brand} and source = 'drive' and status = 'eligible'`)[0].n).toBe(1);
 
+  // the Meta connection holds a stored (encrypted) token, as a real connection does; the simulated adapter never uses it, and
+  // its value must never reach a connector reply
+  const stored = encryptSecret(`EAAtrace${randomBytes(12).toString("hex")}`);
+  await db()`update meta_connections set token_ciphertext = ${stored.ciphertext}, token_key_version = ${stored.keyVersion} where tenant_id = ${ids.tenantId} and adapter = 'demo'`;
   // the owner reconnected Meta allowing the organic numbers (both insights permissions)
   await grantScopes("read_insights", "instagram_manage_insights");
   // the owner switches Posts and Instagram on in Setup (owner-only; Instagram starts off)
@@ -307,6 +323,11 @@ describe("each valid source, traced through the connector to one ad and one rece
     const [mv] = await db()<{ name: string }[]>`select data->>'name' as name from demo_meta_state where kind = 'video' and meta_id = ${up.meta_video_id}`;
     expect(mv.name).toMatch(/^trace-a\.mp4 /);
     const [v] = await db()<{ primary_text: string; headline: string }[]>`select primary_text, headline from variants where id = ${cand.variant_id}`;
+    // the video had two passed copies when it launched (the sibling is newer); the creative carries the planned one's
+    const copies = await db()<{ id: string; primary_text: string }[]>`select id, primary_text from variants where video_id = ${cand.video_id} and offer_id = ${ids.offers.masterclass} and internal_screening = 'passed' and superseded_by is null`;
+    expect(copies.map((c) => c.id).sort()).toEqual([cand.variant_id, siblingVariant].sort());
+    expect(cand.variant_id).not.toBe(siblingVariant);
+    expect(t.creative.message).not.toBe(copies.find((c) => c.id === siblingVariant)!.primary_text);
     expect(t.creative.sent).toMatchObject({ objectStoryId: null, sourceInstagramMediaId: null, pageId: "demo_page_rd", linkUrl: LINK });
     expect({ message: t.creative.message, headline: t.creative.headline }).toEqual({ message: v.primary_text, headline: v.headline });
     noneOf(t.creative.sent, []);
@@ -356,6 +377,16 @@ describe("each valid source, traced through the connector to one ad and one rece
     expect(traced.size).toBe(4);
     const all = replies.join("\n");
     expect(all).not.toMatch(/access_token|EAAB|appsecret|fbcdn|cdninstagram|paging/i);
+    // the connection's actual stored token (and its stored ciphertext), and the connector's own tokens, appear in no reply
+    const [conn] = await db()<{ token_ciphertext: string; token_key_version: number }[]>`select token_ciphertext, token_key_version from meta_connections
+      where tenant_id = ${ids.tenantId} and adapter = 'demo' and token_ciphertext is not null`;
+    expect(conn, "the test connection keeps a stored token").toBeTruthy();
+    const secrets = [decryptSecret(conn.token_ciphertext, conn.token_key_version), conn.token_ciphertext, ...duetTokens];
+    expect(duetTokens.length).toBeGreaterThan(0);
+    for (const x of secrets) {
+      expect(x.length).toBeGreaterThan(8);
+      expect(all.includes(x), "a stored token in a connector reply").toBe(false);
+    }
     // the simulated Meta's picture and permalink addresses (facebook.example, instagram.example, fixture://)
     expect(all).not.toMatch(/facebook\.example|instagram\.example|fixture:\/\//);
     // the only web address is the offer's own landing page
@@ -380,10 +411,15 @@ describe("each valid source, traced through the connector to one ad and one rece
   });
 
   it("an Instagram post made ineligible on Meta between noon and 10 PM: skipped with its reason, nothing created, and the connector says so", async () => {
-    // fixture: the image (set aside above) is offered again on this day; its sources' other candidates are all testing
+    // fixture: the image (set aside above) is offered again on this day. The earlier cases' tests were cancelled by beforeEach,
+    // so their candidates compete too; the image is offered on its own (the noon helper asserts its move is there)
     await db()`update discovery_candidates set status = 'eligible', blocked_reason = null where brand_id = ${brand} and key = ${key("instagram", "demo_ig_rd_image_1")}`;
     const tests = async () => (await db()`select count(*)::int as n from discovery_tests where brand_id = ${brand} and source_ref = 'demo_ig_rd_image_1'`)[0].n;
     const before = await tests();
+    const items = async () => (await db()`select count(*)::int as n from schedule_items where source_ig_media_id = 'demo_ig_rd_image_1'`)[0].n;
+    const reservations = async () => (await db()`select count(*)::int as n from budget_reservations where brand_id = ${brand}`)[0].n;
+    const itemsBefore = await items();
+    const reservationsBefore = await reservations();
     const { day } = await noon(key("instagram", "demo_ig_rd_image_1"));
     const { m, reply } = await evening(day, async () => {
       await db()`update demo_meta_state set data = data || '{"eligible": false, "ineligible_reason": "Branded content without a partner (DEMO)"}'::jsonb where kind = 'ig_media' and meta_id = 'demo_ig_rd_image_1'`;
@@ -396,6 +432,9 @@ describe("each valid source, traced through the connector to one ad and one rece
       expect(reply.plans.flatMap((p) => p.actions)).toEqual([{ id: a.id, kind: "launch_test", exec_status: "skipped", reason }]);
       expect(m.writes).toEqual([]);
       expect(await tests()).toBe(before);
+      // no schedule item for the image, and no money reserved by the skipped launch
+      expect(await items()).toBe(itemsBefore);
+      expect(await reservations()).toBe(reservationsBefore);
     } finally {
       await db()`update demo_meta_state set data = data || '{"eligible": true}'::jsonb - 'ineligible_reason' where kind = 'ig_media' and meta_id = 'demo_ig_rd_image_1'`;
     }

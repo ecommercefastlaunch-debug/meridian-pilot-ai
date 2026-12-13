@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { db, DemoAdapter, drain, sys } from "./helpers";
 import { grantScopes, ORGANIC_KINDS, secondPage } from "./organic-helpers";
-import { at, cycleBrand, setNow, stampSync } from "./cycle-helpers";
+import { at, countingFactory, cycleBrand, setNow, stampSync } from "./cycle-helpers";
 import { exploreSlots, organicStanding, organicSummary, type OrganicSignal } from "@/autopilot/organic-rank";
 import { candidateVersion, organicPostVersion, parseStoredOrganic, rankedCandidates, refreshCandidates, SHARED_POST, type StoredOrganic } from "@/autopilot/discovery";
 import { saveSettings } from "@/autopilot/settings";
@@ -12,7 +12,8 @@ import { manilaDate } from "@/cycle/clock";
 import { addDaysLocal } from "@/domain/slots";
 import { currentPlans, publishPlans, submitPlan, toAction, type PlanActionRow } from "@/cycle/plans";
 import { revalidatePlans } from "@/cycle/revalidate";
-import { runCutoff } from "@/cycle/cutoff";
+import { POST_NOT_CHECKED, runCutoff } from "@/cycle/cutoff";
+import { MetaApiError } from "@/meta/errors";
 
 /**
  * Organic candidates, ranked fairly, with an exploration route (brief step 7; decision 6). A published post is compared
@@ -365,6 +366,29 @@ describe("the exploration route is for published content with no ranking yet", (
     await DemoAdapter.injectFault(db(), "page_token_busy", { type: "throttle", path: "demo_page_rd", times: 1, regainSeconds: 60 });
     await runCutoff(brand, at(TODAY, "22:00"), { caller: "test" });
     expect(toAction((await db()`select * from plan_actions where id = ${a.id}`)[0] as never)).toMatchObject({ execStatus: "deferred" });
+    expect((await db()`select count(*)::int as n from discovery_tests where brand_id = ${brand}`)[0].n).toBe(0);
+  });
+
+  it("Meta refuses the 10 PM read of a Facebook post (not a throttle): skipped with a fixed sentence, Meta's own text only in the receipt, nothing written", async () => {
+    await setup();
+    const e = await evidence();
+    const m = e.allowedMoves.find((x) => x.proposed.sourceRef === "demo_page_rd_pub_1")!;
+    await sys((tx) => submitPlan(tx, brand, { account: acct, summary: "Refused read case", actions: [{ move_id: m.moveId }] }, NOON, "test"));
+    const [p] = await sys((tx) => currentPlans(tx, brand, TODAY));
+    const a = p.actions.find((x) => x.kind === "launch_test")!;
+    await sys((tx) => publishPlans(tx, brand, at(TODAY, "20:00"), "test"));
+    await stampSync(brand, acct, at(TODAY, "21:30"));
+    await setNow(at(TODAY, "22:00"));
+    const raw = "(#10) Raw Meta text https://graph.example/x access_token=abc";
+    const counting = countingFactory({ fail: { demo_page_rd: () => new MetaApiError("permission", raw, { code: 10 }) } });
+    await runCutoff(brand, at(TODAY, "22:00"), { caller: "test", factory: counting.factory });
+    expect(counting.reads).toContain("getPost:demo_page_rd");
+    const after = toAction((await db()`select * from plan_actions where id = ${a.id}`)[0] as never);
+    expect(after).toMatchObject({ execStatus: "skipped", skipReason: POST_NOT_CHECKED });
+    expect(POST_NOT_CHECKED).toBe("The post could not be checked with Meta. It will be tried again.");
+    expect(after.skipReason).not.toContain("Raw Meta text");
+    expect(after.receipt).toMatchObject({ outcome: "skipped", detail: expect.stringContaining("Raw Meta text") });
+    expect(counting.writes).toEqual([]);
     expect((await db()`select count(*)::int as n from discovery_tests where brand_id = ${brand}`)[0].n).toBe(0);
   });
 });
