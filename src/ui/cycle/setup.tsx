@@ -8,7 +8,7 @@ import type { BrandContext } from "@/ui/data";
 import {
   addStudyLinksAction, linkNotionAction, retryStudyAction, saveAutopilotSettingsAction, saveEconomicsAction, stopManagedDeliveryAction, suppressTestsAction, unlinkNotionAction,
 } from "@/app/actions-autopilot";
-import { promoteSkillAction, saveAuthorizationAction } from "@/app/b/[brandId]/autopilot/actions";
+import { promoteSkillAction, revokeAuthorizationAction, saveAuthorizationAction } from "@/app/b/[brandId]/autopilot/actions";
 import { dayLabel, perDay } from "./labels";
 
 const ACTION_LABEL: Record<string, string> = {
@@ -62,6 +62,19 @@ function Authorization({ c, a, isOwner, hidden }: { c: CycleView; a: CycleView["
           {au.campaign_ids ? ` ${au.campaign_ids.length} chosen campaign(s)` : " only campaigns Autopilot manages"}{au.expires_at ? `; until ${dayLabel(manilaDate(au.expires_at))}` : ""}
           {a.cashCeilingMinor !== null ? `; at most ${money(a.cashCeilingMinor, au.currency ?? cur)} in total` : ""}.
         </p>
+      ) : null}
+      {au && isOwner ? (
+        <details className="mt-2">
+          <summary className="inline-flex min-h-11 cursor-pointer items-center text-[14px] text-steel">End this authorization</summary>
+          <form action={revokeAuthorizationAction} className="mt-2 space-y-2">
+            {hidden}
+            <input type="hidden" name="adAccountId" value={a.id} />
+            <Field label="Type END to confirm" hint="Nothing new is scheduled or sent on this account from now on. Tests already on Meta still start on their own; to stop them, use Stop managed delivery. To authorize again, fill in the form below.">
+              <input name="confirm" autoComplete="off" className={inputCls} />
+            </Field>
+            <Button tone="quiet">End this authorization</Button>
+          </form>
+        </details>
       ) : null}
       {a.manila && isOwner ? (
         <details className="mt-2" open={!au}>

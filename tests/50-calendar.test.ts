@@ -1,5 +1,7 @@
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { randomUUID } from "node:crypto";
 import { db, drain, sys } from "./helpers";
+import { sha256Hex } from "@/lib/crypto";
 import { makeDemoVideo } from "@/demo/seed";
 import { FixtureDriveClient } from "@/drive/fixture";
 import { createGoogleConnection } from "@/drive/inbox";
@@ -10,7 +12,14 @@ import { calendarSentence, maxCommitment, calendarFrom } from "@/cycle/calendar"
 import { START_TOO_EARLY } from "@/cycle/plans";
 import { approvedAudience, at, baseAuthorization, countingFactory, cycleBrand, cycleSeed, setNow, stampSync } from "./cycle-helpers";
 import { approvedAudiences, AUDIENCE_GONE, SECOND_AUDIENCE_OFF } from "@/cycle/audiences";
-import { CYCLE_ACTIONS, saveCycleAuthorization } from "@/cycle/authorization";
+import { activeAuthorization, CYCLE_ACTIONS, revokeCycleAuthorization, saveCycleAuthorization } from "@/cycle/authorization";
+import { revokeAuthorizationAction } from "@/app/b/[brandId]/autopilot/actions";
+
+// the Autopilot page's server action runs with a real session cookie (the role is read live from the database)
+const session = vi.hoisted(() => ({ token: "", Redirected: class extends Error { constructor(readonly url: string) { super(`redirect ${url}`); } } }));
+vi.mock("next/headers", () => ({ cookies: async () => ({ get: () => (session.token ? { value: session.token } : undefined) }) }));
+vi.mock("next/navigation", () => ({ redirect: (url: string) => { throw new session.Redirected(url); } }));
+vi.mock("next/cache", () => ({ revalidatePath: () => undefined }));
 import type { DemoIds } from "@/demo/seed";
 import { decisionEvidence } from "@/cycle/evidence";
 import { currentPlans, editAction, moveDisapprovedToday, publishPlans, reviewAction, submitPlan, toAction, type PlanActionRow } from "@/cycle/plans";
@@ -48,14 +57,8 @@ beforeAll(async () => {
 });
 
 /** Submitted at noon and published at 8 PM of `day` (one plan per account and Manila day). */
-async function plan(moveIds: string[], day = D) {
-  // an earlier case's cycle test is over, so its budget leaves room for this day's test
-  await db()`update discovery_tests set state = 'cancelled' where brand_id = ${brand} and state <> 'cancelled'`;
-  await db()`update budget_reservations set status = 'released' where brand_id = ${brand} and status in ('held', 'committed')`;
-  // and its ad set no longer spends
-  await db()`update meta_objects set status = 'PAUSED', effective_status = 'PAUSED' where brand_id = ${brand} and level = 'adset'
-    and meta_id in (select adset_meta_id from discovery_tests where brand_id = ${brand} and created_by = 'agent:cycle' and adset_meta_id is not null)`;
-  await db()`update schedule_items set status = 'completed' where brand_id = ${brand} and status in ('meta_scheduled', 'eligible', 'delivering')`;
+async function plan(moveIds: string[], day = D, o: { keep?: boolean } = {}) {
+  if (!o.keep) await endEarlierTests();
   // one plan per account and Manila day, one cutoff per slot: an earlier case's plan of this day and its run are removed
   await db()`delete from daily_plans where brand_id = ${brand} and ad_account_meta_id = ${acct} and cycle_date = ${day}`;
   await db()`delete from cycle_runs where brand_id = ${brand} and routine = 'cutoff'`;
@@ -67,14 +70,26 @@ async function plan(moveIds: string[], day = D) {
   expect(p.status).toBe("published");
   return p;
 }
-/** Plans the top (or, with `other`, the next) candidate's launch on `day` and returns its action; sets K, K_MOVE and K_ID. */
-async function plannedLaunch(day = D, o: { other?: boolean } = {}): Promise<PlanActionRow> {
+/** An earlier case's cycle test is over, so its budget leaves room for this day's test. */
+async function endEarlierTests() {
   await db()`update discovery_tests set state = 'cancelled' where brand_id = ${brand} and state <> 'cancelled'`;
+  await db()`update budget_reservations set status = 'released' where brand_id = ${brand} and status in ('held', 'committed')`;
+  // and its ad set no longer spends
+  await db()`update meta_objects set status = 'PAUSED', effective_status = 'PAUSED' where brand_id = ${brand} and level = 'adset'
+    and meta_id in (select adset_meta_id from discovery_tests where brand_id = ${brand} and created_by = 'agent:cycle' and adset_meta_id is not null)`;
+  await db()`update schedule_items set status = 'completed' where brand_id = ${brand} and status in ('meta_scheduled', 'eligible', 'delivering')`;
+}
+/**
+ * Plans the top (or, with `other`, the next) candidate's launch on `day` and returns its action; sets K, K_MOVE and K_ID.
+ * With `keep`, earlier cases' tests are left as they are (one already on Meta stays scheduled).
+ */
+async function plannedLaunch(day = D, o: { other?: boolean; keep?: boolean } = {}): Promise<PlanActionRow> {
+  if (!o.keep) await db()`update discovery_tests set state = 'cancelled' where brand_id = ${brand} and state <> 'cancelled'`;
   // an earlier case's plan of this day is replaced (plan() removes it), so its launch does not count as already planned
   await db()`delete from daily_plans where brand_id = ${brand} and ad_account_meta_id = ${acct} and cycle_date = ${day}`;
   const e = await sys((tx) => decisionEvidence(tx, brand, acct, at(day, "12:00")));
   const m = e.allowedMoves.filter((x) => x.kind === "launch_test")[o.other ? 1 : 0];
-  const p = await plan([m.moveId], day);
+  const p = await plan([m.moveId], day, { keep: o.keep });
   const a = p.actions.find((x) => x.kind === "launch_test")!;
   K = m.candidateKey!;
   K_MOVE = m.moveId;
@@ -289,6 +304,117 @@ describe("the cutoff sends the stored calendar and never moves a start", () => {
     expect((await db()`select count(*)::int as n from discovery_tests where idempotency_key = ${a.idempotencyKey}`)[0].n).toBe(0);
     const e = await sys((tx) => decisionEvidence(tx, brand, acct, at(NEXT2, "12:00")));
     expect(e.allowedMoves.map((m) => m.moveId)).toContain(a.moveId);
+  });
+});
+
+// ------------------------------------------------------------------ revoked authority (brief step 8; decision 15)
+
+describe("revoked authority", () => {
+  // days of their own; the Drive creatives the cutoff describe imported can really launch
+  const Y = "2026-12-20";
+  const Y1 = "2026-12-21";
+  const Y2 = "2026-12-22";
+  /** The creative's name of the one test still scheduled on Meta (T). */
+  const tName = async () => (await db()<{ name: string }[]>`select la.name from discovery_tests t join discovery_candidates c on c.id = t.candidate_id
+    join library_assets la on la.id = c.asset_id where t.brand_id = ${brand} and t.state = 'scheduled'`)[0].name;
+  const alertsOf = () => db()<{ title: string; body: string; dedupe_key: string }[]>`select title, body, dedupe_key from alerts where brand_id = ${brand} and kind = 'cycle_revoked_scheduled' order by created_at`;
+  beforeAll(async () => {
+    // the earlier cases' Drive creatives are free to test again (their tests were cancelled by SQL, which leaves the candidate as it was)
+    await db()`update discovery_candidates set status = 'eligible' where brand_id = ${brand} and source = 'drive' and video_id is not null and status = 'testing'`;
+  });
+  afterAll(async () => {
+    await sys((tx) => saveCycleAuthorization(tx, brand, baseAuthorization(acct), owner));
+  });
+
+  it("revoked authority: nothing new is scheduled, the unsent launch is skipped, and one alert names the test already on Meta", async () => {
+    await plannedLaunch(Y);
+    await cutoff(at(Y, "22:00"));                                            // yesterday's plan: test T is on Meta, starting 22:30
+    const a = await plannedLaunch(Y1, { other: true, keep: true });          // a second candidate planned for tonight (T stays on Meta)
+    await db()`update schedule_items set slot_start = ${at(Y1, "23:30")} where id = (select schedule_item_id from discovery_tests where state = 'scheduled' and brand_id = ${brand})`; // T not started yet
+    // (earlier cases replaced authorizations while their tests were scheduled, which raised alerts of their own)
+    const earlier = (await alertsOf()).length;
+    const r = await sys((tx) => revokeCycleAuthorization(tx, brand, acct, owner, at(Y1, "21:00")));
+    expect(r.stillScheduled).toHaveLength(1);
+    await sys((tx) => revokeCycleAuthorization(tx, brand, acct, owner, at(Y1, "21:05")));
+    const alerts = (await alertsOf()).slice(earlier);
+    expect(alerts).toHaveLength(1);
+    expect(alerts[0]).toMatchObject({ title: "Tests still scheduled on Meta", body: expect.stringContaining(r.stillScheduled[0].name) });
+    // the alert's words: the test by its creative's name, its start in Manila time and its amount, and the way to stop it
+    expect(r.stillScheduled[0]).toMatchObject({ startAt: at(Y1, "23:30"), dailyMinor: PHP(300) });
+    expect(r.stillScheduled[0].name).toBe(await tName());
+    expect(alerts[0].body).toBe(`You revoked the authorization for this account. 1 test(s) already on Meta will still start on their own: ${r.stillScheduled[0].name} (starts Dec 21, 11:30 PM, PHP 300.00 a day). Ads Pilot no longer changes this account. To stop them, use Stop managed delivery in Setup.`);
+    expect(alerts[0].dedupe_key).toBe(`cycle_revoked:${r.authorizationId}`);
+    expect((await db()`select count(*)::int as n from audit_log where brand_id = ${brand} and action = 'cycle.authorization_revoked'`)[0].n).toBe(1);
+    const c = countingFactory(); await cutoff(at(Y1, "22:00"), c.factory);
+    expect(await actionOf(a.id)).toMatchObject({ execStatus: "skipped", skipReason: "This account has no standing authorization" });
+    expect(c.writes).toEqual([]);
+    // nothing on Meta was changed: T is still scheduled there
+    expect((await db()`select state from discovery_tests where brand_id = ${brand} and state = 'scheduled'`).length).toBe(1);
+    const e = await sys((tx) => decisionEvidence(tx, brand, acct, at(Y2, "12:00")));
+    expect(e.allowedMoves).toEqual([]);
+    expect(e.holds[0]).toMatchObject({ category: "authority", reason: "No standing authorization for this account, so nothing changes. The owner can approve one in Settings." });
+    await expect(sys((tx) => revokeCycleAuthorization(tx, brand, acct, { id: ids.users.approver, role: "approver" }, at(Y2, "12:00")))).rejects.toThrow("Only the owner can revoke spending authority");
+  });
+
+  it("revoked after the noon plan: the 6 PM re-check removes its spend-adding actions with the cutoff's own reason", async () => {
+    await sys((tx) => saveCycleAuthorization(tx, brand, baseAuthorization(acct), owner));
+    const a = await plannedLaunch(Y2, { keep: true }); // T stays scheduled on Meta
+    await sys((tx) => revokeCycleAuthorization(tx, brand, acct, owner, at(Y2, "17:00")));
+    await setNow(at(Y2, "18:00"));
+    const { removed } = await sys((tx) => revalidatePlans(tx, brand, at(Y2, "18:00")));
+    expect(removed).toContainEqual({ actionId: a.id, reason: "This account has no standing authorization" });
+    expect(await actionOf(a.id)).toMatchObject({ reviewStatus: "invalidated", invalidReason: "This account has no standing authorization" });
+  });
+
+  it("replacing the authorization with one that does not cover a scheduled test raises the same alert, keyed by the new one", async () => {
+    // T (from the first case) is still scheduled on Meta, starting Dec 21 11:30 PM; it is moved later so it has not started
+    await db()`update schedule_items set slot_start = ${at("2026-12-23", "23:30")} where id = (select schedule_item_id from discovery_tests where state = 'scheduled' and brand_id = ${brand})`;
+    await setNow(at("2026-12-23", "12:00"));
+    await sys((tx) => saveCycleAuthorization(tx, brand, baseAuthorization(acct), owner)); // no earlier active one: nothing replaced, no alert
+    const before = (await alertsOf()).length;
+    // a new one without new tests replaces it
+    const next = await sys((tx) => saveCycleAuthorization(tx, brand, { ...baseAuthorization(acct), actions: ["pause", "budget_decrease"] }, owner));
+    const alerts = await alertsOf();
+    expect(alerts).toHaveLength(before + 1);
+    expect(alerts.at(-1)).toMatchObject({ dedupe_key: `cycle_revoked:${next.id}`, title: "Tests still scheduled on Meta" });
+    expect(alerts.at(-1)!.body).toBe(`You replaced the authorization for this account, and the new one does not cover these tests. 1 test(s) already on Meta will still start on their own: ${await tName()} (starts Dec 23, 11:30 PM, PHP 300.00 a day). Ads Pilot does not change them. To stop them, use Stop managed delivery in Setup.`);
+    // one that covers it (new tests allowed, its last day after the test's end) raises nothing
+    await sys((tx) => saveCycleAuthorization(tx, brand, baseAuthorization(acct), owner));
+    expect(await alertsOf()).toHaveLength(before + 1);
+  });
+
+  it("End this authorization on the page: owner only, behind END, and a second time changes nothing", async () => {
+    await sys((tx) => saveCycleAuthorization(tx, brand, baseAuthorization(acct), owner));
+    const post = async (userId: string, fields: Record<string, string>) => {
+      session.token = randomUUID() + randomUUID();
+      await db()`insert into sessions (user_id, token_hash, expires_at) values (${userId}, ${sha256Hex(session.token)}, ${new Date(Date.now() + 3_600_000)})`;
+      const fd = new FormData();
+      fd.set("brandId", brand);
+      fd.set("returnTo", `/b/${brand}/autopilot`);
+      for (const [k, v] of Object.entries(fields)) fd.set(k, v);
+      try {
+        await revokeAuthorizationAction(fd);
+      } catch (e) {
+        if (!(e instanceof session.Redirected)) throw e;
+        const q = new URL(e.url, "http://x").searchParams;
+        return { error: q.get("error"), msg: q.get("msg") };
+      }
+      throw new Error("the action did not redirect");
+    };
+    const active = () => sys((tx) => activeAuthorization(tx, brand, acct, at("2026-12-23", "12:00")));
+    // an approver (whatever the form says) is refused, and the authorization stays
+    expect(await post(ids.users.approver, { adAccountId: acct, confirm: "END", role: "owner" })).toMatchObject({ error: "Only the owner can revoke spending authority" });
+    expect(await active()).not.toBeNull();
+    // the owner without the confirm word is refused
+    expect(await post(ids.users.owner, { adAccountId: acct, confirm: "end" })).toMatchObject({ error: "Type END to confirm ending this authorization" });
+    expect(await active()).not.toBeNull();
+    const r = await post(ids.users.owner, { adAccountId: acct, confirm: "END" });
+    expect(r.error).toBeNull();
+    expect(r.msg).toMatch(/^Authorization ended\. Nothing new is scheduled or sent on this account; 1 test\(s\) already on Meta will still start on their own/);
+    expect(await active()).toBeNull();
+    const alerts = (await alertsOf()).length;
+    expect(await post(ids.users.owner, { adAccountId: acct, confirm: "END" })).toMatchObject({ error: null, msg: "This account has no active authorization, so nothing changed." });
+    expect(await alertsOf()).toHaveLength(alerts);
   });
 });
 

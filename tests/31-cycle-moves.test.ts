@@ -270,6 +270,22 @@ describe("fix round 1: paused winners, purchase volume, over-committed scaling",
   // PHP 4,000 scaling envelope; an ad set in cooldown holds PHP 3,640, leaving exactly PHP 360 = PHP 300 + 20%
   const full = (budget: number) => line({ id: "as_full", budget, lastChange: daysAgo(1) });
 
+  it("with no standing authorization (revoked, expired or never given) nothing is offered: no launch, increase, promotion, resume or pause (A7)", () => {
+    // each world offers its move with every action authorized, and nothing with none: missing authority is zero new exposure,
+    // and the plan offers no pause or decrease either (the owner's own Stop managed delivery is the way to stop spend)
+    const breach = { cppMinor: m(400), cppDays: 2, roasBp: null, days: [{ date: "2026-12-08", spendMinor: m(900), purchases: 2 }, { date: "2026-12-09", spendMinor: m(500), purchases: 0 }], window: null };
+    const worlds: Array<[string, MovesInput]> = [
+      ["resume", input({ scaling: [full(3640)], tests: [pausedWinner()] })],
+      ["budget_increase", input({ before: { spend: 3000, purchases: 10 }, after: { spend: 4000, purchases: 15 } })],
+      ["launch_test", input({ candidates: cands(2) })],
+      ["pause", { ...input({ before: { spend: 3000, purchases: 10 }, after: { spend: 4000, purchases: 20 }, tests: [test({ testId: "t_run", adsetMetaId: "as_run", name: "Running test" })] }), stop: breach }],
+    ];
+    for (const [kind, w] of worlds) {
+      expect(allowedMoves(w).moves.some((x) => x.kind === kind)).toBe(true);
+      expect(allowedMoves({ ...w, authorized: [] }).moves).toEqual([]);
+    }
+  });
+
   it("a paused winner with room is only resumed that night, at its test budget with its end date; the envelope is charged once (C2)", () => {
     const r = allowedMoves(input({ scaling: [full(3640)], tests: [pausedWinner()] }));
     const resume = r.moves.find((x) => x.kind === "resume");

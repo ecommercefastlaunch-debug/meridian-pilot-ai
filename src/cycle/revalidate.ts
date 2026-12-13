@@ -6,7 +6,7 @@ import { ALREADY_WITH_AUDIENCE, BROAD_NOT_RUNNING, candidateByKey, candidateVers
 import { approvedAudiences, AUDIENCE_GONE, BROAD, broadTestOpen, otherAudienceUsed, secondAudienceAllowed, SECOND_AUDIENCE_OFF, taken, type AudienceOption } from "./audiences";
 import { CLAIMS_REVIEW_CYCLE } from "@/launch/batch";
 import { getSettings } from "@/autopilot/settings";
-import { activeAuthorization } from "./authorization";
+import { activeAuthorization, NO_STANDING_AUTHORIZATION } from "./authorization";
 import { manilaDate, nextPlanLabel } from "./clock";
 import { movesInputFor } from "./evidence";
 import { reviewIncreases } from "./increases";
@@ -25,8 +25,9 @@ import { toAction, toPlan, type PlanActionRow, type PlanRow } from "./plans";
  * with that pause assumed, as at noon. Moves the plan did not pick are left out, so a move that only became available since
  * noon (a cooldown ended, a new candidate) never takes room from one that was picked. A launch is judged on its own
  * candidate, not on its place in the ranking. Authority (a changed or missing authorization, a stop, stopped tests) is not
- * judged here: the cutoff's own checks skip those with their own reasons. One exception: a launch to a second audience is
- * removed when the account's authorization no longer includes "test_audience" (the owner's opt-in), whatever else changed.
+ * judged here: the cutoff's own checks skip those with their own reasons. Two exceptions: with no active authorization (the
+ * owner revoked it, or it expired) every spend-adding action is removed with the cutoff's own reason, word for word; and a
+ * launch to a second audience is removed when the authorization no longer includes "test_audience" (the owner's opt-in).
  *
  * The judging runs in a savepoint: if it fails, nothing is removed for it, the hash/existence recheck still stands, and the
  * caller is told why (the refresh notes it; the cutoff sends no spend-adding action until a later call revalidates).
@@ -98,7 +99,8 @@ export async function revalidatePlans(tx: Db, brandId: string, now: Date, opts: 
         const judged = actions.filter((a) => JUDGED_KINDS.includes(a.kind) && OPEN_REVIEW.includes(a.reviewStatus) && UNDISPATCHED.includes(a.execStatus));
         const verdicts = judged.length ? await judge(sp, brandId, plan, actions, judged, now) : [];
         for (const [a, why] of verdicts) {
-          const reason = removal(why, now);
+          // the cutoff's own reason for a missing authorization is kept word for word, so the 10 PM result says the same
+          const reason = why === NO_STANDING_AUTHORIZATION ? why : removal(why, now);
           const [hit] = await sp`update plan_actions set review_status = 'invalidated', invalid_reason = ${reason}
             where id = ${a.id} and review_status in ('pending', 'approved') and exec_status in ('not_dispatched', 'deferred') returning id`;
           if (hit) out.push({ actionId: a.id, reason });
@@ -151,6 +153,8 @@ export async function recheckPlans(tx: Db, brandId: string, now: Date): Promise<
 async function judge(tx: Db, brandId: string, plan: PlanRow, all: PlanActionRow[], judgedIn: PlanActionRow[], now: Date): Promise<Array<[PlanActionRow, string]>> {
   const account = plan.adAccountMetaId;
   const auth = await activeAuthorization(tx, brandId, account, now);
+  // no authorization (revoked, expired): every spend-adding action is removed, with the reason the cutoff gives for it
+  if (!auth) return judgedIn.map((a) => [a, NO_STANDING_AUTHORIZATION]);
   // a launch to a second audience needs the owner's opt-in on the account's authorization now ("test_audience", off by
   // default): without it the launch is removed, whatever else changed
   const audienceOff = secondAudienceAllowed(auth) ? [] : judgedIn.filter((a) => a.kind === "launch_test" && (a.audienceRef ?? "broad") !== "broad");

@@ -1,7 +1,9 @@
 import type { Db } from "@/lib/db";
 import { UserError } from "@/lib/errors";
-import { audit } from "@/domain/audit";
+import { audit, raiseAlert } from "@/domain/audit";
 import { appNow } from "@/lib/clock";
+import { formatMoney } from "@/lib/money";
+import { manilaStamp } from "./clock";
 import { loadPolicyVersion, savePolicyVersion, type PolicyInput } from "@/domain/policy";
 
 /**
@@ -56,6 +58,9 @@ export interface CycleAuthorization {
 }
 
 type User = { id: string; role: string };
+
+/** The cutoff's reason for every action of an account without an active authorization (revoked, expired or never given). */
+export const NO_STANDING_AUTHORIZATION = "This account has no standing authorization";
 const MANILA = "Asia/Manila";
 
 const POLICY_KINDS: Record<CycleAction, string[]> = {
@@ -97,7 +102,7 @@ export async function saveCycleAuthorization(tx: Db, brandId: string, i: CycleAu
   if (kinds.length === 0) throw new UserError("Choose at least one action to allow");
   const now = await appNow(tx);
 
-  await tx`update cycle_authorizations set revoked_at = ${now} where brand_id = ${brandId} and ad_account_meta_id = ${i.adAccountId} and revoked_at is null`;
+  const replaced = await tx<{ id: string }[]>`update cycle_authorizations set revoked_at = ${now} where brand_id = ${brandId} and ad_account_meta_id = ${i.adAccountId} and revoked_at is null returning id`;
 
   const accountVersion = await savePolicyVersion(tx, brandId, "account", i.adAccountId, {
     mode: "autopilot", autopilotActions: kinds, dailyEnvelopeMinor: i.dailyBudgetMinor, reserveMinor: i.reserveMinor, currency: i.currency, expiresAt: i.expiresAt,
@@ -139,7 +144,80 @@ export async function saveCycleAuthorization(tx: Db, brandId: string, i: CycleAu
   await audit(tx, { brandId, actor: `user:${user.id}`, action: "cycle.authorization_saved", target: `account:${i.adAccountId}`, detail: {
     authorizationId: row.id, actions: i.actions, dailyBudgetMinor: String(i.dailyBudgetMinor), currency: i.currency, testDailyMinor: String(i.testDailyMinor),
     reserveMinor: String(i.reserveMinor), lifetimeEnvelopeMinor: i.lifetimeEnvelopeMinor === null ? null : String(i.lifetimeEnvelopeMinor), expiresAt: i.expiresAt.toISOString(), policyVersionId: accountVersion.id } });
+
+  // a replaced authorization: tests already on Meta that the new one does not cover (no new tests allowed, or they end after
+  // its last day) still start on their own; the owner is told which, once (keyed by the new authorization)
+  if (replaced.length) {
+    const allowsTests = i.actions.includes("launch_test") || i.actions.includes("schedule_test");
+    const uncovered = (await scheduledCommitments(tx, brandId, i.adAccountId, now)).filter((c) => !allowsTests || c.endAt === null || c.endAt > i.expiresAt);
+    if (uncovered.length) await alertStillScheduled(tx, brandId, i.adAccountId, row.id, uncovered, "replaced");
+  }
   return { id: row.id, policyVersionId: accountVersion.id };
+}
+
+/** A test already created on Meta and scheduled to start later: it starts on its own, whatever Ads Pilot does next. */
+export interface ScheduledCommitment { testId: string; name: string; adsetMetaId: string | null; startAt: Date; endAt: Date | null; dailyMinor: bigint; currency: string }
+
+const NAME_MAX = 80;
+/** A test's name as text only (a creative or ad set name is untrusted): control characters removed, spacing collapsed, bounded. */
+const shownName = (t: string | null | undefined): string | null => {
+  const s = (t ?? "").replace(/[\u0000-\u001f\u007f]/g, " ").replace(/\s+/g, " ").trim();
+  return s ? (s.length <= NAME_MAX ? s : `${s.slice(0, NAME_MAX - 1)}…`) : null;
+};
+
+/**
+ * This account's tests in state `scheduled` whose schedule item starts after `now`, oldest start first. Read from our own
+ * tables only. Each is named by its creative (the library asset's name), else its ad set's name, else "Test <id>".
+ */
+export async function scheduledCommitments(tx: Db, brandId: string, adAccountId: string, now: Date): Promise<ScheduledCommitment[]> {
+  const rows = await tx<{ id: string; asset_name: string | null; adset_name: string | null; adset_meta_id: string | null; slot_start: Date; slot_end: Date | null; daily_budget_minor: bigint; currency: string }[]>`
+    select t.id, la.name as asset_name, o.name as adset_name, coalesce(t.adset_meta_id, i.adset_meta_id) as adset_meta_id, i.slot_start, i.slot_end,
+      t.daily_budget_minor, t.currency
+    from discovery_tests t join schedule_items i on i.id = t.schedule_item_id and i.brand_id = t.brand_id
+      left join discovery_candidates c on c.id = t.candidate_id and c.brand_id = t.brand_id
+      left join library_assets la on la.id = c.asset_id and la.brand_id = t.brand_id
+      left join meta_objects o on o.brand_id = t.brand_id and o.level = 'adset' and o.meta_id = coalesce(t.adset_meta_id, i.adset_meta_id)
+    where t.brand_id = ${brandId} and t.ad_account_meta_id = ${adAccountId} and t.state = 'scheduled' and i.slot_start > ${now}
+    order by i.slot_start, t.id`;
+  return rows.map((r) => ({
+    testId: r.id, name: shownName(r.asset_name) ?? shownName(r.adset_name) ?? `Test ${r.id.slice(0, 8)}`, adsetMetaId: r.adset_meta_id,
+    startAt: new Date(r.slot_start), endAt: r.slot_end ? new Date(r.slot_end) : null, dailyMinor: BigInt(r.daily_budget_minor), currency: r.currency,
+  }));
+}
+
+export const STILL_SCHEDULED_TITLE = "Tests still scheduled on Meta";
+
+/** One alert per authorization (its dedupe key) naming the tests that will still start on their own. Never calls Meta. */
+async function alertStillScheduled(tx: Db, brandId: string, adAccountId: string, authorizationId: string, tests: ScheduledCommitment[], why: "revoked" | "replaced") {
+  const list = tests.map((c) => `${c.name} (starts ${manilaStamp(c.startAt)}, ${formatMoney(c.dailyMinor, c.currency)} a day)`).join("; ");
+  const n = `${tests.length} test(s) already on Meta will still start on their own: ${list}.`;
+  const body = why === "revoked"
+    ? `You revoked the authorization for this account. ${n} Ads Pilot no longer changes this account. To stop them, use Stop managed delivery in Setup.`
+    : `You replaced the authorization for this account, and the new one does not cover these tests. ${n} Ads Pilot does not change them. To stop them, use Stop managed delivery in Setup.`;
+  await raiseAlert(tx, {
+    brandId, severity: "warning", kind: "cycle_revoked_scheduled", title: STILL_SCHEDULED_TITLE, body, dedupeKey: `cycle_revoked:${authorizationId}`,
+    adAccountMetaId: adAccountId, link: "/autopilot", evidence: { authorizationId, why, tests: tests.map((c) => c.testId) },
+  });
+}
+
+/**
+ * Ends this account's standing authorization. Owner only, checked here. It never calls Meta and changes nothing there: tests
+ * already scheduled on Meta start on their own, and one alert names them (Stop managed delivery is the owner's separate way
+ * to stop them). From then on the account has no authorization: the noon plan offers nothing, the 18:00 re-check removes the
+ * plan's spend-adding actions, and the 10 PM run skips what was not sent (NO_STANDING_AUTHORIZATION). The saved limits are
+ * not reused: authorizing again is the normal Setup flow. Ending it again changes nothing (no second alert, no audit).
+ */
+export async function revokeCycleAuthorization(tx: Db, brandId: string, adAccountId: string, user: User, now: Date): Promise<{ authorizationId: string | null; stillScheduled: ScheduledCommitment[] }> {
+  requireOwner(user, "revoke spending authority");
+  await accountInfo(tx, brandId, adAccountId);
+  const [row] = await tx<{ id: string }[]>`update cycle_authorizations set revoked_at = ${now}
+    where brand_id = ${brandId} and ad_account_meta_id = ${adAccountId} and revoked_at is null returning id`;
+  const stillScheduled = await scheduledCommitments(tx, brandId, adAccountId, now);
+  if (!row) return { authorizationId: null, stillScheduled };
+  await audit(tx, { brandId, actor: `user:${user.id}`, action: "cycle.authorization_revoked", target: `account:${adAccountId}`,
+    detail: { authorizationId: row.id, stillScheduled: stillScheduled.map((c) => c.testId) } });
+  if (stillScheduled.length) await alertStillScheduled(tx, brandId, adAccountId, row.id, stillScheduled, "revoked");
+  return { authorizationId: row.id, stillScheduled };
 }
 
 export async function activeAuthorization(tx: Db, brandId: string, adAccountId: string, now: Date): Promise<CycleAuthorization | null> {

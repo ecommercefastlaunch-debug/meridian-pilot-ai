@@ -6,7 +6,7 @@ import { UserError } from "@/lib/errors";
 import { parseDecimalToMinor } from "@/lib/money";
 import type { Role, SessionUser } from "@/server/auth";
 import { field, runAction } from "@/server/action-runner";
-import { CYCLE_ACTIONS, enableCycle, pauseCycle, saveCycleAuthorization, type CycleAction } from "@/cycle/authorization";
+import { CYCLE_ACTIONS, enableCycle, pauseCycle, revokeCycleAuthorization, saveCycleAuthorization, type CycleAction } from "@/cycle/authorization";
 import { manilaAt, manilaDate, slotFor } from "@/cycle/clock";
 import { runApprovedNow } from "@/cycle/cutoff";
 import { cancelAction as cancelPlanAction, editAction, publishPlans, reviewAction, reviewAll } from "@/cycle/plans";
@@ -226,6 +226,23 @@ export async function saveAuthorizationAction(fd: FormData) {
     });
     // the cutoff skips a plan made under the previous policy version (LIMITS_CHANGED), drafts included
     return `Standing authorization saved (policy version ${r.policyVersionId.slice(0, 8)}). ${LIMITS_CHANGED_NOTE}`;
+  });
+}
+
+/**
+ * "End this authorization": the account's standing authorization ends now (revokeCycleAuthorization, which checks the owner
+ * role itself). Never calls Meta: tests already scheduled there start on their own, and the alert names them. Typing END is
+ * the confirm step, as Stop managed delivery asks for STOP.
+ */
+export async function revokeAuthorizationAction(fd: FormData) {
+  return runAction(fd, MEMBERS, async (u, brandId) => {
+    ownerOnly(u, brandId, "revoke spending authority"); // the same refusal revokeCycleAuthorization gives, before any form field is read
+    if (field(fd, "confirm") !== "END") throw new UserError("Type END to confirm ending this authorization");
+    const adAccountId = field(fd, "adAccountId");
+    const r = await withSystem(async (tx) => revokeCycleAuthorization(tx, brandId, adAccountId, who(u, brandId), await appNow(tx)));
+    if (!r.authorizationId) return "This account has no active authorization, so nothing changed.";
+    const n = r.stillScheduled.length;
+    return `Authorization ended. Nothing new is scheduled or sent on this account${n ? `; ${n} test(s) already on Meta will still start on their own (see the alert). To stop them, use Stop managed delivery` : ""}. To authorize again, use Authorize this account.`;
   });
 }
 
