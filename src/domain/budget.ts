@@ -193,6 +193,16 @@ export function remainingDays(o: Pick<LiabilityOwner, "startTime" | "endTime">, 
 }
 
 /**
+ * The account days a new test can be charged for, without knowing its start: a test's schedule window runs from its start to
+ * the same time `testMaxDays` days later, so it touches `testMaxDays + 1` account days, never more than are left to the
+ * authorization's last day. This is never less than remainingDays() of that window, which is what reserveBudget charges it at the
+ * cutoff, so the noon plan never offers a test the cutoff then refuses for the cash ceiling.
+ */
+export function testWindowDays(testMaxDays: number, daysToExpiry: number): number {
+  return Math.min(testMaxDays + 1, daysToExpiry);
+}
+
+/**
  * Worst-case liability for the rest of the authorization: spend already delivered, plus each budget owner once at 175% of its
  * daily budget for each remaining day, plus in-flight reservations at 175% to the authorization's last day.
  */

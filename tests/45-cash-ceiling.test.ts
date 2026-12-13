@@ -1,7 +1,10 @@
 import { beforeAll, describe, expect, it } from "vitest";
 import { db, sys } from "./helpers";
 import { at, cycleBrand, cycleSeed } from "./cycle-helpers";
-import { cashCeiling, remainingDays, worstCaseLiability } from "@/domain/budget";
+import { cashCeiling, overdelivered, remainingDays, reserveBudget, testWindowDays, worstCaseLiability } from "@/domain/budget";
+import { effectivePolicy } from "@/domain/policy";
+import { movesInputFor } from "@/cycle/evidence";
+import { allowedMoves } from "@/cycle/moves";
 import type { DemoIds } from "@/demo/seed";
 
 /**
@@ -57,5 +60,46 @@ describe("cashCeiling (database)", () => {
 
   it("a null ceiling is not a block", async () => {
     expect(await sys((tx) => cashCeiling(tx, brand, acct, now))).toMatchObject({ ceilingMinor: null, roomMinor: null, blocked: null });
+  });
+
+  it("a test that exactly fits at noon is accepted by the cutoff's reservation for its window; one centavo less room holds it at noon", async () => {
+    const TEN = at("2026-12-12", "22:00");
+    const TEST_DAILY = 30_000n; // cycleBrand's PHP 300 per test, 5 days per test
+    // the cycle test's schedule window: from its start to the same time 5 days later, so it touches 6 account days
+    const window = { start: at("2026-12-12", "22:30"), end: at("2026-12-17", "22:30") };
+    const cc = await sys((tx) => cashCeiling(tx, brand, acct, now));
+    const days = testWindowDays(5, cc.daysToExpiry!);
+    expect(days).toBe(6);
+    expect(remainingDays({ startTime: window.start, endTime: window.end }, TEN, cc.expiresAt, tz)).toBe(days);
+    const need = overdelivered(TEST_DAILY, days);
+    const [{ version }] = await db()<{ version: string }[]>`select policy_version_id as version from cycle_authorizations where brand_id = ${brand} and revoked_at is null`;
+    const setCeiling = (v: bigint | null) => db()`update policy_versions set lifetime_envelope_minor = ${v} where id = ${version}`;
+    const noon = async () => {
+      const input = await sys((tx) => movesInputFor(tx, brand, acct, now));
+      return allowedMoves({ ...input, committedTestMinor: 0n, candidates: [{ assetId: "cc_asset", postId: null, name: "Cash test", rank: 1, why: "Approved" }] });
+    };
+    const reserve = (proposalId: string) => sys(async (tx) => reserveBudget(tx, {
+      tenantId: ids.tenantId, brandId: brand, proposalId, adAccountId: acct, budgetOwnerMetaId: null, currency: "PHP", dailyDeltaMinor: TEST_DAILY,
+      accountDate: "2026-12-12", policy: await effectivePolicy(tx, brand, acct, null, TEN), isExperiment: true, window,
+    }, TEN)).catch((e: { code?: string }) => {
+      if (e.code === "23503") return { ok: true as const }; // every check passed and the insert ran; the made-up proposal id is all it refused
+      throw e;
+    });
+    try {
+      await setCeiling(cc.liabilityMinor + need);
+      const fits = await noon();
+      expect(fits.moves.filter((m) => m.kind === "launch_test").map((m) => m.assetId)).toEqual(["cc_asset"]);
+      expect(await reserve("00000000-0000-0000-0000-000000000001")).toMatchObject({ ok: true });
+
+      await setCeiling(cc.liabilityMinor + need - 1n);
+      const held = await noon();
+      expect(held.moves.some((m) => m.kind === "launch_test")).toBe(false);
+      expect(held.holds.find((h) => h.subject === "Cash test")?.reason).toMatch(/^Cash ceiling:/);
+      const refused = await reserve("00000000-0000-0000-0000-000000000002");
+      expect(refused.ok).toBe(false);
+      expect((refused as { reason: string }).reason).toMatch(/^Cash ceiling:/);
+    } finally {
+      await setCeiling(null);
+    }
   });
 });

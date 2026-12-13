@@ -1,7 +1,7 @@
 import { marginal, performance, type MarginalResult, type Thresholds, type Window } from "@/autopilot/economics";
 import type { TestEvidence, Verdict } from "@/autopilot/discovery";
 import { formatMoney } from "@/lib/money";
-import { cashCeilingReason, overdelivered } from "@/domain/budget";
+import { cashCeilingReason, overdelivered, testWindowDays } from "@/domain/budget";
 import type { CycleAction } from "./authorization";
 
 /**
@@ -160,7 +160,7 @@ export interface MovesInput {
    * to its last day; or why no new spend can be guaranteed. Null or absent: no total limit was authorized.
    */
   cash?: { roomMinor: bigint; daysToExpiry: number; ceilingMinor?: bigint } | { blocked: string } | null;
-  /** Days a new test runs (autopilot_settings.test_max_days); absent: charged to the authorization's last day. */
+  /** Days a new test runs (autopilot_settings.test_max_days); its window touches one more account day. Absent: charged to the authorization's last day. */
   testMaxDays?: number;
 }
 
@@ -531,7 +531,8 @@ export function allowedMoves(i: MovesInput): { moves: AllowedMove[]; holds: Hold
     const ranked = [...i.candidates].filter((x) => x.assetId || x.postId).sort((a, b) => a.rank - b.rank);
     const picked = ranked.slice(0, Number(open));
     const ledger = { allocationMinor: allocation.toString(), committedMinor: i.committedTestMinor.toString(), testDailyMinor: testDaily.toString(), openSlots: Number(open), unassignedMinor: unassigned.toString() };
-    const testDays = cash !== null && !("blocked" in cash) && i.testMaxDays !== undefined ? Math.min(i.testMaxDays, cash.daysToExpiry) : null;
+    // the days its schedule window touches, as the cutoff's reservation will charge them
+    const testDays = cash !== null && !("blocked" in cash) && i.testMaxDays !== undefined ? testWindowDays(i.testMaxDays, cash.daysToExpiry) : null;
     for (const cd of picked) {
       const overCash = authorized.has("launch_test") ? cashProblem(testDaily, testDays) : null;
       if (overCash) { holds.push({ subject: cd.name, reason: `${overCash}. Test ${cd.name} at ${fmt(testDaily)} a day waits.` }); continue; }
