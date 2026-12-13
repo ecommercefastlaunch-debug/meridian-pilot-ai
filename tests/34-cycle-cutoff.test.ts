@@ -2281,6 +2281,90 @@ describe("test lifecycle (finish-core)", () => {
     }
   });
 
+  it("a lost-answer launch read back live closes its launch-failed alert", async () => {
+    const { a, t, created } = await switchOnAmbiguous(true);
+    try {
+      expect(t.state).toBe("unknown");
+      const [b] = await db()<{ version: number }[]>`select version from schedule_batches where id = ${t.batch_id}`;
+      const alertOf = async (key: string) => (await db()<{ resolved_at: Date | null }[]>`select resolved_at from alerts where brand_id = ${brand} and dedupe_key = ${key} order by created_at desc limit 1`)[0];
+      const failedKey = `launch_failed:${t.batch_id}:${b.version}`;
+      expect(await alertOf(failedKey)).toMatchObject({ resolved_at: null });
+      expect(await alertOf(`cycle_unconfirmed:${a.id}`)).toMatchObject({ resolved_at: null });
+      await setNow(at(NEXT, "00:00"));
+      await refreshData(brand, at(NEXT, "00:00"), { caller: "test", factory: countingFactory().factory });
+      expect((await cycleTest()).state).toMatch(/^(scheduled|testing)$/);
+      expect((await alertOf(failedKey)).resolved_at).not.toBeNull();
+      expect((await alertOf(`cycle_unconfirmed:${a.id}`)).resolved_at).not.toBeNull();
+    } finally {
+      await archive(created.map((s) => s.meta_id));
+    }
+  });
+
+  it("a launch only partly on Meta asks the owner to act, without names or ids", async () => {
+    const launch = await launchMove();
+    await published([moveOf("pause", TEST), launch]);
+    // the ad set is created but its answer is lost, and the search for it fails too: the launch stops with the campaign and
+    // ad set on Meta and no ad
+    await DemoAdapter.injectFault(db(), "partly_adset", { type: "write_timeout_after_apply", op: "createAdSet", times: 1 });
+    const h = hookFactory((prop, args) => {
+      if (prop === "findByClientRef" && args[1] === "adset") throw new MetaApiError("transient", "Meta is temporarily unavailable");
+    });
+    await cutoff(TEN, h.factory);
+    const a = byMove(await actionsNow(), launch);
+    const t = await cycleTest();
+    let created: string[] = [];
+    try {
+      expect(a.execStatus).toBe("ambiguous");
+      expect(t.state).toBe("unknown");
+      await setNow(at(NEXT, "00:00"));
+      await refreshData(brand, at(NEXT, "00:00"), { caller: "test", factory: countingFactory().factory });
+      const [b] = await db()<{ launch_id: string; name: string | null }[]>`select launch_id, name from schedule_batches where id = ${t.batch_id}`;
+      const steps = await db()<{ step_key: string; meta_id: string }[]>`select step_key, meta_id from launch_steps where launch_id = ${b.launch_id} and meta_id is not null
+        and (step_key in ('campaign', 'adset') or step_key like 'adset:%' or step_key like 'ad:%')`;
+      created = steps.map((x) => x.meta_id);
+      expect(steps.map((x) => x.step_key.replace(/:.*/, "")).sort()).toEqual(["adset", "campaign"]);
+      const alerts = await db()<{ kind: string; title: string; body: string; dedupe_key: string }[]>`
+        select kind, title, body, dedupe_key from alerts where brand_id = ${brand} and kind = 'launch_partly_on' and resolved_at is null`;
+      expect(alerts).toEqual([{
+        kind: "launch_partly_on", dedupe_key: `launch_partly:${a.id}`, title: "A test launch is only partly on Meta",
+        body: "Meta has the campaign and ad set of tonight's test but not all of it. Ads Pilot will not send it again or remove it. Check it in Ads Manager and pause it there if you do not want it.",
+      }]);
+      const body = alerts[0].body;
+      // no id of anything on the simulated Meta, and not the name of what this launch created
+      const onMeta = await db()<{ meta_id: string; name: string | null }[]>`select meta_id, data->>'name' as name from demo_meta_state where kind not in ('fault', 'counter')`;
+      for (const o of onMeta) {
+        expect(body).not.toContain(o.meta_id);
+        if (o.name && created.includes(o.meta_id)) expect(body).not.toContain(o.name);
+      }
+      if (b.name) expect(body).not.toContain(b.name);
+      // a second refresh raises it no second time
+      await setNow(at(NEXT, "06:00"));
+      await refreshData(brand, at(NEXT, "06:00"), { caller: "test", factory: countingFactory().factory });
+      const [n] = await db()<{ n: number }[]>`select count(*)::int as n from alerts where brand_id = ${brand} and dedupe_key = ${`launch_partly:${a.id}`}`;
+      expect(n.n).toBe(1);
+    } finally {
+      await DemoAdapter.clearFaults(db());
+      await archive(created);
+    }
+  });
+
+  it("a failed test never turns a scheduled batch into failed", async () => {
+    // a lost switch-on read back live (its batch scheduled), then its window ends without delivery: the test fails
+    const { t, created } = await switchOnAmbiguous(true);
+    try {
+      await db()`update demo_meta_state set data = data - 'activated_on' where meta_id = any(${created.map((x) => x.meta_id)})`;
+      const it0 = await itemOf(t.batch_id);
+      const after = new Date(it0.slot_end!.getTime() + 3_600_000);
+      await setNow(after);
+      await refreshData(brand, after, { caller: "test", factory: countingFactory().factory });
+      expect((await cycleTest()).state).toBe("failed");
+      const [b] = await db()<{ status: string }[]>`select status from schedule_batches where id = ${t.batch_id}`;
+      expect(b.status).toBe("scheduled");
+    } finally {
+      await archive(created.map((s) => s.meta_id));
+    }
+  });
+
   it("no lifecycle refresh writes to Meta", async () => {
     await launched();
     const c = countingFactory();

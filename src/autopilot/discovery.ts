@@ -1395,7 +1395,8 @@ async function closeFailedLaunch(tx: Db, t: FollowedTest): Promise<void> {
     await settleReservation(tx, b.proposal_id, "released");
     await tx`update proposals set status = 'failed', status_reason = 'Nothing of this test can spend on Meta' where id = ${b.proposal_id} and status in ('approved', 'executing')`;
   }
-  await tx`update schedule_batches set status = 'failed', updated_at = now() where id = ${t.batch_id} and status not in ('failed', 'cancelled')`;
+  // a batch already scheduled on Meta (read back live by a later sync) keeps that status: what it put on Meta stays its record
+  await tx`update schedule_batches set status = 'failed', updated_at = now() where id = ${t.batch_id} and status not in ('failed', 'cancelled', 'scheduled')`;
   // the unconfirmed launch action is settled: it did not reach Meta (one a read-back already settled keeps its status)
   await tx`update plan_actions set exec_status = 'failed', skip_reason = ${LAUNCH_NOT_ON_META}
     where brand_id = ${t.brand_id} and kind = 'launch_test' and idempotency_key = ${t.idempotency_key} and exec_status = 'ambiguous'`;

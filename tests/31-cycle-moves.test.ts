@@ -69,7 +69,7 @@ function input(o: {
   currency?: string; revenue?: number; desired?: number; before?: W; after?: W; matured?: boolean; scaling?: ScalingLine[]; tests?: TestLine[]; candidates?: CandidateLine[];
   authorized?: CycleAction[]; dailyBudget?: number; reserve?: number | null; testDaily?: number | null; committed?: number; allowReverse?: boolean; minPurchases?: number;
   otherScaling?: number; exposureUnknown?: boolean; cash?: MovesInput["cash"]; authorizationExpiresAt?: Date | null; step?: number;
-  maxIncreasePctBp?: number | null; maxIncreaseMinor?: bigint | null;
+  maxIncreasePctBp?: number | null; maxIncreaseMinor?: bigint | null; policyCooldown?: number | null;
 } = {}): MovesInput {
   const currency = o.currency ?? "PHP";
   const revenue = o.revenue ?? 600;
@@ -79,6 +79,7 @@ function input(o: {
     scaling: o.scaling ?? (o.before || o.after || o.matured !== undefined
       ? [reviewed({ before: o.before, after: o.after, matured: o.matured, revenue, allowReverse: o.allowReverse, thresholds: th600(revenue, o.desired ?? 200, currency) })] : []),
     tests: o.tests ?? [], candidates: o.candidates ?? [], committedTestMinor: m(o.committed ?? 0), otherScalingCommittedMinor: m(o.otherScaling ?? 0), scalingExposureUnknown: o.exposureUnknown ?? false, scaleStepPct: o.step ?? 20, scaleCooldownHours: 48,
+    policyCooldownHours: o.policyCooldown === undefined ? 24 : o.policyCooldown,
     maxIncreasePctBp: o.maxIncreasePctBp === undefined ? (o.step ?? 20) * 100 : o.maxIncreasePctBp, maxIncreaseMinor: o.maxIncreaseMinor ?? null,
     allowReverse: o.allowReverse ?? false, minPurchases: o.minPurchases ?? 3, now: NOW, cash: o.cash ?? null,
     authorizationExpiresAt: o.authorizationExpiresAt === undefined ? new Date("2027-01-12T15:59:59Z") : o.authorizationExpiresAt,
@@ -751,5 +752,22 @@ describe("one verdict, ranked steps and explained room (task 11)", () => {
     const r = allowedMoves(input({ scaling: [line({ thresholds: targets })] }));
     expect(r.moves).toEqual([]);
     expect(r.holds[0]).toMatchObject({ subject: "Ad set as_win", category: "economics", reason: expect.stringMatching(/^Profit unverified/) });
+  });
+});
+
+describe("cooldown: the longer of the two settings", () => {
+  it("noon waits for the longer cooldown and the hold names both", () => {
+    const l = line({ id: "as_cool", lastChange: daysAgo(2.5) }); // 60 h ago
+    const r = allowedMoves(input({ scaling: [l], policyCooldown: 72 })); // Between increases 48 h, Cooldown between changes 72 h
+    expect(r.moves.some((mv) => mv.kind === "budget_increase" && mv.metaId === "as_cool")).toBe(false);
+    expect(r.holds).toContainEqual(expect.objectContaining({
+      subject: expect.any(String), category: "capacity",
+      reason: "Its budget changed 60 h ago; the next change waits for the 72-hour cooldown (Between increases: 48 h; Cooldown between changes: 72 h).",
+    }));
+  });
+  it("a missing policy falls back to Between increases alone", () => {
+    const l = line({ id: "as_cool", lastChange: daysAgo(1.5) }); // 36 h ago
+    const r = allowedMoves(input({ scaling: [l], policyCooldown: null }));
+    expect(r.holds).toContainEqual(expect.objectContaining({ reason: "Its budget changed 36 h ago; the next change waits for the 48-hour cooldown (Between increases: 48 h)." }));
   });
 });

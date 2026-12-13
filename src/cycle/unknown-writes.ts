@@ -1,7 +1,7 @@
 import { withSystem, type Db } from "@/lib/db";
 import { jsonSafe } from "@/lib/json";
 import { log } from "@/lib/log";
-import { audit, resolveAlert } from "@/domain/audit";
+import { audit, raiseAlert, resolveAlert } from "@/domain/audit";
 import { settleReservation } from "@/domain/budget";
 import { desiredMatches, promotionIncompleteAlert, type AdapterFactory } from "@/domain/executor";
 import { accountContext } from "@/domain/guards";
@@ -180,12 +180,23 @@ async function settleProposal(tx: Db, p: ProposalRow, snap: MetaObjectSnapshot, 
  * settled as the launch's own success path would have settled them (the item to meta_scheduled with its Meta ids), so
  * the schedule monitor and reconcileTests follow it from there. Database only: it never calls Meta. A launch that stopped
  * part-way (a step whose outcome is unknown) or whose objects are not all active is left to reconcileTests (row 10).
- * Returns the tests it brought back.
+ * A launch read back live also closes the batch's "launch failed" alert. A launch only partly on Meta (some of its levels
+ * exist, its ad does not) is left unknown as before, and the owner is asked once to check it (launch_partly_on), in level
+ * words only: never a name or an id. Returns the tests it brought back.
  */
+export const PARTLY_ON_TITLE = "A test launch is only partly on Meta";
+/** The levels a launch created, in plain words ("the campaign", "the campaign and ad set"); never names or ids. */
+function levelWords(keys: string[]): string {
+  const words = [keys.includes("campaign") ? "campaign" : null, keys.some((k) => k === "adset" || k.startsWith("adset:")) ? "ad set" : null].filter((x): x is string => !!x);
+  return `the ${words.join(" and ")}`;
+}
+export const partlyOnBody = (named: string) =>
+  `Meta has ${named} of tonight's test but not all of it. Ads Pilot will not send it again or remove it. Check it in Ads Manager and pause it there if you do not want it.`;
+
 export async function followUnknownLaunches(brandId: string, now: Date): Promise<string[]> {
   return withSystem(async (tx) => {
-    const tests = await tx<{ id: string; batch_id: string; ad_account_meta_id: string; idempotency_key: string; updated_at: Date; launch_id: string; batch_status: string; proposal_id: string | null }[]>`
-      select t.id, t.batch_id, t.ad_account_meta_id, t.idempotency_key, t.updated_at, b.launch_id, b.status as batch_status, b.proposal_id
+    const tests = await tx<{ id: string; batch_id: string; ad_account_meta_id: string; idempotency_key: string; updated_at: Date; launch_id: string; batch_status: string; batch_version: number; proposal_id: string | null }[]>`
+      select t.id, t.batch_id, t.ad_account_meta_id, t.idempotency_key, t.updated_at, b.launch_id, b.status as batch_status, b.version as batch_version, b.proposal_id
       from discovery_tests t join schedule_batches b on b.id = t.batch_id
       where t.brand_id = ${brandId} and t.state = 'unknown' and t.created_by = 'agent:cycle' and b.launch_id is not null
         and b.status not in ('scheduling', 'scheduled', 'partially_failed')
@@ -200,6 +211,20 @@ export async function followUnknownLaunches(brandId: string, now: Date): Promise
         where brand_id = ${brandId} and ad_account_meta_id = ${t.ad_account_meta_id} and kind = 'structure'
           and last_success_at >= last_attempt_at and last_attempt_at > ${t.updated_at}`;
       if (!ss) continue;
+      const madeKeys = (await tx<{ step_key: string }[]>`select step_key from launch_steps where launch_id = ${t.launch_id} and meta_id is not null
+        and (step_key in ('campaign', 'adset') or step_key like 'adset:%' or step_key like 'ad:%')`).map((r) => r.step_key);
+      if (!madeKeys.some((k) => k.startsWith("ad:"))) {
+        // some levels exist and the ad does not: nothing more is sent or removed; the owner is asked to check it, once
+        const actions = await tx<{ id: string }[]>`select id from plan_actions where brand_id = ${brandId} and kind = 'launch_test'
+          and idempotency_key = ${t.idempotency_key} and exec_status = 'ambiguous' order by created_at, id`;
+        for (const a of actions) {
+          const key = `launch_partly:${a.id}`;
+          if ((await tx`select 1 from alerts where brand_id = ${brandId} and dedupe_key = ${key} limit 1`).length) continue;
+          await raiseAlert(tx, { brandId, severity: "warning", kind: "launch_partly_on", title: PARTLY_ON_TITLE, body: partlyOnBody(levelWords(madeKeys)),
+            dedupeKey: key, adAccountMetaId: t.ad_account_meta_id, link: "/autopilot", evidence: { actionId: a.id, batchId: t.batch_id, testId: t.id } });
+        }
+        continue;
+      }
       const active = await tx<{ meta_id: string }[]>`select meta_id from meta_objects
         where brand_id = ${brandId} and meta_id = any(${made.ids}) and last_synced_at >= ${ss.attempt} and status = 'ACTIVE'`;
       if (active.length !== made.ids.length) continue;
@@ -230,6 +255,8 @@ export async function followUnknownLaunches(brandId: string, now: Date): Promise
       const settled = await tx<{ id: string }[]>`update plan_actions set exec_status = 'executed', skip_reason = null, receipt = coalesce(receipt, '{}'::jsonb) || ${tx.json(jsonSafe(receipt) as never)}
         where brand_id = ${brandId} and kind = 'launch_test' and idempotency_key = ${t.idempotency_key} and exec_status = 'ambiguous' returning id`;
       for (const a of settled) await resolveAlert(tx, brandId, `cycle_unconfirmed:${a.id}`);
+      // the launch did happen: the batch's "Meta did not accept a launch batch" alert is no longer true
+      await resolveAlert(tx, brandId, `launch_failed:${t.batch_id}:${t.batch_version}`);
       await audit(tx, { brandId, actor: "system:reconcile", action: "cycle.launch_read_back", target: `test:${t.id}`, detail: { batch: t.batch_id, adset, ads } });
       followed.push(t.id);
     }

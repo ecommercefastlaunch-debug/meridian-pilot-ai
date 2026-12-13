@@ -264,8 +264,13 @@ export interface MovesInput {
   maxIncreasePctBp: number | null;
   /** The brand policy's Largest single increase (amount, max_increase_minor), the same way. Null: not set. Both null: no increase can be sent. */
   maxIncreaseMinor: bigint | null;
-  /** autopilot_settings.scale_cooldown_hours: minimum time between budget changes on one ad set. */
+  /** autopilot_settings.scale_cooldown_hours ("Between increases"): minimum time between budget changes on one ad set. */
   scaleCooldownHours: number;
+  /**
+   * The brand policy's cooldown_hours ("Cooldown between changes"), which the 10 PM run enforces (preflight). Null: no policy
+   * row. Noon waits for the longer of the two (effectiveCooldownHours), so it never offers what 10 PM would refuse (D24).
+   */
+  policyCooldownHours: number | null;
   /** autopilot_settings.allow_reverse */
   allowReverse: boolean;
   /** autopilot_settings.min_purchases: purchase volume needed since the last change before another increase. */
@@ -367,6 +372,18 @@ export function envelopes(i: Pick<MovesInput, "dailyBudgetMinor" | "reserveMinor
   const allocationMinor = (i.dailyBudgetMinor * TEST_ALLOCATION_PCT) / 100n;
   const raw = i.dailyBudgetMinor - (i.reserveMinor ?? 0n) - allocationMinor;
   return { allocationMinor, scalingMinor: raw > 0n ? raw : 0n, scalingCommittedMinor: i.scaling.reduce((a, l) => a + l.dailyBudgetMinor, i.otherScalingCommittedMinor) };
+}
+
+/** The cooldown noon applies: the longer of "Between increases" and the brand policy's "Cooldown between changes" (D24). */
+export function effectiveCooldownHours(i: Pick<MovesInput, "scaleCooldownHours" | "policyCooldownHours">): number {
+  return Math.max(i.scaleCooldownHours, i.policyCooldownHours ?? 0);
+}
+
+/** Why a line waits for its cooldown, naming both settings (or "Between increases" alone when there is no policy). */
+export function cooldownHold(i: Pick<MovesInput, "scaleCooldownHours" | "policyCooldownHours">, hoursAgo: number): string {
+  const a = i.scaleCooldownHours;
+  if (i.policyCooldownHours === null) return `Its budget changed ${hoursAgo} h ago; the next change waits for the ${a}-hour cooldown (Between increases: ${a} h).`;
+  return `Its budget changed ${hoursAgo} h ago; the next change waits for the ${effectiveCooldownHours(i)}-hour cooldown (Between increases: ${a} h; Cooldown between changes: ${i.policyCooldownHours} h).`;
 }
 
 export function allowedMoves(i: MovesInput): { moves: AllowedMove[]; holds: Hold[]; nextUp: NextUp[] } {
@@ -582,7 +599,8 @@ export function allowedMoves(i: MovesInput): { moves: AllowedMove[]; holds: Hold
   let deferredForCapacity = 0;
   /** Lines (and promotions) held only because their step is too small to measure. */
   let tooSmall = 0;
-  const inCooldown = (l: ScalingLine) => l.lastChangeAt !== null && hoursBetween(l.lastChangeAt, i.now) < i.scaleCooldownHours;
+  const cooldown = effectiveCooldownHours(i);
+  const inCooldown = (l: ScalingLine) => l.lastChangeAt !== null && hoursBetween(l.lastChangeAt, i.now) < cooldown;
   /** The reverse of a held increase whose stored review said "reverse" (judged then on its stored economics), while the budget is still what it set. */
   const offerReverse = (l: ScalingLine, rec: ScalingRecord, lm: Record<string, unknown>) => offer({
     kind: "budget_decrease", level: "adset", metaId: l.adsetMetaId, assetId: null, postId: null,
@@ -610,7 +628,7 @@ export function allowedMoves(i: MovesInput): { moves: AllowedMove[]; holds: Hold
     if (inCooldown(l) && l.lastChangeAt) {
       // waiting only if it can be raised once the cooldown ends: never raised, or its last increase passed
       if (rec === null ? l.neverRaised : rec.status === "passed") deferredForCapacity++;
-      hold(l.name, "capacity", `Its budget changed ${Math.floor(hoursBetween(l.lastChangeAt, i.now))} h ago; the next change waits for the ${i.scaleCooldownHours}-hour cooldown.`, lm);
+      hold(l.name, "capacity", cooldownHold(i, Math.floor(hoursBetween(l.lastChangeAt, i.now))), lm);
       continue;
     }
     if (rec === null && !l.neverRaised) { hold(l.name, "evidence", noRecord(l.name), lm); continue; }

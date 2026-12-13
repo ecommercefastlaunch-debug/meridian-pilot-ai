@@ -459,7 +459,9 @@ async function collect(tx: Db, brandId: string, adAccountId: string, now: Date) 
     otherScalingCommittedMinor: otherScaling, scalingExposureUnknown: exposureUnknown, scaleStepPct: s.scaleStepPct,
     // the brand's per-change limits, as the 10 PM run enforces them (budgetHeadroom): no step is offered above them
     maxIncreasePctBp: policy.brand?.max_increase_pct_bp ?? null, maxIncreaseMinor: big(policy.brand?.max_increase_minor),
-    scaleCooldownHours: s.scaleCooldownHours, allowReverse: s.allowReverse, minPurchases: s.minPurchases, now, stop, cash, testMaxDays: s.testMaxDays,
+    // noon waits for the longer of "Between increases" and the policy's "Cooldown between changes", which 10 PM enforces (D24)
+    scaleCooldownHours: s.scaleCooldownHours, policyCooldownHours: policy.brand?.cooldown_hours ?? null,
+    allowReverse: s.allowReverse, minPurchases: s.minPurchases, now, stop, cash, testMaxDays: s.testMaxDays,
     // the brand's most per test, as createTest applies it: only when its settings are in this account's currency
     conversionLagHours: s.conversionLagHours, testMaxSpendCapMinor: s.currency === currency ? s.testMaxSpendMinor : null,
     authorizationExpiresAt: auth?.expires_at ? new Date(auth.expires_at) : null,
