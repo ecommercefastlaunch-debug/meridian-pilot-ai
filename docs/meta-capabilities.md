@@ -198,7 +198,8 @@ The internal checklist (`src/domain/compliance.ts`) links each check to the rele
   - The fields and permissions of `GET {page}/published_posts` (the `attachments{media_type,target{id}}` expansion is not in the SDK's PagePost field list; the app already uses it on `promotable_posts`).
   - The shape of `boost_eligibility_info` on Instagram media (assumed `{eligible_to_boost, boost_ineligible_reason}`).
   - The insights metric names: Page posts `post_impressions_unique`, `post_video_views`, `post_reactions_by_type_total`, `post_clicks`; Instagram media `reach`, `views`, `total_interactions`, `saved`, `shares`. Also that they need `read_insights` and `instagram_manage_insights`: both names are kept in one place, `NUMBERS_PERMISSION` in `src/library/organic.ts`, and asked for by the OAuth scope set `organic` (`SCOPE_SETS.organic` in `src/server/meta-oauth.ts`).
-  - That `published_posts` and `{ig-user}/media` list newest first. A regular refresh within 7 days of a complete pass reads only until a page reaches posts older than 90 days, so it relies on that order; the weekly complete pass reads every page whatever the order.
+  - That `published_posts` and `{ig-user}/media` list newest first. A regular refresh within 7 days of a complete pass stops only at a page whose every dated post is older than 90 days, so one pinned or back-dated post (or a different order) costs about one extra page read rather than hiding recent posts; the weekly complete pass reads every page whatever the order.
+  - With `META_LOGIN_CONFIG_ID` set (Facebook Login for Business), the OAuth dialog sends the configuration and no `scope`: the owner must add `read_insights` and `instagram_manage_insights` to that Meta login configuration. The "Allow organic numbers" reconnect link cannot add them.
 
 
 ## Scheduling

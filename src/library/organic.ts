@@ -161,6 +161,8 @@ export interface OrganicPayload {
   startedAt: string;
   /** complete: every page, then the deletion sweep. incremental: the newest pages back to 90 days, never a sweep. */
   mode?: OrganicPassMode;
+  /** Numbers step: posts this refresh skipped (Meta no longer returns them), so a later job of the step does not ask again. */
+  skip?: string[];
 }
 
 interface Checkpoint {
@@ -238,6 +240,10 @@ function permissionOf(err: MetaApiError): string | null {
 /** A refusal's state on the source: auth -> revoked, permission -> missing_permission, not_found -> unavailable, policy -> refused. */
 const ACCESS_OF: Record<string, string> = { auth: "revoked", permission: "missing_permission", not_found: "unavailable", policy: "refused" };
 
+/** How long a throttled or deferred read waits: the lane's own time, Meta's, or the backoff for this retry count. */
+const retryWaitMs = (err: unknown, retryCount: number) => err instanceof LaneDeferred ? Math.max(0, err.untilMs - Date.now())
+  : (err as MetaApiError).info.retryAfterMs ?? backoffMs(retryCount + 1, 30_000, 60 * 60_000);
+
 const isRetry = (err: unknown) => err instanceof LaneDeferred || (err instanceof MetaApiError && (err.errorClass === "throttled" || err.errorClass === "transient"));
 
 interface SourceForJob {
@@ -265,17 +271,18 @@ export async function organicSyncPage(p: OrganicPayload, factory: AdapterFactory
   /** Updates the source only while this job's run still owns it. */
   const guarded = (set: Record<string, unknown>) =>
     withSystem((tx) => tx`update organic_sources set ${tx(set)} where id = ${p.sourceRowId} and checkpoint->>'run' = ${p.run}`);
+  const attemptAt = await withSystem((tx) => appNow(tx));
   if (!src.page_meta_id) {
-    await guarded({ last_error: NOT_LINKED, last_attempt_at: new Date() });
+    await guarded({ last_error: NOT_LINKED, last_attempt_at: attemptAt });
     return { stored: 0, next: null, note: NOT_LINKED };
   }
   if (!src.connection_id || src.conn_status !== "active") {
-    await guarded({ access: "revoked", last_error: INACTIVE, last_attempt_at: new Date() });
+    await guarded({ access: "revoked", last_error: INACTIVE, last_attempt_at: attemptAt });
     return { stored: 0, next: null, note: INACTIVE };
   }
   if (p.step === "numbers") return organicNumbers(p, src, factory, guarded);
   const mode: OrganicPassMode = p.mode ?? src.checkpoint.mode ?? "complete";
-  await guarded({ last_attempt_at: new Date() });
+  await guarded({ last_attempt_at: attemptAt });
   let page: HistoryPage<OrganicPost>;
   try {
     const adapter = await factory(src.connection_id, "read");
@@ -293,9 +300,7 @@ export async function organicSyncPage(p: OrganicPayload, factory: AdapterFactory
     }
     if (isRetry(err)) {
       const now = await withSystem((tx) => appNow(tx));
-      const wait = err instanceof LaneDeferred ? Math.max(0, err.untilMs - Date.now())
-        : (err as MetaApiError).info.retryAfterMs ?? backoffMs(src.retry_count + 1, 30_000, 60 * 60_000);
-      await guarded({ last_error: msg, retry_count: src.retry_count + 1, next_retry_at: new Date(now.getTime() + wait) });
+      await guarded({ last_error: msg, retry_count: src.retry_count + 1, next_retry_at: new Date(now.getTime() + retryWaitMs(err, src.retry_count)) });
     } else {
       await guarded({ last_error: msg });
     }
@@ -303,6 +308,7 @@ export async function organicSyncPage(p: OrganicPayload, factory: AdapterFactory
   }
   const repeated = page.nextCursor !== null && page.nextCursor === p.cursor;
   const next = repeated ? null : page.nextCursor;
+  let queued: string | null = null;
   const result = await withSystem(async (tx) => {
     const [s] = await tx<{ checkpoint: Checkpoint }[]>`select checkpoint from organic_sources where id = ${p.sourceRowId} for update`;
     if (s.checkpoint.run !== p.run) return null;
@@ -321,13 +327,20 @@ export async function organicSyncPage(p: OrganicPayload, factory: AdapterFactory
       }
     };
     if (mode === "incremental") {
-      // newest first: once a page reaches a post older than the window, every later page is older still
+      // Meta lists newest first (UNVERIFIED): stop at a page whose every dated post is older than the window. One old
+      // post on a page of recent ones (pinned, back-dated, or a different order) never stops the pass early.
       const cutoff = now.getTime() - ORGANIC_WINDOW_DAYS * DAY_MS;
-      const reachedOld = page.items.some((i) => i.publishedAt && i.publishedAt.getTime() < cutoff);
-      if (next && !reachedOld) {
+      const dated = page.items.filter((i) => i.publishedAt);
+      const allOld = dated.length > 0 && dated.every((i) => i.publishedAt!.getTime() < cutoff);
+      if (repeated) {
+        // a paging fault is not a clean finish: what was read is kept, the fault is shown, no pass time is recorded
+        await tx`update organic_sources set ${tx({ ...ok, last_error: SAME_PAGE_TWICE })} where id = ${p.sourceRowId}`;
+        await finish();
+      } else if (next && !allOld) {
         // completeness and the stored cursor stay as the last complete pass left them: an incremental pass never resumes
         await tx`update organic_sources set ${tx({ ...ok, last_error: null })} where id = ${p.sourceRowId}`;
         await queueNext({ ...p, mode, step: "posts", cursor: next });
+        queued = next;
       } else {
         await tx`update organic_sources set ${tx({ ...ok, last_error: null, last_success_at: now, last_incremental_at: now })} where id = ${p.sourceRowId}`;
         await finish();
@@ -338,6 +351,7 @@ export async function organicSyncPage(p: OrganicPayload, factory: AdapterFactory
     } else if (next) {
       await tx`update organic_sources set ${tx({ ...ok, completeness: "partial", cursor: next, last_error: null })} where id = ${p.sourceRowId}`;
       await queueNext({ ...p, mode, step: "posts", cursor: next });
+      queued = next;
     } else {
       await tx`update organic_sources set ${tx({ ...ok, completeness: "complete", cursor: null, last_error: null, last_success_at: now, last_complete_at: now })} where id = ${p.sourceRowId}`;
       await markOrganicDeleted(tx, p.brandId, p.sourceRowId, new Date(checkpoint.startedAt ?? p.startedAt), now);
@@ -346,15 +360,17 @@ export async function organicSyncPage(p: OrganicPayload, factory: AdapterFactory
     return page.items.length;
   });
   if (result === null) return superseded;
-  return { stored: result, next: mode === "incremental" ? null : next, note: repeated ? SAME_PAGE_TWICE : undefined };
+  return { stored: result, next: queued, note: repeated ? SAME_PAGE_TWICE : undefined };
 }
 
 /**
  * The numbers step of a source, after its posts pass: insights for the newest 200 posts that are not deleted and no
- * older than 90 days, 25 per job (`cursor` is the offset), each at most once per refresh. Without the permission no
- * call is made and the source says which one is missing; a permission refused by Meta sets the same state and keeps
- * the numbers already stored. A throttle or a lane that says wait stops the step cleanly: what was read is stored,
- * nothing is stored for a figure not read, and the next refresh reads again. Numbers are data, never a verdict.
+ * older than 90 days, 25 per job, each at most once per refresh. Posts never read (or read longest ago) come first,
+ * then the newest, so a refresh stopped by a throttle is continued by the next one instead of restarting at the top.
+ * Without the permission no call is made and the source says which one is missing; a permission refused by Meta
+ * sets the same state and keeps the numbers already stored. A throttle or a lane that says wait stops the step
+ * cleanly: what was read is stored, nothing is stored for a figure not read, and the next refresh reads again.
+ * Numbers are data, never a verdict. `cursor` counts the posts this refresh has handled so far.
  */
 async function organicNumbers(p: OrganicPayload, src: SourceForJob, factory: AdapterFactory, guarded: (set: Record<string, unknown>) => Promise<unknown>) {
   const permission = NUMBERS_PERMISSION[src.platform];
@@ -362,26 +378,42 @@ async function organicNumbers(p: OrganicPayload, src: SourceForJob, factory: Ada
     await guarded({ numbers_access: "missing_permission", numbers_missing_permission: permission });
     return { stored: 0, next: null, note: `Organic numbers need the ${permission} permission` };
   }
-  const offset = Math.max(0, Number(p.cursor ?? 0) || 0);
+  const done = Math.max(0, Number(p.cursor ?? 0) || 0);
+  const skip = p.skip ?? [];
   const runAt = new Date(src.checkpoint.runAt ?? p.startedAt);
-  const posts = await withSystem(async (tx) => {
+  const batch = await withSystem(async (tx) => {
     const cutoff = new Date((await appNow(tx)).getTime() - ORGANIC_WINDOW_DAYS * DAY_MS);
-    return tx<{ id: string; source_id: string; format: OrganicFormat; fetched_at: Date | null }[]>`
-      select p.id, p.source_id, p.format, n.fetched_at from organic_posts p left join organic_numbers n on n.post_id = p.id
-      where p.brand_id = ${p.brandId} and p.source_row_id = ${p.sourceRowId} and p.deleted_at is null and p.published_at >= ${cutoff}
-      order by p.published_at desc, p.id limit ${NUMBERS_MAX_POSTS}`;
+    return tx<{ id: string; source_id: string; format: OrganicFormat }[]>`
+      with recent as (
+        select p.id from organic_posts p
+        where p.brand_id = ${p.brandId} and p.source_row_id = ${p.sourceRowId} and p.deleted_at is null and p.published_at >= ${cutoff}
+        order by p.published_at desc, p.id limit ${NUMBERS_MAX_POSTS})
+      select p.id, p.source_id, p.format from recent r join organic_posts p on p.id = r.id left join organic_numbers n on n.post_id = p.id
+      where (n.fetched_at is null or n.fetched_at < ${runAt}) and not (p.id = any(${skip}::uuid[]))
+      order by n.fetched_at asc nulls first, p.published_at desc, p.id limit ${NUMBERS_PER_JOB}`;
   });
+  /** The scope check passed and Meta did not refuse the permission: a stale "missing permission" goes. */
+  const settle = (read: number) => withSystem((tx) => tx`update organic_sources set
+      numbers_access = case when ${read > 0} then 'ok' when numbers_access = 'missing_permission' then 'unknown' else numbers_access end,
+      numbers_missing_permission = null,
+      retry_count = case when ${read > 0} then 0 else retry_count end,
+      next_retry_at = case when ${read > 0} then null else next_retry_at end,
+      last_error = case when ${read > 0} and last_error like 'Organic numbers %' then null else last_error end
+    where id = ${p.sourceRowId} and checkpoint->>'run' = ${p.run}`);
   let read = 0;
+  const skipped: string[] = [];
   try {
     const adapter = await factory(src.connection_id!, "read");
-    for (const row of posts.slice(offset, offset + NUMBERS_PER_JOB)) {
-      if (row.fetched_at && row.fetched_at >= runAt) continue; // already read in this refresh
+    for (const row of batch) {
       let n: OrganicNumbers;
       try {
         n = await adapter.getOrganicNumbers(src.platform, src.owner_meta_id, src.page_meta_id!, row.source_id, row.format);
       } catch (err) {
         // one post Meta no longer returns: skip it (only a complete pass decides what is deleted)
-        if (err instanceof MetaApiError && (err.errorClass === "not_found" || err.errorClass === "invalid")) continue;
+        if (err instanceof MetaApiError && (err.errorClass === "not_found" || err.errorClass === "invalid")) {
+          skipped.push(row.id);
+          continue;
+        }
         throw err;
       }
       const stored = await withSystem(async (tx) => {
@@ -397,22 +429,24 @@ async function organicNumbers(p: OrganicPayload, src: SourceForJob, factory: Ada
     const msg = (err as Error).message.slice(0, 400);
     if (err instanceof MetaApiError && err.errorClass === "permission") {
       await guarded({ numbers_access: "missing_permission", numbers_missing_permission: permissionOf(err) ?? permission });
-    } else if (err instanceof MetaApiError && err.errorClass === "auth") {
-      await guarded({ access: "revoked", last_error: msg });
-    } else if (isRetry(err)) {
-      const now = await withSystem((tx) => appNow(tx));
-      const wait = err instanceof LaneDeferred ? Math.max(0, err.untilMs - Date.now()) : (err as MetaApiError).info.retryAfterMs ?? 0;
-      await guarded({ retry_count: src.retry_count + 1, next_retry_at: new Date(now.getTime() + wait), last_error: `Organic numbers paused: ${msg}; they continue at the next refresh` });
     } else {
-      await guarded({ last_error: `Organic numbers stopped: ${msg}` });
+      await settle(read);
+      if (err instanceof MetaApiError && err.errorClass === "auth") {
+        await guarded({ access: "revoked", last_error: msg });
+      } else if (isRetry(err)) {
+        const now = await withSystem((tx) => appNow(tx));
+        const retries = read > 0 ? 0 : src.retry_count;
+        await guarded({ retry_count: retries + 1, next_retry_at: new Date(now.getTime() + retryWaitMs(err, retries)), last_error: `Organic numbers paused: ${msg}; they continue at the next refresh` });
+      } else {
+        await guarded({ last_error: `Organic numbers stopped: ${msg}` });
+      }
     }
-    // stop cleanly: the numbers already stored stay, and the next refresh reads again
+    // stop cleanly: the numbers already stored stay, and the next refresh continues with the posts not read
     return { stored: read, next: null, note: msg };
   }
-  if (read > 0) await guarded({ numbers_access: "ok", numbers_missing_permission: null });
-  const nextOffset = offset + NUMBERS_PER_JOB;
-  if (nextOffset >= posts.length) return { stored: read, next: null };
-  const payload: OrganicPayload = { ...p, step: "numbers", cursor: String(nextOffset) };
+  await settle(read);
+  if (batch.length < NUMBERS_PER_JOB) return { stored: read, next: null };
+  const payload: OrganicPayload = { ...p, step: "numbers", cursor: String(done + batch.length), skip: [...skip, ...skipped] };
   await withSystem((tx) => enqueue(tx, { brandId: p.brandId, tenantId: src.tenant_id, lane: laneForConnection(src.connection_id!), kind: "organic_sync", priority: PAGE_PRIORITY, payload: payload as never, idempotencyKey: jobKey(payload) }));
   return { stored: read, next: payload.cursor };
 }

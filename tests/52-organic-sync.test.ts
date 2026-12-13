@@ -11,7 +11,7 @@ import { libraryCoverage } from "@/library/query";
 import { advanceSimClock } from "@/lib/clock";
 import { MetaApiError } from "@/meta/errors";
 import { requestedFeatures, scopesFor } from "@/server/meta-oauth";
-import type { HistoryPage, OrganicPlatform, OrganicPost } from "@/meta/types";
+import type { HistoryPage, MetaAdapter, OrganicPlatform, OrganicPost } from "@/meta/types";
 import { adapterForConnection } from "@/meta";
 import type { AdapterFactory } from "@/domain/executor";
 import type { DemoIds } from "@/demo/seed";
@@ -339,6 +339,16 @@ describe("organic numbers, permissions and source states", () => {
       return typeof v === "function" ? v.bind(t) : v;
     } });
   };
+  type Numbers = MetaAdapter["getOrganicNumbers"];
+  /** The simulated adapter with its organic numbers read replaced. */
+  const numbersRead = (fn: (real: Numbers, ...args: Parameters<Numbers>) => ReturnType<Numbers>): AdapterFactory => async (id, pr) => {
+    const a = await adapterForConnection(id, pr);
+    return new Proxy(a, { get(t, prop, r) {
+      const v = Reflect.get(t, prop, r);
+      if (prop === "getOrganicNumbers") return (...args: Parameters<Numbers>) => fn((...x) => a.getOrganicNumbers(...x), ...args);
+      return typeof v === "function" ? v.bind(t) : v;
+    } });
+  };
   const sourceRow = (platform: OrganicPlatform) => db()`select * from organic_sources where brand_id = ${brand} and platform = ${platform}`.then((r) => r[0]);
 
   it("without the insights permissions, posts are imported and the source says which permission is missing", async () => {
@@ -429,10 +439,10 @@ describe("organic numbers, permissions and source states", () => {
 
   it("after a complete pass a regular refresh reads only the newest pages, sweeps nothing, and the weekly complete pass sweeps", async () => {
     DemoAdapter.historyPageSize = 2;
-    await oldPosts(4); // 7 posts on the Page: 4 pages of 2
+    await oldPosts(6); // 9 posts on the Page: 5 pages of 2
     const first = countingFactory();
     await sync(first.factory);
-    expect(first.reads.filter((r) => r === "listPublishedPosts:demo_page_rd")).toHaveLength(4);
+    expect(first.reads.filter((r) => r === "listPublishedPosts:demo_page_rd")).toHaveLength(5);
     const complete = await sourceRow("facebook");
     expect(complete).toMatchObject({ completeness: "complete", last_incremental_at: null });
     expect(complete.last_complete_at).not.toBeNull();
@@ -443,8 +453,9 @@ describe("organic numbers, permissions and source states", () => {
     await db()`insert into demo_meta_state (account_meta_id, kind, meta_id, data) values ('demo_page_rd', 'post', ${o.id}, ${db().json(o as never)})`;
     const second = countingFactory();
     await sync(second.factory);
-    // page 1: new_1, pub_2; page 2: pub_3, zold_1 (older than 90 days): stop there
-    expect(second.reads.filter((r) => r === "listPublishedPosts:demo_page_rd")).toHaveLength(2);
+    // page 1: new_1, pub_2; page 2: pub_3 and zold_1 (one old post among recent ones does not stop the pass);
+    // page 3: zold_2, zold_3 (every post older than 90 days): stop there, 3 of 4 pages
+    expect(second.reads.filter((r) => r === "listPublishedPosts:demo_page_rd")).toHaveLength(3);
     const inc = await sourceRow("facebook");
     expect(inc).toMatchObject({ completeness: "complete", cursor: null, last_complete_at: complete.last_complete_at });
     expect(inc.last_incremental_at).not.toBeNull();
@@ -457,13 +468,13 @@ describe("organic numbers, permissions and source states", () => {
     await advanceSimClock(db(), 6 * DAY);
     const third = countingFactory();
     await sync(third.factory);
-    expect(third.reads.filter((r) => r === "listPublishedPosts:demo_page_rd")).toHaveLength(2);
+    expect(third.reads.filter((r) => r === "listPublishedPosts:demo_page_rd")).toHaveLength(3);
     expect((await db()`select count(*)::int as n from organic_posts where brand_id = ${brand} and deleted_at is not null`)[0].n).toBe(0);
 
     await advanceSimClock(db(), 1 * DAY + 60_000);
     const fourth = countingFactory();
     await sync(fourth.factory);
-    expect(fourth.reads.filter((r) => r === "listPublishedPosts:demo_page_rd")).toHaveLength(3); // the 6 still listed: a complete pass from page 1
+    expect(fourth.reads.filter((r) => r === "listPublishedPosts:demo_page_rd")).toHaveLength(4); // the 8 still listed: a complete pass from page 1
     expect((await db()`select source_id from organic_posts where brand_id = ${brand} and deleted_at is not null order by source_id`).map((r) => r.source_id)).toEqual(["demo_page_rd_pub_1", "demo_page_rd_zold_4"]);
     expect((await sourceRow("facebook")).last_complete_at.getTime()).toBeGreaterThan(complete.last_complete_at.getTime());
   });
@@ -534,6 +545,114 @@ describe("organic numbers, permissions and source states", () => {
     expect(cov.rows.filter((r) => r.kind.startsWith("organic_")).map((r) => [r.kind, r.key, r.items, r.note])).toEqual([
       ["organic_facebook", "demo_page_rd", 3, "Organic numbers need the read_insights permission"],
       ["organic_instagram", "demo_ig_rd", 3, "Organic numbers need the instagram_manage_insights permission"]]);
+  });
+
+  it("a permission granted later clears the stale note even when no post is young enough to read", async () => {
+    await sync();
+    expect((await sys((tx) => organicSourceStates(tx, brand))).map((s) => s.note)).toEqual([
+      "Organic numbers need the read_insights permission", "Organic numbers need the instagram_manage_insights permission"]);
+    await advanceSimClock(db(), 100 * DAY); // every post is now older than 90 days
+    await grantScopes("read_insights", "instagram_manage_insights");
+    const c = countingFactory();
+    await sync(c.factory);
+    expect(c.reads.filter((r) => r.startsWith("getOrganicNumbers:"))).toEqual([]);
+    expect((await sys((tx) => organicSourceStates(tx, brand))).map((s) => [s.note, s.numbersAccess])).toEqual([[null, "unknown"], [null, "unknown"]]);
+    expect(await db()`select numbers_missing_permission from organic_sources order by platform`).toEqual([{ numbers_missing_permission: null }, { numbers_missing_permission: null }]);
+  });
+
+  it("on the Creatives coverage, lost access needs attention and an incremental pass never reads as a recent complete one", async () => {
+    await sync();
+    const [fbComplete] = await db()`select last_complete_at from organic_sources where platform = 'facebook'`;
+    await advanceSimClock(db(), 3 * DAY);
+    await sync(); // incremental
+    const [fb] = await db()`select last_complete_at, last_incremental_at from organic_sources where platform = 'facebook'`;
+    expect(fb.last_incremental_at.getTime()).toBeGreaterThan(fb.last_complete_at.getTime());
+    let row = (await sys((tx) => libraryCoverage(tx, brand))).rows.find((r) => r.kind === "organic_facebook")!;
+    expect(row).toMatchObject({ lastSuccessAt: fbComplete.last_complete_at, complete: true, lastError: null });
+    await DemoAdapter.injectFault(db(), "token_revoked", { type: "token_revoked" });
+    await sync();
+    row = (await sys((tx) => libraryCoverage(tx, brand))).rows.find((r) => r.kind === "organic_facebook")!;
+    expect(row).toMatchObject({ lastError: "Access was lost; reconnect Meta. What was imported is kept.", note: null, items: 3 });
+  });
+
+  it("a repeated cursor in an incremental pass keeps the paging fault and records no clean pass", async () => {
+    DemoAdapter.historyPageSize = 2;
+    await sync();
+    await DemoAdapter.injectFault(db(), "loop", { type: "duplicate_page", edge: "ig_media", mode: "same_cursor", times: 1 });
+    await sync(); // incremental
+    expect(await sourceRow("instagram")).toMatchObject({ completeness: "complete", cursor: null, last_incremental_at: null, last_error: "Meta returned the same page twice; it continues at the next refresh" });
+    expect((await db()`select count(*)::int as n from organic_posts where platform = 'instagram' and deleted_at is null`)[0].n).toBe(3);
+  });
+
+  it("a Page Meta refuses on policy grounds is refused, not ok", async () => {
+    await sync();
+    await sync(countingFactory({ fail: { demo_page_rd: () => new MetaApiError("policy", "Blocked by policy (DEMO)") } }).factory);
+    const [fb] = (await sys((tx) => organicSourceStates(tx, brand))).filter((s) => s.platform === "facebook");
+    expect(fb).toMatchObject({ access: "refused", posts: 3, note: "Meta refused to list this source's posts. What was imported is kept." });
+  });
+
+  it("the retry time is set from the application clock, for posts and for numbers", async () => {
+    await grantScopes("read_insights", "instagram_manage_insights");
+    await advanceSimClock(db(), 30 * DAY);
+    const appNow = () => Date.now() + 30 * DAY;
+    // numbers, with no wait from Meta: the same backoff as the posts step (at least 15 s for a first retry), never "now"
+    const t0 = appNow();
+    await sync(numbersRead(async () => { throw new MetaApiError("throttled", "limit (DEMO)"); }));
+    const igRetry = (await sourceRow("instagram")).next_retry_at.getTime();
+    expect(igRetry).toBeGreaterThanOrEqual(t0 + 15_000);
+    expect(igRetry).toBeLessThanOrEqual(appNow() + 60 * 60_000);
+    // posts, with Meta's own wait
+    const before = appNow();
+    await sync(countingFactory({ inner: listing(async () => { throw new MetaApiError("throttled", "limit (DEMO)", { retryAfterMs: 60_000 }); }) }).factory);
+    const fbRetry = (await sourceRow("facebook")).next_retry_at.getTime();
+    expect(fbRetry).toBeGreaterThanOrEqual(before + 60_000);
+    expect(fbRetry).toBeLessThanOrEqual(appNow() + 60_000);
+  });
+
+  it("after a throttle, the next refresh reads the posts not yet read first", async () => {
+    await grantScopes("read_insights", "instagram_manage_insights");
+    let igReads = 0;
+    await sync(numbersRead(async (real, ...args) => {
+      if (args[0] === "instagram" && ++igReads > 1) throw new MetaApiError("throttled", "limit (DEMO)", { retryAfterMs: 1000 });
+      return real(...args);
+    }));
+    // newest first on a first read: the reel (6 days) was read, then the throttle
+    expect((await db()`select p.source_id from organic_numbers n join organic_posts p on p.id = n.post_id where p.platform = 'instagram'`).map((r) => r.source_id)).toEqual(["demo_ig_rd_reel_1"]);
+    const order: string[] = [];
+    await sync(numbersRead(async (real, ...args) => {
+      if (args[0] === "instagram") order.push(args[3]);
+      return real(...args);
+    }));
+    expect(order).toEqual(["demo_ig_rd_image_1", "demo_ig_rd_carousel_1", "demo_ig_rd_reel_1"]);
+    expect(await sourceRow("instagram")).toMatchObject({ retry_count: 0, next_retry_at: null, last_error: null, numbers_access: "ok" });
+  });
+
+  it("a stale numbers job of an older refresh changes nothing on the source", async () => {
+    await grantScopes("read_insights", "instagram_manage_insights");
+    await sync();
+    const [ig] = await db()<{ id: string; checkpoint: { run: string; startedAt: string } }[]>`select id, checkpoint from organic_sources where platform = 'instagram'`;
+    await db()`delete from organic_numbers`;
+    const state = async () => (await db()`select access, numbers_access, numbers_missing_permission, last_error, retry_count, next_retry_at from organic_sources where id = ${ig.id}`)[0];
+    const before = await state();
+    for (const err of [new MetaApiError("permission", "(#200) Requires instagram_manage_insights permission (DEMO)"), new MetaApiError("auth", "revoked (DEMO)"),
+      new MetaApiError("throttled", "limit (DEMO)"), new MetaApiError("policy", "no (DEMO)")]) {
+      await db()`update organic_sources set checkpoint = ${db().json(ig.checkpoint as never)} where id = ${ig.id}`;
+      const job: OrganicPayload = { brandId: brand, sourceRowId: ig.id, step: "numbers", cursor: null, run: ig.checkpoint.run, startedAt: ig.checkpoint.startedAt, mode: "complete" };
+      await organicSyncPage(job, numbersRead(async () => {
+        await db()`update organic_sources set checkpoint = checkpoint || '{"run": "a-newer-run"}'::jsonb where id = ${ig.id}`;
+        throw err;
+      }));
+      expect(await state()).toEqual(before);
+    }
+    // a read that succeeds after the takeover is not stored either
+    await db()`update organic_sources set checkpoint = ${db().json(ig.checkpoint as never)} where id = ${ig.id}`;
+    const job: OrganicPayload = { brandId: brand, sourceRowId: ig.id, step: "numbers", cursor: null, run: ig.checkpoint.run, startedAt: ig.checkpoint.startedAt, mode: "complete" };
+    await organicSyncPage(job, numbersRead(async (real, ...args) => {
+      await db()`update organic_sources set checkpoint = checkpoint || '{"run": "a-newer-run"}'::jsonb where id = ${ig.id}`;
+      return real(...args);
+    }));
+    expect((await db()`select count(*)::int as n from organic_numbers`)[0].n).toBe(0);
+    expect(await state()).toEqual(before);
   });
 
   it("the extra permissions are asked for only on purpose", () => {
