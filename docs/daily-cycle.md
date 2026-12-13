@@ -289,12 +289,13 @@ The noon plan sets each new test's calendar. You never type a date, and Duet nev
   this is checked at the nightly run, not as it spends: the noon plan sees the spend so far and offers the
   pause, and the pause runs at 10 PM. So a test can pass its pause point by more than a day's spend: spend that
   reaches the point just after one noon is seen at the next noon and paused that night, about 34 hours of
-  delivery later, and Meta can spend up to 175% of a daily budget on one day. Measured in the multi-day test
+  delivery later, and Meta can spend up to 175% of a daily budget on one day. Seen in the multi-day test
   (`tests/41-cycle-day.test.ts`) against the simulated Meta, which spent above the daily amount: a five-day PHP
-  300 test with a PHP 1,200 pause point, started December 1 at 10:30 PM, had PHP 1,334.89 spent when the noon
-  plan of December 5 offered its pause, and PHP 1,619.18 spent in all once the 10 PM run had paused it: PHP
-  419.18 past its pause point, and also past the card's planned spend of PHP 1,500, although it was paused a
-  day early. These figures come from the simulated Meta; real Meta may deliver differently. After **End this authorization** no pause runs at all (see section 6). The
+  300 test with a PHP 1,200 pause point, started December 1 at 10:30 PM, had between about PHP 1,240 and PHP
+  1,340 spent when the noon plan of December 5 offered its pause, and between about PHP 1,530 and PHP 1,620
+  spent in all once the 10 PM run had paused it: above the card's planned spend of PHP 1,500, although it was
+  paused a day early. The exact figures change from run to run of the simulator. These are the simulator's
+  numbers; real Meta may deliver differently. After **End this authorization** no pause runs at all (see section 6). The
   account's **Most it may spend in total** counts the worst case: 175% of each daily budget for every day
   left.
 
@@ -371,7 +372,10 @@ offered again in the next plan.
   again. Check it in Ads Manager."
 - A launch that failed or was skipped before anything reached Meta is withdrawn: no test, no schedule and no
   money is left behind. A launch whose answer from Meta was lost stays "Unconfirmed: check Meta" with its
-  money held, as before (see "How a test is followed").
+  money held, as before (see "How a test is followed"). So does one whose Meta sign-in expired or was revoked
+  during the switch-on calls; its launch alert says "Meta sign-in expired or was revoked while the launch was being
+  switched on, so it could not be paused again: <ad …, ad set …, campaign …> may be on. Reconnect Meta in
+  Connections and check Ads Manager now."
 
 ### A second audience
 
@@ -570,7 +574,7 @@ spend.
 | An increase whose funding pause Meta asked to wait is never sent unfunded: it waits, runs after the pause, and is skipped (or expires) with the reason if the pause never runs. A finished plan with an unconfirmed change never says "nothing sent" | `tests/34-cycle-cutoff.test.ts`, `tests/35-cycle-learning.test.ts` | pass |
 | A chat budget change during the cutoff waits for the cycle lock (two real database connections), drops nothing already sent, and is made against the new budget | same file | pass |
 | The 6 PM refresh (and the housekeeping it queues) launches nothing | same file | pass |
-| A five-day PHP 300 test with a PHP 1,200 pause point, launched and followed day by day through the connector until its pause: the noon plan offers the pause once it sees PHP 1,200 spent, and the 10 PM run makes it | `tests/41-cycle-day.test.ts` | pass: started December 1, 10:30 PM; PHP 1,334.89 spent at the noon of December 5 that offered the pause; PHP 1,619.18 spent in all after the 10 PM pause, above both the pause point and the planned PHP 1,500. Simulated Meta: real Meta may deliver differently |
+| A five-day PHP 300 test with a PHP 1,200 pause point, launched and followed day by day through the connector until its pause: the noon plan offers the pause once it sees PHP 1,200 spent, and the 10 PM run makes it | `tests/41-cycle-day.test.ts` | pass: started December 1, 10:30 PM; about PHP 1,240 to PHP 1,340 spent at the noon of December 5 that offered the pause; about PHP 1,530 to PHP 1,620 spent in all after the 10 PM pause, above both the pause point and the planned PHP 1,500 (the simulator's numbers, which change from run to run; real Meta may deliver differently). The test checks only bounds true in every run |
 | Fourteen Manila days in a row (December 1 to 14, then the next 12 AM refresh) through the connector, every routine called twice, nobody reviewing, no test row seeded. The owner's limits for it, saved through the settings form's own path: a 50% increase per step and PHP 600 per test (a 50% step on PHP 600 adds enough spend over the 3 review days to be measured; see "How an increase is measured"). One trace: a Drive creative is launched (December 1, 10 PM; scheduled, its ids read back), delivers (testing from December 2), is judged ready to scale once 72 hours have passed (December 5), and is promoted at the first noon with three full matured days (December 7: PHP 600 to PHP 900 a day, its end date moved to the authorization's last day, baseline December 2 to 4 with about 20 purchases). It then sells less (under 3 purchases a day at PHP 900). The 12 AM refresh on December 13 reviews the raise: held, "No further increase", no extra cost per purchase. That night's learning labels it contradicted, and the next morning summary shows the same verdict. When it stops selling, the plan offers the loss pause (December 14), and after the 10 PM run the test is stopped. Late purchases and partial delivery are not part of this trace: they are covered in `tests/47-increase-records.test.ts` and `tests/34-cycle-cutoff.test.ts`. The trace starts from a Drive creative; a test from a Facebook post, a dark post or an Instagram post is traced in `tests/55-source-traces.test.ts` | same file | pass: 3 actions ran (the launch, the promotion, the pause), 12 Meta writes, all from 10 PM runs; 1 test created, by the cycle; no write outside managed campaigns; no increase offered or planned after the promotion; no token or secret in any of the connector's replies |
 | Tests never reach Meta: outbound Meta traffic is blocked and a live adapter is refused | `tests/42-offline-guard.test.ts` | 2 cases, all pass |
 | One clock: syncs, the data age check, reservations and execution all read the same (simulated) time | `tests/43-time-source.test.ts` | 2 cases, all pass |
