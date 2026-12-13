@@ -3,6 +3,8 @@
 -- item or plan action references Instagram, the rollback stops and changes nothing (keep migration 0016). Otherwise only the
 -- Instagram candidates (none has a test) are removed and 'instagram' is taken out of every brand's creative sources, so the
 -- narrow checks hold again.
+-- Order: roll back newest first: this file first, then 0015_down.sql, then 0014_down.sql. Run it once: it cannot be run
+-- again (its check reads a column it removes); to repeat it, apply 0016 again first.
 begin;
 do $$
 begin

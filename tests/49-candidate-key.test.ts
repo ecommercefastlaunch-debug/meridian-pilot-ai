@@ -72,7 +72,12 @@ describe("the candidate key", () => {
     expect(e.allowedMoves.some((m) => m.moveId.includes("demo_page_rd_901"))).toBe(false);
   });
 
-  it("rollback drops what 0015 added", async () => {
+  it("rollback of 0015 refuses while history uses it, and otherwise drops what 0015 added; both rollback files state their order", async () => {
+    for (const f of ["0015_down.sql", "0016_down.sql"]) {
+      const head = await readFile(path.join(MIGRATIONS, "rollback", f), "utf8");
+      expect(head).toContain("Order: roll back newest first: ");
+      expect(head).toContain("then 0014_down.sql. Run it once: it cannot be run");
+    }
     const down = (await readFile(path.join(MIGRATIONS, "rollback", "0015_down.sql"), "utf8")).replace(/^\s*(begin|commit);\s*$/gim, "");
     const KEY = "select count(*)::int n from information_schema.columns where table_name = 'plan_actions' and column_name in ('candidate_key', 'source_type', 'source_ref', 'asset_version')";
     const VARIANT = "select count(*)::int n from information_schema.columns where table_name = 'discovery_candidates' and column_name = 'variant_id'";
@@ -83,7 +88,37 @@ describe("the candidate key", () => {
     expect((await db().unsafe<{ n: number }[]>(KEY))[0].n).toBe(4);
     expect((await db().unsafe<{ n: number }[]>(VARIANT))[0].n).toBe(1);
     class Rollback extends Error {}
+    // M7: while a plan action carries a candidate key (the case above stored one), the rollback refuses and changes nothing
+    expect((await db()`select count(*)::int as n from plan_actions where candidate_key is not null`)[0].n).toBeGreaterThan(0);
+    {
+      let refused: unknown = null;
+      await expect(db().begin(async (tx) => {
+        await tx.unsafe("savepoint m7");
+        try { await tx.unsafe(down); } catch (e) { refused = e; await tx.unsafe("rollback to savepoint m7"); }
+        throw new Rollback();
+      })).rejects.toBeInstanceOf(Rollback);
+      expect(String(refused)).toContain("Plan actions carry a candidate key or a stored calendar, or a test runs to an approved audience; this rollback would lose them. Keep migration 0015.");
+    }
+    expect((await db().unsafe<{ n: number }[]>(KEY))[0].n).toBe(4);
+    // so does a stored calendar alone, and a test to an approved audience alone
+    const NONE = "update plan_actions set candidate_key = null, end_at = null, next_check_at = null, hypothesis = null, max_commitment_minor = null, audience_ref = null; update discovery_tests set audience_ref = 'broad'";
+    const TEST_TO_AUDIENCE = `insert into discovery_tests (brand_id, offer_id, ad_account_meta_id, currency, source, source_ref, hypothesis, slot_reason, daily_budget_minor, max_spend_minor, max_days, state, idempotency_key, created_by, audience_ref)
+      values ('${brand}', '${ids.offers.masterclass}', '${acct}', 'PHP', 'post', 'demo_page_rd_901', 'A post can sell', 'test', 30000, 120000, 5, 'queued', 'm7:audience', 'test', 'interest:x')`;
+    for (const only of [`${NONE}; update plan_actions set end_at = now() where id = (select id from plan_actions limit 1)`, `${NONE}; ${TEST_TO_AUDIENCE}`]) {
+      // always rolled back, whatever happens: the shared database keeps 0015
+      let refused: unknown = null;
+      await expect(db().begin(async (tx) => {
+        await tx.unsafe(only);
+        await tx.unsafe("savepoint m7");
+        try { await tx.unsafe(down); } catch (e) { refused = e; await tx.unsafe("rollback to savepoint m7"); }
+        throw new Rollback();
+      })).rejects.toBeInstanceOf(Rollback);
+      expect(String(refused)).toMatch(/Keep migration 0015/);
+    }
+    expect((await db().unsafe<{ n: number }[]>(KEY))[0].n).toBe(4);
+    // with none of that history it removes what 0015 added
     await expect(db().begin(async (tx) => {
+      await tx.unsafe(NONE);
       await tx.unsafe(down);
       expect((await tx.unsafe<{ n: number }[]>(KEY))[0].n).toBe(0);
       expect((await tx.unsafe<{ n: number }[]>(VARIANT))[0].n).toBe(0);
@@ -403,5 +438,52 @@ describe("posts sharing a library row", () => {
     const c = countingFactory(); await cutoff(at("2026-12-25", "22:00"), c.factory);
     expect(await actionOf(a.id)).toMatchObject({ execStatus: "skipped", skipReason: "The post is no longer available" });
     expect(c.writes).toEqual([]);
+  });
+});
+
+// ------------------------------------------------------------------ an upgrade from 0014 (Part 2 final M7)
+
+describe("an upgrade from 0014", () => {
+  /**
+   * The shared test database cannot be rolled back to 0014 (the rollbacks rightly refuse while earlier files' rows use 0015
+   * and 0016), so the rows are made in the shape 0014 stored them (every 0015 column empty or at its default, the old move id),
+   * and 0015 then 0016 are applied over them as an upgrade runs them.
+   */
+  it("rows stored before 0015 and 0016 keep working once both are applied: noon, 6 PM and 10 PM, and nothing is lost", async () => {
+    const DAY = "2027-01-04";
+    // a pending launch as 0014 stored it: no key, source, version, calendar, hypothesis or audience, and the old move id
+    const a = await planned("demo_page_rd_960", DAY);
+    await db()`update plan_actions set candidate_key = null, source_type = null, source_ref = null, asset_version = null, end_at = null, max_commitment_minor = null,
+      next_check_at = null, hypothesis = null, audience_ref = null, move_id = 'launch_test:' || coalesce(asset_id::text, post_id) where id = ${a.id}`;
+    // an open test from before (its audience and funnel at the defaults 0015 gives every earlier test), and Drive
+    // candidates without the variant column 0015 fills from their key
+    const [cand] = await db()<{ id: string }[]>`select id from discovery_candidates where brand_id = ${brand} and key = ${`post:demo_page_rd_960:${ids.offers.masterclass}`}`;
+    const [open] = await db()<{ id: string }[]>`
+      insert into discovery_tests (brand_id, offer_id, ad_account_meta_id, currency, source, source_ref, candidate_id, hypothesis, slot_reason, daily_budget_minor, max_spend_minor, max_days, state, idempotency_key, created_by)
+      values (${brand}, ${ids.offers.masterclass}, ${acct}, 'PHP', 'post', 'demo_page_rd_901', null, 'A post can sell', 'test', ${PHP(300)}, ${PHP(1200)}, 5, 'queued', 'm7:upgrade-open', 'test') returning id`;
+    const variants = await db()<{ id: string; variant_id: string | null }[]>`select id, variant_id from discovery_candidates where source = 'drive' and key like 'drive:%' order by id`;
+    await db()`update discovery_candidates set variant_id = null where source = 'drive' and key like 'drive:%'`;
+    const counts = async () => (await db()<{ n: string }[]>`select (select count(*) from plan_actions)::text || '/' || (select count(*) from discovery_tests)::text || '/' ||
+      (select count(*) from discovery_candidates)::text || '/' || (select count(*) from budget_reservations)::text || '/' || (select count(*) from daily_plans)::text as n`)[0].n;
+    const before = await counts();
+
+    // the upgrade: 0015, then 0016
+    for (const f of ["0015_candidate_calendar.sql", "0016_organic_inventory.sql"]) await db().unsafe(await readFile(path.join(MIGRATIONS, f), "utf8"));
+    expect(await counts()).toBe(before);
+    expect(await db()<{ id: string; variant_id: string | null }[]>`select id, variant_id from discovery_candidates where source = 'drive' and key like 'drive:%' order by id`).toEqual(variants);
+    expect(await db()`select state, audience_ref, funnel from discovery_tests where id = ${open.id}`).toEqual([{ state: "queued", audience_ref: "broad", funnel: "prospecting" }]);
+    expect(await actionOf(a.id)).toMatchObject({ candidateKey: null, endAt: null, execStatus: "not_dispatched" });
+
+    // noon of the next day reads the old rows without failing; 6 PM leaves the old launch to the 10 PM run; 10 PM sends it under
+    // the old-row rules (exactly one candidate matches), with its end from its start and today's authorization
+    await expect(sys((tx) => decisionEvidence(tx, brand, acct, at(DAY, "12:30")))).resolves.toBeTruthy();
+    await setNow(at(DAY, "18:00"));
+    expect((await sys((tx) => revalidatePlans(tx, brand, at(DAY, "18:00")))).removed).toEqual([]);
+    await db()`update discovery_tests set state = 'cancelled' where id = ${open.id}`; // its slot is not this case's subject
+    await cutoff(at(DAY, "22:00"));
+    const done = await actionOf(a.id);
+    expect(done).toMatchObject({ execStatus: "executed", skipReason: null });
+    const r = done.receipt as { start: string; end: string };
+    expect([r.start, r.end]).toEqual([at(DAY, "22:30").toISOString(), at("2027-01-09", "22:30").toISOString()]);
   });
 });
