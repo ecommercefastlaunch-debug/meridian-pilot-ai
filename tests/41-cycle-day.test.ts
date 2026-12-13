@@ -689,6 +689,64 @@ describe("several Manila days", () => {
     expect({ state: t.state, linked: t.adset_meta_id !== null, started: t.started_at !== null }).toEqual({ state: "testing", linked: true, started: true });
   });
 
+  // Part 2 final I1: a five-day PHP 300 test with a PHP 1,200 maximum. The pause point is checked at the noon plan and the pause
+  // runs at 10 PM, so the test can pass its pause point by up to a day's spend; this measures by how much. The owner's
+  // "Purchases needed to scale" is raised for the run (and put back), so the creative is never judged ready or a loser: the
+  // only pause is the one for its maximum.
+  it("a five-day PHP 300 test with a PHP 1,200 maximum is paused at the first 10 PM run after the noon that sees PHP 1,200 spent", async () => {
+    countMeta();
+    const [{ min_purchases: minBefore }] = await db()<{ min_purchases: number }[]>`select min_purchases from autopilot_settings where brand_id = ${brand}`;
+    await setNow(at(PREV, "23:40"));
+    await sys((tx) => saveSettings(tx, brand, { minPurchases: 50 }, `user:${owner.id}`));
+    for (const id of [TEST, LOSER, READY]) await DemoAdapter.humanEdit(db(), id, { status: "PAUSED" });
+    try {
+      let adset = "";
+      let testId = "";
+      let pausedOn = "";
+      let spentAtNoon = 0n;
+      for (let n = 0; !pausedOn; n++) {
+        expect(n, "paused within its five days and one more").toBeLessThan(7);
+        const date = day(n);
+        for (const hhmm of ["00:00", "06:00", "12:00"]) { await db()`delete from meta_calls`; await routine(hhmm, "refresh_data", {}, date); }
+        const ev = await routine("12:05", "get_decision_evidence", { account: acct }, date);
+        const moves = ev.allowedMoves as Array<{ moveId: string; kind: string; metaId: string | null }>;
+        const pick = n === 0 ? [launchMoveOf(ev)] : moves.filter((x) => x.kind === "pause" && x.metaId === adset).map((x) => x.moveId);
+        if (n > 0 && pick.length) {
+          const line = (ev.tests as Array<{ adsetMetaId: string | null; spendMinor: string }>).find((x) => x.adsetMetaId === adset)!;
+          spentAtNoon = BigInt(line.spendMinor);
+        }
+        await routine("12:10", "submit_plan", { account: acct, summary: "Follow the test.", actions: pick.map((x) => ({ move_id: x })) }, date);
+        await db()`delete from meta_calls`;
+        await routine("18:00", "refresh_data", {}, date);
+        await routine("20:00", "publish_evening_review", {}, date);
+        await routine("22:00", "run_cutoff", {}, date);
+        const [plan] = await plans(date);
+        const done = plan ? plan.actions.filter((a) => a.execStatus === "executed") : [];
+        if (n === 0) {
+          const r = done[0].receipt as { test_id: string; adset: string; ad: string };
+          ({ test_id: testId, adset } = r);
+          // it sells within the cost per purchase limit, so neither a win nor a loss ends it early
+          await DemoAdapter.setAdProfile(db(), r.ad, { cpmMinor: 10_000, ctrBp: 200, lpvRateBp: 10_000, purchaseRateBp: 650, purchaseValueMinor: 60_000 });
+        } else if (done.some((a) => a.kind === "pause" && a.metaId === adset)) pausedOn = date;
+      }
+      // the whole spend, read once the days have been fetched after the pause
+      await db()`delete from meta_calls`;
+      await routine("00:00", "refresh_data", {}, addDaysLocal(pausedOn, 1));
+      await db()`delete from meta_calls`;
+      await routine("06:00", "refresh_data", {}, addDaysLocal(pausedOn, 1));
+      const [{ spent }] = await db()<{ spent: bigint }[]>`select coalesce(sum(spend_minor), 0)::bigint as spent from insights_daily where level = 'adset' and object_meta_id = ${adset}`;
+      const [tt] = await db()<{ state: string; max_spend_minor: bigint; daily_budget_minor: bigint; started_at: Date }[]>`select state, max_spend_minor, daily_budget_minor, started_at from discovery_tests where id = ${testId}`;
+      expect([tt.max_spend_minor, tt.daily_budget_minor]).toEqual([PHP(1200), PHP(300)]);
+      // the noon that offered the pause saw at least the maximum spent; by the 10 PM pause it had spent more, never more
+      // than the maximum plus one day at Meta's 175% of the daily budget
+      expect(spentAtNoon).toBeGreaterThanOrEqual(PHP(1200));
+      expect(BigInt(spent)).toBeGreaterThanOrEqual(spentAtNoon);
+      expect(BigInt(spent)).toBeLessThanOrEqual(PHP(1200) + PHP(525));
+    } finally {
+      await sys((tx) => saveSettings(tx, brand, { minPurchases: minBefore }, `user:${owner.id}`));
+    }
+  });
+
   // Many simulated days, every routine of every day called twice through the connector, nobody reviewing. Never seeds a
   // discovery test, a test state or an increase record: everything below exists because Duet's routines made it. It changes
   // the owner's limits (step, lag, per-change cap) and keeps them, so it stays the file's last case. The reversal branch is
