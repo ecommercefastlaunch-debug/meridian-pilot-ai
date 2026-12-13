@@ -113,6 +113,9 @@ async function plan(moveIds: string[], day = D) {
 /** A post candidate planned for launch on `day`: the plan action. */
 async function planned(postId: string, day = D): Promise<Pick<PlanActionRow, "id" | "assetId" | "moveId" | "idempotencyKey">> {
   await seed.postCandidate(`Post ${postId}`, 95, postId);
+  // the posts the cases above left offered were re-ranked by the real rule when a launch refreshed the candidates (the Page posts
+  // source is ticked): they are set aside, so this post takes the day's open slot
+  await db()`update discovery_candidates set status = 'tested' where brand_id = ${brand} and status = 'eligible' and source = 'post' and key <> ${`post:${postId}:${ids.offers.masterclass}`}`;
   const p = await plan([launchMoveId(`post:${postId}:${ids.offers.masterclass}`)], day);
   const a = p.actions.find((x) => x.kind === "launch_test")!;
   return { id: a.id, assetId: a.assetId, moveId: a.moveId, idempotencyKey: a.idempotencyKey };

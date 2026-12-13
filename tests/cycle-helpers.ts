@@ -155,6 +155,9 @@ export function cycleSeed(brand: string, acct: string, ids: DemoIds, fetchedAt: 
    */
   const postCandidate = async (name: string, rank: number, postId: string, o: { assetId?: string; page?: string; ctaLink?: string; unavailable?: boolean } = {}) => {
     const page = o.page ?? "demo_page_rd";
+    // a post candidate comes from the "Existing Page posts" source, so the brand has it ticked (Part 2 final I4: an unticked
+    // source's candidates are never offered)
+    await db()`update autopilot_settings set creative_sources = array_append(creative_sources, 'posts') where brand_id = ${brand} and not ('posts' = any(creative_sources))`;
     const details = { page_id: page, cta_type: "LEARN_MORE", cta_link: o.ctaLink ?? "https://rdmorales.example/masterclass", media_type: "video", message: name, is_published: true };
     const assetId = o.assetId ?? (await db()<{ id: string }[]>`insert into library_assets (brand_id, kind, source, name, ad_account_meta_id, page_meta_id, details)
       values (${brand}, 'post', 'page_post', ${name}, ${acct}, ${page}, ${db().json(details)}) returning id`)[0].id;

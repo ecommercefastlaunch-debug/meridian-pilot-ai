@@ -204,6 +204,21 @@ function storedOrganic(rec: OrganicRecord | null, standing: OrganicStanding, pub
   };
 }
 
+/** Why a source the owner unticked in Limits ("Creatives to test") is not used (Part 2 final I4). */
+export const DRIVE_OFF = "\"Approved files from Drive\" is switched off in Limits";
+export const POSTS_OFF = "\"Existing Page posts\" is switched off in Limits";
+
+/**
+ * Why a candidate of this source is not used now because the owner switched its source off (null when it is on): a row stored
+ * while it was on stays listed with the reason and is never offered, re-checked or launched.
+ */
+export function sourceOff(source: string, creativeSources: string[]): string | null {
+  if (source === "drive") return creativeSources.includes("drive") ? null : DRIVE_OFF;
+  if (source === "post") return creativeSources.includes("posts") ? null : POSTS_OFF;
+  if (source === "instagram") return creativeSources.includes("instagram") ? null : INSTAGRAM_OFF;
+  return null;
+}
+
 const hookOf = (t: string | null | undefined) => (t ? t.replace(/\s+/g, " ").trim().slice(0, 80).toLowerCase() : null);
 const norm = (u: string | null) => (u ? u.replace(/[?#].*$/, "").replace(/\/+$/, "").toLowerCase() : null);
 
@@ -246,6 +261,9 @@ export async function refreshCandidates(db: Db, brandId: string, s?: AutopilotSe
       }
       rows.push({ key, source: "drive", asset_id: d.asset_id, video_id: d.video_id, variant_id: d.variant_id, post_id: null, offer_id: d.offer_id, hook, rank, reasons, status: "eligible", blocked_reason: null, organic: null });
     }
+  } else {
+    // switched off: rows stored while it was on stay listed, set aside with the reason, and are never offered
+    await db`update discovery_candidates set status = 'blocked', blocked_reason = ${DRIVE_OFF}, updated_at = now() where brand_id = ${brandId} and source = 'drive' and status = 'eligible'`;
   }
 
   if (s.creativeSources.includes("posts")) {
@@ -308,6 +326,9 @@ export async function refreshCandidates(db: Db, brandId: string, s?: AutopilotSe
         : !offer ? (p.cta_link ? `The post links to ${p.cta_link}, which is not an approved link of the offers in scope` : "The post has no link button to send people to the offer") : null;
       rows.push({ key, source: "post", asset_id: p.asset_id, video_id: null, variant_id: null, post_id: p.post_id, offer_id: offer?.id ?? null, hook, rank, reasons, status: blocked ? "blocked" : "eligible", blocked_reason: blocked, organic });
     }
+  } else {
+    // switched off: rows stored while it was on stay listed, set aside with the reason, and are never offered
+    await db`update discovery_candidates set status = 'blocked', blocked_reason = ${POSTS_OFF}, updated_at = now() where brand_id = ${brandId} and source = 'post' and status = 'eligible'`;
   }
 
   if (s.creativeSources.includes("instagram")) {
@@ -756,6 +777,9 @@ async function createTest(tx: Db, s: AutopilotSettings, c: Candidate, o: { key: 
   let pageId = offer.default_page_meta_id;
   let destination: string | null = offer.approved_urls[0] ?? null;
   let sourceRef = c.video_id ?? "";
+  // never from a source the owner has switched off in Limits
+  const off = sourceOff(c.source, s.creativeSources);
+  if (off) throw new DiscoveryError(off);
   if (c.source === "post") {
     const src = c.asset_id && c.post_id ? await postSource(tx, s.brandId, c.asset_id, c.post_id) : null;
     if (!src) throw new DiscoveryError("The post behind this creative can no longer be found");
@@ -763,9 +787,7 @@ async function createTest(tx: Db, s: AutopilotSettings, c: Candidate, o: { key: 
     destination = offer.approved_urls.find((u) => norm(u) === norm(src.ctaLink)) ?? null;
     sourceRef = src.postId;
   } else if (c.source === "instagram") {
-    // the media itself, under the offer's Page and Instagram account, sent to the offer's first approved landing page;
-    // never while the owner has the source switched off
-    if (!s.creativeSources.includes("instagram")) throw new DiscoveryError(INSTAGRAM_OFF);
+    // the media itself, under the offer's Page and Instagram account, sent to the offer's first approved landing page
     const src = c.post_id ? await instagramSource(tx, s.brandId, c.post_id) : null;
     if (!src) throw new DiscoveryError("The Instagram post behind this creative can no longer be found");
     sourceRef = src.mediaId;
@@ -1447,7 +1469,8 @@ export async function advanceTests(tx: Db, brandId: string): Promise<{ approved:
       try {
         let pageId = offer.default_page_meta_id!;
         let dest = offer.approved_urls[0];
-        if (q.source === "instagram" && !s.creativeSources.includes("instagram")) throw new DiscoveryError(INSTAGRAM_OFF);
+        const off = sourceOff(q.source, s.creativeSources);
+        if (off) throw new DiscoveryError(off);
         if (q.source === "post") {
           const [cand] = await tx<Candidate[]>`select * from discovery_candidates where id = ${q.candidate_id}`;
           const src = await postSource(tx, brandId, cand.asset_id!, cand.post_id);

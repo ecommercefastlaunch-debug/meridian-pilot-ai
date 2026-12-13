@@ -2,7 +2,7 @@ import { beforeAll, describe, expect, it } from "vitest";
 import { db, DemoAdapter, drain, sys } from "./helpers";
 import { grantScopes, ORGANIC_KINDS } from "./organic-helpers";
 import { approvedAudience, at, baseAuthorization, countingFactory, cycleBrand, setNow, stampSync } from "./cycle-helpers";
-import { refreshCandidates } from "@/autopilot/discovery";
+import { DRIVE_OFF, POSTS_OFF, refreshCandidates } from "@/autopilot/discovery";
 import { saveSettings } from "@/autopilot/settings";
 import { startLibrarySync } from "@/library/sync";
 import { decisionEvidence } from "@/cycle/evidence";
@@ -389,3 +389,75 @@ describe("the live creative body for an Instagram post (UNVERIFIED against Meta:
   });
 });
 
+
+describe("a creative source unticked in Limits stops its candidates, as Instagram does (Part 2 final I4)", () => {
+  /** Plans exactly this candidate at noon on `day`: every other offered row is set aside for the plan, then put back. */
+  async function plannedOnly(candidateKey: string, day: string): Promise<PlanActionRow> {
+    await setNow(at(day, "12:00"));
+    await sys((tx) => refreshCandidates(tx, brand));
+    const others = (await db()<{ id: string }[]>`update discovery_candidates set status = 'excluded' where brand_id = ${brand} and status = 'eligible' and key <> ${candidateKey} returning id`).map((r) => r.id);
+    try {
+      await stampSync(brand, acct, at(day, "11:30"));
+      const e = await sys((tx) => decisionEvidence(tx, brand, acct, at(day, "12:00")));
+      const m = e.allowedMoves.find((x) => x.candidateKey === candidateKey);
+      expect(m, `${candidateKey} offered`).toBeTruthy();
+      const { rejected } = await sys((tx) => submitPlan(tx, brand, { account: acct, summary: "Source case", actions: [{ move_id: m!.moveId }] }, at(day, "12:00"), "test"));
+      expect(rejected).toEqual([]);
+      const [p] = await sys((tx) => currentPlans(tx, brand, day));
+      return p.actions.find((a) => a.kind === "launch_test" && a.candidateKey === candidateKey)!;
+    } finally {
+      await db()`update discovery_candidates set status = 'eligible' where id = any(${others})`;
+    }
+  }
+
+  const cases = [
+    { source: "post", box: "posts", reason: POSTS_OFF, day: 12 },
+    { source: "drive", box: "drive", reason: DRIVE_OFF, day: 16 },
+  ] as const;
+  for (const c of cases) {
+    it(`${c.source}: blocked at refresh with "${c.reason}", not offered at noon, removed at the 6 PM re-check and skipped at 10 PM`, async () => {
+      await db()`update discovery_tests set state = 'cancelled' where brand_id = ${brand} and state not in ('cancelled', 'failed')`;
+      await sys((tx) => saveSettings(tx, brand, { creativeSources: SOURCES }, "test"));
+      // the Instagram cases above set the other sources aside (excluded): they are put back, and the refresh judges them again
+      await db()`update discovery_candidates set status = 'eligible', blocked_reason = null where brand_id = ${brand} and source = ${c.source} and status = 'excluded'`;
+      await sys((tx) => refreshCandidates(tx, brand));
+      const [top] = await db()<{ key: string }[]>`select key from discovery_candidates where brand_id = ${brand} and source = ${c.source} and status = 'eligible' order by rank desc, key limit 1`;
+      expect(top, `an eligible ${c.source} candidate`).toBeTruthy();
+      const off = SOURCES.filter((x) => x !== c.box);
+      try {
+        // planned while on, unticked before 6 PM: the re-check removes it with the reason
+        const d1 = addDaysLocal(TODAY, c.day);
+        const p = await plannedOnly(top.key, d1);
+        await sys((tx) => saveSettings(tx, brand, { creativeSources: off }, "test"));
+        await setNow(at(d1, "18:00"));
+        expect((await sys((tx) => revalidatePlans(tx, brand, at(d1, "18:00")))).removed).toEqual([{ actionId: p.id, reason: expect.stringContaining(c.reason) }]);
+        // the next refresh keeps the rows listed, set aside with the reason, and the noon evidence offers none of them
+        await sys((tx) => refreshCandidates(tx, brand));
+        const rows = await db()<{ status: string; blocked_reason: string | null }[]>`select status, blocked_reason from discovery_candidates where brand_id = ${brand} and key = ${top.key}`;
+        expect(rows).toEqual([{ status: "blocked", blocked_reason: c.reason }]);
+        expect((await db()`select count(*)::int as n from discovery_candidates where brand_id = ${brand} and source = ${c.source} and status = 'eligible'`)[0].n).toBe(0);
+        const d2 = addDaysLocal(TODAY, c.day + 1);
+        await setNow(at(d2, "12:00"));
+        await stampSync(brand, acct, at(d2, "11:30"));
+        const e = await sys((tx) => decisionEvidence(tx, brand, acct, at(d2, "12:00")));
+        expect(e.allowedMoves.filter((m) => m.proposed.sourceType === c.source)).toEqual([]);
+        // a row still marked eligible (stored before the refresh saw the box unticked) is filtered from the evidence too
+        await db()`update discovery_candidates set status = 'eligible', blocked_reason = null where brand_id = ${brand} and key = ${top.key}`;
+        const e2 = await sys((tx) => decisionEvidence(tx, brand, acct, at(d2, "12:00")));
+        expect(e2.allowedMoves.filter((m) => m.candidateKey === top.key)).toEqual([]);
+        // planned on another day while on, unticked after the 6 PM re-check: the 10 PM run skips it and writes nothing
+        await sys((tx) => saveSettings(tx, brand, { creativeSources: SOURCES }, "test"));
+        const d3 = addDaysLocal(TODAY, c.day + 2);
+        const q = await plannedOnly(top.key, d3);
+        await setNow(at(d3, "18:00"));
+        expect((await sys((tx) => revalidatePlans(tx, brand, at(d3, "18:00")))).removed).toEqual([]);
+        await sys((tx) => saveSettings(tx, brand, { creativeSources: off }, "test"));
+        const run = await cutoffOn(d3);
+        expect(await actionOf(q.id)).toMatchObject({ execStatus: "skipped", skipReason: expect.stringContaining(c.reason) });
+        expect(run.writes).toEqual([]);
+      } finally {
+        await sys((tx) => saveSettings(tx, brand, { creativeSources: SOURCES }, "test"));
+      }
+    });
+  }
+});

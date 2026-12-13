@@ -1,9 +1,8 @@
-import { INSTAGRAM_OFF } from "@/reuse/instagram";
 import type { Db } from "@/lib/db";
 import { UserError } from "@/lib/errors";
 import { overdelivered } from "@/domain/budget";
 import { effectivePolicy } from "@/domain/policy";
-import { ALREADY_WITH_AUDIENCE, BROAD_NOT_RUNNING, candidateByKey, candidateVersion, FUNDED_STATES, offeredCandidate, OPEN_STATES, reconcileTests, versionComparable, type Candidate } from "@/autopilot/discovery";
+import { ALREADY_WITH_AUDIENCE, BROAD_NOT_RUNNING, candidateByKey, candidateVersion, FUNDED_STATES, offeredCandidate, OPEN_STATES, reconcileTests, sourceOff, versionComparable, type Candidate } from "@/autopilot/discovery";
 import { approvedAudiences, AUDIENCE_GONE, BROAD, broadTestOpen, otherAudienceUsed, secondAudienceAllowed, SECOND_AUDIENCE_OFF, taken, type AudienceOption } from "./audiences";
 import { CLAIMS_REVIEW_CYCLE } from "@/launch/batch";
 import { getSettings } from "@/autopilot/settings";
@@ -59,8 +58,9 @@ export const CLAIMS_FAILED = "The copy no longer passes the claims check";
  * organic record it is compared like any post (candidateVersion).
  */
 export async function sourceCheck(tx: Db, brandId: string, c: Pick<Candidate, "source" | "asset_id" | "video_id" | "variant_id" | "post_id">, stored: string | null): Promise<string | null> {
-  // an Instagram post is used only while the owner keeps the source switched on in Setup
-  if (c.source === "instagram" && !(await getSettings(tx, brandId)).creativeSources.includes("instagram")) return INSTAGRAM_OFF;
+  // a source is used only while the owner keeps it switched on in Limits (Drive files, Page posts and Instagram alike)
+  const off = sourceOff(c.source, (await getSettings(tx, brandId)).creativeSources);
+  if (off) return off;
   const version = await candidateVersion(tx, brandId, c);
   if (version === null) return c.source !== "drive" ? POST_GONE : await driveGone(tx, c);
   const unversioned = !versionComparable(stored) || !versionComparable(version) || (c.source === "drive" && !c.video_id && stored === `asset:${c.asset_id}`);
