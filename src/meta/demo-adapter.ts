@@ -803,7 +803,8 @@ export class DemoAdapter implements MetaAdapter {
     const m = await this.byId(mediaId);
     if (!m || m.level !== "ig_media" || m.unavailable) return { missing: "deleted", detail: "Meta no longer returns this media (deleted, or removed by Meta) (DEMO)" };
     if (m.account !== igUserId) throw DemoAdapter.notYours();
-    return demoIgMedia(m);
+    // Meta's own owner of the media, as the live single read asks for it; a test may set `owner` to differ from the account
+    return { ...demoIgMedia(m), metaOwnerId: (m.owner as string | undefined) ?? m.account };
   }
 
   async getOrganicNumbers(platform: OrganicPlatform, ownerId: string, pageId: string, sourceId: string, format: OrganicFormat): Promise<OrganicNumbers> {

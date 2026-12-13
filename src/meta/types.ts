@@ -355,6 +355,11 @@ export interface OrganicPost {
   ctaLink: string | null;
   eligibleForPromotion: boolean | null;
   ineligibleReason: string | null;
+  /**
+   * The single Instagram media read only (`getInstagramMedia`): the owner Meta itself reports for the media (`owner{id}`),
+   * null when Meta does not return it (its availability is UNVERIFIED). `ownerId` stays the account the read was asked for.
+   */
+  metaOwnerId?: string | null;
 }
 
 /** Organic numbers of one post. `reach` is the denominator. null means Meta gave none (never zero); its name is in `unavailable`. */

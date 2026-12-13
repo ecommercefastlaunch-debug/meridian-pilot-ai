@@ -1,6 +1,6 @@
 import { env } from "@/lib/env";
 import { parseDecimalToMinor, toBig } from "@/lib/money";
-import { MetaApiError, nextAfter } from "./errors";
+import { MetaApiError, nextAfter, PagingFault } from "./errors";
 import { GraphClient, type GraphClientHooks } from "./graph-client";
 import type {
   AccountActivity,
@@ -128,7 +128,8 @@ export class GraphAdapter implements MetaAdapter {
         const [edge, after] = decodeCursor(cursor, "owned_ad_accounts");
         const r = await this.client.get<Paged<AdAcct>>(`${parentMetaId}/${edge}`, { limit: 100, after: after ?? undefined, fields });
         const rel = edge === "owned_ad_accounts" ? "owned" : "client";
-        const next = r.paging?.next && r.paging.cursors?.after ? encodeCursor(edge, r.paging.cursors.after) : edge === "owned_ad_accounts" ? encodeCursor("client_ad_accounts", null) : null;
+        const after2 = nextAfter(r.paging);
+        const next = after2 !== null ? encodeCursor(edge, after2) : edge === "owned_ad_accounts" ? encodeCursor("client_ad_accounts", null) : null;
         return { items: r.data.map((a) => adAccount(a, parentMetaId, rel)), nextCursor: next };
       }
       case "page": {
@@ -146,7 +147,8 @@ export class GraphAdapter implements MetaAdapter {
         const [edge, after] = decodeCursor(cursor, "owned_pages");
         const r = await this.client.get<Paged<{ id: string; name: string }>>(`${parentMetaId}/${edge}`, { limit: 100, after: after ?? undefined, fields: "id,name" });
         const rel = edge === "owned_pages" ? "owned" : "client";
-        const next = r.paging?.next && r.paging.cursors?.after ? encodeCursor(edge, r.paging.cursors.after) : edge === "owned_pages" ? encodeCursor("client_pages", null) : null;
+        const after2 = nextAfter(r.paging);
+        const next = after2 !== null ? encodeCursor(edge, after2) : edge === "owned_pages" ? encodeCursor("client_pages", null) : null;
         return { items: r.data.map((p) => ({ kind, metaId: p.id, name: p.name, businessMetaId: parentMetaId, relationship: rel })), nextCursor: next };
       }
       case "ig_account": {
@@ -198,8 +200,9 @@ export class GraphAdapter implements MetaAdapter {
         }
         return { ok: true, detail: `Page "${hit.name}" can advertise from ${adAccountId}` };
       }
-      if (!r.paging?.next) break;
-      after = r.paging.cursors?.after;
+      const more = nextAfter(r.paging); // a next page without a cursor is a fault, never the end
+      if (more === null) break;
+      after = more;
     }
     return { ok: false, detail: `Page ${pageId} is not promotable from ad account ${adAccountId}` };
   }
@@ -218,7 +221,7 @@ export class GraphAdapter implements MetaAdapter {
       limit: 200,
       after: cursor ?? undefined,
     });
-    return { items: r.data.map((o) => toSnapshot(level, adAccountId, o)), nextCursor: r.paging?.next ? (r.paging.cursors?.after ?? null) : null };
+    return { items: r.data.map((o) => toSnapshot(level, adAccountId, o)), nextCursor: nextAfter(r.paging) };
   }
 
   async getObject(level: ObjectLevel, metaId: string): Promise<MetaObjectSnapshot> {
@@ -240,8 +243,9 @@ export class GraphAdapter implements MetaAdapter {
       });
       const hit = r.data.find((o) => (o.name ?? o.title ?? "").includes(clientRef));
       if (hit) return hit.id;
-      if (!r.paging?.next) return null;
-      after = r.paging.cursors?.after;
+      const more = nextAfter(r.paging); // a next page without a cursor is a fault, never the end
+      if (more === null) return null;
+      after = more;
     }
     return null;
   }
@@ -277,8 +281,9 @@ export class GraphAdapter implements MetaAdapter {
         const id = level === "account" ? `act_${row.account_id}` : row[`${level}_id`];
         out.push({ objectMetaId: id, reach: toBig(row.reach ?? null), frequencyMilli: row.frequency ? BigInt(Math.round(Number(row.frequency) * 1000)) : null });
       }
-      if (!r.paging?.next) break;
-      after = r.paging.cursors?.after;
+      const more = nextAfter(r.paging); // a next page without a cursor is a fault, never the end
+      if (more === null) break;
+      after = more;
     }
     return out;
   }
@@ -299,8 +304,9 @@ export class GraphAdapter implements MetaAdapter {
     for (let i = 0; i < 200; i++) {
       const r = await this.client.get<Paged<T>>(`${reportRunId}/insights`, { limit: 500, after });
       rows.push(...r.data);
-      if (!r.paging?.next) break;
-      after = r.paging.cursors?.after;
+      const more = nextAfter(r.paging); // a next page without a cursor is a fault, never the end
+      if (more === null) break;
+      after = more;
     }
     return rows;
   }
@@ -460,7 +466,7 @@ export class GraphAdapter implements MetaAdapter {
         limit: 200,
         after: after ?? undefined,
       });
-      const next = r.paging?.next ? (r.paging.cursors?.after ?? null) : null;
+      const next = nextAfter(r.paging);
       const parents = new Map<string, MetaObjectSnapshot>();
       for (const o of r.data) {
         const c = o.campaign as Record<string, unknown> | undefined;
@@ -470,7 +476,7 @@ export class GraphAdapter implements MetaAdapter {
       }
       return { items: r.data.map((o) => toSnapshot("ad", adAccountId, o)), nextCursor: next ? encodeCursor(mode, next) : null, parents: [...parents.values()], total: totalOf(r) };
     } catch (err) {
-      if (mode === "all" && !after && err instanceof MetaApiError && err.errorClass === "invalid") {
+      if (mode === "all" && !after && err instanceof MetaApiError && err.errorClass === "invalid" && !(err instanceof PagingFault)) {
         const page = await this.listAdsHistory(adAccountId, encodeCursor("nodeleted", null));
         return { ...page, note: "Meta did not return deleted ads for this account; archived, paused and completed ads are included." };
       }
@@ -486,7 +492,7 @@ export class GraphAdapter implements MetaAdapter {
       limit: 100,
       after: cursor ?? undefined,
     });
-    return { items: r.data.map((c) => toCreativeInfo(adAccountId, c)), nextCursor: r.paging?.next ? (r.paging.cursors?.after ?? null) : null, total: totalOf(r) };
+    return { items: r.data.map((c) => toCreativeInfo(adAccountId, c)), nextCursor: nextAfter(r.paging), total: totalOf(r) };
   }
 
   async listAdImages(adAccountId: string, cursor: string | null): Promise<HistoryPage<MediaImage>> {
@@ -506,7 +512,7 @@ export class GraphAdapter implements MetaAdapter {
         originalHeight: num(i.original_height),
         createdTime: i.created_time ? new Date(String(i.created_time)) : null,
       })),
-      nextCursor: r.paging?.next ? (r.paging.cursors?.after ?? null) : null,
+      nextCursor: nextAfter(r.paging),
       total: totalOf(r),
       read: r.data.length,
     };
@@ -526,7 +532,7 @@ export class GraphAdapter implements MetaAdapter {
         durationMs: v.length !== undefined ? Math.round(Number(v.length) * 1000) : null,
         createdTime: v.created_time ? new Date(String(v.created_time)) : null,
       })),
-      nextCursor: r.paging?.next ? (r.paging.cursors?.after ?? null) : null,
+      nextCursor: nextAfter(r.paging),
       total: totalOf(r),
       read: r.data.length,
     };
@@ -544,7 +550,7 @@ export class GraphAdapter implements MetaAdapter {
       limit: 50,
       after: cursor ?? undefined,
     });
-    return { items: r.data.map((p) => toPagePost(p, pageId)), nextCursor: r.paging?.next ? (r.paging.cursors?.after ?? null) : null };
+    return { items: r.data.map((p) => toPagePost(p, pageId)), nextCursor: nextAfter(r.paging) };
   }
 
   async getPost(pageId: string, postId: string): Promise<PagePost | PostGone> {
@@ -610,7 +616,10 @@ export class GraphAdapter implements MetaAdapter {
     requireMetaIds(igUserId, pageId, mediaId);
     const pc = await this.pageClient(pageId);
     try {
-      return toIgMedia(await pc.get<Record<string, unknown>>(mediaId, { fields: IG_MEDIA_FIELDS }), igUserId);
+      // the single read also asks for the media's owner as Meta reports it (UNVERIFIED that Meta returns it here)
+      const m = await pc.get<Record<string, unknown>>(mediaId, { fields: IG_MEDIA_SINGLE_FIELDS });
+      const owner = (m.owner as { id?: unknown } | undefined)?.id;
+      return { ...toIgMedia(m, igUserId), metaOwnerId: typeof owner === "string" && owner !== "" ? owner.slice(0, 64) : typeof owner === "number" ? String(owner) : null };
     } catch (err) {
       // a missing permission stays an error (it is stored as the source's state, never as a gone post)
       if (err instanceof MetaApiError && err.errorClass === "not_found") return { missing: "deleted", detail: "Meta no longer returns this media (deleted, or removed by Meta)" };
@@ -639,7 +648,7 @@ export class GraphAdapter implements MetaAdapter {
 
   async listCustomAudiences(adAccountId: string, cursor: string | null): Promise<Page<CustomAudienceInfo>> {
     const r = await this.client.get<Paged<Record<string, unknown>>>(`${adAccountId}/customaudiences`, { fields: AUDIENCE_FIELDS, limit: 100, after: cursor ?? undefined });
-    return { items: r.data.map(toAudience), nextCursor: r.paging?.next ? (r.paging.cursors?.after ?? null) : null };
+    return { items: r.data.map(toAudience), nextCursor: nextAfter(r.paging) };
   }
 
   async getCustomAudience(audienceId: string): Promise<CustomAudienceInfo> {
@@ -683,8 +692,9 @@ export class GraphAdapter implements MetaAdapter {
       const r = await this.client.get<Paged<{ id: string; name?: string }>>(`${adAccountId}/customaudiences`, { fields: "id,name", limit: 200, after });
       const hit = r.data.find((o) => (o.name ?? "").includes(clientRef));
       if (hit) return hit.id;
-      if (!r.paging?.next) return null;
-      after = r.paging.cursors?.after;
+      const more = nextAfter(r.paging); // a next page without a cursor is a fault, never the end
+      if (more === null) return null;
+      after = more;
     }
     return null;
   }
@@ -791,7 +801,7 @@ function adAccount(a: AdAcct, businessId: string | null, rel: DiscoveredAsset["r
 }
 
 function page<T>(r: Paged<T>, map: (t: T) => DiscoveredAsset): Page<DiscoveredAsset> {
-  return { items: r.data.map(map), nextCursor: r.paging?.next ? (r.paging.cursors?.after ?? null) : null };
+  return { items: r.data.map(map), nextCursor: nextAfter(r.paging) };
 }
 
 function encodeCursor(edge: string, after: string | null) {
@@ -847,6 +857,8 @@ const AUDIENCE_FIELDS = "id,name,subtype,approximate_count_lower_bound,approxima
 // (docs/meta-capabilities.md §9).
 export const PUBLISHED_POST_FIELDS = "id,message,created_time,updated_time,permalink_url,full_picture,is_published,is_eligible_for_promotion,call_to_action,from,attachments{media_type,target{id}}";
 export const IG_MEDIA_FIELDS = "id,caption,media_type,media_product_type,permalink,thumbnail_url,media_url,timestamp,username,children{id,media_type},boost_eligibility_info";
+/** The single Instagram media read (10 PM): the listing fields and the media's owner as Meta reports it. */
+export const IG_MEDIA_SINGLE_FIELDS = `${IG_MEDIA_FIELDS},owner{id}`;
 export { FB_POST_METRICS, IG_MEDIA_METRICS };
 /** Meta's object ids are digits, and a Page post id is "<page id>_<post id>". Anything else never reaches a Graph path. */
 const META_ID = /^\d+(_\d+)?$/;
