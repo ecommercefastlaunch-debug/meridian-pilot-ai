@@ -1251,6 +1251,70 @@ describe("test lifecycle (finish-core)", () => {
     expect((await sys((tx) => reconcileTests(tx, brand, now))).changed).toEqual([]);
   });
 
+  it("a scheduled test paused before it delivers is stopped, frees its slot once, and is never offered a pause again", async () => {
+    // the owner's ROAS stop is breached (managed ROAS about 1.0 since 12-01), so the plan offers a pause for every ad set
+    // still spending, the scheduled test included (moves.ts)
+    const setStop = (roasBp: number | null) => db()`update cycle_authorizations set stop_roas_bp = ${roasBp}, created_at = ${at("2026-12-01", "09:00")}
+      where brand_id = ${brand} and ad_account_meta_id = ${acct} and revoked_at is null`;
+    await launched();
+    const t = await cycleTest();
+    expect(t.state).toBe("scheduled");
+    const [row] = await db()<{ daily_budget_minor: bigint; candidate_id: string }[]>`select daily_budget_minor, candidate_id from discovery_tests where id = ${t.id}`;
+    const [auth] = await db()<CycleAuthorization[]>`select * from cycle_authorizations where brand_id = ${brand} and revoked_at is null`;
+    const committed = async () => (await sys((tx) => accountSlots(tx, brand, acct, "PHP", auth))).committedMinor;
+    const pauses = async (hhmm: string) => (await sys((tx) => decisionEvidence(tx, brand, acct, at(D, hhmm)))).allowedMoves.filter((m) => m.kind === "pause").map((m) => m.metaId);
+    try {
+      await setStop(15_000);
+      expect(await pauses("22:10")).toContain(t.adset_meta_id);
+      const before = await committed();
+      // paused in Ads Manager before its start: the mirror and the schedule monitor see it on the next refresh
+      await DemoAdapter.humanEdit(db(), t.adset_meta_id!, { status: "PAUSED" });
+      await setNow(at(D, "22:20"));
+      await refreshData(brand, at(D, "22:20"), { caller: "test", factory: countingFactory().factory });
+      const [after] = await db()<{ state: string; state_reason: string; paused_at: Date | null; decided_at: Date | null }[]>`
+        select state, state_reason, paused_at, decided_at from discovery_tests where id = ${t.id}`;
+      expect(after).toMatchObject({ state: "stopped", state_reason: "Paused before it delivered" });
+      expect(after.paused_at?.toISOString()).toBe(at(D, "22:20").toISOString()); // no pause proposal ran on it: the refresh's now
+      expect(after.decided_at?.toISOString()).toBe(at(D, "22:20").toISOString());
+      expect((await db()<{ status: string }[]>`select status from discovery_candidates where id = ${row.candidate_id}`)[0].status).toBe("tested");
+      expect(await committed()).toBe(before - BigInt(row.daily_budget_minor));
+      // freed exactly once: another pass changes nothing
+      expect((await sys((tx) => reconcileTests(tx, brand, at(D, "22:25")))).changed).toEqual([]);
+      expect(await committed()).toBe(before - BigInt(row.daily_budget_minor));
+      expect(await pauses("22:30")).not.toContain(t.adset_meta_id);
+    } finally {
+      await setStop(null);
+    }
+  });
+
+  it("one test that cannot be reconciled is skipped and reported; the others are still followed", async () => {
+    await launched();
+    const good = await cycleTest();
+    await unlink(good.id);
+    // a second launching test on the same batch, created first, whose every update fails in the database
+    const [bad] = await db()<{ id: string }[]>`
+      insert into discovery_tests (brand_id, offer_id, ad_account_meta_id, currency, source, source_ref, hypothesis, slot_reason, daily_budget_minor, max_spend_minor, max_days,
+        batch_id, state, idempotency_key, created_by, created_at)
+      select brand_id, offer_id, ad_account_meta_id, currency, source, source_ref, hypothesis, slot_reason, daily_budget_minor, max_spend_minor, max_days,
+        batch_id, 'launching', 'bad:row', 'test', created_at - interval '1 minute' from discovery_tests where id = ${good.id}
+      returning id`;
+    await db().unsafe(`create or replace function t34_refuse() returns trigger language plpgsql as $$ begin raise exception 'refused for this row'; end $$;
+      create trigger t34_refuse before update on discovery_tests for each row when (old.idempotency_key = 'bad:row') execute function t34_refuse();`);
+    try {
+      const r = await sys((tx) => reconcileTests(tx, brand, at(D, "22:10")));
+      expect(r.errors).toEqual([{ testId: bad.id, error: "refused for this row" }]);
+      expect(r.changed.map((x) => [x.testId, x.to])).toContainEqual([good.id, "scheduled"]);
+      expect((await cycleTest()).state).toBe("scheduled");
+      // the refresh keeps going and counts it
+      await setNow(at(D, "22:20"));
+      const report = await refreshData(brand, at(D, "22:20"), { caller: "test", factory: countingFactory().factory });
+      expect(report.testErrors).toBe(1);
+    } finally {
+      await db().unsafe(`drop trigger if exists t34_refuse on discovery_tests; drop function if exists t34_refuse();`);
+      await db()`delete from discovery_tests where id = ${bad.id}`;
+    }
+  });
+
   it("no lifecycle refresh writes to Meta", async () => {
     await launched();
     const c = countingFactory();

@@ -19,6 +19,8 @@ export interface RefreshReport {
   accounts: Array<{ id: string; status: AccountStatus; error?: string }>;
   partial: boolean;
   flagged: Array<{ actionId: string; reason: string }>;
+  /** Tests reconcileTests could not bring up to date this time (each is skipped and logged); absent when none. */
+  testErrors?: number;
 }
 
 const defaultFactory: AdapterFactory = (id, p) => adapterForConnection(id, p);
@@ -71,7 +73,8 @@ export async function refreshData(brandId: string, now: Date, opts: { caller: Ca
   if (!outOfTime()) {
     await monitorSchedules(brandId, factory).catch(() => undefined);
     // the tests follow what the monitor and the receipts verified, before candidates are ranked again (decision 3)
-    await withSystem((tx) => reconcileTests(tx, brandId, now));
+    const { errors } = await withSystem((tx) => reconcileTests(tx, brandId, now));
+    if (errors.length) report.testErrors = errors.length;
     if (accounts.some((a) => a.status === "done")) await withSystem((tx) => refreshCandidates(tx, brandId)).catch(() => undefined); // no Autopilot settings yet is fine
     await tick(now).catch(() => undefined);
   }

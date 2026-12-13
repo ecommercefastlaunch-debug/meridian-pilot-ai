@@ -1,4 +1,5 @@
-import type { Db } from "@/lib/db";
+import type { Db, Tx } from "@/lib/db";
+import { log } from "@/lib/log";
 import { formatMoney } from "@/lib/money";
 import { appNow } from "@/lib/clock";
 import { audit } from "@/domain/audit";
@@ -587,6 +588,8 @@ type FollowedTest = TestRow & { schedule_item_id: string | null };
 interface ItemFact {
   id: string; status: string; status_reason: string | null; campaign_meta_id: string | null; adset_meta_id: string | null; ad_meta_id: string | null;
   slot_start: Date | null; slot_end: Date | null;
+  /** The item reached delivering or completed at some point (first delivery seen, or a recorded transition). */
+  delivered: boolean;
 }
 /** What one rule changes besides the state and its reason; null keeps the stored value. */
 interface Change {
@@ -613,6 +616,7 @@ interface Rule { from: readonly string[]; apply(f: Facts): Promise<Change | null
 
 const GONE = ["failed", "cancelled", "missed"];
 const MAYBE_ON_META = "Part of this test may be on Meta; check it in Ads Manager";
+const PAUSED_EARLY = "Paused before it delivered";
 const linkOf = (it: ItemFact) => ({ campaign: it.campaign_meta_id, adset: it.adset_meta_id, ad: it.ad_meta_id, item: it.id });
 const onMeta = (it: ItemFact) => `campaign ${it.campaign_meta_id}, ad set ${it.adset_meta_id}, ad ${it.ad_meta_id}`;
 
@@ -622,6 +626,17 @@ const onMeta = (it: ItemFact) => `campaign ${it.campaign_meta_id}, ad set ${it.a
  * judge() on synced Insights); nothing is assumed from a write that was only attempted.
  */
 const RULES: Rule[] = [
+  // 0. paused before it delivered (a person in Ads Manager, or a safety pause such as a stop condition): respected, never
+  // retried automatically, and its slot is freed. First, so it wins over 1-3 (a paused ad set whose item still reads
+  // meta_scheduled must not be linked as scheduled and kept funded). An item that failed, was cancelled or missed is
+  // left to 4-5, which say whether part of it may still be on Meta.
+  { from: ["launching", "scheduled"], apply: async (f) => {
+    const it = await f.item();
+    if (it && (it.delivered || ["delivering", "completed", ...GONE].includes(it.status))) return null;
+    if (!f.t.adset_meta_id && !it?.adset_meta_id) return null; // nothing on Meta known to be paused
+    if (it?.status !== "held" && (await f.adsetStatus()) !== "PAUSED") return null;
+    return { to: "stopped", reason: PAUSED_EARLY, ids: it?.adset_meta_id ? linkOf(it) : undefined, pausedAt: (await f.lastPauseAt()) ?? f.now, decided: true, candidate: { status: "tested", reason: null } };
+  } },
   // 1. created on Meta and read back, start still ahead
   { from: ["launching"], apply: async (f) => {
     const it = await f.item();
@@ -675,17 +690,26 @@ const RULES: Rule[] = [
 
 function factsOf(tx: Db, t: FollowedTest, now: Date, ctx: () => Promise<{ s: AutopilotSettings; maxDataAge: number }>): Facts {
   const once = <T>(read: () => Promise<T>) => { let p: Promise<T> | null = null; return () => (p ??= read()); };
+  const item = once(async () => t.batch_id ? (await tx<ItemFact[]>`
+      select i.id, i.status, i.status_reason, i.campaign_meta_id, i.adset_meta_id, i.ad_meta_id, i.slot_start, i.slot_end,
+        (i.first_delivery_at is not null or exists (select 1 from schedule_events e where e.item_id = i.id and e.to_status in ('delivering', 'completed'))) as delivered
+      from schedule_items i where i.batch_id = ${t.batch_id} order by i.created_at, i.id limit 1`)[0] ?? null : null);
+  /** The test's ad set: its own link, else the one its launch read back. */
+  const adsetId = async () => t.adset_meta_id ?? (await item())?.adset_meta_id ?? null;
   return {
-    t, now,
-    item: once(async () => t.batch_id ? (await tx<ItemFact[]>`
-      select id, status, status_reason, campaign_meta_id, adset_meta_id, ad_meta_id, slot_start, slot_end from schedule_items where batch_id = ${t.batch_id} order by created_at, id limit 1`)[0] ?? null : null),
-    adsetStatus: once(async () => t.adset_meta_id ? (await tx<{ status: string | null }[]>`
-      select status from meta_objects where brand_id = ${t.brand_id} and level = 'adset' and meta_id = ${t.adset_meta_id}`)[0]?.status ?? null : null),
+    t, now, item,
+    adsetStatus: once(async () => {
+      const id = await adsetId();
+      return id ? (await tx<{ status: string | null }[]>`select status from meta_objects where brand_id = ${t.brand_id} and level = 'adset' and meta_id = ${id}`)[0]?.status ?? null : null;
+    }),
     unsure: once(async () => !!t.batch_id && (await batchFootprint(tx, t.batch_id)).unsure.length > 0),
     ambiguous: once(async () => (await tx`select 1 from plan_actions where brand_id = ${t.brand_id} and kind = 'launch_test' and idempotency_key = ${t.idempotency_key} and exec_status = 'ambiguous' limit 1`).length > 0),
-    lastPauseAt: once(async () => t.adset_meta_id ? (await tx<{ executed_at: Date }[]>`
-      select executed_at from proposals where brand_id = ${t.brand_id} and target_meta_id = ${t.adset_meta_id} and action = 'pause' and status = 'executed'
-        and executed_at is not null and executed_at <= ${now} order by executed_at desc limit 1`)[0]?.executed_at ?? null : null),
+    lastPauseAt: once(async () => {
+      const id = await adsetId();
+      return id ? (await tx<{ executed_at: Date }[]>`
+        select executed_at from proposals where brand_id = ${t.brand_id} and target_meta_id = ${id} and action = 'pause' and status = 'executed'
+          and executed_at is not null and executed_at <= ${now} order by executed_at desc limit 1`)[0]?.executed_at ?? null : null;
+    }),
     verdict: once(async () => {
       if (!t.adset_meta_id || !t.started_at) return null;
       const { s, maxDataAge } = await ctx();
@@ -702,11 +726,14 @@ function factsOf(tx: Db, t: FollowedTest, now: Date, ctx: () => Promise<{ s: Aut
  * this database and writes only discovery_tests and discovery_candidates; it never approves, proposes, funds or
  * launches, and never calls Meta. Each change is one update guarded by the state it read, so a repeat (or a call
  * racing this one) changes nothing, and a test frees its slot exactly once. `now` is the only clock it reads.
+ * One test that cannot be reconciled (an error reading or writing it) is skipped, logged and returned in `errors`;
+ * the others are still brought up to date (each test runs in its own savepoint, so its error does not abort the rest).
  */
-export async function reconcileTests(tx: Db, brandId: string, now: Date, opts: { testId?: string } = {}): Promise<{ changed: TestChange[] }> {
+export async function reconcileTests(tx: Db, brandId: string, now: Date, opts: { testId?: string } = {}): Promise<{ changed: TestChange[]; errors: Array<{ testId: string; error: string }> }> {
   const tests = await tx<FollowedTest[]>`select * from discovery_tests where brand_id = ${brandId} and state = any(${[...OPEN_STATES]})
     and (${opts.testId ?? null}::uuid is null or id = ${opts.testId ?? null}) order by created_at, id`;
   const changed: TestChange[] = [];
+  const errors: Array<{ testId: string; error: string }> = [];
   const ctx = new Map<string, Promise<{ s: AutopilotSettings; maxDataAge: number }>>();
   const ctxOf = (account: string) => () => {
     if (!ctx.has(account)) ctx.set(account, (async () => {
@@ -716,32 +743,48 @@ export async function reconcileTests(tx: Db, brandId: string, now: Date, opts: {
     })());
     return ctx.get(account)!;
   };
-  for (let t of tests) {
-    // one rule per step, then the facts are read again: a test can move more than one step in one call (launching to
-    // awaiting attribution when its window already ended), and a second call finds nothing left to do
-    for (let step = 0; step < RULES.length; step++) {
-      const f = factsOf(tx, t, now, ctxOf(t.ad_account_meta_id));
-      let c: Change | null = null;
-      for (const r of RULES) if (r.from.includes(t.state) && (c = await r.apply(f))) break;
-      if (!c) break;
-      const [row] = await tx<FollowedTest[]>`
-        update discovery_tests set state = ${c.to}, state_reason = ${c.reason.slice(0, 500)},
-          campaign_meta_id = coalesce(${c.ids?.campaign ?? null}, campaign_meta_id), adset_meta_id = coalesce(${c.ids?.adset ?? null}, adset_meta_id),
-          ad_meta_id = coalesce(${c.ids?.ad ?? null}, ad_meta_id), schedule_item_id = coalesce(${c.ids?.item ?? null}::uuid, schedule_item_id),
-          started_at = coalesce(${c.startedAt ?? null}::timestamptz, started_at), paused_at = coalesce(${c.pausedAt ?? null}::timestamptz, paused_at),
-          decided_at = case when ${!!c.decided} then ${now}::timestamptz else decided_at end, updated_at = ${now}
-        where id = ${t.id} and state = ${t.state}
-        returning *`;
-      if (!row) break; // another call moved it first
-      if (c.candidate && t.candidate_id) {
-        await tx`update discovery_candidates set status = ${c.candidate.status}, blocked_reason = case when ${c.candidate.status} = 'blocked' then ${c.candidate.reason} else blocked_reason end
-          where id = ${t.candidate_id}`;
-      }
-      changed.push({ testId: t.id, from: t.state, to: c.to, reason: c.reason });
-      t = row;
+  // inside a transaction a failed statement aborts it, so each test gets a savepoint; outside one, each statement stands alone
+  const isolated = <T>(fn: (db: Db) => Promise<T>): Promise<T> => ("savepoint" in tx ? (tx as Tx).savepoint((sp) => fn(sp as unknown as Db)) : fn(tx)) as Promise<T>;
+  for (const first of tests) {
+    try {
+      changed.push(...await isolated((db) => followTest(db, first, now, ctxOf(first.ad_account_meta_id))));
+    } catch (e) {
+      const error = (e instanceof Error ? e.message : String(e)).slice(0, 300);
+      log.warn("reconcileTests: test skipped", { brandId, testId: first.id, error });
+      errors.push({ testId: first.id, error });
     }
   }
-  return { changed };
+  return { changed, errors };
+}
+
+/** Moves one test through the rules until none applies. Returns its changes. */
+async function followTest(tx: Db, first: FollowedTest, now: Date, ctx: () => Promise<{ s: AutopilotSettings; maxDataAge: number }>): Promise<TestChange[]> {
+  const changed: TestChange[] = [];
+  let t = first;
+  // one rule per step, then the facts are read again: a test can move more than one step in one call (launching to
+  // awaiting attribution when its window already ended), and a second call finds nothing left to do
+  for (let step = 0; step < RULES.length; step++) {
+    const f = factsOf(tx, t, now, ctx);
+    let c: Change | null = null;
+    for (const r of RULES) if (r.from.includes(t.state) && (c = await r.apply(f))) break;
+    if (!c) break;
+    const [row] = await tx<FollowedTest[]>`
+      update discovery_tests set state = ${c.to}, state_reason = ${c.reason.slice(0, 500)},
+        campaign_meta_id = coalesce(${c.ids?.campaign ?? null}, campaign_meta_id), adset_meta_id = coalesce(${c.ids?.adset ?? null}, adset_meta_id),
+        ad_meta_id = coalesce(${c.ids?.ad ?? null}, ad_meta_id), schedule_item_id = coalesce(${c.ids?.item ?? null}::uuid, schedule_item_id),
+        started_at = coalesce(${c.startedAt ?? null}::timestamptz, started_at), paused_at = coalesce(${c.pausedAt ?? null}::timestamptz, paused_at),
+        decided_at = case when ${!!c.decided} then ${now}::timestamptz else decided_at end, updated_at = ${now}
+      where id = ${t.id} and state = ${t.state}
+      returning *`;
+    if (!row) break; // another call moved it first
+    if (c.candidate && t.candidate_id) {
+      await tx`update discovery_candidates set status = ${c.candidate.status}, blocked_reason = case when ${c.candidate.status} = 'blocked' then ${c.candidate.reason} else blocked_reason end
+        where id = ${t.candidate_id}`;
+    }
+    changed.push({ testId: t.id, from: t.state, to: c.to, reason: c.reason });
+    t = row;
+  }
+  return changed;
 }
 
 /**
