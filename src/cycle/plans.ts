@@ -9,7 +9,7 @@ import { localTime } from "@/domain/slots";
 import { activeAuthorization } from "./authorization";
 import { MANILA, manilaAt, manilaDate, reviewClose, slotFor } from "./clock";
 import { decisionEvidence, type DecisionEvidence, type EvidenceMove } from "./evidence";
-import { calendarFrom, earliestStart, maxCommitment } from "./calendar";
+import { calendarFrom, earliestStart, maxCommitment, MIN_START_LEAD_MINUTES, withCalendarSentence } from "./calendar";
 import { getSettings } from "@/autopilot/settings";
 import { expireStalePlans } from "./expire";
 import { cycleLock } from "./invalidate";
@@ -118,6 +118,7 @@ export const NOT_ALLOWED = "Not an allowed move today";
 export const FUNDING_MISSING = "Its funding action was not included";
 export const DISAPPROVED_TODAY = "You disapproved this today.";
 const ALREADY_SUBMITTED = "Today's plan for this account was already submitted.";
+export const START_TOO_EARLY = "A test cannot start before 10:15 PM, after tonight's 10:00 PM run";
 const NOT_OPEN = "This plan is no longer open for review";
 const SUPERSEDED = "A newer version of this plan exists; review that one.";
 const DEFAULT_DATA_AGE_MINUTES = 180;
@@ -446,6 +447,9 @@ export async function editAction(tx: Db, brandId: string, user: User, actionId: 
   if (change.startAt !== undefined) {
     if (action.kind !== "launch_test") throw new UserError("Only a new test can have a start time");
     if (change.startAt && change.startAt <= now) throw new UserError("Pick a start time in the future");
+    // the plan's 10:00 PM run sends it, at least MIN_START_LEAD_MINUTES before its start: an earlier start could never run
+    const earliest = new Date(manilaAt(plan.cycleDate, "22:00").getTime() + MIN_START_LEAD_MINUTES * 60_000);
+    if (change.startAt && change.startAt < earliest) throw new UserError(START_TOO_EARLY);
     const auth = await activeAuthorization(tx, brandId, plan.adAccountMetaId, now);
     if (!auth) throw new UserError("This account has no standing authorization");
     // a later start never stretches the owner's grant: the test must start while the authorization still lasts (M7)
@@ -466,6 +470,11 @@ export async function editAction(tx: Db, brandId: string, user: User, actionId: 
     const s = await getSettings(tx, brandId);
     const days = Math.ceil((action.endAt.getTime() - action.startAt.getTime()) / 86_400_000);
     cal = { ...cal, maxCommitmentMinor: maxCommitment(daily, days, s.currency === plan.currency ? s.testMaxSpendMinor : null) };
+  }
+  let reason = action.reason;
+  if (action.kind === "launch_test" && cal.endAt && startAt && cal.maxCommitmentMinor !== null) {
+    // the reason the owner reviews states the same calendar as the card's line: rewritten with the noon move's own builder
+    reason = withCalendarSentence(action.reason, { startAt, endAt: cal.endAt, maxCommitmentMinor: cal.maxCommitmentMinor }, plan.currency ?? "");
   }
   if (action.kind === "launch_test" && cal.endAt) {
     // the action's own copy of what it was offered stays in step with its columns
@@ -497,7 +506,7 @@ export async function editAction(tx: Db, brandId: string, user: User, actionId: 
       values (${id}, ${next.id}, ${brandId}, ${a.adAccountMetaId}, ${a.moveId}, ${a.kind}, ${a.level}, ${a.metaId}, ${a.campaignMetaId}, ${a.adsetMetaId}, ${a.assetId}, ${a.postId},
         ${a.candidateKey}, ${a.sourceType}, ${a.sourceRef}, ${a.assetVersion},
         ${edited ? cal.endAt : a.endAt}, ${edited ? cal.maxCommitmentMinor : a.maxCommitmentMinor}, ${edited ? cal.nextCheckAt : a.nextCheckAt}, ${a.hypothesis}, ${a.audienceRef}, ${jsonb(tx, a.previous)}, ${jsonb(tx, edited ? proposed : a.proposed)}, ${edited ? startAt : a.startAt}, ${edited ? spendImpact : a.spendImpactMinor},
-        ${a.fundedBy.map((f) => ids.get(f) ?? f)}, ${a.priority}, ${a.reason}, ${jsonb(tx, a.evidence)}, ${jsonb(tx, a.preconditions)}, ${jsonb(tx, a.provenance)},
+        ${a.fundedBy.map((f) => ids.get(f) ?? f)}, ${a.priority}, ${edited ? reason : a.reason}, ${jsonb(tx, a.evidence)}, ${jsonb(tx, a.preconditions)}, ${jsonb(tx, a.provenance)},
         ${a.requestedAt}, ${a.expiresAt}, ${edited ? "pending" : a.reviewStatus}, ${a.invalidReason}, ${edited ? true : a.materialEdit},
         ${a.id}, ${a.execStatus}, ${a.skipReason}, ${`plan:${id}:v${version}`})`;
   }

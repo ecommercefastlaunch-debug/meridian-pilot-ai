@@ -5,8 +5,10 @@ import { FixtureDriveClient } from "@/drive/fixture";
 import { createGoogleConnection } from "@/drive/inbox";
 import { createFolderBatch } from "@/launch/batch";
 import { syncLocalAssets } from "@/library/sync";
-import { refreshCandidates } from "@/autopilot/discovery";
-import { at, baseAuthorization, countingFactory, cycleBrand, cycleSeed, launchMoveId, setNow, stampSync } from "./cycle-helpers";
+import { hypothesisFor, refreshCandidates } from "@/autopilot/discovery";
+import { calendarSentence, maxCommitment, calendarFrom } from "@/cycle/calendar";
+import { START_TOO_EARLY } from "@/cycle/plans";
+import { at, baseAuthorization, countingFactory, cycleBrand, cycleSeed, setNow, stampSync } from "./cycle-helpers";
 import { saveCycleAuthorization } from "@/cycle/authorization";
 import type { DemoIds } from "@/demo/seed";
 import { decisionEvidence } from "@/cycle/evidence";
@@ -82,16 +84,10 @@ async function cutoff(now: Date, factory?: AdapterFactory) {
   await setNow(now);
   return runCutoff(brand, now, { caller: "test", factory });
 }
-/** Plans `moveId` on `day` and runs that day's 10 PM cutoff. */
-async function planAndRun(moveId: string, day: string, factory?: AdapterFactory) {
-  const p = await plan([moveId], day);
-  return { plan: p, report: await cutoff(at(day, "22:00"), factory) };
-}
 async function actionOf(id: string): Promise<PlanActionRow> {
   const [r] = await db()`select * from plan_actions where id = ${id}`;
   return toAction(r as never);
 }
-void [plannedLaunch, planAndRun, actionOf, launchMoveId, PHP, () => [K, K_MOVE, K_ID]];
 
 describe("the noon plan sets the calendar", () => {
   it("PHP 5,000 with 20% for tests and PHP 300 a slot: three tests, PHP 100 left, each with its dates and commitment", async () => {
@@ -287,5 +283,61 @@ describe("the cutoff sends the stored calendar and never moves a start", () => {
     expect((await db()`select count(*)::int as n from discovery_tests where idempotency_key = ${a.idempotencyKey}`)[0].n).toBe(0);
     const e = await sys((tx) => decisionEvidence(tx, brand, acct, at(NEXT2, "12:00")));
     expect(e.allowedMoves.map((m) => m.moveId)).toContain(a.moveId);
+  });
+});
+
+// ------------------------------------------------------------------ one calendar on the reviewed card (A4 review)
+
+describe("the reviewed card states one calendar", () => {
+  const DAY = "2026-12-28";
+
+  it("after a start edit and after a smaller-budget edit, the reason's times and most it can spend are the stored calendar's", async () => {
+    const a = await plannedLaunch(DAY);
+    const sentence = (x: PlanActionRow) => calendarSentence({ startAt: x.startAt!, endAt: x.endAt!, maxCommitmentMinor: x.maxCommitmentMinor! }, "PHP");
+    expect(a.reason!.endsWith(` ${sentence(a)}`)).toBe(true);
+    const v2 = await sys((tx) => editAction(tx, brand, owner, a.id, { startAt: at("2026-12-29", "09:00") }, at(DAY, "20:30")));
+    const [b] = (await sys((tx) => currentPlans(tx, brand, DAY))).find((p) => p.id === v2.id)!.actions;
+    expect(b.reason).toBe(a.reason!.replace(sentence(a), "Starts Dec 29, 9:00 AM, ends Jan 3, 9:00 AM (Manila). At most PHP 1,200.00."));
+    expect(b.reason!.endsWith(` ${sentence(b)}`)).toBe(true);
+    const v3 = await sys((tx) => editAction(tx, brand, owner, b.id, { dailyBudgetMinor: PHP(200) }, at(DAY, "20:35")));
+    const [c] = (await sys((tx) => currentPlans(tx, brand, DAY))).find((p) => p.id === v3.id)!.actions;
+    expect(c.reason!.endsWith(" At most PHP 1,000.00.")).toBe(true);
+    expect(c.reason!.endsWith(` ${sentence(c)}`)).toBe(true);
+    expect(c.reason!.match(/Starts /g)?.length).toBe(1); // the old sentence was replaced, not kept beside the new one
+  });
+
+  it("an owner cannot start a test before 10:15 PM of the plan's day", async () => {
+    const a = await plannedLaunch("2026-12-30");
+    await expect(sys((tx) => editAction(tx, brand, owner, a.id, { startAt: at("2026-12-30", "22:10") }, at("2026-12-30", "20:30")))).rejects.toThrow(START_TOO_EARLY);
+    expect(START_TOO_EARLY).toBe("A test cannot start before 10:15 PM, after tonight's 10:00 PM run");
+    // 10:15 PM itself is allowed
+    await expect(sys((tx) => editAction(tx, brand, owner, a.id, { startAt: at("2026-12-30", "22:15") }, at("2026-12-30", "20:30")))).resolves.toBeTruthy();
+  });
+
+  it("a per-test maximum of 0 is not set: the commitment is the days at the daily amount", () => {
+    expect(maxCommitment(PHP(300), 5, 0n)).toBe(PHP(1500));
+    expect(maxCommitment(PHP(300), 5, null)).toBe(PHP(1500));
+    const cal = calendarFrom(at(D, "22:30"), { dailyMinor: PHP(300), testMaxDays: 5, maxSpendCapMinor: 0n, authorizationExpiresAt: at("2027-01-30", "00:00"), conversionLagHours: 72 });
+    expect("blocked" in cal ? null : cal.maxCommitmentMinor).toBe(PHP(1500));
+  });
+
+  it("a hook's links never reach the hypothesis, with or without a scheme", () => {
+    const h = hypothesisFor({ source: "drive", sourceRef: "v1", hook: "Get yours https://a.example/x now www.b.example/y or shop.example.com/buy today", offerName: "Offer", audienceName: "a broad audience" });
+    expect(h).toBe(`Drive creative v1 with the hook "Get yours now or today" can sell Offer at or below the cost per purchase limit when run on its own to a broad audience.`);
+  });
+
+  it("an edited start is removed by the re-check when the authorization's last day moves closer", async () => {
+    const day = "2026-12-31";
+    const a = await plannedLaunch(day);
+    const v2 = await sys((tx) => editAction(tx, brand, owner, a.id, { startAt: at("2027-01-02", "09:00") }, at(day, "20:30")));
+    const [b] = (await sys((tx) => currentPlans(tx, brand, day))).find((p) => p.id === v2.id)!.actions;
+    // the last day is now two days after the edited start: too close to finish a test
+    await db()`update cycle_authorizations set expires_at = ${at("2027-01-04", "09:00")} where brand_id = ${brand} and revoked_at is null`;
+    try {
+      const r = await sys((tx) => revalidatePlans(tx, brand, at(day, "21:00")));
+      expect(r.removed).toEqual([{ actionId: b.id, reason: expect.stringContaining("Too close to the last day of your authorization to finish a test") }]);
+    } finally {
+      await sys((tx) => saveCycleAuthorization(tx, brand, baseAuthorization(acct), owner));
+    }
   });
 });

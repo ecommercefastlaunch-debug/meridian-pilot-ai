@@ -4,8 +4,8 @@ import type { IncreaseStatus } from "./increases";
 import { formatMoney } from "@/lib/money";
 import { bpOf, cashCeilingReason, overdelivered, testWindowDays } from "@/domain/budget";
 import type { CycleAction } from "./authorization";
-import { manilaDate, manilaStamp } from "./clock";
-import { calendarFrom, earliestStart, START_REASON } from "./calendar";
+import { manilaDate } from "./clock";
+import { calendarFrom, calendarSentence, earliestStart, START_REASON } from "./calendar";
 import { addDaysLocal, localDate } from "@/domain/slots";
 
 /**
@@ -761,6 +761,7 @@ export function allowedMoves(i: MovesInput): { moves: AllowedMove[]; holds: Hold
     // with no timing evidence (results are daily) every test starts at the earliest slot after tonight's run
     const cycleDate = manilaDate(i.now);
     const calendarHeld = new Set<string>();
+    let offered = 0;
     for (const cd of picked) {
       // an input read from JSON without a last day (the skill's decision scenarios) has none: no launch, never an assumed one
       const cal = calendarFrom(cd.startAt ?? earliestStart(cycleDate), {
@@ -783,16 +784,17 @@ export function allowedMoves(i: MovesInput): { moves: AllowedMove[]; holds: Hold
         },
         spendImpactMinor: testDaily, fundedBy: [],
         priority: PRIORITY.launch_test + cd.rank,
-        reason: `Test ${cd.name} at ${fmt(testDaily)} a day (rank ${cd.rank}): ${cd.why}${/[.!?]$/.test(cd.why) ? "" : "."} Starts ${manilaStamp(cal.startAt)}, ends ${manilaStamp(cal.endAt)} (Manila). At most ${fmt(cal.maxCommitmentMinor)}.`,
+        reason: `Test ${cd.name} at ${fmt(testDaily)} a day (rank ${cd.rank}): ${cd.why}${/[.!?]$/.test(cd.why) ? "" : "."} ${calendarSentence(cal, c)}`,
         metrics: { rule: "test_slots", rank: cd.rank, ...ledger, days: cal.days, startReason: START_REASON },
       }, cd.name);
-      if (launched) chargeCash(testDaily, testDays);
+      if (launched) { chargeCash(testDaily, testDays); offered++; }
     }
-    // the next ranked candidates, for tomorrow's earliest slot: listed only, no action and no reservation (decision 16)
+    // the next ranked candidates, for tomorrow's earliest slot: listed only, no action and no reservation (decision 16). A
+    // calendar blocked by the authorization blocks tomorrow's slot the same way, so none is listed then
     const tomorrow = earliestStart(addDaysLocal(cycleDate, 1)).toISOString();
-    for (const cd of ranked.slice(picked.length, picked.length + NEXT_UP_MAX)) nextUp.push({ candidateKey: cd.key, name: cd.name, rank: cd.rank, earliestStartAt: tomorrow });
+    if (calendarHeld.size === 0) for (const cd of ranked.slice(picked.length, picked.length + NEXT_UP_MAX)) nextUp.push({ candidateKey: cd.key, name: cd.name, rank: cd.rank, earliestStartAt: tomorrow });
     if (ranked.length > picked.length) {
-      hold("Testing", "capacity", `${ranked.length - picked.length} more candidate(s) wait for a funded test slot: ${fmt(i.committedTestMinor)} of the ${fmt(allocation)} testing budget is committed${picked.length ? ` and ${picked.length} new test(s) are offered` : ""}; ${fmt(unassigned)} is left, less than one ${fmt(testDaily)} test.`);
+      hold("Testing", "capacity", `${ranked.length - picked.length} more candidate(s) wait for a funded test slot: ${fmt(i.committedTestMinor)} of the ${fmt(allocation)} testing budget is committed${offered ? ` and ${offered} new test(s) are offered` : ""}; ${fmt(unassigned)} is left, less than one ${fmt(testDaily)} test.`);
     }
   }
 

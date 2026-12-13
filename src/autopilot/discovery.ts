@@ -471,8 +471,12 @@ export async function testCreative(tx: Db, brandId: string, req: {
 /** The one audience a cycle test uses today: the brand's broad targeting (one variable per test). */
 export const BROAD_AUDIENCE = { ref: "broad", name: "a broad audience" } as const;
 
-/** Hooks are untrusted text: shown as text only, with links, handles and addresses dropped and spacing collapsed. */
-const hookText = (t: string | null) => (t ?? "").replace(/\S*(https?:\/\/|www\.)\S*/gi, "").replace(/\S*@\S*/g, "").replace(/"/g, "'").replace(/\s+/g, " ").trim();
+/**
+ * Hooks are untrusted text: shown as text only, with links (with or without a scheme, bare domains such as shop.example.com/buy
+ * too), handles and addresses dropped and spacing collapsed.
+ */
+const hookText = (t: string | null) => (t ?? "").replace(/\S*(https?:\/\/|www\.)\S*/gi, "").replace(/\S*@\S*/g, "").replace(/\S*[a-z0-9-]\.[a-z]{2,}\S*/gi, "")
+  .replace(/"/g, "'").replace(/\s+/g, " ").trim();
 
 /**
  * What a test of this candidate would show, in two plain sentences, built only from the candidate's own fields: its source

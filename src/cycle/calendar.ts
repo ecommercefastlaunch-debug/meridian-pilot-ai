@@ -1,4 +1,5 @@
-import { manilaAt } from "./clock";
+import { formatMoney } from "@/lib/money";
+import { manilaAt, manilaStamp } from "./clock";
 
 /**
  * A launch's calendar, set by the noon plan (decisions 10 and 11) and shown on the review card (decision 12). Pure: no
@@ -28,17 +29,32 @@ export function earliestStart(cycleDate: string): Date {
 
 export interface LaunchCalendar { startAt: Date; endAt: Date; days: number; maxCommitmentMinor: bigint; nextCheckAt: Date }
 
-/** The most a test can spend: its daily amount times its days, lowered to the brand's per-test maximum when that is smaller. */
+/**
+ * The most a test can spend: its daily amount times its days, lowered to the brand's per-test maximum when that is smaller.
+ * A maximum of 0 (or none) means "not set", as createTest treats it: it never makes a commitment of 0.
+ */
 export function maxCommitment(dailyMinor: bigint, days: number, capMinor: bigint | null): bigint {
   const all = dailyMinor * BigInt(days);
-  return capMinor !== null && capMinor < all ? capMinor : all;
+  return capMinor !== null && capMinor > 0n && capMinor < all ? capMinor : all;
+}
+
+/** The calendar sentence a launch's reason ends with; the noon move and an owner's edit both build it here, so they never differ. */
+export function calendarSentence(c: { startAt: Date; endAt: Date; maxCommitmentMinor: bigint }, currency: string): string {
+  return `Starts ${manilaStamp(c.startAt)}, ends ${manilaStamp(c.endAt)} (Manila). At most ${formatMoney(c.maxCommitmentMinor, currency)}.`;
+}
+
+/** A launch's reason with its trailing calendar sentence rewritten from `c` (added when it has none). */
+export function withCalendarSentence(reason: string | null, c: { startAt: Date; endAt: Date; maxCommitmentMinor: bigint }, currency: string): string {
+  const stamp = "[A-Z][a-z]{2} \\d{1,2}, \\d{1,2}:\\d{2} [AP]M";
+  const base = (reason ?? "").replace(new RegExp(`\\s*Starts ${stamp}, ends ${stamp} \\(Manila\\)\\. At most [^\\n]{1,40}\\.$`), "");
+  return `${base}${base ? " " : ""}${calendarSentence(c, currency)}`;
 }
 
 /**
  * The calendar of a test starting at `startAt`: it ends after the test's days, or on the authorization's last day when that
  * comes first. An authorization with no last day cannot bound a test, and one that leaves fewer than MIN_TEST_DAYS cannot
  * finish one: both are blocked with the reason. `maxSpendCapMinor` is the brand's per-test maximum, only when it is in the
- * account's currency (null otherwise).
+ * account's currency (null otherwise; 0 is "not set").
  */
 export function calendarFrom(startAt: Date, i: { dailyMinor: bigint; testMaxDays: number; maxSpendCapMinor: bigint | null; authorizationExpiresAt: Date | null; conversionLagHours: number }): LaunchCalendar | { blocked: string } {
   if (i.authorizationExpiresAt === null) return { blocked: NO_LAST_DAY };

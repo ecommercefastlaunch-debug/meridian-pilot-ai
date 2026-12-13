@@ -149,6 +149,13 @@ describe("allowed moves and the profit rule", () => {
     expect(close.holds).toContainEqual({ subject: "Testing", category: "authority", reason: "Too close to the last day of your authorization to finish a test" });
     const none = allowedMoves(input({ candidates: cands(1), authorizationExpiresAt: null }));
     expect(none.holds).toContainEqual({ subject: "Testing", category: "authority", reason: "A new test needs the last day of your authorization, so it ends on time. Set one in Setup" });
+    // no launch, nothing listed for tomorrow (the same block applies), and no hold says a test is offered
+    const many = allowedMoves(input({ candidates: cands(5), authorizationExpiresAt: null }));
+    for (const r of [none, many]) {
+      expect(r.moves).toEqual([]);
+      expect(r.nextUp).toEqual([]);
+      expect(r.holds.some((h) => /new test\(s\) are offered/.test(h.reason))).toBe(false);
+    }
   });
 
   it("wrong currency gives no tests", () => {
