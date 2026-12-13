@@ -22,6 +22,8 @@ const schema = z.object({
   META_LOGIN_CONFIG_ID: z.string().optional(),
   META_WEBHOOK_VERIFY_TOKEN: z.string().optional(),
   META_GRAPH_BASE: z.string().default("https://graph.facebook.com"),
+  /** Tests set "forbidden" so a live GraphAdapter can never be constructed there. Always "allowed" outside tests. */
+  META_LIVE_ADAPTER: z.enum(["allowed", "forbidden"]).default("allowed"),
 
   STORAGE_DRIVER: z.enum(["local", "s3"]).default("local"),
   STORAGE_LOCAL_DIR: z.string().default(".local-storage"),
