@@ -32,7 +32,8 @@ import { localDate } from "@/domain/slots";
  *   - every hold has a category (economics, evidence, capacity, authority), and scaling room left over is
  *     explained in one "Scaling budget" hold;
  *   - promote a ready test into the scaling envelope under the same envelope rule, charged once; a
- *     winner that is already paused gets a resume (and the increase depends on it), never a pause;
+ *     winner that is already paused gets only a resume that night (carrying its end date, at its test budget), never
+ *     a pause; its first increase comes later, as for any ad set never raised;
  *   - launch the top-ranked candidates into fully funded test slots only.
  *
  * Conventions: `previous`, `proposed` and `metrics` hold bigint amounts as decimal strings (minor units)
@@ -582,7 +583,9 @@ export function allowedMoves(i: MovesInput): { moves: AllowedMove[]; holds: Hold
     if (expires === null) { hold(subject, "authority", NO_END_DATE); pauseInstead(); continue; }
     if (i.scalingExposureUnknown) { hold(subject, "evidence", `${EXPOSURE_UNKNOWN} ${t.name} is ready to scale. ${waiting}`); pauseInstead(); continue; }
     const inc = step(t.dailyBudgetMinor);
-    const raise = inc > 0n;
+    // a paused winner is only resumed tonight (with its end date, at its test budget): an increase on the same ad set the
+    // same night would always meet the cooldown its own resume starts. Its first increase comes later (neverRaised).
+    const raise = !paused && inc > 0n;
     const next = t.dailyBudgetMinor + inc;
     if (!raise && !paused) { hold(subject, "capacity", `A ${i.scaleStepPct}% step on ${fmt(t.dailyBudgetMinor)} is too small to make.`); pauseInstead(); continue; }
     // the increase is recorded with a frozen baseline, so a promotion that raises needs one
@@ -601,7 +604,7 @@ export function allowedMoves(i: MovesInput): { moves: AllowedMove[]; holds: Hold
     passedRule++;
     const envBefore = envelopeMetrics();
     // moving into the scaling envelope: the whole new budget must fit there (its test slot frees from tomorrow).
-    // Charged once, even when the promotion is a resume plus an increase.
+    // Charged once: a running winner is raised, a paused one is resumed at its test budget.
     const need = raise ? next : t.dailyBudgetMinor;
     // the cash ceiling: its whole new budget, to the authorization's last day
     const overCash = cashProblem(need, null);

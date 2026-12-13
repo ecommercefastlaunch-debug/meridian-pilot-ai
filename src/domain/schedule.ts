@@ -830,9 +830,16 @@ export async function monitorSchedules(brandId: string, factory: AdapterFactory 
         return;
       }
       if (adset.status === "PAUSED" && cur.status !== "completed") {
-        // a person paused it in Ads Manager: their decision wins, and it is never resumed automatically
-        await transition(tx, cur, "held", "Paused by a person outside the dashboard. Not resumed automatically.", "system:monitor");
-        await tx`update meta_objects set pause_reason = 'human' where meta_id = ${adset.metaId}`;
+        // a pause with no recorded reason was made by a person in Ads Manager: their decision wins, and it is never resumed
+        // automatically. A pause Ads Pilot recorded (the cycle at a test's limit, an emergency stop) keeps its own reason.
+        const [mine] = await tx<{ pause_reason: string | null }[]>`select pause_reason from meta_objects where brand_id = ${brandId} and meta_id = ${adset.metaId}`;
+        if (mine?.pause_reason && mine.pause_reason !== "human") {
+          const why = ["agent", "emergency"].includes(mine.pause_reason) ? "Paused by Ads Pilot." : `Paused on Meta (${mine.pause_reason}).`;
+          await transition(tx, cur, "held", why, "system:monitor");
+        } else {
+          await transition(tx, cur, "held", "Paused by a person outside the dashboard. Not resumed automatically.", "system:monitor");
+          await tx`update meta_objects set pause_reason = 'human' where meta_id = ${adset.metaId}`;
+        }
         bump("held");
         return;
       }

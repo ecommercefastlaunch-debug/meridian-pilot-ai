@@ -1590,6 +1590,100 @@ describe("test lifecycle (finish-core)", () => {
   });
 
   /**
+   * Final wave C2: a test the cycle paused at its spend limit, a refresh (the schedule monitor sees its paused ad set), then
+   * judged ready; the next night's plan holds one resume carrying the end date at the test budget. `run` continues into
+   * that night's cutoff and returns the writes it made.
+   */
+  const pausedWinner = async (check: (o: { adset: string; testId: string; itemId: string; writes: string[] }) => Promise<void>, run: boolean) => {
+    const N2 = "2026-12-14";
+    // a plan for another day: submitted at its noon, published at its 8 PM
+    const publishedOn = async (date: string, moveIds: string[]) => {
+      await setNow(at(date, "12:00"));
+      const { rejected } = await sys((tx) => submitPlan(tx, brand, { account: acct, summary: "C2 case", actions: moveIds.map((m) => ({ move_id: m })) }, at(date, "12:00"), "test"));
+      expect(rejected).toEqual([]);
+      await sys((tx) => publishPlans(tx, brand, at(date, "20:00"), "test"));
+      const [p] = await sys((tx) => currentPlans(tx, brand, date));
+      expect(p.status).toBe("published");
+      return p;
+    };
+    // that evening's refresh has synced the account (the 18:00 recheck reads that sync), then the cutoff runs
+    const cutoffOn = async (date: string, factory: AdapterFactory) => {
+      await setNow(at(date, "21:30"));
+      await syncStructure(brand, acct, countingFactory().factory);
+      await stampSync(brand, acct, at(date, "21:30"));
+      await setNow(at(date, "22:00"));
+      return runCutoff(brand, at(date, "22:00"), { caller: "test", factory });
+    };
+    // night 1: the test is launched; it delivered for its 5 days (the same delivered item the monitor watches)
+    await launched();
+    const w = await cycleTest();
+    const adset = w.adset_meta_id!;
+    expect(adset).toBeTruthy();
+    await db()`update schedule_items set status = 'delivering', first_delivery_at = ${at(D, "22:30")} where id = ${w.schedule_item_id}`;
+    await db()`update discovery_tests set state = 'testing', started_at = ${new Date(at(NEXT, "12:00").getTime() - 6 * 86_400_000)} where id = ${w.id}`;
+    // room on the scaling budget for its promotion: the old winner runs at PHP 3,000 (PHP 900 of PHP 3,900 free)
+    await db()`update demo_meta_state set data = data || '{"daily_budget":"300000"}'::jsonb where meta_id = ${LOSER}`;
+    await db()`update meta_objects set daily_budget_minor = 300000 where meta_id = ${LOSER}`;
+    try {
+      // night 2: the cycle pauses it at its approved limit
+      await publishedOn(NEXT, [moveOf("pause", adset)]);
+      const c2 = countingFactory();
+      await cutoffOn(NEXT, c2.factory);
+      expect(c2.writes).toEqual([`setStatus:${adset}`]);
+      const pauseReason = async () => (await db()<{ pause_reason: string | null }[]>`select pause_reason from meta_objects where meta_id = ${adset}`)[0].pause_reason;
+      expect(await pauseReason()).toBe("agent");
+      // a refresh: the monitor sees the paused ad set of a delivering item; it is Ads Pilot's own pause, not a person's
+      await setNow(at(N2, "00:00"));
+      await refreshData(brand, at(N2, "00:00"), { caller: "test", factory: countingFactory().factory });
+      expect(await pauseReason()).toBe("agent");
+      const [item] = await db()<{ status: string; status_reason: string }[]>`select status, status_reason from schedule_items where id = ${w.schedule_item_id}`;
+      expect(item.status).toBe("held");
+      expect(item.status_reason).toMatch(/^Paused by Ads Pilot/);
+      expect(item.status_reason).not.toMatch(/by a person/);
+      // judged ready after attribution (the verdict itself is covered in tests/22 and tests/31)
+      await db()`update discovery_tests set state = 'ready_to_scale', decided_at = ${at(N2, "06:00")} where id = ${w.id}`;
+      // night 3: the plan holds one resume, carrying the end date at the test budget; no increase the same night
+      const p = await publishedOn(N2, [moveOf("resume", adset)]);
+      const [auth] = await db()<{ expires_at: Date }[]>`select expires_at from cycle_authorizations where brand_id = ${brand} and revoked_at is null`;
+      expect(p.actions.map((x) => x.kind)).toEqual(["resume"]);
+      expect(p.actions[0].proposed).toMatchObject({ status: "ACTIVE", endTime: auth.expires_at.toISOString() });
+      expect(p.actions[0].spendImpactMinor).toBe(30000n);
+      expect(await sys(async (tx) => (await decisionEvidence(tx, brand, acct, at(N2, "12:00"))).allowedMoves.filter((m) => m.metaId === adset).map((m) => m.kind))).toEqual(["resume"]);
+      expect(await pauseReason()).toBe("agent");
+      const writes: string[] = [];
+      if (run) {
+        const h = hookFactory((prop, args) => {
+          if (prop === "setAdSetSchedule") writes.push(`setAdSetSchedule:${String(args[0])}`);
+          if (prop === "setStatus") writes.push(`setStatus:${String(args[1])}:${String(args[2])}`);
+        });
+        await cutoffOn(N2, h.factory);
+      }
+      await check({ adset, testId: w.id, itemId: w.schedule_item_id!, writes });
+    } finally {
+      await db()`update demo_meta_state set data = data || '{"status":"ARCHIVED"}'::jsonb where meta_id = ${adset}`;
+      await db()`update meta_objects set status = 'ARCHIVED', effective_status = 'ARCHIVED' where meta_id = ${adset}`;
+    }
+  };
+
+  it("C2: a winner the cycle paused at its limit keeps Ads Pilot's pause reason, and the next plan offers only its resume with the end date", async () => {
+    await pausedWinner(async () => undefined, false);
+  });
+
+  // NEEDS_CONTEXT (final wave, item 4): the resume is refused at the cutoff by the brand's per-change limit ("Increase exceeds
+  // the 20% per-change limit": a resume adds the ad set's whole budget). Everything after it passes once that cap does not apply
+  // to a resume. Kept as an expected failure until the controller rules on it.
+  it.fails("C2: that resume runs at the cutoff: end date then switch-on, the test scaling, no cooldown or person skip", async () => {
+    await pausedWinner(async ({ adset, writes }) => {
+      const [a] = (await sys((tx) => currentPlans(tx, brand, "2026-12-14")))[0].actions;
+      expect({ exec: a.execStatus, skip: a.skipReason }).toEqual({ exec: "executed", skip: null });
+      expect(writes).toEqual([`setAdSetSchedule:${adset}`, `setStatus:${adset}:ACTIVE`]);
+      expect((await cycleTest()).state).toBe("scaling");
+      const skips = await db()<{ n: number }[]>`select count(*)::int as n from plan_actions where brand_id = ${brand} and (skip_reason like '%Cooldown%' or skip_reason like '%Paused by a person%')`;
+      expect(skips[0].n).toBe(0);
+    }, true);
+  });
+
+  /**
    * Final wave C1: real Meta classifies a lost answer on a POST (a timeout, a 5xx) as `ambiguous`, which the launch turns
    * into a failed batch. With `applied` the campaign switch-on reaches Meta before its answer is lost (everything is live);
    * without it the first switch-on is lost before it applies (everything stays paused).

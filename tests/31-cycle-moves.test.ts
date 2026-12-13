@@ -207,15 +207,16 @@ describe("fix round 1: paused winners, purchase volume, over-committed scaling",
   // PHP 4,000 scaling envelope; an ad set in cooldown holds PHP 3,640, leaving exactly PHP 360 = PHP 300 + 20%
   const full = (budget: number) => line({ id: "as_full", budget, lastChange: daysAgo(1) });
 
-  it("a paused winner with room is resumed and raised, and the envelope is charged once", () => {
+  it("a paused winner with room is only resumed that night, at its test budget with its end date; the envelope is charged once (C2)", () => {
     const r = allowedMoves(input({ scaling: [full(3640)], tests: [pausedWinner()] }));
     const resume = r.moves.find((x) => x.kind === "resume");
-    const inc = r.moves.find((x) => x.kind === "budget_increase");
-    expect(resume).toMatchObject({ moveId: "resume:as_tw", level: "adset", priority: 25, previous: { status: "PAUSED" }, proposed: { status: "ACTIVE" }, fundedBy: [] });
-    expect(inc).toMatchObject({ moveId: "budget_increase:as_tw", priority: 30, previous: { dailyBudgetMinor: "30000" }, proposed: { dailyBudgetMinor: "36000" } });
-    expect(inc!.fundedBy).toEqual(["resume:as_tw"]);
-    expect(resume!.spendImpactMinor + inc!.spendImpactMinor).toBe(m(360));
-    expect(inc!.metrics.envelopeChargeMinor).toBe("36000");
+    // no increase the same night: it would always meet the cooldown its own resume starts
+    expect(r.moves.find((x) => x.kind === "budget_increase")).toBeUndefined();
+    expect(resume).toMatchObject({ moveId: "resume:as_tw", level: "adset", priority: 25, previous: { status: "PAUSED", dailyBudgetMinor: "30000", endTime: null },
+      proposed: { status: "ACTIVE", endTime: "2027-01-12T15:59:59.000Z" }, fundedBy: [] });
+    expect(resume!.spendImpactMinor).toBe(m(300));
+    expect(resume!.metrics).toMatchObject({ rule: "promote", testId: "t_win", envelopeChargeMinor: "30000" });
+    expect(resume!.reason).toMatch(/Its end date moves to 2027-01-12, the last day of your authorization\.$/);
     expect(r.moves.find((x) => x.kind === "pause")).toBeUndefined();
   });
 
