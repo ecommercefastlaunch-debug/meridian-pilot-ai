@@ -1,13 +1,14 @@
 import { withSystem, type Db } from "@/lib/db";
 import { jsonSafe } from "@/lib/json";
 import { log } from "@/lib/log";
-import { resolveAlert } from "@/domain/audit";
+import { audit, resolveAlert } from "@/domain/audit";
 import { settleReservation } from "@/domain/budget";
-import { desiredMatches, type AdapterFactory } from "@/domain/executor";
+import { desiredMatches, promotionIncompleteAlert, type AdapterFactory } from "@/domain/executor";
 import { accountContext } from "@/domain/guards";
 import { applySnapshot, getStoredObject } from "@/domain/objects";
 import type { ProposalRow } from "@/domain/proposals";
 import type { MetaObjectSnapshot, ObjectLevel } from "@/meta/types";
+import { batchFootprint } from "./expire";
 
 /**
  * Settles writes whose outcome was unknown (decision 4) by reading Meta again later. It only reads (getObject,
@@ -111,6 +112,7 @@ async function settleProposal(tx: Db, p: ProposalRow, snap: MetaObjectSnapshot, 
     if (p.action === "pause") await tx`update meta_objects set pause_reason = 'agent' where meta_id = ${snap.metaId}`;
     if (p.action === "resume") await tx`update meta_objects set pause_reason = null where meta_id = ${snap.metaId}`;
   }
+  if (outcome === "failed") await promotionIncompleteAlert(tx, p, snap, snap.name);
   await settleReservation(tx, p.id, outcome === "executed" ? "committed" : "released");
   const receipt = { proposal_id: p.id, outcome: "reconciled", settled: outcome, detail: outcome === "executed" ? "Read back later: the change is on Meta" : NOT_ON_META,
     meta_id: snap.metaId, level: snap.level, readback, at: now.toISOString() };
@@ -120,3 +122,64 @@ async function settleProposal(tx: Db, p: ProposalRow, snap: MetaObjectSnapshot, 
   await resolveAlert(tx, p.brand_id, `ambiguous:${p.id}`);
   return true;
 }
+
+/**
+ * A cycle test whose launch created everything and whose last write (switching it on) had no answer is `unknown`, and
+ * may be live and spending. Once a complete structure sync that started after the test became unknown shows every object
+ * the launch created ACTIVE, the launch did happen: its schedule item, batch, proposal, reservation and plan action are
+ * settled as the launch's own success path would have settled them (the item to meta_scheduled with its Meta ids), so
+ * the schedule monitor and reconcileTests follow it from there. Database only: it never calls Meta. A launch that stopped
+ * part-way (a step whose outcome is unknown) or whose objects are not all active is left to reconcileTests (row 10).
+ * Returns the tests it brought back.
+ */
+export async function followUnknownLaunches(brandId: string, now: Date): Promise<string[]> {
+  return withSystem(async (tx) => {
+    const tests = await tx<{ id: string; batch_id: string; ad_account_meta_id: string; idempotency_key: string; updated_at: Date; launch_id: string; batch_status: string; proposal_id: string | null }[]>`
+      select t.id, t.batch_id, t.ad_account_meta_id, t.idempotency_key, t.updated_at, b.launch_id, b.status as batch_status, b.proposal_id
+      from discovery_tests t join schedule_batches b on b.id = t.batch_id
+      where t.brand_id = ${brandId} and t.state = 'unknown' and t.created_by = 'agent:cycle' and b.launch_id is not null and b.status <> 'scheduling'
+      order by t.created_at, t.id`;
+    const followed: string[] = [];
+    for (const t of tests) {
+      const made = await batchFootprint(tx, t.batch_id);
+      if (!made.ids.length || made.unsure.length) continue;
+      const [ss] = await tx<{ attempt: Date }[]>`select last_attempt_at as attempt from sync_state
+        where brand_id = ${brandId} and ad_account_meta_id = ${t.ad_account_meta_id} and kind = 'structure'
+          and last_success_at >= last_attempt_at and last_attempt_at > ${t.updated_at}`;
+      if (!ss) continue;
+      const active = await tx<{ meta_id: string }[]>`select meta_id from meta_objects
+        where brand_id = ${brandId} and meta_id = any(${made.ids}) and last_synced_at >= ${ss.attempt} and status = 'ACTIVE'`;
+      if (active.length !== made.ids.length) continue;
+      const steps = new Map((await tx<{ step_key: string; meta_id: string }[]>`
+        select step_key, meta_id from launch_steps where launch_id = ${t.launch_id} and meta_id is not null`).map((r) => [r.step_key, r.meta_id]));
+      const adsets = [...steps.keys()].filter((k) => k === "adset" || k.startsWith("adset:"));
+      if (adsets.length !== 1) continue; // a cycle test is one ad set; anything else is left for a person
+      const adset = steps.get(adsets[0])!;
+      const items = await tx<{ id: string; status: string; version: number; variant_id: string | null; slot_start: Date | null; slot_end: Date | null }[]>`
+        select id, status, version, variant_id, slot_start, slot_end from schedule_items where batch_id = ${t.batch_id} order by created_at, id`;
+      const ads = items.map((it) => steps.get(`ad:${it.variant_id}`) ?? steps.get(`ad:${it.id}`) ?? null);
+      if (ads.some((x) => !x)) continue;
+      const reason = "Scheduled on Meta (read back by a later sync): the launch was switched on, but its answer was lost at the time.";
+      for (const [k, it] of items.entries()) {
+        await tx`update schedule_items set campaign_meta_id = ${steps.get("campaign") ?? null}, adset_meta_id = ${adset}, ad_meta_id = ${ads[k]}, launch_id = ${t.launch_id},
+            status = 'meta_scheduled', status_reason = ${reason}, updated_at = now() where id = ${it.id}`;
+        await tx`insert into schedule_events (item_id, brand_id, from_status, to_status, version, reason, evidence, actor)
+          values (${it.id}, ${brandId}, ${it.status}, 'meta_scheduled', ${it.version}, ${reason}, ${tx.json(jsonSafe({ start: it.slot_start, end: it.slot_end, synced: ss.attempt }) as never)}, 'system:reconcile')`;
+      }
+      await tx`update schedule_batches set status = 'scheduled', updated_at = now() where id = ${t.batch_id}`;
+      if (t.proposal_id) {
+        await tx`update proposals set status = 'executed', executed_at = ${now}, status_reason = 'Read back by a later sync' where id = ${t.proposal_id} and status <> 'executed'`;
+        await settleReservation(tx, t.proposal_id, "committed");
+      }
+      const receipt = { proposal_id: t.proposal_id, test_id: t.id, batch_id: t.batch_id, campaign: steps.get("campaign") ?? null, adset, ad: ads[0], outcome: "reconciled", settled: "executed",
+        detail: "Read back later: the test is live on Meta", at: now.toISOString() };
+      const settled = await tx<{ id: string }[]>`update plan_actions set exec_status = 'executed', skip_reason = null, receipt = coalesce(receipt, '{}'::jsonb) || ${tx.json(jsonSafe(receipt) as never)}
+        where brand_id = ${brandId} and kind = 'launch_test' and idempotency_key = ${t.idempotency_key} and exec_status = 'ambiguous' returning id`;
+      for (const a of settled) await resolveAlert(tx, brandId, `cycle_unconfirmed:${a.id}`);
+      await audit(tx, { brandId, actor: "system:reconcile", action: "cycle.launch_read_back", target: `test:${t.id}`, detail: { batch: t.batch_id, adset, ads } });
+      followed.push(t.id);
+    }
+    return followed;
+  });
+}
+

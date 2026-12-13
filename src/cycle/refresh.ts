@@ -12,7 +12,7 @@ import { manilaDate, slotFor } from "./clock";
 import { beginRun, finishRun, type Caller } from "./runs";
 import { cycleState } from "./authorization";
 import { expireStalePlans } from "./expire";
-import { reconcileUnknownWrites } from "./unknown-writes";
+import { followUnknownLaunches, reconcileUnknownWrites } from "./unknown-writes";
 import { cycleLock } from "./invalidate";
 
 export type AccountStatus = "done" | "partial" | "deferred" | "failed";
@@ -78,6 +78,8 @@ export async function refreshData(brandId: string, now: Date, opts: { caller: Ca
   const allDone = accounts.every((a) => a.status === "done");
   // One account that keeps failing must not starve the housekeeping (its connection checks are what alert on that failure).
   if (!outOfTime()) {
+    // a launch whose switch-on had no answer and that the sync above shows live is followed again (database only)
+    await followUnknownLaunches(brandId, now).catch((e) => log.warn("refresh: unknown launches not followed", { brandId, error: e instanceof Error ? e.message : String(e) }));
     await monitorSchedules(brandId, factory).catch(() => undefined);
     // the tests follow what the monitor and the receipts verified, before candidates are ranked again (decision 3)
     const { errors } = await withSystem((tx) => reconcileTests(tx, brandId, now));

@@ -68,7 +68,8 @@ const newEndTime = (p: ProposalRow): string | null => (typeof p.params.new_end_t
 /** True when the object read back from Meta is in the state the proposal asked for (including its new end date, if any). */
 export function desiredMatches(p: ProposalRow, snap: MetaObjectSnapshot): boolean {
   const end = newEndTime(p);
-  if (end !== null && snap.endTime?.toISOString() !== end) return false;
+  // Meta stores times to the second
+  if (end !== null && (!snap.endTime || Math.floor(snap.endTime.getTime() / 1000) !== Math.floor(Date.parse(end) / 1000))) return false;
   switch (p.action) {
     case "pause":
     case "emergency_pause":
@@ -246,14 +247,45 @@ async function readBackAndFinish(adapter: MetaAdapter, p: ProposalRow, target: S
   });
 }
 
-/** The first write of a two-step change applied and the second failed: read back what Meta has, then fail. */
+/**
+ * The first write of a two-step change applied and the second failed: read back what Meta has, then fail. When the
+ * read-back fails too, the outcome is unknown: the proposal is ambiguous, its reservation stays held and a person is
+ * told, until reconcileUnknownWrites reads it back later.
+ */
 async function partialFailure(adapter: MetaAdapter, p: ProposalRow, target: StoredObject, reserved: boolean, err: unknown): Promise<ExecOutcome> {
   const snap = await adapter.getObject(target.level, target.meta_id).catch(() => null);
   const msg = `${err instanceof Error ? err.message : String(err)} (part of the change reached Meta; it is not sent again)`;
+  if (!snap) {
+    return withSystem(async (tx) => {
+      await tx`update proposals set status = 'ambiguous', status_reason = 'Part of the change reached Meta and the read-back failed' where id = ${p.id}`;
+      await operatorTask(tx, p, target, `Part of this change reached Meta, then a write failed and the read-back failed: ${msg}. Replay is blocked until it is read back.`);
+      return { status: "ambiguous", detail: "Part of the change reached Meta; its state is not confirmed yet" } as ExecOutcome;
+    });
+  }
   return withSystem(async (tx) => {
-    if (snap) await applySnapshot(tx, p.brand_id, snap, { kind: "own_write", proposalId: p.id });
+    await applySnapshot(tx, p.brand_id, snap, { kind: "own_write", proposalId: p.id });
+    await promotionIncompleteAlert(tx, p, snap, target.name);
     if (reserved) await settleReservation(tx, p.id, "released");
     return finish(tx, p, "failed", msg);
+  });
+}
+
+/**
+ * Tells the owner when a promotion's budget raise is on Meta but its end date did not move (the promotion did not
+ * complete: delivery still stops at the old end date). Nothing when the read-back shows anything else.
+ */
+export async function promotionIncompleteAlert(db: Db, p: ProposalRow, snap: MetaObjectSnapshot, name: string): Promise<void> {
+  const end = newEndTime(p);
+  if (p.action !== "change_budget" || end === null || desiredMatches(p, snap)) return;
+  if (snap.dailyBudgetMinor?.toString() !== String(p.params.new_daily_budget_minor)) return;
+  const day = (d: Date) => new Intl.DateTimeFormat("en-US", { timeZone: "Asia/Manila", month: "short", day: "numeric", year: "numeric" }).format(d);
+  const still = snap.endTime ? `still ends ${day(snap.endTime)}` : "still has no end date";
+  await raiseAlert(db, {
+    brandId: p.brand_id, severity: "warning", kind: "promotion_incomplete", title: `Promotion of ${name} did not complete`,
+    body: `The daily budget of ${name} went up to ${formatMoney(snap.dailyBudgetMinor, p.currency)}, but its end date did not move: it ${still}, not ${day(new Date(end))}. The promotion did not complete, so it is not scaling.`,
+    dedupeKey: `promotion_incomplete:${p.id}`, adAccountMetaId: snap.accountMetaId, targetMetaId: snap.metaId,
+    link: adsManagerUrl(snap.accountMetaId, "adset", snap.metaId),
+    suggestedAction: "Check the ad set's end date in Ads Manager; the next plan can offer the promotion again.",
   });
 }
 

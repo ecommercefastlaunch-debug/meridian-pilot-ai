@@ -628,8 +628,9 @@ const GONE = ["failed", "cancelled", "missed"];
 const MAYBE_ON_META = "Part of this test may be on Meta; check it in Ads Manager";
 const PAUSED_EARLY = "Paused before it delivered";
 /**
- * An `unknown` launch is resolved once no step's outcome is unknown and its schedule item has the Meta ids it read back:
- * from then on it is followed like any other launch (rules 1-3).
+ * An `unknown` launch is followed again (rules 1-3) only once its schedule item has the Meta ids a read-back verified and
+ * no step's outcome is unknown: followUnknownLaunches sets them when a sync shows the whole launch live. A launch that
+ * stopped part-way never gets them (its remaining steps are never sent), so row 10 decides it.
  */
 const resolved = async (f: Facts, it: ItemFact | null): Promise<boolean> => f.t.state !== "unknown" || (!!it?.adset_meta_id && !(await f.unsure()));
 const linkOf = (it: ItemFact) => ({ campaign: it.campaign_meta_id, adset: it.adset_meta_id, ad: it.ad_meta_id, item: it.id });
@@ -688,6 +689,12 @@ const RULES: Rule[] = [
     if ((await f.adsetStatus()) !== "PAUSED") return null;
     return { to: "awaiting_attribution", reason: "Its ad set is paused; late purchases are counted before it is judged", pausedAt: (await f.lastPauseAt()) ?? f.now };
   } },
+  // 9. promoted: the promotion ran and its read-back confirmed the new end date (an executed plan action), so it scales. Before
+  // the verdict (7): a promotion that already ran on Meta is never undone by deciding the test stopped or inconclusive
+  { from: ["ready_to_scale", "testing", "awaiting_attribution"], apply: async (f) => {
+    if (!(await f.promoted())) return null;
+    return { to: "scaling", reason: "Promoted: the budget and the end date read back from Meta", decided: true };
+  } },
   // 7. judged on synced results; a verdict that needs a pause is a plan move for the cutoff, never made here
   { from: ["testing", "awaiting_attribution"], apply: async (f) => {
     const v = await f.verdict();
@@ -700,11 +707,6 @@ const RULES: Rule[] = [
     const gone = st === "ARCHIVED" || st === "DELETED";
     if (!gone && !(f.t.state === "scaling" && st === "PAUSED")) return null;
     return { to: "stopped", reason: gone ? `Its ad set was ${st!.toLowerCase()} on Meta` : "Its ad set was paused on Meta; it no longer scales", pausedAt: f.t.paused_at ?? f.now, decided: true, candidate: { status: "tested", reason: null } };
-  } },
-  // 9. promoted: the promotion ran and its read-back confirmed the new end date (an executed plan action), so it scales
-  { from: ["ready_to_scale", "testing", "awaiting_attribution"], apply: async (f) => {
-    if (!(await f.promoted())) return null;
-    return { to: "scaling", reason: "Promoted: the budget and the end date read back from Meta", decided: true };
   } },
   // 10. an unknown launch turned out to leave nothing that can spend: no step is unknown any more, and every object it
   // created is gone (the latest complete sync did not see it), archived, deleted or paused in the mirror
