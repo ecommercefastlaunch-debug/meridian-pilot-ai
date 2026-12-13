@@ -158,7 +158,10 @@ export async function followUnknownLaunches(brandId: string, now: Date): Promise
     const tests = await tx<{ id: string; batch_id: string; ad_account_meta_id: string; idempotency_key: string; updated_at: Date; launch_id: string; batch_status: string; proposal_id: string | null }[]>`
       select t.id, t.batch_id, t.ad_account_meta_id, t.idempotency_key, t.updated_at, b.launch_id, b.status as batch_status, b.proposal_id
       from discovery_tests t join schedule_batches b on b.id = t.batch_id
-      where t.brand_id = ${brandId} and t.state = 'unknown' and t.created_by = 'agent:cycle' and b.launch_id is not null and b.status <> 'scheduling'
+      where t.brand_id = ${brandId} and t.state = 'unknown' and t.created_by = 'agent:cycle' and b.launch_id is not null
+        and b.status not in ('scheduling', 'scheduled', 'partially_failed')
+        -- once followed, its items carry the Meta ids: the monitor and reconcileTests take it from there (never followed twice)
+        and not exists (select 1 from schedule_items i where i.batch_id = t.batch_id and i.adset_meta_id is not null)
       order by t.created_at, t.id`;
     const followed: string[] = [];
     for (const t of tests) {
@@ -182,14 +185,15 @@ export async function followUnknownLaunches(brandId: string, now: Date): Promise
       if (ads.some((x) => !x)) continue;
       const reason = "Scheduled on Meta (read back by a later sync): the launch was switched on, but its answer was lost at the time.";
       for (const [k, it] of items.entries()) {
-        await tx`update schedule_items set campaign_meta_id = ${steps.get("campaign") ?? null}, adset_meta_id = ${adset}, ad_meta_id = ${ads[k]}, launch_id = ${t.launch_id},
-            status = 'meta_scheduled', status_reason = ${reason}, updated_at = now() where id = ${it.id}`;
+        const [moved] = await tx`update schedule_items set campaign_meta_id = ${steps.get("campaign") ?? null}, adset_meta_id = ${adset}, ad_meta_id = ${ads[k]}, launch_id = ${t.launch_id},
+            status = 'meta_scheduled', status_reason = ${reason}, updated_at = now() where id = ${it.id} and status = ${it.status} and adset_meta_id is null returning id`;
+        if (!moved) continue;
         await tx`insert into schedule_events (item_id, brand_id, from_status, to_status, version, reason, evidence, actor)
           values (${it.id}, ${brandId}, ${it.status}, 'meta_scheduled', ${it.version}, ${reason}, ${tx.json(jsonSafe({ start: it.slot_start, end: it.slot_end, synced: ss.attempt }) as never)}, 'system:reconcile')`;
       }
-      await tx`update schedule_batches set status = 'scheduled', updated_at = now() where id = ${t.batch_id}`;
+      await tx`update schedule_batches set status = 'scheduled', updated_at = now() where id = ${t.batch_id} and status = ${t.batch_status}`;
       if (t.proposal_id) {
-        await tx`update proposals set status = 'executed', executed_at = ${now}, status_reason = 'Read back by a later sync' where id = ${t.proposal_id} and status <> 'executed'`;
+        await tx`update proposals set status = 'executed', executed_at = ${now}, status_reason = 'Read back by a later sync' where id = ${t.proposal_id} and status in ('approved', 'executing', 'failed', 'ambiguous')`;
         await settleReservation(tx, t.proposal_id, "committed");
       }
       const receipt = { proposal_id: t.proposal_id, test_id: t.id, batch_id: t.batch_id, campaign: steps.get("campaign") ?? null, adset, ad: ads[0], outcome: "reconciled", settled: "executed",

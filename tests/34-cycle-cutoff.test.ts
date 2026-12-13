@@ -1792,6 +1792,38 @@ describe("test lifecycle (finish-core)", () => {
   });
 
 
+  it("I5: a lost switch-on first read back after its window ended without delivery: one event, the test failed, and the next refresh changes nothing", async () => {
+    const { a, t, created } = await switchOnAmbiguous(true);
+    try {
+      expect(t.state).toBe("unknown");
+      // nothing it created ever delivers, and no refresh runs until after its window has ended
+      await db()`update demo_meta_state set data = data - 'activated_on' where meta_id = any(${created.map((x) => x.meta_id)})`;
+      const it0 = await itemOf(t.batch_id);
+      const after = new Date(it0.slot_end!.getTime() + 3_600_000);
+      const events = async () => (await db()<{ to_status: string }[]>`select to_status from schedule_events where item_id = ${it0.id} order by created_at, id`).map((e) => e.to_status);
+      const before = (await events()).length;
+      const refresh = async (when: Date) => {
+        await setNow(when);
+        const c = countingFactory();
+        await refreshData(brand, when, { caller: "test", factory: c.factory });
+        expect(c.writes).toEqual([]);
+      };
+      await refresh(after);
+      const first = (await events()).slice(before);
+      expect(first.filter((e) => e === "meta_scheduled")).toHaveLength(1);
+      expect((await itemOf(t.batch_id)).status).toBe("missed");
+      expect((await cycleTest()).state).toBe("failed");
+      expect(byMove(await actionsNow(), a.moveId!).execStatus).toBe("executed");
+      // a second refresh: the item stays missed, no new event, the test stays failed
+      await refresh(new Date(after.getTime() + 6 * 3_600_000));
+      expect((await events()).slice(before)).toEqual(first);
+      expect((await itemOf(t.batch_id)).status).toBe("missed");
+      expect((await cycleTest()).state).toBe("failed");
+    } finally {
+      await archive(created.map((s) => s.meta_id));
+    }
+  });
+
   it("no lifecycle refresh writes to Meta", async () => {
     await launched();
     const c = countingFactory();

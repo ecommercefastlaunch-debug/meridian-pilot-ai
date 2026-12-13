@@ -675,10 +675,12 @@ const RULES: Rule[] = [
     if (it?.status !== "completed" || !(await resolved(f, it))) return null;
     return { to: "awaiting_attribution", reason: `Its window ended${it.slot_end ? ` ${it.slot_end.toISOString()}` : ""}; late purchases are counted before it is judged`, ids: linkOf(it), startedAt: it.slot_start ?? f.t.started_at ?? f.now, pausedAt: it.slot_end ?? f.now };
   } },
-  // 4. the launch did not happen, and nothing of it may be left on Meta (a launch whose last answer was lost may be: 5)
-  { from: ["launching", "scheduled"], apply: async (f) => {
+  // 4. the launch did not happen, and nothing of it may be left on Meta (a launch whose last answer was lost may be: 5). An
+  // unknown launch a later sync read back (resolved) whose window then ended without delivery is decided here too
+  { from: ["launching", "scheduled", "unknown"], apply: async (f) => {
     const it = await f.item();
     if (!it || !GONE.includes(it.status) || (await f.unsure()) || (await f.ambiguous())) return null;
+    if (f.t.state === "unknown" && !(await resolved(f, it))) return null;
     const reason = it.status_reason ?? `The launch ${it.status}`;
     return { to: "failed", reason, candidate: { status: "blocked", reason } };
   } },
