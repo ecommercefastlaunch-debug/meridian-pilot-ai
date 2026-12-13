@@ -120,8 +120,9 @@ describe("the noon plan sets the calendar", () => {
     expect(e.ledger).toMatchObject({ allocationMinor: "100000", openSlots: 3, unassignedMinor: "10000" });
     expect(e.nextUp.map((n) => n.rank)).toEqual([4, 5]);
     expect(e.nextUp[0].earliestStartAt).toBe(at("2026-12-13", "22:30").toISOString());
-    // the reason states the exact times, the most it can spend and that there is no timing evidence yet
-    expect(launches[0].reason).toMatch(/Starts Dec 12, 10:30 PM, ends Dec 17, 10:30 PM \(Manila\)\. At most PHP 1,200\.00\.$/);
+    // the reason states the exact times, the planned spend (amount a day times days) and, lower, the pause point (Part 2 final I1)
+    expect(launches[0].reason!.endsWith("Starts Dec 12, 10:30 PM, ends Dec 17, 10:30 PM (Manila). PHP 300.00 a day for 5 days is PHP 1,500.00. It is paused once PHP 1,200.00 is spent, checked at the nightly run.")).toBe(true);
+    expect(launches[0].reason).not.toMatch(/at most/i);
     expect(launches[0].metrics).toMatchObject({ days: 5, startReason: "Earliest slot: 30 minutes after tonight's 10:00 PM run. Results are daily, so there is no timing evidence yet." });
     // the hypothesis is built from the candidate's own fields: its name, never an internal id, and never a URL
     expect(launches[0].proposed.hypothesis).toBe(`Drive creative "Creative A" with the hook "Creative A" can sell RD Masterclass at or below the cost per purchase limit when run on its own to a broad audience.`.replace("RD Masterclass", String((await db()`select name from offers where id = ${ids.offers.masterclass}`)[0].name)));
@@ -162,7 +163,7 @@ describe("the noon plan sets the calendar", () => {
     const v2 = await sys((tx) => editAction(tx, brand, owner, K_ID, { startAt: at("2026-12-14", "09:00") }, at(DAY, "20:30")));
     const [b] = (await sys((tx) => currentPlans(tx, brand, DAY))).find((p) => p.id === v2.id)!.actions;
     expect(b).toMatchObject({ startAt: at("2026-12-14", "09:00"), endAt: at("2026-12-19", "09:00"), maxCommitmentMinor: PHP(1200), hypothesis: a.hypothesis, audienceRef: "broad" });
-    // PHP 200 a day for the same 5 days: at most PHP 1,000
+    // PHP 200 a day for the same 5 days: PHP 1,000, under the PHP 1,200 maximum
     const v3 = await sys((tx) => editAction(tx, brand, owner, b.id, { dailyBudgetMinor: PHP(200) }, at(DAY, "20:35")));
     const [c] = (await sys((tx) => currentPlans(tx, brand, DAY))).find((p) => p.id === v3.id)!.actions;
     expect(c).toMatchObject({ startAt: at("2026-12-14", "09:00"), endAt: at("2026-12-19", "09:00"), maxCommitmentMinor: PHP(1000) });
@@ -177,9 +178,14 @@ describe("the noon plan sets the calendar", () => {
     expect((await actionOf(d.id)).reviewStatus).not.toBe("invalidated");
   });
 
-  it("the card line gives exact Manila times, the amount a day and the most it can spend", () => {
+  it("the card line gives exact Manila times, the amount a day for its days and their product, and a lower pause point", () => {
     expect(calendarLine({ kind: "launch_test", startAt: at(D, "22:30"), endAt: at("2026-12-17", "22:30"), proposed: { dailyBudgetMinor: "30000" }, maxCommitmentMinor: 120000n }, "PHP"))
-      .toBe("Dec 12, 10:30 PM to Dec 17, 10:30 PM Manila time · PHP 300/day · at most PHP 1,200");
+      .toBe("Dec 12, 10:30 PM to Dec 17, 10:30 PM Manila time · PHP 300/day for 5 days (PHP 1,500) · paused once PHP 1,200 is spent");
+    // without a lower maximum there is no pause point, and no "at most" anywhere
+    expect(calendarLine({ kind: "launch_test", startAt: at(D, "22:30"), endAt: at("2026-12-17", "22:30"), proposed: { dailyBudgetMinor: "20000" }, maxCommitmentMinor: 100000n }, "PHP"))
+      .toBe("Dec 12, 10:30 PM to Dec 17, 10:30 PM Manila time · PHP 200/day for 5 days (PHP 1,000)");
+    expect(calendarSentence({ startAt: at(D, "22:30"), endAt: at("2026-12-17", "22:30"), dailyMinor: 20000n, maxCommitmentMinor: 100000n }, "PHP"))
+      .toBe("Starts Dec 12, 10:30 PM, ends Dec 17, 10:30 PM (Manila). PHP 200.00 a day for 5 days is PHP 1,000.00.");
     // nothing for another kind, or a launch stored before the calendar existed
     expect(calendarLine({ kind: "pause", startAt: null, endAt: null, proposed: {}, maxCommitmentMinor: null }, "PHP")).toBeNull();
     expect(calendarLine({ kind: "launch_test", startAt: null, endAt: null, proposed: { dailyBudgetMinor: "30000" }, maxCommitmentMinor: null }, "PHP")).toBeNull();
@@ -485,17 +491,18 @@ describe("the reviewed card states one calendar", () => {
 
   it("after a start edit and after a smaller-budget edit, the reason's times and most it can spend are the stored calendar's", async () => {
     const a = await plannedLaunch(DAY);
-    const sentence = (x: PlanActionRow) => calendarSentence({ startAt: x.startAt!, endAt: x.endAt!, maxCommitmentMinor: x.maxCommitmentMinor! }, "PHP");
+    const sentence = (x: PlanActionRow) => calendarSentence({ startAt: x.startAt!, endAt: x.endAt!, dailyMinor: BigInt(String(x.proposed!.dailyBudgetMinor)), maxCommitmentMinor: x.maxCommitmentMinor! }, "PHP");
     expect(a.reason!.endsWith(` ${sentence(a)}`)).toBe(true);
     const v2 = await sys((tx) => editAction(tx, brand, owner, a.id, { startAt: at("2026-12-29", "09:00") }, at(DAY, "20:30")));
     const [b] = (await sys((tx) => currentPlans(tx, brand, DAY))).find((p) => p.id === v2.id)!.actions;
-    expect(b.reason).toBe(a.reason!.replace(sentence(a), "Starts Dec 29, 9:00 AM, ends Jan 3, 9:00 AM (Manila). At most PHP 1,200.00."));
+    expect(b.reason).toBe(a.reason!.replace(sentence(a), "Starts Dec 29, 9:00 AM, ends Jan 3, 9:00 AM (Manila). PHP 300.00 a day for 5 days is PHP 1,500.00. It is paused once PHP 1,200.00 is spent, checked at the nightly run."));
     expect(b.reason!.endsWith(` ${sentence(b)}`)).toBe(true);
     const v3 = await sys((tx) => editAction(tx, brand, owner, b.id, { dailyBudgetMinor: PHP(200) }, at(DAY, "20:35")));
     const [c] = (await sys((tx) => currentPlans(tx, brand, DAY))).find((p) => p.id === v3.id)!.actions;
-    expect(c.reason!.endsWith(" At most PHP 1,000.00.")).toBe(true);
-    // every amount the reason states is the stored action's: its daily amount and the most it can spend, nothing from noon
-    expect(c.reason!.match(/PHP [\d,]+\.\d{2}/g)).toEqual(["PHP 200.00", "PHP 1,000.00"]);
+    // PHP 200 a day for 5 days is below the PHP 1,200 maximum: no pause point is stated
+    expect(c.reason!.endsWith(" PHP 200.00 a day for 5 days is PHP 1,000.00.")).toBe(true);
+    // every amount the reason states is the stored action's: its daily amount and its planned spend, nothing from noon
+    expect(c.reason!.match(/PHP [\d,]+\.\d{2}/g)).toEqual(["PHP 200.00", "PHP 200.00", "PHP 1,000.00"]);
     expect([c.proposed?.dailyBudgetMinor, c.maxCommitmentMinor]).toEqual(["20000", PHP(1000)]);
     expect(c.reason!.endsWith(` ${sentence(c)}`)).toBe(true);
     expect(c.reason!.match(/Starts /g)?.length).toBe(1); // the old sentence was replaced, not kept beside the new one

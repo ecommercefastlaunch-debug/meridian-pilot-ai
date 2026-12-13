@@ -1,5 +1,6 @@
 import { formatMoney } from "@/lib/money";
 import { manilaAt, manilaDate, manilaStamp, MANILA } from "@/cycle/clock";
+import { plannedSpend } from "@/cycle/calendar";
 import type { PlanActionRow, PlanRow } from "@/cycle/plans";
 import type { CutoffReport } from "@/cycle/cutoff";
 import { finishedOutcome, NOT_CONFIRMED, NOTHING_SENT } from "@/cycle/outcome";
@@ -74,15 +75,20 @@ export function endDateLine(previous: Record<string, unknown> | null, proposed: 
 }
 
 /**
- * A launch's calendar on its card: "Dec 12, 10:30 PM to Dec 17, 10:30 PM Manila time · PHP 300/day · at most PHP 1,200".
- * Null for other kinds and for a launch stored before the plan set its calendar.
+ * A launch's calendar on its card: "Dec 12, 10:30 PM to Dec 17, 10:30 PM Manila time · PHP 300/day for 5 days (PHP 1,500) ·
+ * paused once PHP 1,200 is spent"; the last part only when the brand's "Most one test spends" is lower than the planned spend
+ * (plannedSpend: Meta does not enforce it, the nightly run pauses the test). Null for other kinds and for a launch stored
+ * before the plan set its calendar.
  */
 export function calendarLine(a: Pick<PlanActionRow, "kind" | "startAt" | "endAt" | "proposed" | "maxCommitmentMinor">, currency: string | null): string | null {
   if (a.kind !== "launch_test" || !a.startAt || !a.endAt) return null;
   const daily = minor((a.proposed ?? {}).dailyBudgetMinor);
   const parts = [`${manilaStamp(a.startAt)} to ${manilaStamp(a.endAt)} Manila time`];
-  if (daily !== null) parts.push(perDay(daily, currency));
-  if (a.maxCommitmentMinor !== null) parts.push(`at most ${amount(a.maxCommitmentMinor, currency)}`);
+  if (daily !== null) {
+    const p = plannedSpend({ startAt: a.startAt, endAt: a.endAt, dailyMinor: daily, maxCommitmentMinor: a.maxCommitmentMinor });
+    parts.push(`${perDay(daily, currency)} for ${p.days} day${p.days === 1 ? "" : "s"} (${amount(p.plannedMinor, currency)})`);
+    if (p.pauseAtMinor !== null) parts.push(`paused once ${amount(p.pauseAtMinor, currency)} is spent`);
+  }
   return parts.join(" · ");
 }
 

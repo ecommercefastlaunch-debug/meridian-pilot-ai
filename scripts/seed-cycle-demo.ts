@@ -15,17 +15,16 @@
 import { randomUUID } from "node:crypto";
 import { closeDb, sql, withSystem, type Tx } from "@/lib/db";
 import { env } from "@/lib/env";
-import { formatMoney } from "@/lib/money";
 import { DEMO_USERS } from "@/demo/seed";
 import { addDaysLocal } from "@/domain/slots";
 import { getSettings, saveSettings } from "@/autopilot/settings";
 import { currentEconomics, saveEconomics } from "@/autopilot/economics";
 import { activeAuthorization, enableCycle, saveCycleAuthorization } from "@/cycle/authorization";
-import { manilaAt, manilaDate, manilaStamp } from "@/cycle/clock";
+import { manilaAt, manilaDate } from "@/cycle/clock";
 import { publishMorningSummary } from "@/cycle/summary";
 import { promotedSkill, seedSkillFromRepo } from "@/skills/versions";
 import { BROAD_AUDIENCE, candidateVersion, hypothesisFor, refreshCandidates, type Candidate } from "@/autopilot/discovery";
-import { calendarFrom, earliestStart, START_REASON } from "@/cycle/calendar";
+import { calendarFrom, calendarSentence, earliestStart, START_REASON } from "@/cycle/calendar";
 import { launchMoveId } from "@/cycle/moves";
 
 const ACCOUNT = "act_demo_ph";
@@ -185,7 +184,7 @@ async function seedPlan(tx: Tx, B: string, date: string, authId: string, policyV
       previous: {}, impact: 30_000n, priority: 4,
       proposed: { dailyBudgetMinor: "30000", assetId: asset?.id ?? null, postId: null, name: asset?.name ?? "Testimonial-Ana.mp4",
         ...(launchKey ? { candidateKey: launchKey.key, sourceType: launchKey.sourceType, sourceRef: launchKey.sourceRef, assetVersion: launchKey.version, offerId: launchKey.offerId } : {}), ...calendar },
-      reason: `Test ${asset?.name ?? "Testimonial-Ana.mp4"} at PHP 300 a day: one PHP 300 slot is free in the PHP 1,000 testing budget. Starts ${manilaStamp(cal.startAt)}, ends ${manilaStamp(cal.endAt)} (Manila). At most ${formatMoney(cal.maxCommitmentMinor, "PHP")}.`,
+      reason: `Test ${asset?.name ?? "Testimonial-Ana.mp4"} at PHP 300 a day: one PHP 300 slot is free in the PHP 1,000 testing budget. ${calendarSentence({ ...cal, dailyMinor: 30_000n }, "PHP")}`,
       evidence: { rule: "test_slots", rank: 1, allocationMinor: "100000", committedMinor: "60000", days: cal.days, startReason: START_REASON },
       preconditions: {},
     },

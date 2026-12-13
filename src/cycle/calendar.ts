@@ -30,17 +30,41 @@ export function earliestStart(cycleDate: string): Date {
 export interface LaunchCalendar { startAt: Date; endAt: Date; days: number; maxCommitmentMinor: bigint; nextCheckAt: Date }
 
 /**
- * The most a test can spend: its daily amount times its days, lowered to the brand's per-test maximum when that is smaller.
- * A maximum of 0 (or none) means "not set", as createTest treats it: it never makes a commitment of 0.
+ * A test's stored commitment: its daily amount times its days, lowered to the brand's per-test maximum when that is smaller.
+ * The lower figure is a pause point the nightly run acts on, not a bound Meta enforces (plannedSpend). A maximum of 0 (or none)
+ * means "not set", as createTest treats it: it never makes a commitment of 0.
  */
 export function maxCommitment(dailyMinor: bigint, days: number, capMinor: bigint | null): bigint {
   const all = dailyMinor * BigInt(days);
   return capMinor !== null && capMinor > 0n && capMinor < all ? capMinor : all;
 }
 
-/** The calendar sentence a launch's reason ends with; the noon move and an owner's edit both build it here, so they never differ. */
-export function calendarSentence(c: { startAt: Date; endAt: Date; maxCommitmentMinor: bigint }, currency: string): string {
-  return `Starts ${manilaStamp(c.startAt)}, ends ${manilaStamp(c.endAt)} (Manila). At most ${formatMoney(c.maxCommitmentMinor, currency)}.`;
+/** A launch's calendar as the review card and its reason state it. */
+export interface CalendarText { startAt: Date; endAt: Date; dailyMinor: bigint; maxCommitmentMinor: bigint }
+
+/**
+ * What a test is planned to spend (Part 2 final I1): its daily amount, its days and their product, and its pause point only
+ * when the brand's "Most one test spends" is lower than that product. Meta does not enforce the pause point: the nightly run
+ * pauses the test once its spend has reached it, so the planned spend is what the owner agrees to, never "at most".
+ */
+export function plannedSpend(c: Omit<CalendarText, "maxCommitmentMinor"> & { maxCommitmentMinor: bigint | null }): { days: number; plannedMinor: bigint; pauseAtMinor: bigint | null } {
+  const days = Math.ceil((c.endAt.getTime() - c.startAt.getTime()) / DAY);
+  const plannedMinor = c.dailyMinor * BigInt(days);
+  return { days, plannedMinor, pauseAtMinor: c.maxCommitmentMinor !== null && c.maxCommitmentMinor < plannedMinor ? c.maxCommitmentMinor : null };
+}
+
+const dayWord = (n: number) => `${n} day${n === 1 ? "" : "s"}`;
+
+/**
+ * The calendar sentences a launch's reason ends with; the noon move and an owner's edit both build them here, so they never
+ * differ: "Starts …, ends … (Manila). PHP 300.00 a day for 5 days is PHP 1,500.00." and, only when the per-test maximum is
+ * lower, "It is paused once PHP 1,200.00 is spent, checked at the nightly run."
+ */
+export function calendarSentence(c: CalendarText, currency: string): string {
+  const p = plannedSpend(c);
+  const plan = `${formatMoney(c.dailyMinor, currency)} a day for ${dayWord(p.days)} is ${formatMoney(p.plannedMinor, currency)}.`;
+  const pause = p.pauseAtMinor !== null ? ` It is paused once ${formatMoney(p.pauseAtMinor, currency)} is spent, checked at the nightly run.` : "";
+  return `Starts ${manilaStamp(c.startAt)}, ends ${manilaStamp(c.endAt)} (Manila). ${plan}${pause}`;
 }
 
 /**
@@ -50,13 +74,13 @@ export function calendarSentence(c: { startAt: Date; endAt: Date; maxCommitmentM
 export function launchReason(r: { name: string; dailyMinor: bigint; rank: number; why: string; audienceName?: string | null }, c: { startAt: Date; endAt: Date; maxCommitmentMinor: bigint }, currency: string): string {
   const why = r.why.trim();
   // an approved audience is named (the one variable this test changes); the broad audience is every test's default
-  return `Test ${r.name}${r.audienceName ? ` to ${r.audienceName}` : ""} at ${formatMoney(r.dailyMinor, currency)} a day (rank ${r.rank}): ${why}${/[.!?]$/.test(why) ? "" : "."} ${calendarSentence(c, currency)}`;
+  return `Test ${r.name}${r.audienceName ? ` to ${r.audienceName}` : ""} at ${formatMoney(r.dailyMinor, currency)} a day (rank ${r.rank}): ${why}${/[.!?]$/.test(why) ? "" : "."} ${calendarSentence({ ...c, dailyMinor: r.dailyMinor }, currency)}`;
 }
 
-/** A launch's reason with its trailing calendar sentence rewritten from `c` (added when it has none). */
-export function withCalendarSentence(reason: string | null, c: { startAt: Date; endAt: Date; maxCommitmentMinor: bigint }, currency: string): string {
+/** A launch's reason with its trailing calendar sentences rewritten from `c` (added when it has none; the older "At most" form too). */
+export function withCalendarSentence(reason: string | null, c: CalendarText, currency: string): string {
   const stamp = "[A-Z][a-z]{2} \\d{1,2}, \\d{1,2}:\\d{2} [AP]M";
-  const base = (reason ?? "").replace(new RegExp(`\\s*Starts ${stamp}, ends ${stamp} \\(Manila\\)\\. At most [^\\n]{1,40}\\.$`), "");
+  const base = (reason ?? "").replace(new RegExp(`\\s*Starts ${stamp}, ends ${stamp} \\(Manila\\)\\.[^\\n]{0,240}$`), "");
   return `${base}${base ? " " : ""}${calendarSentence(c, currency)}`;
 }
 

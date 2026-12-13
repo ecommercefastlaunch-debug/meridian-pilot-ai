@@ -472,14 +472,14 @@ export async function editAction(tx: Db, brandId: string, user: User, actionId: 
     cal = { ...cal, maxCommitmentMinor: maxCommitment(daily, days, s.currency === plan.currency ? s.testMaxSpendMinor : null) };
   }
   let reason = action.reason;
-  if (action.kind === "launch_test" && cal.endAt && startAt && cal.maxCommitmentMinor !== null) {
+  if (action.kind === "launch_test" && cal.endAt && startAt && cal.maxCommitmentMinor !== null && daily !== null) {
     // the reason the owner reviews is rebuilt whole by the noon move's own builder from the action's values (its daily amount
     // and calendar), so it states the same figures as the card's line; one stored without the parts keeps its text up to the
     // calendar sentence, which is rewritten
     const ev = action.evidence ?? {};
     const name = (action.proposed ?? {}).name;
-    const c = { startAt, endAt: cal.endAt, maxCommitmentMinor: cal.maxCommitmentMinor };
-    reason = typeof ev.why === "string" && typeof ev.rank === "number" && typeof name === "string" && daily !== null
+    const c = { startAt, endAt: cal.endAt, maxCommitmentMinor: cal.maxCommitmentMinor, dailyMinor: daily };
+    reason = typeof ev.why === "string" && typeof ev.rank === "number" && typeof name === "string"
       ? launchReason({ name, dailyMinor: daily, rank: ev.rank, why: ev.why, audienceName: typeof ev.audienceName === "string" ? ev.audienceName : null }, c, plan.currency ?? "")
       : withCalendarSentence(action.reason, c, plan.currency ?? "");
   }
