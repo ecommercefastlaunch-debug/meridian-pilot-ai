@@ -160,7 +160,7 @@ async function revisit(tx: Db, d: DecisionRow, s: AutopilotSettings, accounts: M
     return { label: "observational", after: windows.after, outcome: { ...base, ...windows, explanation: `Compared ${after.days} matured day(s) after the change with ${before.days} before it. No verdict: this kind of change is not judged on extra spend.` } };
   }
 
-  const m = marginal(before, after, th ?? { currency, contributionBeforeAdsMinor: null, maxCppMinor: null, minRoas: null, basis: "missing", note: "" }, { minExtraSpendMinor: th?.maxCppMinor ?? 0n, allowReverse: s.allowReverse });
+  const m = marginal(before, after, th ?? { currency, contributionBeforeAdsMinor: null, maxCppMinor: null, minRoas: null, minRoasRatio: null, basis: "missing", note: "" }, { minExtraSpendMinor: th?.maxCppMinor ?? 0n, allowReverse: s.allowReverse });
   const verdictOutcome = {
     ...base, ...windows, verdict: m.verdict, explanation: m.explanation, extra_spend: formatMoney(m.extraSpendMinor, currency), extra_purchases: m.extraPurchases,
     incremental_cpp: m.incrementalCppMinor !== null ? formatMoney(m.incrementalCppMinor, currency) : null,
