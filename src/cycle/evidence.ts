@@ -345,7 +345,7 @@ async function collect(tx: Db, brandId: string, adAccountId: string, now: Date) 
   if (testsStopped && candidates.length) holds.push({ subject: "Testing", category: "authority", reason: `New tests are stopped${s.discoveryStoppedReason || s.suppressReason ? ` (${s.discoveryStoppedReason ?? s.suppressReason})` : ""}, so no test is launched.` });
 
   // this account's testing room: its funded tests in its currency only (slotView is brand-wide)
-  const slots = await accountSlots(tx, brandId, adAccountId, currency, auth ?? { daily_budget_minor: null, test_daily_minor: null });
+  const slots = await accountSlots(tx, brandId, adAccountId, currency, auth ?? { daily_budget_minor: null, test_daily_minor: null }, now);
   const stop = auth ? await stopInput(tx, auth, adAccountId, tz, maturedBy, s.goalEvent) : null;
   // the authorization's hard cash ceiling: what reserveBudget will enforce at the cutoff, so nothing is offered that it would refuse
   const cc = await cashCeiling(tx, brandId, adAccountId, now);

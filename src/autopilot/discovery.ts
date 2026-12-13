@@ -71,15 +71,18 @@ export async function slotView(db: Db, s: AutopilotSettings): Promise<SlotView> 
 /**
  * One ad account's testing room under its standing authorization: 20% of the authorization's daily budget, less the
  * daily budgets of this brand's funded tests in this account and this currency. Other accounts and other currencies
- * never use this room. perTestMinor null: the test amount is not confirmed for this account (no slot).
+ * never use this room. perTestMinor null: the test amount is not confirmed for this account (no slot). A ready-to-scale
+ * test whose ad set is paused or past its end in the mirror cannot spend, so it holds no slot.
  */
-export async function accountSlots(tx: Db, brandId: string, adAccountId: string, currency: string, auth: Pick<CycleAuthorization, "daily_budget_minor" | "test_daily_minor">): Promise<{ allocationMinor: bigint; committedMinor: bigint; perTestMinor: bigint | null; openSlots: number }> {
+export async function accountSlots(tx: Db, brandId: string, adAccountId: string, currency: string, auth: Pick<CycleAuthorization, "daily_budget_minor" | "test_daily_minor">, now: Date): Promise<{ allocationMinor: bigint; committedMinor: bigint; perTestMinor: bigint | null; openSlots: number }> {
   const daily = auth.daily_budget_minor === null || auth.daily_budget_minor === undefined ? 0n : BigInt(auth.daily_budget_minor);
   const allocation = (daily * TEST_ALLOCATION_PCT) / 100n;
   const per = auth.test_daily_minor === null || auth.test_daily_minor === undefined ? null : BigInt(auth.test_daily_minor);
   const [c] = await tx<{ committed: bigint }[]>`
     select coalesce(sum(daily_budget_minor), 0)::bigint as committed from discovery_tests
-    where brand_id = ${brandId} and ad_account_meta_id = ${adAccountId} and currency = ${currency} and state = any(${FUNDED_STATES})`;
+    where brand_id = ${brandId} and ad_account_meta_id = ${adAccountId} and currency = ${currency} and state = any(${FUNDED_STATES})
+      and not (state = 'ready_to_scale' and exists (select 1 from meta_objects o where o.meta_id = discovery_tests.adset_meta_id
+        and (o.status = 'PAUSED' or (o.end_time is not null and o.end_time <= ${now}))))`;
   const committed = BigInt(c.committed);
   const free = allocation - committed;
   const open = per !== null && per > 0n && free > 0n ? Number(free / per) : 0;
@@ -355,7 +358,7 @@ export async function testCreative(tx: Db, brandId: string, req: {
     if (auth.currency && auth.currency !== ctx.currency) throw new DiscoveryError(`The standing authorization is in ${auth.currency}; this account reports in ${ctx.currency}`);
     const cap = BigInt(auth.test_daily_minor);
     if (req.dailyMinor > cap) throw new DiscoveryError(`That is more than this account's per-test amount of ${formatMoney(cap, ctx.currency)} a day`);
-    room = { ...(await accountSlots(tx, brandId, req.standing.adAccountId, ctx.currency, auth)), currency: ctx.currency };
+    room = { ...(await accountSlots(tx, brandId, req.standing.adAccountId, ctx.currency, auth, now)), currency: ctx.currency };
   } else {
     if (req.dailyMinor > s.testDailyMinor!) throw new DiscoveryError(`That is more than your per-test cap of ${formatMoney(s.testDailyMinor, s.currency)} a day`);
     room = { ...(await slotView(tx, s)), currency: s.currency };

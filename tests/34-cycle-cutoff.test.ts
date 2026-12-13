@@ -14,6 +14,7 @@ import { adapterForConnection } from "@/meta";
 import type { MetaAdapter } from "@/meta/types";
 import type { AdapterFactory } from "@/domain/executor";
 import { MetaApiError } from "@/meta/errors";
+import { appNow } from "@/lib/clock";
 import { LaneDeferred } from "@/meta/lanes";
 import { CYCLE_ACTIONS, saveCycleAuthorization, type CycleAuthorization } from "@/cycle/authorization";
 import { decisionEvidence } from "@/cycle/evidence";
@@ -1419,7 +1420,7 @@ describe("test lifecycle (finish-core)", () => {
     const [t] = await db()`select id, state from discovery_tests where brand_id = ${brand} and created_by = 'agent:cycle' order by created_at desc limit 1`;
     expect(t.state).toBe("failed");
     const [auth] = await db()<CycleAuthorization[]>`select * from cycle_authorizations where brand_id = ${brand} and revoked_at is null`;
-    const committed = async () => (await sys((tx) => accountSlots(tx, brand, acct, "PHP", auth))).committedMinor;
+    const committed = async () => (await sys((tx) => accountSlots(tx, brand, acct, "PHP", auth, TEN))).committedMinor;
     const after = await committed();
     expect((await sys((tx) => reconcileTests(tx, brand, at(D, "22:10")))).changed).toEqual([]);
     expect(await committed()).toBe(after);
@@ -1481,7 +1482,7 @@ describe("test lifecycle (finish-core)", () => {
     expect(t.state).toBe("scheduled");
     const [row] = await db()<{ daily_budget_minor: bigint; candidate_id: string }[]>`select daily_budget_minor, candidate_id from discovery_tests where id = ${t.id}`;
     const [auth] = await db()<CycleAuthorization[]>`select * from cycle_authorizations where brand_id = ${brand} and revoked_at is null`;
-    const committed = async () => (await sys((tx) => accountSlots(tx, brand, acct, "PHP", auth))).committedMinor;
+    const committed = async () => (await sys((tx) => accountSlots(tx, brand, acct, "PHP", auth, TEN))).committedMinor;
     const pauses = async (hhmm: string) => (await sys((tx) => decisionEvidence(tx, brand, acct, at(D, hhmm)))).allowedMoves.filter((m) => m.kind === "pause").map((m) => m.metaId);
     try {
       await setStop(15_000);
@@ -1840,7 +1841,7 @@ describe("promotion end date and unknown writes (task 8)", () => {
   const readyTest = async () => (await db()<{ id: string; state: string }[]>`select id, state from discovery_tests where brand_id = ${brand} and idempotency_key = 'co:ready'`)[0];
   const committed = async () => {
     const [auth] = await db()<CycleAuthorization[]>`select * from cycle_authorizations where brand_id = ${brand} and revoked_at is null`;
-    return (await sys((tx) => accountSlots(tx, brand, acct, "PHP", auth))).committedMinor;
+    return (await sys(async (tx) => accountSlots(tx, brand, acct, "PHP", auth, await appNow(tx)))).committedMinor;
   };
   const endTimeOnMeta = async (metaId: string) => (await db()<{ end_time: string | null }[]>`select data->>'end_time' as end_time from demo_meta_state where meta_id = ${metaId}`)[0].end_time;
   const reservationOf = async (proposalId: string | null) => (await db()<{ status: string }[]>`select status from budget_reservations where proposal_id = ${proposalId}`)[0]?.status;

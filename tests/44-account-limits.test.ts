@@ -90,7 +90,21 @@ describe("per-account test amount and reserve", () => {
     await seed.discoveryTest({ adset: "as_a_usd", campaign: "c_a_usd", state: "testing", daily: PHP(900), startedAt: at("2026-12-10", "10:00"), key: "al:a-usd" });
     await db()`update discovery_tests set currency = 'USD' where idempotency_key = 'al:a-usd'`; // same account, other currency: not this ledger
     const [a] = await db()<CycleAuthorization[]>`select * from cycle_authorizations where brand_id = ${brand} and ad_account_meta_id = ${acct} and revoked_at is null`;
-    expect(await sys((tx) => accountSlots(tx, brand, acct, "PHP", a))).toMatchObject({ allocationMinor: 100000n, committedMinor: 0n, perTestMinor: 30000n, openSlots: 3 });
+    expect(await sys((tx) => accountSlots(tx, brand, acct, "PHP", a, NOW))).toMatchObject({ allocationMinor: 100000n, committedMinor: 0n, perTestMinor: 30000n, openSlots: 3 });
+  });
+
+  it("I7: a ready-to-scale test whose ad set is paused or past its end holds no test slot", async () => {
+    const [a] = await db()<CycleAuthorization[]>`select * from cycle_authorizations where brand_id = ${brand} and ad_account_meta_id = ${acct} and revoked_at is null`;
+    for (const k of ["live", "paused", "ended"]) {
+      await seed.adset(`as_r_${k}`, `c_r_${k}`, `Winner ${k}`, PHP(300));
+      await seed.discoveryTest({ adset: `as_r_${k}`, campaign: `c_r_${k}`, state: "ready_to_scale", daily: PHP(300), startedAt: at("2026-12-04", "10:00"), key: `al:r-${k}` });
+    }
+    await db()`update meta_objects set status = 'PAUSED', effective_status = 'PAUSED' where meta_id = 'as_r_paused'`;
+    await db()`update meta_objects set end_time = ${at("2026-12-10", "10:00")} where meta_id = 'as_r_ended'`;
+    // only the winner that can still spend is funded: PHP 300 of the PHP 1,000 test room, 2 slots open
+    expect(await sys((tx) => accountSlots(tx, brand, acct, "PHP", a, NOW))).toMatchObject({ committedMinor: PHP(300), openSlots: 2 });
+    // before its end it still holds its slot
+    expect(await sys((tx) => accountSlots(tx, brand, acct, "PHP", a, at("2026-12-10", "09:00")))).toMatchObject({ committedMinor: PHP(600), openSlots: 1 });
   });
 
   it("rollback drops what 0014 added", async () => {
