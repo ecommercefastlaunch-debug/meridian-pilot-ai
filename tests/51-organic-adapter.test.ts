@@ -3,6 +3,7 @@ import { db, DemoAdapter, sys } from "./helpers";
 import { grantScopes, organicBrand, secondPage } from "./organic-helpers";
 import { GraphAdapter, IG_MEDIA_FIELDS, IG_MEDIA_SINGLE_FIELDS, metricValue, PUBLISHED_POST_FIELDS } from "@/meta/graph-adapter";
 import { PagingFault } from "@/meta/errors";
+import { ADS_POSTS_NOT_LISTED, pagePostsCursor } from "@/meta/page-posts";
 import { GraphClient } from "@/meta/graph-client";
 import { ensureOrganicSource, storeOrganicPosts } from "@/library/organic";
 import type { OrganicFormat, OrganicPlatform } from "@/meta/types";
@@ -161,14 +162,14 @@ describe("organic reads (live adapter, injected fetch)", () => {
           { id: "1000_2", message: "Good time", created_time: "2026-12-01T00:00:00+0000", is_published: true }] }));
       }
       if (url.pathname.endsWith("/media")) return new Response(JSON.stringify({ data: [{ id: "1790", media_type: "IMAGE", timestamp: "yesterday-ish" }] }));
-      if (url.pathname.endsWith("/promotable_posts")) return new Response(JSON.stringify({ data: [{ id: "1000_3", created_time: "soon" }] }));
+      if (url.pathname.endsWith("/ads_posts")) return new Response(JSON.stringify({ data: [{ id: "1000_3", created_time: "soon" }] }));
       return new Response(JSON.stringify({ access_token: "PAGE" }));
     });
     const fb = await g.listPublishedPosts("1000", null);
     expect(fb.items.map((p) => [p.sourceId, p.publishedAt, p.updatedAt])).toEqual([["1000_1", null, null], ["1000_2", new Date("2026-12-01T00:00:00Z"), null]]);
     const ig = await g.listInstagramMedia("1784", "1000", null);
     expect(ig.items[0].publishedAt).toBeNull();
-    expect((await g.listPagePosts("1000", null)).items[0].createdTime).toBeNull(); // the promotable listing's mapping too
+    expect((await g.listPagePosts("1000", null)).items[0].createdTime).toBeNull(); // the Page posts listing's mapping too
     // the whole page stores: the bad item with no time, so it is never ranked by age
     const [conn] = await db()<{ id: string }[]>`select id from meta_connections limit 1`;
     const src = await sys((tx) => ensureOrganicSource(tx, brand, { platform: "facebook", ownerId: "1000", pageId: "1000", connectionId: conn.id }));
@@ -333,6 +334,96 @@ describe("the live single-post read: the Page token read keeps its own failure",
   });
 });
 
+describe("Page posts for the library (live adapter, injected fetch): published_posts, then ads_posts; never promotable_posts", () => {
+  const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status });
+  const metaError = (status: number, code: number, message: string) => json({ error: { code, message, type: "OAuthException" } }, status);
+  /** A live adapter whose Page token read answers, published_posts gives two pages and ads_posts answers with `ads`. */
+  function pagePostsAdapter(seen: URL[], ads: (url: URL) => Response) {
+    return new GraphAdapter("TOKEN", undefined, async (u) => { const url = new URL(String(u)); seen.push(url);
+      if (url.pathname.endsWith("/published_posts")) {
+        return url.searchParams.get("after") === "P1"
+          ? json({ data: [{ id: "1000_2", message: "Second", is_published: true, created_time: "2026-12-02T00:00:00+0000" }, { id: "1000_9", message: "Also in ads", is_published: true }] })
+          : json({ data: [{ id: "1000_1", message: "First", is_published: true, is_eligible_for_promotion: true, attachments: { data: [{ media_type: "video", target: { id: "77" } }] } }],
+            paging: { cursors: { after: "P1" }, next: "https://graph.facebook.com/v27.0/1000/published_posts?access_token=PAGE&after=P1" } });
+      }
+      if (url.pathname.endsWith("/ads_posts")) return ads(url);
+      if (url.pathname.endsWith("/promotable_posts")) return metaError(400, 100, "(#100) Tried accessing nonexisting field (promotable_posts)");
+      return json({ access_token: "PAGE" });
+    });
+  }
+  async function listAll(g: GraphAdapter) {
+    const pages: Array<Awaited<ReturnType<GraphAdapter["listPagePosts"]>>> = [];
+    let cursor: string | null = null;
+    do {
+      const r: Awaited<ReturnType<GraphAdapter["listPagePosts"]>> = await g.listPagePosts("1000", cursor);
+      pages.push(r);
+      cursor = r.nextCursor;
+    } while (cursor !== null && pages.length < 10);
+    return pages;
+  }
+
+  it("lists the published posts, then the posts made inside ads, as one listing across pages; promotable_posts is never asked for", async () => {
+    const seen: URL[] = [];
+    const g = pagePostsAdapter(seen, (url) => url.searchParams.get("after") === "A1"
+      ? json({ data: [{ id: "1000_8", message: "Inline ad post", is_published: false }, { id: "1000_9", message: "Also in ads", is_published: true }] })
+      : json({ data: [{ id: "1000_7", message: "Dark post" }], paging: { cursors: { after: "A1" }, next: "https://graph.facebook.com/v27.0/1000/ads_posts?access_token=PAGE&after=A1" } }));
+    const pages = await listAll(g);
+    expect(seen.some((u) => u.pathname.endsWith("/promotable_posts"))).toBe(false);
+    expect(pages).toHaveLength(4);
+    expect(pages.flatMap((p) => p.items.map((i) => [i.id, i.isPublished]))).toEqual([
+      ["1000_1", true], ["1000_2", true], ["1000_9", true], ["1000_7", false], ["1000_8", false], ["1000_9", true]]);
+    expect(pages.at(-1)!.nextCursor).toBeNull();
+    expect(pages.every((p) => !p.attention)).toBe(true);
+    // the Page's own token, the same fields on both edges, Meta's own cursor per edge, posts made inside ads included
+    const pub = seen.filter((u) => u.pathname.endsWith("/published_posts"));
+    const ads = seen.filter((u) => u.pathname.endsWith("/ads_posts"));
+    expect(pub.map((u) => u.pathname)).toEqual(["/v27.0/1000/published_posts", "/v27.0/1000/published_posts"]);
+    expect(pub.map((u) => u.searchParams.get("after"))).toEqual([null, "P1"]);
+    expect(ads.map((u) => u.searchParams.get("after"))).toEqual([null, "A1"]);
+    expect(ads.every((u) => u.searchParams.get("include_inline_create") === "true")).toBe(true);
+    expect([...pub, ...ads].every((u) => u.searchParams.get("access_token") === "PAGE")).toBe(true);
+    expect(new Set([...pub, ...ads].map((u) => u.searchParams.get("fields"))).size).toBe(1);
+    expect(pub[0].searchParams.get("fields")).toContain("is_eligible_for_promotion");
+    expect(pages[0].items[0]).toMatchObject({ pageMetaId: "1000", mediaType: "video", videoId: "77", eligibleForPromotion: true });
+    // the composite cursor carries only the edge and Meta's cursor: never a paging URL or a token
+    expect(JSON.stringify(pages.map((p) => p.nextCursor))).not.toMatch(/PAGE|TOKEN|graph\.facebook/);
+  });
+
+  it("a permission refusal of ads_posts keeps the published posts and ends the listing cleanly with the fixed reason, never Meta's text", async () => {
+    const seen: URL[] = [];
+    const g = pagePostsAdapter(seen, () => metaError(403, 200, "(#200) Requires pages_manage_ads permission to manage the object"));
+    const pages = await listAll(g);
+    expect(pages.flatMap((p) => p.items.map((i) => i.id))).toEqual(["1000_1", "1000_2", "1000_9"]);
+    const last = pages.at(-1)!;
+    expect(last).toMatchObject({ items: [], nextCursor: null, attention: ADS_POSTS_NOT_LISTED });
+    expect(ADS_POSTS_NOT_LISTED).toBe("Posts made inside ads are not listed: Meta needs campaign management allowed for that.");
+    expect(JSON.stringify(pages)).not.toMatch(/#200|pages_manage_ads/);
+    expect(seen.some((u) => u.pathname.endsWith("/promotable_posts"))).toBe(false);
+  });
+
+  it("any other error on ads_posts stays the error it is (throttle, outage, expired sign-in)", async () => {
+    const fromAds = pagePostsCursor("ads_posts", null);
+    await expect(pagePostsAdapter([], () => metaError(400, 4, "Application request limit reached")).listPagePosts("1000", fromAds)).rejects.toMatchObject({ errorClass: "throttled" });
+    await expect(pagePostsAdapter([], () => metaError(500, 2, "Service temporarily unavailable")).listPagePosts("1000", fromAds)).rejects.toMatchObject({ errorClass: "transient" });
+    await expect(pagePostsAdapter([], () => metaError(400, 190, "Error validating access token")).listPagePosts("1000", fromAds)).rejects.toMatchObject({ errorClass: "auth" });
+  });
+
+  it("a cursor kept from the retired listing starts again at the first page of published_posts (a read: nothing is lost)", async () => {
+    const seen: URL[] = [];
+    const r = await pagePostsAdapter(seen, () => json({ data: [] })).listPagePosts("1000", "QVFIUOLDPROMOTABLE");
+    expect(r.items[0].id).toBe("1000_1");
+    expect(seen.filter((u) => u.pathname.endsWith("/published_posts")).map((u) => u.searchParams.get("after"))).toEqual([null]);
+  });
+
+  it("a refusal of the published posts is still the error it is (the Page itself is refused, not only the ads posts)", async () => {
+    const g = new GraphAdapter("TOKEN", undefined, async (u) => { const url = new URL(String(u));
+      if (url.pathname.endsWith("/published_posts")) return metaError(403, 10, "(#10) The user has no role on this Page");
+      return json({ access_token: "PAGE" });
+    });
+    await expect(g.listPagePosts("1000", null)).rejects.toMatchObject({ errorClass: "permission" });
+  });
+});
+
 describe("every older live listing: a next page without a cursor is a paging fault, never the end", () => {
   /** Every list answer says there is more and gives no cursor; a Page token read gets a token. */
   const seen: string[] = [];
@@ -358,7 +449,8 @@ describe("every older live listing: a next page without a cursor is a paging fau
     ["creatives", () => g.listCreatives("act_1", null)],
     ["images", () => g.listAdImages("act_1", null)],
     ["videos", () => g.listAdVideos("act_1", null)],
-    ["promotable posts", () => g.listPagePosts("1000", null)],
+    ["Page posts (published posts)", () => g.listPagePosts("1000", null)],
+    ["Page posts (posts made inside ads)", () => g.listPagePosts("1000", pagePostsCursor("ads_posts", null))],
     ["custom audiences", () => g.listCustomAudiences("act_1", null)],
     ["the audience client-reference search", () => g.findAudienceByClientRef("act_1", "ref-missing")],
   ];

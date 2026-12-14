@@ -318,6 +318,12 @@ export interface HistoryPage<T> extends Page<T> {
   read?: number;
   /** Something Meta would not return, said in plain words (for the coverage report). */
   note?: string | null;
+  /**
+   * Something the owner can act on, said in plain words (never Meta's text): recorded for the source and counted as
+   * needing attention, without failing the import. Only the Page posts listing sets it (ads_posts refused for lack of
+   * permission).
+   */
+  attention?: string | null;
   /** Ad sets and campaigns of the listed ads (archived ones included), read in the same call. */
   parents?: MetaObjectSnapshot[];
 }
