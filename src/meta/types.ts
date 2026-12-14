@@ -243,7 +243,7 @@ export interface PagePost {
   mediaType: "video" | "image" | "other";
   videoId: string | null;
   permalink: string | null;
-  /** From promotable_posts (include_inline=true): dark posts created inside ads have isPublished false. */
+  /** From published_posts (true) or ads_posts (false unless Meta says otherwise): dark posts and posts created inside ads are not published. */
   isPublished?: boolean | null;
   isHidden?: boolean | null;
   eligibleForPromotion?: boolean | null;

@@ -52,7 +52,7 @@ describe("storing organic posts", () => {
     expect(await db()`select count(*)::int as n, count(asset_id)::int as with_asset from organic_posts where platform = 'instagram'`).toEqual([{ n: 3, with_asset: 0 }]);
   });
 
-  it("a published post and the promotable listing share one library row and keep the promotable details", async () => {
+  it("a published post and the library's Page posts listing share one library row and keep that listing's details", async () => {
     await sys((tx) => startLibrarySync(tx, brand, { reason: "manual" }));
     await drain(undefined, 200, LIB_KINDS);
     const key = () => db()<{ asset_id: string }[]>`select asset_id from library_asset_keys where brand_id = ${brand} and key_kind = 'story' and meta_key = 'demo_page_rd_pub_1'`;
@@ -334,7 +334,7 @@ describe("the organic sync inside the library refresh", () => {
     expect(await sys((tx) => markOrganicDeleted(tx, ids.brands.shop, rd, t(9), t(9)))).toBe(0);
   });
 
-  it("the promotable listing stays authoritative for the shared library row: the stored link never flip-flops", async () => {
+  it("the library's Page posts listing stays authoritative for the shared library row: the stored link never flip-flops", async () => {
     const promotable = (await demo().listPagePosts("demo_page_rd", null)).items.filter((p) => p.id === "demo_page_rd_pub_1").map((p) => ({ ...p, ctaLink: null, message: "Promotable text" }));
     const published = (await demo().listPublishedPosts("demo_page_rd", null)).items.filter((p) => p.sourceId === "demo_page_rd_pub_1").map((p) => ({ ...p, caption: "Published text" }));
     expect(published[0].ctaLink).not.toBeNull();
