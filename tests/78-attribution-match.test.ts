@@ -1,5 +1,6 @@
 import { beforeAll, describe, expect, it } from "vitest";
 import { db, drain, freshDemo, sys } from "./helpers";
+import { withBrandScope } from "@/lib/db";
 import { countingFactory } from "./cycle-helpers";
 import { ADSET_A, ADSET_B, AD_A, AD_B, CAMPAIGN_1, POST_1, SHOP_A, enableAttribution, seedAd, seedPosConnection, seedSpend } from "./pos-helpers";
 import { BIG_ID, order } from "./pos-fixtures";
@@ -32,7 +33,10 @@ const AD_STALE = "120210000000000033", AD_NEW = "120210000000000044", AD_OTHER =
 const AD_CHG = "120210000000000077", AD_LATE = "120210000000000088", AD_MULTI = "120210000000000099", AD_HAND = "120210000000000111";
 const ADSET_X = "120210000000000103", ADSET_CHG = "120210000000000104", ADSET_HAND = "120210000000000105";
 const CAMPAIGN_X = "120210000000000002", CAMPAIGN_HAND = "120210000000000003";
-const SHOP_CHAT = "900201", SHOP_RULES = "900202";
+const SHOP_CHAT = "900201", SHOP_RULES = "900202", SHOP_MOVE = "900206";
+const AD_XB = "120210000000000122", ADSET_XB = "120210000000000123", CAMPAIGN_XB = "120210000000000124";
+const AD_DLV = "120210000000000133", AD_PEND = "120210000000000144";
+const POST_2 = "100000000000002_200000000000002", POST_3 = "100000000000003_200000000000003";
 const NOW = new Date("2026-12-10T04:00:00Z");
 const D = (iso: string) => new Date(iso);
 const LINK = "https://shop.example/p";
@@ -71,6 +75,9 @@ const decide = async (ext: string, cid = conn) => {
   const id = await orderId(ext, cid);
   return sys((tx) => decideMatch(tx, id));
 };
+/** The account's last successful insights sync (what `delivered` reads to tell "not synced yet" from "no delivery"). */
+const stampInsights = (at: Date) => db()`insert into sync_state (brand_id, ad_account_meta_id, kind, last_success_at) values (${brand}, ${ACCT}, 'insights', ${at})
+  on conflict (brand_id, ad_account_meta_id, kind) do update set last_success_at = excluded.last_success_at`;
 const comparable = (rows: Record<string, unknown>[]) =>
   stableStringify(rows.map((r) => Object.fromEntries(Object.entries(r).map(([k, v]) => [k, typeof v === "bigint" ? `${v}n` : v instanceof Date ? v.toISOString() : v]))));
 
@@ -94,6 +101,8 @@ beforeAll(async () => {
   await db()`update library_creatives set object_story_id = ${POST_1} where creative_meta_id = any(${[CR_A, CR_B]})`;
   await sys((tx) => snapshotHistory(tx, brand, D("2026-11-01T00:00:00Z")));
   for (const ad of [AD_A, AD_B, AD_MULTI]) await seedSpend(brand, ACCT, ad, "2026-12-01", 50_000n);
+  // the account's insights are synced through 9 December (Manila): an ad with no row on an earlier day did not deliver
+  await stampInsights(D("2026-12-09T20:00:00Z"));
 });
 
 describe("sales attribution: matching", () => {
@@ -115,6 +124,9 @@ describe("sales attribution: matching", () => {
     expect(checkMetaId("%7B%7Bad.id%7D%7D")).toEqual({ ok: false, reason: "unresolved_macro" });
     expect(checkMetaId(`video_${AD_A}`)).toEqual({ ok: false, reason: "embedded" });
     expect(checkMetaId("0")).toEqual({ ok: false, reason: "zero" });
+    // T9-R5: a Meta id never starts with 0
+    expect(checkMetaId(`0${AD_A.slice(1)}`)).toEqual({ ok: false, reason: "invalid_format" });
+    expect(checkMetaId("0000000000")).toEqual({ ok: false, reason: "zero" });
     expect(checkMetaId("")).toEqual({ ok: false, reason: "empty" });
     expect(checkMetaId("null")).toEqual({ ok: false, reason: "invalid_format" });
     expect(checkMetaId("1".repeat(21))).toEqual({ ok: false, reason: "too_long" });
@@ -203,8 +215,10 @@ describe("sales attribution: matching", () => {
       select state, verified_by, superseded_at from pos_routes where connection_id = ${c} order by config_version`;
     expect(rows.map((r) => [r.state, r.verified_by, r.superseded_at !== null])).toEqual([["provisional", null, true], ["verified", `user:${owner.id}`, false]]);
     // another brand's connection, or a field that is not an ad field, is refused
-    await expect(sys((tx) => setRouteState(tx, c, ids.brands.shop, "form", "verified", ["ad_id"], "system:diagnostic", NOW))).rejects.toThrow();
-    await expect(sys((tx) => setRouteState(tx, c, brand, "form", "verified", ["fbclid"], "system:diagnostic", NOW))).rejects.toThrow();
+    await expect(sys((tx) => setRouteState(tx, c, ids.brands.shop, "form", "verified", ["ad_id"], "system:diagnostic", NOW))).rejects.toThrow(new UserError("That shop is not connected to this brand."));
+    await expect(sys((tx) => setRouteState(tx, c, brand, "form", "verified", ["fbclid"], "system:diagnostic", NOW))).rejects.toThrow(new UserError("Only the ad id and utm_content fields can carry an ad id."));
+    await expect(sys((tx) => setRouteState(tx, c, brand, "form", "trusted" as never, ["ad_id"], "system:diagnostic", NOW))).rejects.toThrow(new UserError("That route setting is not one Ads Pilot knows."));
+    await expect(sys((tx) => setRouteState(tx, c, brand, "web" as never, "verified", ["ad_id"], "system:diagnostic", NOW))).rejects.toThrow(new UserError("That route setting is not one Ads Pilot knows."));
   });
 
   it("A2.6 a reused post credits the ad, else the post", async () => {
@@ -261,10 +275,10 @@ describe("sales attribution: matching", () => {
     expect((await decide("1901")).candidates.sort()).toEqual([AD_A, AD_B].sort());
     const oid = await orderId("1901");
 
-    await expect(sys((tx) => correctMatch(tx, oid, { adMetaId: AD_STALE }, owner, NOW))).rejects.toThrow(new UserError("That ad is not on this order."));
-    await expect(sys((tx) => correctMatch(tx, oid, { adMetaId: AD_B }, { id: ids.users.owner, role: "operator" }, NOW))).rejects.toBeInstanceOf(AuthError);
+    await expect(sys((tx) => correctMatch(tx, brand, oid, { adMetaId: AD_STALE }, owner, NOW))).rejects.toThrow(new UserError("That ad is not on this order."));
+    await expect(sys((tx) => correctMatch(tx, brand, oid, { adMetaId: AD_B }, { id: ids.users.owner, role: "operator" }, NOW))).rejects.toBeInstanceOf(AuthError);
 
-    await sys((tx) => correctMatch(tx, oid, { adMetaId: AD_B }, owner, NOW));
+    await sys((tx) => correctMatch(tx, brand, oid, { adMetaId: AD_B }, owner, NOW));
     expect(await matchOf("1901")).toMatchObject({ state: "matched", level: "ad", ad_meta_id: AD_B, adset_meta_id: ADSET_B, method: "owner_correction", decided_by: `user:${owner.id}` });
     const audits = await db()<{ actor: string; target: string; detail: Record<string, unknown> }[]>`select actor, target, detail from audit_log where action = 'attribution.corrected'`;
     expect(audits).toEqual([{ actor: `user:${owner.id}`, target: oid, detail: { choice: AD_B, previousState: "conflict" } }]);
@@ -275,7 +289,7 @@ describe("sales attribution: matching", () => {
     expect(await matchOf("1901")).toMatchObject({ ad_meta_id: AD_B, method: "owner_correction" });
 
     // the owner may also say no ad earned it
-    await sys((tx) => correctMatch(tx, oid, "unattributed", owner, NOW));
+    await sys((tx) => correctMatch(tx, brand, oid, "unattributed", owner, NOW));
     expect(await matchOf("1901")).toMatchObject({ state: "unattributed", reason: "owner", level: "none", ad_meta_id: null, method: "owner_correction" });
     expect((await matchRows("1901")).filter((r) => r.is_current)).toHaveLength(1);
   });
@@ -305,7 +319,7 @@ describe("sales attribution: matching", () => {
     expect((await db()`select count(*)::int as n from pos_order_matches where brand_id = ${brand} and (ad_account_meta_id = ${OTHER_BRAND_ACCT} or campaign_meta_id = '120210000000000202')`)[0].n).toBe(0);
     // the owner cannot assign it either
     const oid = await orderId("2101");
-    await expect(sys((tx) => correctMatch(tx, oid, { adMetaId: AD_OTHER }, owner, NOW))).rejects.toBeInstanceOf(UserError);
+    await expect(sys((tx) => correctMatch(tx, brand, oid, { adMetaId: AD_OTHER }, owner, NOW))).rejects.toBeInstanceOf(UserError);
   });
 
   it("a campaign id that disagrees with the ad's parents is a conflict", async () => {
@@ -440,5 +454,119 @@ describe("sales attribution: matching", () => {
     expect(await sys((tx) => decideMatch(tx, oid, { treatRouteAs: "provisional" }))).toMatchObject({ state: "matched", level: "ad", adMetaId: AD_A, provisional: true, method: "native_ad_id", candidates: [AD_A] });
     // reading it wrote nothing
     expect((await matchRows("3101", c)).map((r) => r.state)).toEqual(["route_disabled"]);
+  });
+
+  it("fix 5: a Meta id never starts with a zero", async () => {
+    await ingest(order({ id: "3401", ad_id: `0${AD_A.slice(1)}`, link: LINK }));
+    expect(await matchOf("3401")).toMatchObject({ state: "unattributed", reason: "invalid_format" });
+  });
+
+  it("fix 6: an ad id that changes between snapshots is a conflict", async () => {
+    await ingest(order({ id: "3501", ad_id: AD_A, link: LINK, updated_at: "2026-12-01T05:00:00" }));
+    expect(await matchOf("3501")).toMatchObject({ state: "matched", ad_meta_id: AD_A });
+    await ingest(order({ id: "3501", ad_id: AD_B, link: LINK, updated_at: "2026-12-01T06:00:00" }));
+    // the first value stays on the row; the second is in the evidence, and the two disagree
+    expect((await db()`select ev_ad_id from pos_orders where connection_id = ${conn} and order_external_id = '3501'`)[0].ev_ad_id).toBe(AD_A);
+    expect(await matchOf("3501")).toMatchObject({ state: "conflict", reason: "ids_disagree", ad_meta_id: null });
+    expect((await decide("3501")).candidates).toEqual([AD_A, AD_B]);
+  });
+
+  it("fix 6: another brand's ad, campaign or spend in an account mapped to the shop earns nothing here", async () => {
+    // the client brand's ad, ad set and campaign in act_demo_ph, the account this shop is mapped to
+    await seedAd(ids.brands.client, ACCT, { ad: AD_XB, adset: ADSET_XB, campaign: CAMPAIGN_XB, name: "Other brand, same account (test)" });
+    await seedSpend(ids.brands.client, ACCT, AD_XB, "2026-12-01", 10_000n);
+    await ingest(order({ id: "3601", ad_id: AD_XB, link: LINK }));
+    expect(await matchOf("3601")).toMatchObject({ state: "conflict", reason: "wrong_account", ad_meta_id: null, ad_account_meta_id: null });
+    await ingest(order({ id: "3602", p_utm_campaign: CAMPAIGN_XB, link: LINK }));
+    expect(await matchOf("3602")).toMatchObject({ state: "unattributed", reason: "no_evidence", campaign_meta_id: null });
+    // this brand's ad whose only delivery row was stored under another brand: no delivery here
+    await seedAd(brand, ACCT, { ad: AD_DLV, adset: ADSET_X, campaign: CAMPAIGN_X, name: "Delivery elsewhere (test)" });
+    await seedSpend(ids.brands.client, ACCT, AD_DLV, "2026-12-01", 10_000n);
+    await ingest(order({ id: "3603", ad_id: AD_DLV, link: LINK }));
+    expect(await matchOf("3603")).toMatchObject({ state: "conflict", reason: "ad_not_delivering" });
+  });
+
+  it("fix 7: an ad set outside the brand with this brand's campaign is a conflict, not campaign credit", async () => {
+    await ingest(order({ id: "3701", p_utm_campaign: CAMPAIGN_1, p_utm_term: ADSET_XB, link: LINK }));
+    expect(await matchOf("3701")).toMatchObject({ state: "conflict", reason: "hierarchy_mismatch", level: "none", campaign_meta_id: null });
+    // an ad set no mirror knows yet, with this brand's campaign: retried after the next sync, not credited to the campaign
+    await ingest(order({ id: "3702", p_utm_campaign: CAMPAIGN_1, p_utm_term: "120219999999999998", link: LINK }));
+    expect(await matchOf("3702")).toMatchObject({ state: "unknown_ad", reason: "not_in_mirror", level: "none", campaign_meta_id: null });
+  });
+
+  it("fix 3 (T9-R2): a post earns credit only when it is the brand's own", async () => {
+    // a post the client brand's creative uses
+    const [{ id: a }] = await db()<{ id: string }[]>`insert into library_assets (brand_id, kind, source, name, ad_account_meta_id) values (${ids.brands.client}, 'video', 'meta', 'Other post (test)', ${OTHER_BRAND_ACCT}) returning id`;
+    await db()`insert into library_creatives (brand_id, ad_account_meta_id, creative_meta_id, asset_id, name, is_multi_asset, object_story_id)
+      values (${ids.brands.client}, ${OTHER_BRAND_ACCT}, '120210000000000908', ${a}, 'Other post creative (test)', false, ${POST_2})`;
+    await ingest(order({ id: "3801", post_id: POST_2, link: LINK }));
+    await ingest(order({ id: "3802", post_id: POST_3, link: LINK }));
+    for (const id of ["3801", "3802"]) expect(await matchOf(id)).toMatchObject({ state: "unattributed", reason: "no_evidence", level: "none", post_id: null });
+    // the brand's own post still earns post credit
+    expect(await matchOf("1502")).toMatchObject({ state: "post_only", post_id: POST_1 });
+  });
+
+  it("fix 4 (T9-R3): a day whose insights are not synced yet is retried; a synced day without delivery is final", async () => {
+    await seedAd(brand, ACCT, { ad: AD_PEND, adset: ADSET_X, campaign: CAMPAIGN_X, name: "Pending (test)" });
+    await seedSpend(brand, ACCT, AD_PEND, "2026-10-01", 10_000n);
+    // placed on 12 December (Manila); the account's insights are synced through 9 December only
+    await ingest(order({ id: "3901", ad_id: AD_PEND, link: LINK, inserted_at: "2026-12-12T04:00:00", updated_at: "2026-12-12T04:00:00" }));
+    // unknown_ad is the state the reconcile re-queues after every sync (src/pos/sync.ts, afterWindows)
+    expect(await matchOf("3901")).toMatchObject({ state: "unknown_ad", reason: "insights_not_synced", level: "none", ad_meta_id: null });
+    const requeued = await db()`select o.order_external_id from pos_order_matches m join pos_orders o on o.id = m.order_id
+      where o.connection_id = ${conn} and m.is_current and m.state = 'unknown_ad' and o.order_external_id = '3901'`;
+    expect(requeued).toHaveLength(1);
+    // a synced row for that very day with no impressions is final at once
+    await seedSpend(brand, ACCT, AD_PEND, "2026-12-14", 0n, { impressions: 0 });
+    await ingest(order({ id: "3902", ad_id: AD_PEND, link: LINK, inserted_at: "2026-12-14T04:00:00", updated_at: "2026-12-14T04:00:00" }));
+    expect(await matchOf("3902")).toMatchObject({ state: "conflict", reason: "ad_not_delivering" });
+    // once the sync covers 12 December, the retry settles it
+    await stampInsights(D("2026-12-13T00:00:00Z"));
+    expect(await rematch("3901")).toEqual({ changed: true, inserted: true, state: "conflict" });
+    expect(await matchOf("3901")).toMatchObject({ state: "conflict", reason: "ad_not_delivering" });
+  });
+
+  it("fix 1: an order that cannot earn credit cannot be corrected", async () => {
+    for (const [id, cid] of [["2501", conn], ["3101", null], ["2601", null]] as const) {
+      const [{ id: oid }] = await db()<{ id: string }[]>`select id from pos_orders where order_external_id = ${id} and (${cid}::uuid is null or connection_id = ${cid})`;
+      await expect(sys((tx) => correctMatch(tx, brand, oid, { adMetaId: AD_A }, owner, NOW))).rejects.toThrow(new UserError("This order cannot be matched to an ad."));
+      await expect(sys((tx) => correctMatch(tx, brand, oid, "unattributed", owner, NOW))).rejects.toThrow(new UserError("This order cannot be matched to an ad."));
+    }
+  });
+
+  it("fix 1: a correction does not survive the order moving to another brand", async () => {
+    const c = (await seedPosConnection(brand, { shopId: SHOP_MOVE, accounts: [ACCT] })).id;
+    await sys((tx) => setRouteState(tx, c, brand, "form", "verified", ["ad_id", "p_utm_content"], `user:${owner.id}`, NOW));
+    // first rule wins: the tag sends the order to the client brand, else the page keeps it here
+    await db()`insert into pos_brand_rules (brand_id, connection_id, match_field, match_value, target_brand_id, created_at) values
+      (${brand}, ${c}, 'tag', 'MARKER_MOVE', ${ids.brands.client}, ${D("2026-11-01T00:00:00Z")}),
+      (${brand}, ${c}, 'page_id', 'MARKER_PAGE', ${brand}, ${D("2026-11-02T00:00:00Z")})`;
+    await ingest(order({ id: "4001", shop_id: SHOP_MOVE, page_id: "MARKER_PAGE", ad_id: AD_A, p_utm_content: AD_B, link: LINK, updated_at: "2026-12-01T05:00:00" }), { cid: c });
+    expect(await matchOf("4001", c)).toMatchObject({ state: "conflict", reason: "ids_disagree" });
+    const oid = await orderId("4001", c);
+    await sys((tx) => correctMatch(tx, brand, oid, { adMetaId: AD_B }, owner, NOW));
+    expect(await matchOf("4001", c)).toMatchObject({ state: "matched", ad_meta_id: AD_B, ad_account_meta_id: ACCT, method: "owner_correction" });
+    // while nothing changes, the correction stands
+    expect(await rematch("4001", undefined, c)).toEqual({ changed: false, inserted: false, state: "matched" });
+
+    await ingest(order({ id: "4001", shop_id: SHOP_MOVE, page_id: "MARKER_PAGE", tags: ["MARKER_MOVE"], link: LINK, updated_at: "2026-12-01T06:00:00" }), { cid: c });
+    expect((await db()`select brand_id from pos_orders where id = ${oid}`)[0].brand_id).toBe(ids.brands.client);
+    await rematch("4001", undefined, c);
+    const cur = await matchOf("4001", c);
+    expect(cur).toMatchObject({ brand_id: ids.brands.client, state: "conflict", reason: "ids_disagree", method: null, decided_by: "system" });
+    for (const k of ["ad_account_meta_id", "campaign_meta_id", "adset_meta_id", "ad_meta_id", "creative_meta_id", "asset_id", "audience_key"]) expect(cur[k]).toBeNull();
+    // the owner's earlier choice stays in the trail, no longer current
+    expect((await matchRows("4001", c)).filter((r) => r.method === "owner_correction").map((r) => r.is_current)).toEqual([false]);
+  });
+
+  it("fix 2 (T9-R4): a correction reads only the brand the owner's role was computed for", async () => {
+    await ingest(order({ id: "4101", ad_id: AD_A, p_utm_content: AD_B, link: LINK }));
+    const oid = await orderId("4101");
+    const notFound = new UserError("That order is not in the ledger.");
+    await expect(sys((tx) => correctMatch(tx, ids.brands.shop, oid, { adMetaId: AD_B }, owner, NOW))).rejects.toThrow(notFound);
+    await expect(withBrandScope([ids.brands.shop], (tx) => correctMatch(tx, ids.brands.shop, oid, { adMetaId: AD_B }, owner, NOW))).rejects.toThrow(notFound);
+    expect(await matchOf("4101")).toMatchObject({ state: "conflict" });
+    await withBrandScope([brand], (tx) => correctMatch(tx, brand, oid, { adMetaId: AD_B }, owner, NOW));
+    expect(await matchOf("4101")).toMatchObject({ state: "matched", ad_meta_id: AD_B, adset_meta_id: ADSET_B, method: "owner_correction" });
   });
 });

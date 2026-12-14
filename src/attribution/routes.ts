@@ -1,4 +1,5 @@
 import type { Db } from "@/lib/db";
+import { UserError } from "@/lib/errors";
 import type { RouteKey } from "@/pos/route";
 import { AD_ID_FIELDS } from "@/attribution/evidence";
 
@@ -30,7 +31,8 @@ export async function routeConfig(tx: Db, connectionId: string, route: RouteKey)
 /**
  * Sets a route's state and ad fields for one connection of `brandId`; returns the config version in force afterwards.
  * Saving what is already in force adds nothing (same version). `actor` is `user:<id>` or `system:<component>`; it is kept
- * as `verified_by` on a verified row. A connection of another brand, or a field that cannot carry an ad id, is refused.
+ * as `verified_by` on a verified row. A connection of another brand, an unknown route or state, or a field that cannot carry
+ * an ad id is refused with a UserError in plain words (the owner's Connections panel shows it).
  */
 export async function setRouteState(
   tx: Db,
@@ -42,12 +44,11 @@ export async function setRouteState(
   actor: string,
   now: Date,
 ): Promise<number> {
-  if (!STATES.has(state)) throw new Error("Unknown route state");
-  if (!(route in DEFAULT_AD_FIELDS)) throw new Error("Unknown route");
-  if (adFields.some((f) => !(AD_ID_FIELDS as readonly string[]).includes(f))) throw new Error("Only ad_id and p_utm_content can carry an ad id");
+  if (!STATES.has(state) || !Object.hasOwn(DEFAULT_AD_FIELDS, route)) throw new UserError("That route setting is not one Ads Pilot knows.");
+  if (adFields.some((f) => !(AD_ID_FIELDS as readonly string[]).includes(f))) throw new UserError("Only the ad id and utm_content fields can carry an ad id.");
   const fields = AD_ID_FIELDS.filter((f) => adFields.includes(f));
   const [c] = await tx<{ id: string }[]>`select id from pos_connections where id = ${connectionId} and brand_id = ${brandId} for update`;
-  if (!c) throw new Error("That shop is not connected to this brand");
+  if (!c) throw new UserError("That shop is not connected to this brand.");
   const [open] = await tx<{ id: string; state: RouteState; ad_fields: string[]; config_version: number }[]>`
     select id, state, ad_fields, config_version from pos_routes where connection_id = ${connectionId} and route_key = ${route} and superseded_at is null for update`;
   if (open && open.state === state && open.ad_fields.length === fields.length && fields.every((f) => open.ad_fields.includes(f))) return open.config_version;

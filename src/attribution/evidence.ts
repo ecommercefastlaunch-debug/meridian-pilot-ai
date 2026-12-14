@@ -1,11 +1,11 @@
 /**
  * What counts as a Meta id on a POS order (design §8.1). A value is a valid id only when the WHOLE string is 10 to 20
- * digits; anything else is rejected with a named reason and never repaired: an unresolved macro is not guessed, a number
+ * digits and does not start with 0 (controller ruling T9-R5: Meta ids never do); anything else is rejected with a named reason and never repaired: an unresolved macro is not guessed, a number
  * inside other text is not cut out, and the CRM import's looser pattern is not reused. Pure functions, no database.
  */
 export type IdReject = "empty" | "unresolved_macro" | "embedded" | "invalid_format" | "too_long" | "zero";
 
-const META_ID = /^[0-9]{10,20}$/;
+const META_ID = /^[1-9][0-9]{9,19}$/;
 /** `{{ad.id}}` as written, or URL-encoded once or twice (`%7B%7B`, `%257B%257B`). */
 const MACRO = /\{\{|\}\}|%7B%7B|%7D%7D|%257B%257B|%257D%257D/i;
 /** A run of at least ten digits: an id-looking number inside other text. */
@@ -13,8 +13,9 @@ const DIGIT_RUN = /[0-9]{10,}/;
 
 export function checkMetaId(v: string | null | undefined): { ok: true; id: string } | { ok: false; reason: IdReject } {
   if (v === null || v === undefined || v === "") return { ok: false, reason: "empty" };
-  if (META_ID.test(v)) return /^0+$/.test(v) ? { ok: false, reason: "zero" } : { ok: true, id: v };
+  if (META_ID.test(v)) return { ok: true, id: v };
   if (MACRO.test(v)) return { ok: false, reason: "unresolved_macro" };
+  // all digits but not an id: all zeros, too long, or too short / a leading zero
   if (/^[0-9]+$/.test(v)) return /^0+$/.test(v) ? { ok: false, reason: "zero" } : v.length > 20 ? { ok: false, reason: "too_long" } : { ok: false, reason: "invalid_format" };
   if (DIGIT_RUN.test(v)) return { ok: false, reason: "embedded" };
   return { ok: false, reason: "invalid_format" };

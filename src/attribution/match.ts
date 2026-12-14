@@ -1,6 +1,6 @@
 import type { Db } from "@/lib/db";
 import { audit } from "@/domain/audit";
-import { localDate } from "@/domain/slots";
+import { localDate, tzOffsetMs } from "@/domain/slots";
 import { UserError } from "@/lib/errors";
 import { AuthError, type Role } from "@/server/auth";
 import type { RouteKey } from "@/pos/route";
@@ -22,7 +22,7 @@ export const MATCH_RULE_VERSION = 1;
 export const META_SOURCES: string[] = ["facebook", "fb", "instagram", "ig", "meta", "messenger", "an"];
 
 export type MatchState = "matched" | "partial_level" | "post_only" | "non_meta" | "unattributed" | "unknown_ad" | "conflict" | "not_a_purchase" | "route_disabled" | "needs_brand";
-export type MatchReason = "no_evidence" | "unresolved_macro" | "invalid_format" | "wrong_account" | "hierarchy_mismatch" | "ad_not_delivering" | "ids_disagree" | "not_in_mirror" | "owner" | null;
+export type MatchReason = "no_evidence" | "unresolved_macro" | "invalid_format" | "wrong_account" | "hierarchy_mismatch" | "ad_not_delivering" | "ids_disagree" | "not_in_mirror" | "insights_not_synced" | "owner" | null;
 export type MatchMethod = "native_ad_id" | "utm_content" | "both_agree" | "owner_correction";
 
 export interface MatchDecision {
@@ -76,11 +76,20 @@ interface Resolution {
 }
 const UNRESOLVED: Resolution = { creativeMetaId: null, assetId: null, audienceKey: null, basis: null };
 
-async function loadOrder(tx: Db, orderId: string): Promise<OrderForMatch | undefined> {
-  const [o] = await tx<OrderForMatch[]>`
-    select id, brand_id, connection_id, order_kind, brand_state, route_key, placed_at, first_seen_at,
-      ev_ad_id, ev_utm_source, ev_utm_campaign, ev_utm_term, ev_utm_content, ev_post_id
-    from pos_orders where id = ${orderId}`;
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/** The order; with `brandId`, only when it belongs to that brand (an order of any other brand reads as none). */
+async function loadOrder(tx: Db, orderId: string, brandId?: string): Promise<OrderForMatch | undefined> {
+  if (!UUID.test(orderId) || (brandId !== undefined && !UUID.test(brandId))) return undefined;
+  const [o] = brandId === undefined
+    ? await tx<OrderForMatch[]>`
+      select id, brand_id, connection_id, order_kind, brand_state, route_key, placed_at, first_seen_at,
+        ev_ad_id, ev_utm_source, ev_utm_campaign, ev_utm_term, ev_utm_content, ev_post_id
+      from pos_orders where id = ${orderId}`
+    : await tx<OrderForMatch[]>`
+      select id, brand_id, connection_id, order_kind, brand_state, route_key, placed_at, first_seen_at,
+        ev_ad_id, ev_utm_source, ev_utm_campaign, ev_utm_term, ev_utm_content, ev_post_id
+      from pos_orders where id = ${orderId} and brand_id = ${brandId}`;
   return o;
 }
 
@@ -92,7 +101,7 @@ async function lockMatch(tx: Db, orderId: string): Promise<void> {
 /** Every evidence value the order ever carried under an ad-id field, first value first. */
 async function adIdEvidence(tx: Db, o: OrderForMatch): Promise<Array<{ field: string; value: string }>> {
   const rows = await tx<{ field: string; value: string }[]>`
-    select field, value from pos_order_evidence where order_id = ${o.id} and field = any(${[...AD_ID_FIELDS]}) order by seen_at, field, value`;
+    select field, value from pos_order_evidence where order_id = ${o.id} and brand_id = ${o.brand_id} and field = any(${[...AD_ID_FIELDS]}) order by seen_at, field, value`;
   const out: Array<{ field: string; value: string }> = [];
   if (o.ev_ad_id !== null) out.push({ field: "ad_id", value: o.ev_ad_id });
   if (o.ev_utm_content !== null) out.push({ field: "p_utm_content", value: o.ev_utm_content });
@@ -139,21 +148,55 @@ async function scopedParent(tx: Db, o: OrderForMatch, level: "campaign" | "adset
   return r ?? null;
 }
 
-/** Whether the ad had an impression in the 28 account-local days up to the order's day. */
-async function delivered(tx: Db, o: OrderForMatch, account: string, adMetaId: string): Promise<boolean> {
+/**
+ * Whether the ad had an impression in the 28 account-local days up to the order's day: `yes`; `no`; or `not_synced` when
+ * there was none and the order's own day is not known yet (no insights row for the ad that day, and the account's last
+ * successful insights sync ended before that day did). A synced day with a row of zero impressions is a final `no`.
+ */
+async function delivered(tx: Db, o: OrderForMatch, account: string, adMetaId: string): Promise<"yes" | "no" | "not_synced"> {
   const [a] = await tx<{ tz: string | null }[]>`
     select ma.timezone_name as tz from asset_grants g join meta_assets ma on ma.id = g.asset_id
     where g.brand_id = ${o.brand_id} and g.kind = 'ad_account' and g.meta_id = ${account} order by g.created_at desc limit 1`;
+  const at = o.placed_at ?? o.first_seen_at;
+  let tz = a?.tz ?? FALLBACK_TZ;
   let day: string;
   try {
-    day = localDate(a?.tz ?? FALLBACK_TZ, o.placed_at ?? o.first_seen_at);
+    day = localDate(tz, at);
   } catch {
-    day = localDate(FALLBACK_TZ, o.placed_at ?? o.first_seen_at);
+    tz = FALLBACK_TZ;
+    day = localDate(tz, at);
   }
+  const [r] = await tx<{ ok: boolean; day_row: boolean }[]>`
+    select
+      exists (select 1 from insights_daily
+        where brand_id = ${o.brand_id} and ad_account_meta_id = ${account} and level = 'ad' and object_meta_id = ${adMetaId}
+          and date between (${day}::date - ${DELIVERY_DAYS - 1}::int) and ${day}::date and coalesce(impressions, 0) > 0) as ok,
+      exists (select 1 from insights_daily
+        where brand_id = ${o.brand_id} and ad_account_meta_id = ${account} and level = 'ad' and object_meta_id = ${adMetaId} and date = ${day}::date) as day_row`;
+  if (r.ok) return "yes";
+  if (r.day_row) return "no";
+  // the instant the order's account-local day ended
+  const [y, m, d] = day.split("-").map(Number);
+  const nextMidnight = new Date(Date.UTC(y, m - 1, d + 1));
+  const dayEnd = new Date(nextMidnight.getTime() - tzOffsetMs(tz, nextMidnight));
+  const [s] = await tx<{ ok: boolean }[]>`
+    select exists (select 1 from sync_state where brand_id = ${o.brand_id} and ad_account_meta_id = ${account} and kind = 'insights'
+      and last_success_at >= ${dayEnd}) as ok`;
+  return s.ok ? "no" : "not_synced";
+}
+
+/**
+ * Whether a post is the brand's own: on one of the brand's Pages (`<page id>_<post id>`), or the story of one of the brand's
+ * creatives (the library, or the dated creative history). A post of another brand, or one nobody here knows, earns nothing.
+ */
+async function postOfBrand(tx: Db, o: OrderForMatch, postId: string): Promise<boolean> {
+  const page = postId.includes("_") ? postId.split("_")[0] : null;
   const [r] = await tx<{ ok: boolean }[]>`
-    select exists (select 1 from insights_daily
-      where brand_id = ${o.brand_id} and ad_account_meta_id = ${account} and level = 'ad' and object_meta_id = ${adMetaId}
-        and date between (${day}::date - ${DELIVERY_DAYS - 1}::int) and ${day}::date and coalesce(impressions, 0) > 0) as ok`;
+    select (
+      (${page}::text is not null and exists (select 1 from asset_grants where brand_id = ${o.brand_id} and kind = 'page' and meta_id = ${page}::text))
+      or exists (select 1 from library_creatives where brand_id = ${o.brand_id} and object_story_id = ${postId})
+      or exists (select 1 from attr_ad_creative_history where brand_id = ${o.brand_id} and object_story_id = ${postId})
+    ) as ok`;
   return r.ok;
 }
 
@@ -207,9 +250,16 @@ async function decide(tx: Db, o: OrderForMatch, opts: { treatRouteAs?: "provisio
       return out({ level: "adset", state: "partial_level", reason: null, provisional, adAccountMetaId: adset.account, adsetMetaId: term.id, campaignMetaId: adset.campaign });
     }
     const campaign = camp.ok ? await scopedParent(tx, o, "campaign", camp.id) : null;
+    if (campaign && camp.ok && term.ok) {
+      // the order names an ad set this brand's shop cannot vouch for, beside this brand's campaign: never campaign credit
+      const [elsewhere] = await tx`select 1 from meta_objects where level = 'adset' and meta_id = ${term.id} limit 1`;
+      return elsewhere
+        ? out({ level: "none", state: "conflict", reason: "hierarchy_mismatch", provisional })
+        : out({ level: "none", state: "unknown_ad", reason: "not_in_mirror", provisional });
+    }
     if (campaign && camp.ok) return out({ level: "campaign", state: "partial_level", reason: null, provisional, adAccountMetaId: campaign.account, campaignMetaId: camp.id });
     const post = checkPostId(o.ev_post_id);
-    if (post && eff.state === "verified") return out({ level: "post", state: "post_only", reason: null, provisional, postId: post });
+    if (post && eff.state === "verified" && (await postOfBrand(tx, o, post))) return out({ level: "post", state: "post_only", reason: null, provisional, postId: post });
     const source = o.ev_utm_source?.trim().toLowerCase() ?? "";
     if (o.route_key === "marketplace" || (source !== "" && !META_SOURCES.includes(source))) return out({ level: "non_meta", state: "non_meta", reason: null, provisional });
     return out({ level: "none", state: "unattributed", reason: rejected.length > 0 ? storedReason(rejected[0].reason) : "no_evidence", provisional });
@@ -232,7 +282,10 @@ async function decide(tx: Db, o: OrderForMatch, opts: { treatRouteAs?: "provisio
   const term = checkMetaId(o.ev_utm_term);
   if ((camp.ok && ad.campaign !== null && camp.id !== ad.campaign) || (term.ok && ad.adset !== null && term.id !== ad.adset))
     return out({ level: "none", state: "conflict", reason: "hierarchy_mismatch", provisional });
-  if (!(await delivered(tx, o, ad.account, adMetaId))) return out({ level: "none", state: "conflict", reason: "ad_not_delivering", provisional });
+  const delivery = await delivered(tx, o, ad.account, adMetaId);
+  // not synced yet: provisional, retried like an unknown ad after the next sync (the reconcile re-queues `unknown_ad`)
+  if (delivery === "not_synced") return out({ level: "none", state: "unknown_ad", reason: "insights_not_synced", provisional });
+  if (delivery === "no") return out({ level: "none", state: "conflict", reason: "ad_not_delivering", provisional });
 
   const fields = carriedBy.get(adMetaId) ?? new Set<string>();
   const method: MatchMethod = fields.has("ad_id") && fields.has("p_utm_content") ? "both_agree" : fields.has("ad_id") ? "native_ad_id" : "utm_content";
@@ -289,11 +342,11 @@ const CHANGE_KEYS = ["level", "state", "reason", "ad_account_meta_id", "campaign
 const RECORD_KEYS = ["method", "resolved_basis"] as const;
 const differs = (a: Row, b: Row, keys: readonly (keyof Row)[]) => keys.some((k) => (a[k] ?? null) !== (b[k] ?? null));
 
-async function currentMatch(tx: Db, orderId: string): Promise<StoredMatch | undefined> {
+async function currentMatch(tx: Db, orderId: string, brandId: string): Promise<StoredMatch | undefined> {
   const [m] = await tx<StoredMatch[]>`
     select id, level, state, reason, ad_account_meta_id, campaign_meta_id, adset_meta_id, ad_meta_id, post_id, creative_meta_id, asset_id::text as asset_id,
       audience_key, resolved_basis, method, rule_version, route_config_version, provisional
-    from pos_order_matches where order_id = ${orderId} and is_current for update`;
+    from pos_order_matches where order_id = ${orderId} and brand_id = ${brandId} and is_current for update`;
   return m;
 }
 
@@ -307,6 +360,25 @@ async function insertCurrent(tx: Db, o: OrderForMatch, cur: StoredMatch | undefi
       ${now}, ${decidedBy})`;
 }
 
+/** Whether an order may earn credit at all: a sale, its brand settled, its route not disabled. */
+async function creditable(tx: Db, o: OrderForMatch): Promise<boolean> {
+  if (o.brand_state !== "ok" || o.order_kind !== "sale") return false;
+  return (await routeConfig(tx, o.connection_id, o.route_key)).state !== "disabled";
+}
+
+/**
+ * An owner's correction stands while the order may still earn credit and the ad chosen still belongs to the order's CURRENT
+ * brand and an account mapped to its shop. Otherwise (a return, an order moved to another brand, a route switched off) the
+ * order is decided again; the correction stays in the trail.
+ */
+async function correctionStands(tx: Db, o: OrderForMatch, cur: StoredMatch): Promise<boolean> {
+  if (!(await creditable(tx, o))) return false;
+  if (cur.level !== "ad") return cur.ad_meta_id === null && cur.ad_account_meta_id === null;
+  if (cur.ad_meta_id === null) return false;
+  const ad = await scopedAd(tx, o, cur.ad_meta_id);
+  return ad !== null && ad.account === cur.ad_account_meta_id;
+}
+
 /**
  * Decides one order again and records the attempt when anything differs from the current row, or when the current row was
  * made under another rule or route version (`inserted`); `changed` only when what totals depend on differs. Nothing
@@ -318,8 +390,8 @@ export async function rematchOrder(tx: Db, orderId: string, now: Date, o: { rule
   await lockMatch(tx, orderId);
   const order = await loadOrder(tx, orderId);
   if (!order) throw new UserError("That order is not in the ledger.");
-  const cur = await currentMatch(tx, orderId);
-  if (cur?.method === "owner_correction") return { changed: false, inserted: false, state: cur.state };
+  const cur = await currentMatch(tx, orderId, order.brand_id);
+  if (cur?.method === "owner_correction" && (await correctionStands(tx, order, cur))) return { changed: false, inserted: false, state: cur.state };
   const { decision, configVersion, resolution } = await decide(tx, order, {});
   const next = rowOf(decision, resolution);
   const changed = !cur || differs(cur, next, CHANGE_KEYS);
@@ -332,15 +404,28 @@ export async function rematchOrder(tx: Db, orderId: string, now: Date, o: { rule
 /**
  * The owner settles an order (the drawer): one of the ads the order itself carries, or "no ad earned it". Writes a new
  * current match with method `owner_correction` and an audit row `attribution.corrected`. An ad the order carries no
- * evidence for is refused, and so is one outside the order's brand or the ad accounts mapped to its shop.
+ * evidence for is refused, and so is one outside the order's brand or the ad accounts mapped to its shop, and so is any
+ * order that cannot earn credit (not a sale, brand not settled, route disabled).
+ *
+ * `brandId` is the brand the actor's role was computed for (controller ruling T9-R4): every read names it, and an order
+ * of any other brand reads as not found. Callers run this inside that brand's scope (`withBrandScope([brandId], ...)`).
  */
-export async function correctMatch(tx: Db, orderId: string, choice: { adMetaId: string } | "unattributed", actor: { id: string; role: Role }, now: Date): Promise<void> {
+export async function correctMatch(
+  tx: Db,
+  brandId: string,
+  orderId: string,
+  choice: { adMetaId: string } | "unattributed",
+  actor: { id: string; role: Role },
+  now: Date,
+): Promise<void> {
   if (actor.role !== "owner") throw new AuthError("Only the owner can settle which ad an order is matched to", 403);
+  if (!UUID.test(orderId)) throw new UserError("That order is not in the ledger.");
   await lockMatch(tx, orderId);
-  const order = await loadOrder(tx, orderId);
+  const order = await loadOrder(tx, orderId, brandId);
   if (!order) throw new UserError("That order is not in the ledger.");
+  if (!(await creditable(tx, order))) throw new UserError("This order cannot be matched to an ad.");
   const candidates = candidatesOf(await adIdEvidence(tx, order));
-  const cur = await currentMatch(tx, orderId);
+  const cur = await currentMatch(tx, orderId, order.brand_id);
   let row: Row;
   if (choice === "unattributed") {
     row = rowOf({ ...blank(candidates), level: "none", state: "unattributed", reason: "owner", method: "owner_correction", provisional: false }, UNRESOLVED);
@@ -357,7 +442,7 @@ export async function correctMatch(tx: Db, orderId: string, choice: { adMetaId: 
   }
   const { configVersion } = await routeConfig(tx, order.connection_id, order.route_key);
   await insertCurrent(tx, order, cur, row, MATCH_RULE_VERSION, configVersion, now, `user:${actor.id}`);
-  const [b] = await tx<{ tenant_id: string }[]>`select tenant_id from brands where id = ${order.brand_id}`;
+  const [b] = await tx<{ tenant_id: string }[]>`select tenant_id from brands where id = ${brandId}`;
   await audit(tx, {
     brandId: order.brand_id, tenantId: b?.tenant_id ?? null, actor: `user:${actor.id}`, action: "attribution.corrected", target: orderId,
     detail: { choice: choice === "unattributed" ? "unattributed" : choice.adMetaId, previousState: cur?.state ?? null },
