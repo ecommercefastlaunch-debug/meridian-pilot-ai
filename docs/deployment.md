@@ -214,3 +214,13 @@ Demo fixtures cost nothing. Ad spend is separate and controlled by the envelopes
 - A read job that crashes the worker process is reclaimed when its lease expires and run again, about every 15 minutes, with no limit on attempts, until someone notices (the reclaim does not count `max_attempts`).
 - Nothing has run against the real Meta API, Google Drive API or the Claude API with a production key; the staging verification script is the first live check of each.
 - The chat connector has been tested with the protocol's JSON-RPC messages and the OAuth flow in automated tests, not yet from Claude itself. The first live check above is the way to find differences between the documentation and real responses.
+
+## CI
+
+`.github/workflows/ci.yml` runs on every push to `main` and on pull requests. The unit and integration tests run in
+5 parallel jobs, each with its own Postgres; `scripts/ci-shard.mjs` splits the test files between them by the seconds
+each file took on GitHub (`tests/ci-timings.json`, longest first, each into the job with the least time so far). A new
+test file not in that table gets the median and is always run; the `typecheck` job checks that every test file is in
+exactly one job. The build and the browser tests run in their own job at the same time. The job named `test` passes
+only when all of them did. To rebalance after the suite changes, save a CI run's log and run
+`node scripts/ci-shard.mjs --from-log <file>`.

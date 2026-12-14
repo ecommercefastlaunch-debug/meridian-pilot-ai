@@ -4,10 +4,32 @@ on:
     branches: [main]
   pull_request:
 
+# The unit and integration tests run in 5 parallel jobs, each with its own Postgres, split by
+# scripts/ci-shard.mjs from the per-file times in tests/ci-timings.json. The build and the browser
+# tests run in their own job at the same time. The job named "test" passes only if all of them did.
 jobs:
-  test:
+  typecheck:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run typecheck
+      - name: Every test file is in exactly one unit job
+        run: node scripts/ci-shard.mjs --check 5
+
+  unit:
+    name: unit (${{ matrix.shard }}/5)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5]
     services:
       postgres:
         image: postgres:17
@@ -20,7 +42,6 @@ jobs:
     env:
       CI: "1"
       TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/meta_ads_autopilot_test
-      E2E_DATABASE_URL: postgres://postgres:postgres@localhost:5432/meta_ads_autopilot_e2e
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -32,9 +53,34 @@ jobs:
       - name: Create test database
         run: psql postgres://postgres:postgres@localhost:5432/postgres -c "create database meta_ads_autopilot_test"
       - run: npm ci
-      - run: npm run typecheck
-      - name: Unit and integration tests
-        run: npm test
+      - name: Unit and integration tests (job ${{ matrix.shard }} of 5)
+        run: npx vitest run $(node scripts/ci-shard.mjs ${{ matrix.shard }} 5)
+
+  browser:
+    name: build and browser tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      CI: "1"
+      E2E_DATABASE_URL: postgres://postgres:postgres@localhost:5432/meta_ads_autopilot_e2e
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - name: Install ffmpeg
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
+      - run: npm ci
       - name: Production build
         run: npm run build
         env:
@@ -49,3 +95,13 @@ jobs:
           name: playwright-report
           path: test-results/
           retention-days: 7
+
+  test:
+    needs: [typecheck, unit, browser]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: All checks passed
+        run: |
+          echo "typecheck: ${{ needs.typecheck.result }}, unit: ${{ needs.unit.result }}, browser: ${{ needs.browser.result }}"
+          test "${{ needs.typecheck.result }}" = success && test "${{ needs.unit.result }}" = success && test "${{ needs.browser.result }}" = success
