@@ -164,7 +164,27 @@ describe("per-account test amount and reserve", () => {
     expect((await db().unsafe<{ n: number }[]>(REVALIDATED))[0].n).toBe(1);
     expect((await db().unsafe<{ present: boolean }[]>(RECORDS))[0].present).toBe(true);
     class Rollback extends Error {}
+    // M3 / F23: with history the rollback refuses and changes nothing; the cases below run it on a database without any
+    // (inside a transaction that is rolled back)
+    const noHistory = (tx: { unsafe: (q: string) => Promise<unknown> }) =>
+      tx.unsafe("delete from increase_records; update discovery_tests set state = 'testing' where state in ('scheduled', 'unknown')");
+    // one increase record on file (seeded, removed after): the rollback refuses
+    await seed.adset("as_rb_0014", "c_rb_0014", "Rollback guard", PHP(300));
+    const { proposalId: rbProposal } = await seed.increase({ adset: "as_rb_0014", previous: PHP(300), next: PHP(450), effectiveAt: at(D, "10:00"),
+      baseline: { from: "2026-12-01", to: "2026-12-03", spend: PHP(900), purchases: 3 } });
+    try {
+      await expect(db().begin(async (tx) => {
+        await tx.unsafe(down);
+      })).rejects.toThrow("Increase records exist, or a test is scheduled or unknown; this rollback would lose them. Keep migration 0014.");
+    } finally {
+      await db()`delete from increase_records where proposal_id = ${rbProposal}`;
+    }
+    expect((await db().unsafe<{ n: number }[]>(COLS))[0].n).toBe(2);
+    expect((await db().unsafe<{ present: boolean }[]>(RECORDS))[0].present).toBe(true);
+    const head = (await readFile(path.join(MIGRATIONS, "rollback", "0014_down.sql"), "utf8")).split("begin;")[0];
+    expect(head).toContain("0017_down.sql, then 0016_down.sql, then 0015_down.sql, then this file");
     await expect(db().begin(async (tx) => {
+      await noHistory(tx);
       await tx.unsafe(down);
       expect((await tx.unsafe<{ n: number }[]>(COLS))[0].n).toBe(0);
       expect((await tx.unsafe<{ n: number }[]>(ITEM))[0].n).toBe(0);
@@ -185,6 +205,7 @@ describe("per-account test amount and reserve", () => {
     const settingsAfterDown = async () => {
       let out: Array<{ t: string | null; r: string }> = [];
       await expect(db().begin(async (tx) => {
+        await noHistory(tx);
         await tx.unsafe(down);
         out = await settings(tx as never);
         throw new Rollback();

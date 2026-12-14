@@ -73,8 +73,11 @@ export interface DecisionRow {
   created_at: Date;
 }
 
-/** Upsert by (brand, key): the same decision recorded twice stays one row. */
-export async function recordDecision(db: Db, d: DecisionInput): Promise<DecisionRow> {
+/**
+ * Upsert by (brand, key): the same decision recorded twice stays one row. `notion: false` keeps a record-only row (a hold, an
+ * omitted move, a day with no plan, src/cycle/records.ts) out of the one-by-one Notion entries: the day entry carries their counts.
+ */
+export async function recordDecision(db: Db, d: DecisionInput, opts: { notion?: boolean } = {}): Promise<DecisionRow> {
   const j = (v: unknown) => db.json(jsonSafe(v ?? null) as never);
   const [row] = await db<DecisionRow[]>`
     insert into autopilot_decisions (brand_id, key, kind, ad_account_meta_id, campaign_meta_id, adset_meta_id, ad_meta_id, post_id, test_id, hypothesis, rationale, evidence, baseline,
@@ -85,7 +88,7 @@ export async function recordDecision(db: Db, d: DecisionInput): Promise<Decision
       ${d.status ?? "planned"}, ${d.statusReason ?? null}, ${d.proposalId ?? null}, ${d.nextEvaluationAt ?? null}, ${d.nextEvaluationAt ? "pending" : null}, ${await clockOf(db, d.createdAt)})
     on conflict (brand_id, key) do update set status = excluded.status, status_reason = excluded.status_reason, evidence = excluded.evidence, proposal_id = coalesce(excluded.proposal_id, autopilot_decisions.proposal_id)
     returning *`;
-  await queueNotion(db, d.brandId, "decisions", `decision:${row.id}`, decisionPayload(row));
+  if (opts.notion !== false) await queueNotion(db, d.brandId, "decisions", `decision:${row.id}`, decisionPayload(row));
   return row;
 }
 
@@ -96,8 +99,13 @@ export async function recordOutcome(db: Db, brandId: string, decisionId: string,
   return row;
 }
 
+/**
+ * The latest decisions, the lessons the planner and the chat read. Records of decisions that did not run (keys `cycle-…`:
+ * holds, omitted and refused moves, actions not run, tests judged or retired, days with no plan) are left out, so a day of
+ * holds never pushes real lessons out. A change that ran (`cycle:<action id>`) is kept.
+ */
 export async function recentDecisions(db: Db, brandId: string, limit = 10): Promise<DecisionRow[]> {
-  return db<DecisionRow[]>`select * from autopilot_decisions where brand_id = ${brandId} order by created_at desc, id desc limit ${limit}`;
+  return db<DecisionRow[]>`select * from autopilot_decisions where brand_id = ${brandId} and key not like 'cycle-%' order by created_at desc, id desc limit ${limit}`;
 }
 
 /** The Notion entry for a decision. Aggregates only: windows, budgets and figures, never customer-level data. */

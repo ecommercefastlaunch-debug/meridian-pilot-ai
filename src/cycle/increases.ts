@@ -6,7 +6,9 @@ import type { ProposalRow } from "@/domain/proposals";
 import { adsetWindow } from "@/autopilot/loop";
 import { assessIncrease, BASELINE_DAYS, CurrencyError, currentEconomics, economicsVersion, thresholds, type AssessWindow, type FailedCheck, type IncreaseAssessment, type Thresholds } from "@/autopilot/economics";
 import { getSettings } from "@/autopilot/settings";
+import { ACTIVITY_CHECKED, coverage as activityCoverage, SNAPSHOTS_ONLY } from "@/domain/activity";
 import type { PlanActionRow } from "./plans";
+import { coverageGap, dayLabelShort, measurementEnd, outsideEditReason, pendingOutsideEdits, SETTLE_MS } from "./outside-edits";
 
 /**
  * The increase record (decision 5): one typed row per confirmed budget increase, so it can be reviewed and, when it lost
@@ -31,6 +33,10 @@ const REFETCH_DAYS = 7;
 const DAY_MS = 86_400_000;
 
 export type IncreaseStatus = "unresolved" | "passed" | "held" | "reversed" | "expired";
+/** How a review checked for edits made outside Ads Pilot (D11): the activity log, or snapshots only. Null: not reviewed that far. */
+export type EditsChecked = "activity" | "snapshots";
+/** The label a stored result carries for how its edits were checked; null when the record does not say. */
+export const editsLabel = (e: EditsChecked | null | undefined): string | null => (e === "activity" ? ACTIVITY_CHECKED : e === "snapshots" ? SNAPSHOTS_ONLY : null);
 
 export interface IncreaseRecord {
   id: string;
@@ -66,6 +72,7 @@ export interface IncreaseRecord {
   assessment: IncreaseAssessment | null;
   resolvedAt: Date | null;
   createdAt: Date;
+  editsChecked: EditsChecked | null;
 }
 
 export const OUTSIDE_EDIT = "Its budget was changed after this increase, so it is not measured or reversed";
@@ -118,7 +125,7 @@ export function reviewSchedule(tz: string, effectiveAt: Date, lagHours: number, 
   return { reviewFrom, reviewTo, reviewDueAt, horizonEndsAt: new Date(reviewDueAt.getTime() + horizonDays * DAY_MS) };
 }
 
-const daysOf = (from: string, to: string): string[] => {
+export const daysOf = (from: string, to: string): string[] => {
   const out: string[] = [];
   for (let d = from; d <= to; d = addDaysLocal(d, 1)) out.push(d);
   return out;
@@ -153,6 +160,7 @@ function toRecord(r: any): IncreaseRecord {
     baselineSpendMinor: bigOrNull(r.baseline_spend_minor), baselinePurchases: r.baseline_purchases, baselineValueMinor: bigOrNull(r.baseline_value_minor),
     reviewFrom: ymd(r.review_from)!, reviewTo: ymd(r.review_to)!, reviewDueAt: new Date(r.review_due_at), horizonEndsAt: new Date(r.horizon_ends_at), status: r.status,
     statusReason: r.status_reason, assessment: assessmentIn(r.assessment), resolvedAt: r.resolved_at ? new Date(r.resolved_at) : null, createdAt: new Date(r.created_at),
+    editsChecked: r.edits_checked === "activity" || r.edits_checked === "snapshots" ? r.edits_checked : null,
   };
 }
 /* eslint-enable @typescript-eslint/no-explicit-any */
@@ -182,15 +190,23 @@ export async function dayCoverage(tx: Db, adAccountId: string, adsetMetaId: stri
     where ad_account_meta_id = ${adAccountId} and level = 'adset' and object_meta_id = ${adsetMetaId} and date between ${from}::date and ${to}::date
     group by date`).map((r) => [r.d, new Date(r.fetched)]));
   const [s] = await tx<{ at: Date | null }[]>`select max(last_success_at) as at from sync_state where ad_account_meta_id = ${adAccountId} and kind = 'insights'`;
-  const synced = s?.at ? new Date(s.at) : null;
-  const missing = days.filter((d) => {
+  const missing = uncoveredDays(tz, days, rows, s?.at ? new Date(s.at) : null, lagHours);
+  return { covered: missing.length === 0, missing };
+}
+
+/**
+ * The coverage rule itself (one copy, used by `dayCoverage` and the numbers reader): of `days`, those not known. A day is
+ * known when its rows' oldest fetch (`fetched`) is at or after the day matured, or it has no rows and the last successful
+ * insights sync (`synced`) finished at or after it matured and within the sync's refetch window.
+ */
+export function uncoveredDays(tz: string, days: string[], fetched: Map<string, Date>, synced: Date | null, lagHours: number): string[] {
+  return days.filter((d) => {
     const mature = matureAt(tz, d, lagHours);
-    const fetched = rows.get(d);
-    if (fetched) return fetched < mature;
+    const f = fetched.get(d);
+    if (f) return f < mature;
     const end = localMidnight(tz, addDaysLocal(d, 1));
     return !(synced && synced >= mature && synced.getTime() <= end.getTime() + REFETCH_DAYS * DAY_MS);
   });
-  return { covered: missing.length === 0, missing };
 }
 
 /**
@@ -391,7 +407,7 @@ export async function adoptLegacyIncreases(tx: Db, brandId: string, now: Date): 
     }
     if (!p || before === null) continue;
     const [d] = await tx<{ kind: string; old_value: unknown; baseline: unknown }[]>`
-      select kind, old_value, baseline from autopilot_decisions where brand_id = ${brandId} and proposal_id = ${p.id} order by created_at desc, id desc limit 1`;
+      select kind, old_value, baseline from autopilot_decisions where brand_id = ${brandId} and proposal_id = ${p.id} and key not like 'cycle-%' order by created_at desc, id desc limit 1`;
     const old = readBudgetMinor(d?.old_value);
     if (old === null || old !== before) continue;
     const next = readBudgetMinor(p.params.new_daily_budget_minor);
@@ -415,6 +431,29 @@ export async function adoptLegacyIncreases(tx: Db, brandId: string, now: Date): 
 
 // ------------------------------------------------------------------------------------------ the review
 
+/** The hold and Campaigns line of an increase whose review is due and waits on coverage of the activity log. */
+export const waitingGap = (days: string[]): string => `Waiting: edits outside Ads Pilot could not be checked for ${days.map(dayLabelShort).join(", ")}`;
+
+/**
+ * The dates the activity log could not be checked for, for an unresolved increase whose review is due at `now`: the review
+ * waits on them (and expires at its horizon if they stay unchecked). Null when its review is not due yet or coverage is not
+ * incomplete (complete, or not available: then the review runs on snapshots).
+ */
+export async function waitingOnEdits(tx: Db, r: { brandId: string; adAccountMetaId: string; effectiveAt: Date; accountTimezone: string; reviewTo: string; reviewDueAt: Date }, now: Date): Promise<string[] | null> {
+  if (now < r.reviewDueAt) return null;
+  const ac = await activityCoverage(tx, r.brandId, r.adAccountMetaId, r.effectiveAt, measurementEnd(r.accountTimezone, r.reviewTo));
+  return ac.state === "incomplete" ? ac.missingDates : null;
+}
+
+/** One warning per record when it expires because edits outside Ads Pilot could not be checked. */
+async function uncheckedAlert(tx: Db, r: IncreaseRecord, reason: string): Promise<void> {
+  await raiseAlert(tx, {
+    brandId: r.brandId, severity: "warning", kind: "cycle_increase_unchecked", title: "An increase could not be reviewed: edits outside Ads Pilot could not be checked",
+    body: `${reason}. The increase is not measured, and Ads Pilot will not raise this budget again automatically.`,
+    dedupeKey: `cycle_increase_unchecked:${r.id}`, adAccountMetaId: r.adAccountMetaId, targetMetaId: r.budgetOwnerMetaId, link: "/autopilot", evidence: { recordId: r.id },
+  });
+}
+
 /** Checks that only say "not enough evidence yet": the record waits for them, until its horizon. */
 const WAITING: FailedCheck[] = ["immature", "coverage", "window", "no_spend_delta", "min_evidence"];
 
@@ -430,9 +469,9 @@ export async function reviewIncreases(tx: Db, brandId: string, now: Date): Promi
   if (open.length === 0) return [];
   const s = await getSettings(tx, brandId);
   const out: Array<{ id: string; status: IncreaseStatus; reason: string }> = [];
-  const settle = async (r: IncreaseRecord, status: IncreaseStatus, reason: string, assessment: IncreaseAssessment | null) => {
+  const settle = async (r: IncreaseRecord, status: IncreaseStatus, reason: string, assessment: IncreaseAssessment | null, edits: EditsChecked | null = null) => {
     const [u] = await tx`update increase_records set status = ${status}, status_reason = ${reason}, resolved_at = ${now},
-        assessment = coalesce(${assessment ? tx.json(assessmentOut(assessment) as never) : null}, assessment)
+        assessment = coalesce(${assessment ? tx.json(assessmentOut(assessment) as never) : null}, assessment), edits_checked = coalesce(${edits}, edits_checked)
       where id = ${r.id} and status = 'unresolved' returning id`;
     if (u) out.push({ id: r.id, status, reason });
   };
@@ -447,6 +486,34 @@ export async function reviewIncreases(tx: Db, brandId: string, now: Date): Promi
     }
     // like for like: the purchase event the record was measured with must still be the goal
     if (r.attributionBasis !== null && r.attributionBasis.split(";")[0] !== eventPart(s.goalEvent)) { await settle(r, "held", EVENT_CHANGED, null); continue; }
+    // edits outside Ads Pilot over the increase and its review days (D11): complete -> judged, checked by the activity log;
+    // incomplete (a failed, throttled or partial read, a gap, or an unmatched edit not yet acted on) -> waits, then expires
+    // naming the dates; not available (refused, never read, or before the journal of our own writes) -> snapshots only
+    const reviewEnd = measurementEnd(r.accountTimezone, r.reviewTo);
+    const ac = await activityCoverage(tx, brandId, r.adAccountMetaId, r.effectiveAt, reviewEnd);
+    let edits: EditsChecked = "snapshots";
+    if (ac.state !== "not_available") {
+      // only entries inside the measurement window are waited for (an edit after the review days holds nothing of it)
+      const pending = ac.state === "complete" ? await pendingOutsideEdits(tx, brandId, r.adAccountMetaId, r.budgetOwnerMetaId, r.effectiveAt, reviewEnd, now) : [];
+      if (ac.state === "incomplete" || pending.length) {
+        if (now < r.horizonEndsAt) continue;
+        if (ac.state === "complete" && pending.length) {
+          // an outside edit was read but has not acted yet when the horizon ends: held for that edit (it was read), never expired
+          // as if the edits could not be checked; while every such entry is younger than 30 minutes (a provisional match) the
+          // record waits one more refresh
+          const settled = pending.find((p) => p.at.getTime() <= now.getTime() - SETTLE_MS);
+          if (!settled) continue;
+          await settle(r, "held", outsideEditReason(settled.kind, localDate(r.accountTimezone, settled.at)), null, "activity");
+          continue;
+        }
+        const reason = coverageGap(ac.state === "incomplete" ? ac.missingDates : []);
+        const before = out.length;
+        await settle(r, "expired", reason, null);
+        if (out.length > before) await uncheckedAlert(tx, r, reason);
+        continue;
+      }
+      edits = "activity";
+    }
     const lastMatured = lastMaturedDay(r.accountTimezone, now, s.conversionLagHours);
     const w = await adsetWindow(tx, r.adAccountMetaId, r.budgetOwnerMetaId, s.goalEvent, r.reviewFrom, r.reviewTo, lastMatured);
     const cov = await dayCoverage(tx, r.adAccountMetaId, r.budgetOwnerMetaId, r.reviewFrom, r.reviewTo, s.conversionLagHours);
@@ -467,11 +534,11 @@ export async function reviewIncreases(tx: Db, brandId: string, now: Date): Promi
       const reason = cov.missing.length
         ? `The review horizon ended before these days were confirmed: ${cov.missing.join(", ")}.`
         : "The review horizon ended without enough evidence, so it is held and not raised again.";
-      await settle(r, "expired", reason, a);
+      await settle(r, "expired", reason, a, edits);
       continue;
     }
-    if (a.verdict === "increase_allowed") { await settle(r, "passed", a.explanation, a); continue; }
-    await settle(r, "held", a.explanation, a);
+    if (a.verdict === "increase_allowed") { await settle(r, "passed", a.explanation, a, edits); continue; }
+    await settle(r, "held", a.explanation, a, edits);
   }
   return out;
 }

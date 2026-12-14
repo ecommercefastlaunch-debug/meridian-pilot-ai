@@ -12,6 +12,7 @@ import { decisionEvidence, type DecisionEvidence, type EvidenceMove } from "./ev
 import { calendarFrom, earliestStart, launchReason, maxCommitment, withCalendarSentence } from "./calendar";
 import { getSettings } from "@/autopilot/settings";
 import { expireStalePlans } from "./expire";
+import { recordNoon, safely, writeDaySheet } from "./records";
 import { cycleLock } from "./invalidate";
 import type { Caller } from "./runs";
 
@@ -266,6 +267,16 @@ export async function submitPlan(tx: Db, brandId: string, input: PlanSubmission,
 
   await audit(tx, { brandId, actor: `system:cycle:${caller}`, action: "cycle.plan_submitted", target: `plan:${plan.id}`, detail: {
     account: acct, cycleDate, status, actions: moves.length, rejected: rejected.length, projectedSpendMinor: projected.toString() } });
+  // the noon records (holds, omitted and refused moves) and the day sheet: records only, written after the plan is stored, never
+  // read to decide what runs; a failure raises an alert and the plan stands as stored (D3)
+  // even the policy version read runs inside the record's savepoint: its failure cannot fail the noon call
+  await safely(tx, brandId, `cycle-noon:${acct}:${cycleDate}`, async (sp) => {
+    const [pv] = auth?.policy_version_id ? await sp<{ version: number }[]>`select version from policy_versions where id = ${auth.policy_version_id}` : [];
+    await recordNoon(sp, brandId, acct, cycleDate, ev, moves.map((k) => k.move.moveId), rejected.map((r) => ({ moveId: r.move_id, reason: r.reason })), {
+      planId: plan.id, planVersion: plan.version, ...(auth ? { authorizationId: auth.id } : {}), ...(pv ? { policyVersion: pv.version } : {}), skillVersion: ev.skill.version,
+    }, now);
+  });
+  await safely(tx, brandId, `sheet:${cycleDate}`, async (sp) => { await writeDaySheet(sp, brandId, cycleDate, now); });
   return { plan, rejected };
 }
 
@@ -328,6 +339,8 @@ export async function publishPlans(tx: Db, brandId: string, now: Date, caller: C
   await tx`insert into cycle_summaries (brand_id, kind, cycle_date, body) values (${brandId}, 'evening', ${cycleDate}, ${tx.json(summary as never)})
     on conflict (brand_id, kind, cycle_date) do update set body = excluded.body, created_at = now()`;
   await audit(tx, { brandId, actor: `system:cycle:${caller}`, action: "cycle.plans_published", detail: { cycleDate, plans: published.map((p) => p.id), actions: total } });
+  // the 8 PM state (the veto deadline just set) on record; a failed write changes nothing that runs
+  await safely(tx, brandId, `sheet:${cycleDate}`, async (sp) => { await writeDaySheet(sp, brandId, cycleDate, now); });
   return published;
 }
 

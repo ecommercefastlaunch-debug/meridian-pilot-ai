@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { withSystem, type Db } from "@/lib/db";
 import { appNow } from "@/lib/clock";
+import { log } from "@/lib/log";
 import { adapterForConnection } from "@/meta";
 import { MetaApiError } from "@/meta/errors";
 import type { AssetKind, DiscoveredAsset, InsightRow, MetaAdapter, ObjectLevel } from "@/meta/types";
@@ -190,6 +191,12 @@ export async function syncStructure(brandId: string, adAccountId: string, factor
     await markError(brandId, adAccountId, "structure", err);
     throw err;
   }
+  // after every successful, complete structure sync (a scheduled refresh, "Refresh now", any job): the money a launch held
+  // while it may have been live is settled from what this sync saw (database only, never a write to Meta). Its own
+  // transactions: a failure there is logged and never fails the sync.
+  const { settleHeldLaunches } = await import("@/cycle/unknown-writes");
+  await settleHeldLaunches(brandId, adAccountId, await withSystem((tx) => appNow(tx))).catch((e) =>
+    log.warn("syncStructure: held launches not settled", { brandId, error: e instanceof Error ? e.message.slice(0, 200) : "unknown" }));
   return { objects, external };
 }
 

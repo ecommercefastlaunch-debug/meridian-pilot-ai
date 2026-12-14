@@ -1,7 +1,8 @@
 import { afterEach, beforeAll, describe, expect, it } from "vitest";
 import { db, DemoAdapter, sys } from "./helpers";
 import { grantScopes, organicBrand, secondPage } from "./organic-helpers";
-import { GraphAdapter, IG_MEDIA_FIELDS, metricValue, PUBLISHED_POST_FIELDS } from "@/meta/graph-adapter";
+import { GraphAdapter, IG_MEDIA_FIELDS, IG_MEDIA_SINGLE_FIELDS, metricValue, PUBLISHED_POST_FIELDS } from "@/meta/graph-adapter";
+import { PagingFault } from "@/meta/errors";
 import { GraphClient } from "@/meta/graph-client";
 import { ensureOrganicSource, storeOrganicPosts } from "@/library/organic";
 import type { OrganicFormat, OrganicPlatform } from "@/meta/types";
@@ -329,5 +330,80 @@ describe("the live single-post read: the Page token read keeps its own failure",
     expect(await withToken(() => new Response(JSON.stringify({}))).getPost("1000", "1000_1")).toMatchObject({ missing: "inaccessible" });
     // the token read answers: the post maps through the one shared mapping (a video with its video id)
     expect(await withToken(() => new Response(JSON.stringify({ access_token: "PAGE_TOKEN" }))).getPost("1000", "1000_1")).toMatchObject({ mediaType: "video", videoId: "77" });
+  });
+});
+
+describe("every older live listing: a next page without a cursor is a paging fault, never the end", () => {
+  /** Every list answer says there is more and gives no cursor; a Page token read gets a token. */
+  const seen: string[] = [];
+  const g = new GraphAdapter("TOKEN", undefined, async (u) => {
+    const url = new URL(String(u));
+    seen.push(url.pathname);
+    if (url.pathname === "/v27.0/1000" && url.searchParams.get("fields") === "access_token") return new Response(JSON.stringify({ access_token: "PAGE" }));
+    return new Response(JSON.stringify({ data: [{ id: "5", name: "Other", hash: "h", title: "t" }], paging: { next: "https://graph.facebook.com/v27.0/x?after=" } }));
+  });
+  const listings: Array<[string, () => Promise<unknown>]> = [
+    ["businesses", () => g.discoverAssets("business", null)],
+    ["my ad accounts", () => g.discoverAssets("ad_account", null)],
+    ["a business's owned ad accounts", () => g.discoverAssets("ad_account", null, "77")],
+    ["my Pages", () => g.discoverAssets("page", null)],
+    ["a business's owned Pages", () => g.discoverAssets("page", null, "77")],
+    ["datasets", () => g.discoverAssets("dataset", null, "act_1")],
+    ["lead forms", () => g.discoverAssets("lead_form", null, "1000")],
+    ["promotable Pages (identity check)", () => g.verifyIdentity("act_1", "999")],
+    ["structure", () => g.listObjects("act_1", "adset", null)],
+    ["the client-reference search", () => g.findByClientRef("act_1", "adset", "ref-missing")],
+    ["deduplicated reach", () => g.getWindowReach("act_1", "adset", "2026-12-01", "2026-12-07")],
+    ["ad history", () => g.listAdsHistory("act_1", null)],
+    ["creatives", () => g.listCreatives("act_1", null)],
+    ["images", () => g.listAdImages("act_1", null)],
+    ["videos", () => g.listAdVideos("act_1", null)],
+    ["promotable posts", () => g.listPagePosts("1000", null)],
+    ["custom audiences", () => g.listCustomAudiences("act_1", null)],
+    ["the audience client-reference search", () => g.findAudienceByClientRef("act_1", "ref-missing")],
+  ];
+  for (const [name, call] of listings) {
+    it(name, async () => {
+      await expect(call()).rejects.toBeInstanceOf(PagingFault);
+    });
+  }
+
+  it("the ad history does not mistake a paging fault for a refused filter (no second read without deleted ads)", async () => {
+    seen.length = 0;
+    await expect(g.listAdsHistory("act_1", null)).rejects.toBeInstanceOf(PagingFault);
+    expect(seen.filter((p) => p.endsWith("/ads"))).toHaveLength(1);
+  });
+
+  it("a page with neither next nor cursor is still the end", async () => {
+    const end = new GraphAdapter("TOKEN", undefined, async () => new Response(JSON.stringify({ data: [{ id: "5", name: "x" }] })));
+    expect((await end.listObjects("act_1", "campaign", null)).nextCursor).toBeNull();
+    expect((await end.discoverAssets("ad_account", null, "77")).nextCursor).toBe("client_ad_accounts|");
+    expect(await end.findByClientRef("act_1", "campaign", "nope")).toBeNull();
+  });
+});
+
+describe("the single Instagram media read reports Meta's own owner", () => {
+  it("asks for the owner on the single read only, and keeps ownerId as the account asked for", async () => {
+    const seen: URL[] = [];
+    const reply = (owner: unknown) => new GraphAdapter("TOKEN", undefined, async (u) => {
+      const url = new URL(String(u));
+      seen.push(url);
+      if (url.pathname === "/v27.0/1000") return new Response(JSON.stringify({ access_token: "PAGE" }));
+      return new Response(JSON.stringify({ id: "1790", media_type: "IMAGE", ...(owner === undefined ? {} : { owner }) }));
+    });
+    const m = await reply({ id: "1785" }).getInstagramMedia("1784", "1000", "1790");
+    expect(seen.at(-1)!.searchParams.get("fields")).toBe(IG_MEDIA_SINGLE_FIELDS);
+    expect(IG_MEDIA_SINGLE_FIELDS).toBe(`${IG_MEDIA_FIELDS},owner{id}`);
+    expect(IG_MEDIA_FIELDS).not.toContain("owner");
+    expect(m).toMatchObject({ sourceId: "1790", ownerId: "1784", metaOwnerId: "1785" });
+    expect(await reply(undefined).getInstagramMedia("1784", "1000", "1790")).toMatchObject({ ownerId: "1784", metaOwnerId: null });
+    expect(await reply({ id: { nested: true } }).getInstagramMedia("1784", "1000", "1790")).toMatchObject({ metaOwnerId: null });
+  });
+
+  it("the simulated twin returns it too", async () => {
+    expect(await demo().getInstagramMedia("demo_ig_rd", "demo_page_rd", "demo_ig_rd_reel_1")).toMatchObject({ ownerId: "demo_ig_rd", metaOwnerId: "demo_ig_rd" });
+    await DemoAdapter.humanEdit(db(), "demo_ig_rd_reel_1", { owner: "demo_ig_someone_else" });
+    expect(await demo().getInstagramMedia("demo_ig_rd", "demo_page_rd", "demo_ig_rd_reel_1")).toMatchObject({ ownerId: "demo_ig_rd", metaOwnerId: "demo_ig_someone_else" });
+    await db()`update demo_meta_state set data = data - 'owner' where meta_id = 'demo_ig_rd_reel_1' and kind = 'ig_media'`;
   });
 });

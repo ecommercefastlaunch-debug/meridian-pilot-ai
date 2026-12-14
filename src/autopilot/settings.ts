@@ -2,6 +2,7 @@ import type { Db } from "@/lib/db";
 import { formatMoney, minorUnitDigits } from "@/lib/money";
 import { audit } from "@/domain/audit";
 import { startEmergencyPause } from "@/domain/emergency";
+import { appNow } from "@/lib/clock";
 
 /**
  * Autopilot settings and its four controls.
@@ -23,6 +24,13 @@ export interface AutopilotSettings {
   campaignIds: string[];
   offerIds: string[];
   creativeSources: string[];
+  /**
+   * The owner's switch: act on Meta's activity log (holds, overrides, coverage). Off by default; while off the log is read and
+   * stored only, and reviews are checked by snapshots.
+   */
+  useActivityLog: boolean;
+  /** When the switch was last turned on (application clock); entries older than this never place a hold. Null while off. */
+  useActivityLogSince: Date | null;
   goalEvent: string;
   currency: string | null;
   dailyBudgetMinor: bigint | null;
@@ -54,6 +62,7 @@ export interface AutopilotSettings {
 
 interface Row {
   brand_id: string; status: AutopilotSettings["status"]; account_ids: string[]; campaign_ids: string[]; offer_ids: string[]; creative_sources: string[]; goal_event: string;
+  use_activity_log?: boolean | null; use_activity_log_since?: Date | null;
   currency: string | null; daily_budget_minor: bigint | null; reserve_minor: bigint; test_daily_minor: bigint | null; test_allocation_minor: bigint | null; test_max_days: number;
   test_max_spend_minor: bigint | null; min_purchases: number; conversion_lag_hours: number; review_horizon_days: number; scale_step_pct: number; scale_cooldown_hours: number;
   allow_reverse: boolean; markets: string[]; start_at: Date | null; stop_at: Date | null; suppress_tests_until: Date | null; suppress_reason: string | null;
@@ -66,6 +75,7 @@ const big = (v: bigint | null) => (v === null ? null : BigInt(v));
 function fromRow(r: Row): AutopilotSettings {
   return {
     brandId: r.brand_id, status: r.status, accountIds: r.account_ids, campaignIds: r.campaign_ids, offerIds: r.offer_ids, creativeSources: r.creative_sources, goalEvent: r.goal_event,
+    useActivityLog: r.use_activity_log === true, useActivityLogSince: r.use_activity_log === true ? r.use_activity_log_since ?? null : null,
     currency: r.currency, dailyBudgetMinor: big(r.daily_budget_minor), reserveMinor: BigInt(r.reserve_minor), testDailyMinor: big(r.test_daily_minor), testAllocationMinor: big(r.test_allocation_minor),
     testMaxDays: r.test_max_days, testMaxSpendMinor: big(r.test_max_spend_minor), minPurchases: r.min_purchases, conversionLagHours: r.conversion_lag_hours, reviewHorizonDays: r.review_horizon_days,
     scaleStepPct: r.scale_step_pct, scaleCooldownHours: r.scale_cooldown_hours, allowReverse: r.allow_reverse, markets: r.markets, startAt: r.start_at, stopAt: r.stop_at,
@@ -86,7 +96,7 @@ export async function getSettings(db: Db, brandId: string): Promise<AutopilotSet
 }
 
 export type SettingsPatch = Partial<Pick<AutopilotSettings,
-  "accountIds" | "campaignIds" | "offerIds" | "creativeSources" | "goalEvent" | "currency" | "dailyBudgetMinor" | "reserveMinor" | "testDailyMinor" | "testAllocationMinor" |
+  "accountIds" | "campaignIds" | "offerIds" | "creativeSources" | "useActivityLog" | "goalEvent" | "currency" | "dailyBudgetMinor" | "reserveMinor" | "testDailyMinor" | "testAllocationMinor" |
   "testMaxDays" | "testMaxSpendMinor" | "minPurchases" | "conversionLagHours" | "reviewHorizonDays" | "scaleStepPct" | "scaleCooldownHours" | "allowReverse" | "markets" | "startAt" | "stopAt">>;
 
 export class SettingsError extends Error {}
@@ -120,6 +130,10 @@ export async function saveSettings(db: Db, brandId: string, patch: SettingsPatch
   const next = { ...cur, ...patch };
   // only known sources are stored; Instagram is never on unless the patch names it (the default stays Drive and posts)
   if (patch.creativeSources) next.creativeSources = [...new Set(patch.creativeSources)].filter((x) => (CREATIVE_SOURCES as readonly string[]).includes(x));
+  // the activity log switch is on only when the patch says exactly true; switching it on stamps the moment (entries older than
+  // it never place a hold), keeping it on keeps the stamp, switching it off clears it
+  next.useActivityLog = next.useActivityLog === true;
+  next.useActivityLogSince = next.useActivityLog ? (cur.useActivityLog && cur.useActivityLogSince ? cur.useActivityLogSince : await appNow(db)) : null;
   const touchesAuthority = AUTHORITY_FIELDS.some((f) => f in patch && JSON.stringify(String(patch[f])) !== JSON.stringify(String(cur[f])));
   // when the daily cycle owns the brand (turned on, or an account authorization exists) limits take effect at the next
   // noon plan, so saving them must not mark Autopilot paused while the cycle keeps running (I8)
@@ -127,13 +141,14 @@ export async function saveSettings(db: Db, brandId: string, patch: SettingsPatch
     or exists (select 1 from cycle_authorizations where brand_id = ${brandId} and revoked_at is null) as yes`;
   const pauses = touchesAuthority && !owned.yes;
   await db`
-    insert into autopilot_settings (brand_id, account_ids, campaign_ids, offer_ids, creative_sources, goal_event, currency, daily_budget_minor, reserve_minor, test_daily_minor,
+    insert into autopilot_settings (brand_id, account_ids, campaign_ids, offer_ids, creative_sources, use_activity_log, use_activity_log_since, goal_event, currency, daily_budget_minor, reserve_minor, test_daily_minor,
       test_allocation_minor, test_max_days, test_max_spend_minor, min_purchases, conversion_lag_hours, review_horizon_days, scale_step_pct, scale_cooldown_hours, allow_reverse,
       markets, start_at, stop_at, version, updated_by, updated_at)
-    values (${brandId}, ${next.accountIds}, ${next.campaignIds}, ${next.offerIds}, ${next.creativeSources}, ${next.goalEvent}, ${next.currency}, ${next.dailyBudgetMinor}, ${next.reserveMinor},
+    values (${brandId}, ${next.accountIds}, ${next.campaignIds}, ${next.offerIds}, ${next.creativeSources}, ${next.useActivityLog}, ${next.useActivityLogSince}, ${next.goalEvent}, ${next.currency}, ${next.dailyBudgetMinor}, ${next.reserveMinor},
       ${next.testDailyMinor}, ${next.testAllocationMinor}, ${next.testMaxDays}, ${next.testMaxSpendMinor}, ${next.minPurchases}, ${next.conversionLagHours}, ${next.reviewHorizonDays},
       ${next.scaleStepPct}, ${next.scaleCooldownHours}, ${next.allowReverse}, ${next.markets}, ${next.startAt}, ${next.stopAt}, 1, ${actor}, now())
     on conflict (brand_id) do update set account_ids = excluded.account_ids, campaign_ids = excluded.campaign_ids, offer_ids = excluded.offer_ids, creative_sources = excluded.creative_sources,
+      use_activity_log = excluded.use_activity_log, use_activity_log_since = excluded.use_activity_log_since,
       goal_event = excluded.goal_event, currency = excluded.currency, daily_budget_minor = excluded.daily_budget_minor, reserve_minor = excluded.reserve_minor, test_daily_minor = excluded.test_daily_minor,
       test_allocation_minor = excluded.test_allocation_minor, test_max_days = excluded.test_max_days, test_max_spend_minor = excluded.test_max_spend_minor, min_purchases = excluded.min_purchases,
       conversion_lag_hours = excluded.conversion_lag_hours, review_horizon_days = excluded.review_horizon_days, scale_step_pct = excluded.scale_step_pct,

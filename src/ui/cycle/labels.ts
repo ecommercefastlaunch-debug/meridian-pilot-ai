@@ -1,33 +1,17 @@
-import { formatMoney } from "@/lib/money";
-import { manilaAt, manilaDate, manilaStamp, MANILA } from "@/cycle/clock";
+import { lastFullReviewPublish, manilaAt, manilaDate, manilaStamp, MANILA } from "@/cycle/clock";
 import { plannedSpend } from "@/cycle/calendar";
 import type { PlanActionRow, PlanRow } from "@/cycle/plans";
 import type { CutoffReport } from "@/cycle/cutoff";
 import { finishedOutcome, NOT_CONFIRMED, NOTHING_SENT } from "@/cycle/outcome";
+import { OBSERVED_LABEL } from "@/cycle/records";
+import type { HoldCategory } from "@/cycle/moves";
 
 /** Shared wording for the daily cycle on the Autopilot page. Every time shown is Manila time. */
 
 type Tone = "ok" | "warn" | "stop" | "neutral";
 
-/** "10:00 PM", Manila. */
-export const clock = (d: Date) => new Intl.DateTimeFormat("en-US", { timeZone: MANILA, hour: "numeric", minute: "2-digit", hour12: true }).format(d);
-
-/** "Fri, Dec 12", Manila. */
-export const dayLabel = (date: string) => new Intl.DateTimeFormat("en-US", { timeZone: "UTC", weekday: "short", month: "short", day: "numeric" }).format(new Date(`${date}T00:00:00Z`));
-
-/** "6:00 PM" today, "yesterday 6:00 PM", or "Dec 10, 6:00 PM". */
-export function when(d: Date, today: string): string {
-  const day = manilaDate(d);
-  if (day === today) return clock(d);
-  const y = manilaDate(new Date(manilaAt(today, "12:00").getTime() - 86_400_000));
-  if (day === y) return `yesterday ${clock(d)}`;
-  return `${dayLabel(day).replace(/^\w+, /, "")}, ${clock(d)}`;
-}
-
-/** "PHP 5,000" for whole amounts, "PHP 5,000.50" otherwise. */
-export const amount = (minor: bigint | number | string, currency: string | null) => formatMoney(BigInt(minor), currency ?? "PHP").replace(/\.0+$/, "");
-
-export const perDay = (minor: bigint | number | string, currency: string | null) => `${amount(minor, currency)}/day`;
+export { amount, clock, dayLabel, perDay, shortDate, when } from "@/cycle/format";
+import { amount, clock, perDay } from "@/cycle/format";
 
 /** "+PHP 120/day", "−PHP 500/day", "No change". */
 export function effect(minor: bigint, currency: string | null): string {
@@ -98,11 +82,25 @@ export const reviewOpen = (p: PlanRow, now: Date) => p.status === "published" &&
 const UNDISPATCHED = ["not_dispatched", "deferred"];
 export const undispatched = (a: PlanActionRow) => UNDISPATCHED.includes(a.execStatus);
 
-/** A plan of an earlier day that never finished is shown as expired (the page itself changes nothing). */
+/** The time a day's draft plan is published for review (the 8 PM slot), Manila time. */
+const publishAt = (cycleDate: string) => manilaAt(cycleDate, "20:00");
+
+/**
+ * A plan's state on the page and the strip. A plan of an earlier day that never finished is shown as expired (the page itself
+ * changes nothing). The 10 PM run never sends a draft (cutoff.ts: a draft is a finished plan, "Not published"), so a draft whose
+ * cycle is not live reads "not_live" (nothing runs). A draft still unpublished after 8 PM can still be published and then runs
+ * once its full two-hour review closes, as long as that review ends before midnight: until then it reads "awaiting_publish"
+ * (nothing promised, no countdown); from `lastFullReviewPublish` (10:00 PM) it reads "unpublished" (nothing from it runs
+ * tonight). `live` is `tonight().live`, the cutoff's own rule (see records.ts).
+ */
 export function planState(p: PlanRow, now: Date, today: string, live: boolean): string {
   if (p.status === "done" || p.status === "expired" || p.status === "no_authority" || p.status === "superseded") return p.status;
   if (p.cycleDate < today) return "expired";
-  if (p.status === "draft") return "draft";
+  if (p.status === "draft") {
+    if (!live) return "not_live";
+    if (now < publishAt(p.cycleDate)) return "draft";
+    return now < lastFullReviewPublish(p.cycleDate) ? "awaiting_publish" : "unpublished";
+  }
   // paused, stopped or not authorized: nothing runs at the cutoff, so never say it will (review stays open while it is)
   if (!live && p.status === "published") return reviewOpen(p, now) ? "not_live_review" : "not_live";
   return reviewOpen(p, now) ? "review" : "locked";
@@ -129,6 +127,9 @@ export function ranNotice(p: PlanRow & { actions: PlanActionRow[]; cutoffFinishe
   return at ? `Ran at ${clock(at)}` : "Ran";
 }
 
+/** An edited action the 10 PM run will not send until the owner approves the edit (silence does not cover an edit). */
+export const EDIT_WAITING = "Waiting for your approval of the edit";
+
 /** The status chip of one action. */
 export function chip(a: PlanActionRow, state: string): { label: string; tone: Tone } {
   switch (a.execStatus) {
@@ -144,15 +145,29 @@ export function chip(a: PlanActionRow, state: string): { label: string; tone: To
   if (a.reviewStatus === "disapproved") return { label: "Disapproved", tone: "stop" };
   if (state === "expired") return { label: "Expired", tone: "neutral" };
   if (a.execStatus === "deferred") return { label: "Waiting for cutoff", tone: "warn" };
-  if (isReviewState(state) || state === "draft") return a.reviewStatus === "approved" ? { label: "Approved", tone: "ok" } : { label: "Pending review", tone: "warn" };
+  if (a.materialEdit && a.reviewStatus === "pending") return { label: EDIT_WAITING, tone: "warn" };
+  // a plan in which nothing runs tonight (not live, not published in time, no authority): its waiting actions say so
+  if (NOTHING_RUNS_STATES.includes(state) && state !== "not_live_review" && undispatched(a)) return { label: DOES_NOT_RUN, tone: "neutral" };
+  if (isReviewState(state) || state === "draft" || state === "awaiting_publish") return a.reviewStatus === "approved" ? { label: "Approved", tone: "ok" } : { label: "Pending review", tone: "warn" };
   return { label: "Locked", tone: "neutral" };
 }
 
+/** The chip of a waiting action in a plan from which nothing runs tonight. */
+export const DOES_NOT_RUN = "Does not run tonight";
+/** A draft still unpublished from 10 PM: it can no longer finish its review before midnight, so the run never sends it. */
+export const UNPUBLISHED = "The plan was not published for review, so nothing from it runs tonight";
+/**
+ * A draft not yet published between 8 and 10 PM: it can still be published and then gets its full review, which closes after
+ * the 10 PM call, so it runs only when the owner presses the control before the day ends (P3-R19; docs/daily-cycle.md section 2).
+ */
+export const notPublishedYet = (by: Date) =>
+  `Not published for review yet. If it is published before ${clock(by)} it gets its full two-hour review; it then runs only when you press ${RUN_NOW}, before 11:59 PM.`;
+
 export const PLAN_STATE_LABEL: Record<string, string> = {
   done: "Ran", expired: "Expired", no_authority: "Skipped: no standing authorization", draft: "Not published yet", review: "Pending review", locked: "Locked", superseded: "Replaced",
-  not_live_review: "Pending review", not_live: "Not live",
+  not_live_review: "Pending review", not_live: "Not live", unpublished: UNPUBLISHED, awaiting_publish: "Not published for review yet",
 };
-export const PLAN_STATE_TONE: Record<string, Tone> = { done: "ok", expired: "neutral", no_authority: "warn", draft: "neutral", review: "warn", locked: "neutral", superseded: "neutral", not_live_review: "warn", not_live: "warn" };
+export const PLAN_STATE_TONE: Record<string, Tone> = { done: "ok", expired: "neutral", no_authority: "warn", draft: "neutral", review: "warn", locked: "neutral", superseded: "neutral", not_live_review: "warn", not_live: "warn", unpublished: "warn", awaiting_publish: "warn" };
 
 /** A plan's badge. A finished plan is "Ran" only if something ran; a change that may have reached Meta is never "nothing sent". */
 export function planBadge(state: string, actions: Array<{ execStatus: string }>): { label: string; tone: Tone } {
@@ -208,3 +223,96 @@ export function settledReason(reason: string | null, over: boolean): string | nu
   const kept = reason.split(/(?<=\.)\s+/).filter((x) => !/\b(tried|try|retried|retry)\b[^.]*\bagain\b|\bbefore 11:59 PM\b/i.test(x)).join(" ").trim();
   return kept || null;
 }
+
+// ------------------------------------------------------------------------------------------ the strip and "Held today" (D21)
+
+export const REVIEW_PLAN = "Review plan";
+export const HELD_TODAY = "Held today";
+/** Shown in the strip before the noon plan exists (chosen here: the brief gives no sentence for it). */
+export const NO_PLAN_YET = "Tonight: no plan yet";
+/** The plain group of each hold category, in the order "Held today" lists them. */
+export const HOLD_GROUP: Record<HoldCategory | "other", string> = {
+  economics: "Does not pass the profit rule", evidence: "Not enough data yet", capacity: "No room", authority: "Not allowed", other: "Other",
+};
+
+/** Time left until `until`, whole minutes rounded up: "1 h 12 min", "1 h", "12 min"; "closed" once it has passed. */
+export function countdown(until: Date, now: Date): string {
+  if (until.getTime() <= now.getTime()) return "closed";
+  const mins = Math.ceil((until.getTime() - now.getTime()) / 60_000);
+  const h = Math.floor(mins / 60);
+  const m = mins % 60;
+  if (h === 0) return `${m} min`;
+  return m === 0 ? `${h} h` : `${h} h ${m} min`;
+}
+
+const actionsWord = (n: number) => `${n} action${n === 1 ? "" : "s"}`;
+
+/**
+ * The strip's one line, from the day sheet's figures: "Tonight: +PHP 600/day in 3 actions · you can veto until 10:00 PM
+ * (1 h 12 min) · PHP 450/day held". No veto time: that part is left out; nothing held: the last part is left out.
+ */
+export function tonightStrip(s: { deltaMinor: bigint; actions: number; vetoUntil: Date | null; heldMinor: bigint }, currency: string, now: Date, opts: { liveCountdown?: boolean } = {}): string {
+  const parts = [s.actions === 0 ? "Tonight: nothing to run"
+    : s.deltaMinor === 0n ? `Tonight: ${actionsWord(s.actions)}, no change in daily spend`
+    : `Tonight: ${effect(s.deltaMinor, currency)} in ${actionsWord(s.actions)}`];
+  // a deadline already past never reads as open: the part says the review closed
+  // where the page shows its one live countdown beside the line, the line keeps only the absolute time
+  if (s.vetoUntil) parts.push(s.vetoUntil > now ? `you can veto until ${clock(s.vetoUntil)}${opts.liveCountdown ? "" : ` (${countdown(s.vetoUntil, now)})`}` : REVIEW_CLOSED);
+  if (s.heldMinor > 0n) parts.push(`${perDay(s.heldMinor, currency)} held`);
+  return parts.join(" · ");
+}
+
+/**
+ * The strip once review has closed and a run finished while this plan still has actions waiting (a run stopped at the time limit,
+ * deferred or not yet sent): how many, and the control that sends them before the day ends.
+ */
+export const waitingStrip = (n: number, heldMinor: bigint, currency: string) =>
+  [`Tonight: ${n} waiting; press ${RUN_NOW} before 11:59 PM`, ...(heldMinor > 0n ? [`${perDay(heldMinor, currency)} held`] : [])].join(" · ");
+/** The Autopilot page's control that runs the cutoff by hand, word for word as on screen. */
+export const RUN_NOW = "Run approved actions now";
+
+/** The strip's part once review has closed and the run has not finished (chosen here). */
+export const REVIEW_CLOSED = "review closed";
+/** Noon to 8 PM: the plan is made but not published (chosen here). */
+export const reviewOpensAt = (at: Date) => `plan made, review opens at ${clock(at)}`;
+/** Nothing will run tonight: the plan's state in the page's own words (`PLAN_STATE_LABEL`). */
+export const NOTHING_RUNS = "Tonight: nothing runs";
+
+/**
+ * The strip's line for a plan's state (`planState`), so it never says something will run when it will not: a plan with no
+ * authority, an expired plan or a cycle that is not live reads "Tonight: nothing runs · <the page's label for that state>";
+ * a draft (noon to 8 PM, cycle live) says when review opens; a draft not published by 8 PM says nothing from it runs; review open
+ * shows the veto deadline (`liveCountdown`: without the time left, which the page counts beside it); review closed says so.
+ * `heldMinor` is 0 for a member (what is held is the owner's).
+ */
+export function stripForState(state: string, s: { deltaMinor: bigint; actions: number; vetoUntil: Date | null; heldMinor: bigint }, currency: string, now: Date, opensAt: Date, opts: { liveCountdown?: boolean } = {}): string {
+  const held = s.heldMinor > 0n ? ` · ${perDay(s.heldMinor, currency)} held` : "";
+  if (NOTHING_RUNS_STATES.includes(state)) {
+    return `${NOTHING_RUNS} · ${PLAN_STATE_LABEL[state === "not_live_review" ? "not_live" : state]}${held}`;
+  }
+  // nothing is promised as running and no countdown: the plan may still be published (and then runs after its review)
+  if (state === "awaiting_publish") return `Tonight: ${notPublishedYet(lastFullReviewPublish(manilaDate(opensAt)))}${held}`;
+  if (state === "draft") return `${tonightStrip({ ...s, vetoUntil: null, heldMinor: 0n }, currency, now)} · ${reviewOpensAt(opensAt)}${held}`;
+  if (state === "locked") return tonightStrip({ ...s, vetoUntil: s.vetoUntil ?? now }, currency, now);
+  return tonightStrip(s, currency, now, opts);
+}
+
+/** Plan states in which nothing runs at 10 PM: the strip says so and lists nothing as running. */
+export const NOTHING_RUNS_STATES = ["no_authority", "expired", "not_live", "not_live_review", "superseded", "unpublished"];
+/** States in which nothing is promised as running (the chat card lists nothing as running): the above, and a draft not published yet. */
+export const NOT_PROMISED_STATES = [...NOTHING_RUNS_STATES, "awaiting_publish"];
+
+/**
+ * The strip after the 10 PM run: what the run did (`ranNotice`'s words) and, from the stored records, how many changes ran and
+ * how many did not; then what was held. Parts that are zero are left out.
+ */
+export function afterRunStrip(notice: string, s: { ran: number; notRun: number; heldMinor: bigint }, currency: string): string {
+  const parts = [notice.replace(/\.$/, "")];
+  if (s.ran) parts.push(`${s.ran} change${s.ran === 1 ? "" : "s"} ran`);
+  if (s.notRun) parts.push(`${s.notRun} did not run`);
+  if (s.heldMinor > 0n) parts.push(`${perDay(s.heldMinor, currency)} held`);
+  return parts.join(" · ");
+}
+
+/** A measured verdict on its card: `${verdict} · Observed before and after` (D17). */
+export const verdictLine = (verdict: string) => `${verdict} · ${OBSERVED_LABEL}`;

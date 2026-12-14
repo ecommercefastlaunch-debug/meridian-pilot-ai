@@ -4,6 +4,7 @@ import { audit, raiseAlert } from "@/domain/audit";
 import { launchFootprint } from "@/launch/publish";
 import { OPEN_STATES, reconcileTests, releaseAfterSecondAudience, testReason } from "@/autopilot/discovery";
 import { manilaDate } from "./clock";
+import { recordNotRunRows } from "./records";
 
 /** Plans that could still have run. Done, expired and superseded plans are left as they are. */
 const OPEN_PLAN = ["draft", "published", "review_closed", "executing", "no_authority"];
@@ -141,6 +142,8 @@ export async function expireStalePlans(tx: Db, brandId: string, now: Date): Prom
   const unrun = await tx<ActionRef[]>`select id, brand_id, kind, idempotency_key, proposal_id from plan_actions
     where plan_id = any(${ids}) and exec_status in ('expired', 'skipped', 'cancelled')`;
   for (const a of unrun) await withdrawAction(tx, a, NOT_RUN_BY_CUTOFF);
+  // each of them gets its record (expired with its reason, or how it ended before), each in its own savepoint
+  await recordNotRunRows(tx, brandId, unrun.map((a) => a.id), now);
   await audit(tx, { brandId, actor: "system:cycle", action: "cycle.plans_expired", detail: { plans: ids } });
   return plans.length;
 }

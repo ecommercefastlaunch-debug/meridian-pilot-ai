@@ -3,7 +3,16 @@
 -- plans' revalidation time.
 -- Before the columns go, the brand settings get back the test amount and reserve of the brand's single active authorization
 -- in the settings' currency (the previous build reads them there); with several, or another currency, they stay as they are.
+-- Order: roll back newest first: 0017_down.sql, then 0016_down.sql, then 0015_down.sql, then this file.
+-- History is preserved: while any increase record exists, or any test is scheduled or unknown, the rollback stops and changes
+-- nothing (keep migration 0014).
 begin;
+do $$
+begin
+  if exists (select 1 from increase_records) or exists (select 1 from discovery_tests where state in ('scheduled', 'unknown')) then
+    raise exception 'Increase records exist, or a test is scheduled or unknown; this rollback would lose them. Keep migration 0014.';
+  end if;
+end $$;
 update autopilot_settings s
   set test_daily_minor = coalesce(ca.test_daily_minor, s.test_daily_minor), reserve_minor = coalesce(ca.reserve_minor, s.reserve_minor)
   from cycle_authorizations ca

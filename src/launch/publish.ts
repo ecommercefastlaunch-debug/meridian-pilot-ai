@@ -5,6 +5,7 @@ import { jsonSafe } from "@/lib/json";
 import { formatMoney } from "@/lib/money";
 import { adapterForConnection } from "@/meta";
 import { MetaApiError } from "@/meta/errors";
+import { JournalUnavailable } from "@/meta/journal";
 import { LaneDeferred } from "@/meta/lanes";
 import { adsManagerUrl, type MetaAdapter } from "@/meta/types";
 import { getObjectBuffer } from "@/media/storage";
@@ -47,7 +48,9 @@ export interface FolderPlan extends LaunchPlan {
  * `ambiguous`: the failure was a lost answer (MetaApiError class ambiguous), or pausing back a launch that was switched on
  * failed, so something may be live. `stillOn` names the objects a failed pause-back may have left on.
  */
-type Outcome = { status: string; detail: string; ambiguous?: boolean; stillOn?: string[]; owner?: string; creativeRefused?: boolean };
+type Outcome = { status: string; detail: string; ambiguous?: boolean; stillOn?: string[]; owner?: string; creativeRefused?: boolean;
+  /** The sign-in ended during the switch-on: what may be on, named as the alert names it (no Meta text). */
+  signInLost?: string[] };
 
 /**
  * Errors Meta returned when asked to create a creative that say Meta will not accept THIS creative (class invalid or
@@ -73,6 +76,14 @@ export const LAUNCH_SWITCH_REFUSED = "Meta refused a step of the switch-on, so e
 /** A daily-cycle launch whose start came within 10 minutes before it reached Meta: never "choose a new start time" (the plan set it). */
 export const CYCLE_MISSED_START = "Its start time was less than 10 minutes away when it was about to be sent, so nothing was sent. The next plan can offer it again.";
 const owned = (o: Outcome, owner: string): Outcome => ({ ...o, owner });
+/** The alert's title when a launch stopped because the journal refused a write first (M1): nothing about Meta's answer. */
+export const NOT_SENT_TITLE = "A launch batch was not sent";
+
+/** The fixed start of what the owner reads when the Meta sign-in ended during a switch-on (alert and action card). */
+export const SIGN_IN_LOST_SWITCH_ON = "Meta sign-in expired or was revoked while the launch was being switched on, so it could not be paused again";
+
+/** Said in the alert of a launch that is not the daily cycle's and may be live: its money is held until a read-back (X1). */
+export const MONEY_STAYS = "The money stays counted until Ads Pilot has read the ad's state again.";
 
 /** Why a launch that is not the daily cycle's failed when Meta's answer to switching it on was lost. */
 export const LOST_SWITCH_ON = "Meta did not confirm the switch-on. It may be live: check it in Ads Manager.";
@@ -227,7 +238,12 @@ export async function executeFolderBatch(batchId: string, version: number, facto
       // ads first, then the ad set and campaign we created. Meta holds delivery until the start time.
       for (const [, r] of okAds) await adapter.setStatus("ad", r.adId!, "ACTIVE");
       if (!t.existing_adset_meta_id) for (const id of Object.values(res.adsets)) await adapter.setStatus("adset", id, "ACTIVE");
-      if (res.createdCampaign) await adapter.setStatus("campaign", res.campaignId, "ACTIVE");
+      if (res.createdCampaign) {
+        await adapter.setStatus("campaign", res.campaignId, "ACTIVE");
+        // stored as our own write, so the next structure sync does not take it for an outside edit (I-1); a failed read-back
+        // stores nothing and changes nothing about the launch
+        await storeOwn(adapter, batch.brand_id, p.id, "campaign", res.campaignId);
+      }
       for (const id of Object.values(res.adsets)) {
         const adset = await adapter.getObject("adset", id);
         if (!t.existing_adset_meta_id) {
@@ -244,7 +260,7 @@ export async function executeFolderBatch(batchId: string, version: number, facto
       }
       if (problems.length) {
         // read-back mismatch: switch everything we turned on back off (ads, ad sets, the campaign), keep the drafts for correction
-        const stillOn = await pauseBack(adapter, res, t.existing_adset_meta_id);
+        const stillOn = await pauseBack(adapter, res, t.existing_adset_meta_id, batch.brand_id, p.id);
         const said = `Read-back after switching on did not match: ${problems.join(", ")}.`;
         return await pausedBackFail(batch, p, items, said, stillOn, launchId);
       }
@@ -297,27 +313,38 @@ export async function executeFolderBatch(batchId: string, version: number, facto
         // a token, so this is treated like a lost answer (C1): the money stays counted, everything it may have switched on is
         // named, and a daily-cycle batch gets the ambiguous outcome, so its test becomes unknown and is followed
         const mayBeOn = switchedObjects(created, t.existing_adset_meta_id);
-        const message = `Meta sign-in expired or was revoked while the launch was being switched on, so it could not be paused again: ${mayBeOn.join(", ")} may be on. Reconnect Meta in Connections and check Ads Manager now.`;
+        const message = `${SIGN_IN_LOST_SWITCH_ON}: ${mayBeOn.join(", ")} may be on. Reconnect Meta in Connections and check Ads Manager now.`;
         const followed = batch.requested_by === "agent:cycle";
-        return failBatch(batch, p, items, message, false, undefined, undefined, followed ? { ambiguous: true, launchId } : undefined, mayBeOn);
+        return { ...(await failBatch(batch, p, items, message, false, undefined, undefined, { launchId, followed }, mayBeOn)), signInLost: mayBeOn };
       }
       return failBatch(batch, p, items, "Meta sign-in expired or was revoked, so nothing was sent. Reconnect Meta in Connections.", false);
+    }
+    if (err instanceof JournalUnavailable) {
+      // the journal refused the write first, so that write never left (M1): the owner reads the fixed sentence, never Meta's
+      // refusal. A switch-on already part-way is paused back as for any failed switch-on.
+      if (switchingOn && created && adapter) {
+        const stillOn = await pauseBack(adapter, created, t.existing_adset_meta_id, batch.brand_id, p.id);
+        return owned(await pausedBackFail(batch, p, items, err.message, stillOn, launchId, NOT_SENT_TITLE), err.message);
+      }
+      return owned(await failBatch(batch, p, items, err.message, true, created, adapter, undefined, [], NOT_SENT_TITLE), err.message);
     }
     const ambiguous = err instanceof MetaApiError && err.errorClass === "ambiguous";
     if (switchingOn && !ambiguous && created && adapter) {
       // Meta refused a step of the switch-on (or its read-back): what was already switched on is paused again, and only
       // what Meta confirms paused is reported so
-      const stillOn = await pauseBack(adapter, created, t.existing_adset_meta_id);
+      const stillOn = await pauseBack(adapter, created, t.existing_adset_meta_id, batch.brand_id, p.id);
       const out = await pausedBackFail(batch, p, items, `Switching on failed: ${(err as Error).message.slice(0, 300)}.`, stillOn, launchId);
       return stillOn.length ? out : owned(out, LAUNCH_SWITCH_REFUSED);
     }
-    // a lost answer keeps the money counted only where something follows it up: a launch made by the daily cycle
-    // (followUnknownLaunches / reconcileTests). Any other launch fails and releases it, saying what may have happened.
+    // a lost answer keeps the money counted until a later read-back settles it (followUnknownLaunches): any lost answer of a
+    // launch made by the daily cycle (its test is followed by reconcileTests too), and a lost switch-on of any other launch,
+    // which may have left an ad live (X1). A lost answer while creating paused objects of another launch cannot spend: released.
     const followed = ambiguous && batch.requested_by === "agent:cycle";
     const message = ambiguous && !followed && switchingOn
       ? LOST_SWITCH_ON
       : `${(err as Error).message}${ambiguous ? ". The outcome of the last step is unknown: check Ads Manager before launching again." : ""}`;
-    const out = await failBatch(batch, p, items, message, !ambiguous, undefined, undefined, followed ? { ambiguous: true, launchId } : undefined);
+    const live = followed || (ambiguous && switchingOn) ? { launchId, followed } : undefined;
+    const out = await failBatch(batch, p, items, message, !ambiguous, undefined, undefined, live);
     return err instanceof MetaApiError && !ambiguous ? owned(out, LAUNCH_STEP_REFUSED) : out;
   }
 }
@@ -349,16 +376,32 @@ async function itemTo(tx: Db, itemId: string, brandId: string, to: string, reaso
  * Pauses back what a switch-on turned on: every ad, the ad sets it created and the campaign it created. Returns the ids
  * whose pause call failed (they may still be on). Joining an existing ad set never changes that ad set.
  */
-async function pauseBack(adapter: MetaAdapter, res: SharedResult, existingAdset: string | null): Promise<string[]> {
+async function pauseBack(adapter: MetaAdapter, res: SharedResult, existingAdset: string | null, brandId: string, proposalId: string): Promise<string[]> {
   const failed: string[] = [];
   for (const o of switchable(res, existingAdset)) {
     try {
       await adapter.setStatus(o.level, o.id, "PAUSED");
     } catch {
       failed.push(label(o));
+      continue;
     }
+    // the paused state is stored as our own write (I-1)
+    await storeOwn(adapter, brandId, proposalId, o.level, o.id);
   }
   return failed;
+}
+
+/**
+ * Reads an object back after a status write of ours and stores it as our own write, as the scheduler does. A read-back
+ * that fails stores nothing: the launch's outcome and its money handling never depend on it.
+ */
+async function storeOwn(adapter: MetaAdapter, brandId: string, proposalId: string, level: "ad" | "adset" | "campaign", id: string): Promise<void> {
+  try {
+    const snap = await adapter.getObject(level, id);
+    await withSystem((tx) => applySnapshot(tx, brandId, snap, { kind: "own_write", proposalId }));
+  } catch {
+    // nothing stored; the next structure sync reads the object as before
+  }
 }
 
 /** What a switch-on turns on, in order: every created ad, the ad sets it created and the campaign it created. */
@@ -378,35 +421,42 @@ const switchedObjects = (res: SharedResult, existingAdset: string | null) => swi
  * objects that may still be on are named, the money stays counted, the alert is critical, and a batch the daily cycle sent
  * returns the ambiguous outcome so its test becomes unknown and is followed.
  */
-async function pausedBackFail(batch: BatchCtx["batch"], p: ProposalRow, items: BatchCtx["items"], said: string, stillOn: string[], launchId: string): Promise<Outcome> {
-  if (!stillOn.length) return failBatch(batch, p, items, `${said} Everything was paused again.`, false);
+async function pausedBackFail(batch: BatchCtx["batch"], p: ProposalRow, items: BatchCtx["items"], said: string, stillOn: string[], launchId: string, title?: string): Promise<Outcome> {
+  if (!stillOn.length) return failBatch(batch, p, items, `${said} Everything was paused again.`, false, undefined, undefined, undefined, [], title);
   const message = `${said} Pausing it again failed for ${stillOn.join(", ")}, which may still be on: check Ads Manager now.`;
   const followed = batch.requested_by === "agent:cycle";
-  const out = await failBatch(batch, p, items, message, false, undefined, undefined, followed ? { ambiguous: true, launchId } : undefined, stillOn);
+  const out = await failBatch(batch, p, items, message, false, undefined, undefined, { launchId, followed }, stillOn, title);
   return { ...out, stillOn };
 }
 
 /**
- * With `lost.ambiguous` the last write's answer was lost (it may have applied): once the launch created anything that can
- * spend, its reservation stays held, so that money stays counted until a later read-back settles it (the daily cycle's
- * followUnknownLaunches, or reconcileTests when nothing of it can spend).
+ * With `live` the launch may be live on Meta: the last write's answer was lost (it may have applied), the sign-in ended during
+ * the switch-on, or a pause-back failed. Once the launch created anything that can spend, its reservation stays held, so
+ * that money stays counted by every limit until a later read-back settles it (followUnknownLaunches: live, committed;
+ * nothing able to spend, released; and reconcileTests for the daily cycle's test). A launch the daily cycle sent
+ * (`live.followed`) returns the ambiguous outcome, so its test becomes unknown and is followed. For any other launch the
+ * time it may have gone live is stamped on its proposal (the application clock, after its last write), and its alert says
+ * the money stays counted until the ad's state is read again (X1).
  */
 async function failBatch(batch: BatchCtx["batch"], p: ProposalRow, items: BatchCtx["items"], message: string, pauseBack: boolean, res?: SharedResult, adapter?: MetaAdapter,
-  lost?: { ambiguous: true; launchId: string }, stillOn: string[] = []): Promise<Outcome> {
+  live?: { launchId: string; followed: boolean }, stillOn: string[] = [], title = "Meta did not accept a launch batch"): Promise<Outcome> {
   // a failed pause-back (stillOn) keeps the money counted and is raised as critical
   let pausedBack = !stillOn.length;
   if (pauseBack && res && adapter) {
     for (const r of Object.values(res.ads)) if (r.adId) await adapter.setStatus("ad", r.adId, "PAUSED").catch(() => (pausedBack = false));
   }
   await withSystem(async (tx) => {
-    const mayBeLive = !!lost && (await launchFootprint(tx, lost.launchId)).ids.length > 0;
+    const mayBeLive = !!live && (await launchFootprint(tx, live.launchId)).ids.length > 0;
     if (!mayBeLive) await settleReservation(tx, p.id, pausedBack ? "released" : "committed");
-    await tx`update proposals set status = 'failed', status_reason = ${message.slice(0, 500)} where id = ${p.id}`;
+    const held = mayBeLive && !live.followed;
+    const since = held ? { may_be_live: { since: (await appNow(tx)).toISOString(), launch_id: live.launchId, batch_id: batch.id, alert: `launch_failed:${batch.id}:${batch.version}` } } : {};
+    await tx`update proposals set status = 'failed', status_reason = ${message.slice(0, 500)}, result = coalesce(result, '{}'::jsonb) || ${tx.json(since as never)} where id = ${p.id}`;
     for (const it of items) await itemTo(tx, it.id, batch.brand_id, "failed", `${message} The draft is kept; correct it and approve again.`);
     await tx`update schedule_batches set status = 'failed', updated_at = now() where id = ${batch.id}`;
-    await raiseAlert(tx, { brandId: batch.brand_id, severity: pausedBack ? "warning" : "critical", kind: "launch_failed", title: "Meta did not accept a launch batch", body: message, dedupeKey: `launch_failed:${batch.id}:${batch.version}`, link: `/b/${batch.brand_id}/creatives/launch/${batch.id}` });
+    await raiseAlert(tx, { brandId: batch.brand_id, severity: pausedBack ? "warning" : "critical", kind: "launch_failed", title, body: held ? `${message} ${MONEY_STAYS}` : message,
+      dedupeKey: `launch_failed:${batch.id}:${batch.version}`, link: `/b/${batch.brand_id}/creatives/launch/${batch.id}` });
   });
-  return lost ? { status: "failed", detail: message, ambiguous: true } : { status: "failed", detail: message };
+  return live?.followed ? { status: "failed", detail: message, ambiguous: true } : { status: "failed", detail: message };
 }
 
 const NOT_CREATED = "an ad set was not created";
@@ -614,7 +664,8 @@ export async function createSharedLaunch(launchId: string, adapter: MetaAdapter)
           }).then((r) => r.id));
         if (set.audience_row_id) await withSystem((tx) => tx`update launch_audiences set adset_meta_id = ${adsets[set.key]}, targeting = ${tx.json(targeting as never)}, updated_at = now() where id = ${set.audience_row_id}`);
       } catch (err) {
-        if (err instanceof LaneDeferred || err instanceof VideoNotReadyError || (err instanceof MetaApiError && (err.errorClass === "throttled" || err.errorClass === "transient" || err.errorClass === "ambiguous" || err.errorClass === "auth"))) throw err;
+        // a write the journal refused was never sent: the whole launch stops (never recorded as Meta's refusal of this ad set)
+        if (err instanceof JournalUnavailable || err instanceof LaneDeferred || err instanceof VideoNotReadyError || (err instanceof MetaApiError && (err.errorClass === "throttled" || err.errorClass === "transient" || err.errorClass === "ambiguous" || err.errorClass === "auth"))) throw err;
         // one audience Meta refuses fails only its own ad set; the others go ahead
         adsetErrors[set.key] = (err as Error).message.slice(0, 300);
         if (set.audience_row_id) await withSystem((tx) => tx`update launch_audiences set status = 'failed', status_reason = ${adsetErrors[set.key]}, updated_at = now() where id = ${set.audience_row_id}`);
@@ -672,7 +723,7 @@ export async function createSharedLaunch(launchId: string, adapter: MetaAdapter)
       ads[a.item_id] = { ok: true, adId, creativeId, coverHash: imageHash, postId: a.post_id ?? null, adsetId };
     } catch (err) {
       // waits and outages retry the whole batch later (finished steps are reused); a refusal fails only this ad
-      if (err instanceof LaneDeferred || err instanceof VideoNotReadyError || (err instanceof MetaApiError && (err.errorClass === "throttled" || err.errorClass === "transient" || err.errorClass === "ambiguous"))) throw err;
+      if (err instanceof JournalUnavailable || err instanceof LaneDeferred || err instanceof VideoNotReadyError || (err instanceof MetaApiError && (err.errorClass === "throttled" || err.errorClass === "transient" || err.errorClass === "ambiguous"))) throw err;
       ads[a.item_id] = { ok: false, error: (err as Error).message.slice(0, 300), adsetId, ...(refusedCreatives.has(err as object) ? { creativeRefused: true } : {}) };
     }
   }

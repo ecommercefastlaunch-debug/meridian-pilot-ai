@@ -7,9 +7,14 @@
  *   npx tsx scripts/seed-cycle-demo.ts --done           the cutoff finished: two actions ran at 10:01 PM, the test was skipped
  *   npx tsx scripts/seed-cycle-demo.ts --nothing-sent   the cutoff finished and sent nothing (everything disapproved)
  *   npx tsx scripts/seed-cycle-demo.ts --restore-clock=<ms>   put the demo clock offset back
+ *   npx tsx scripts/seed-cycle-demo.ts --case <name>    one of the owner's acceptance cases (scripts/seed-cycle-cases.ts):
+ *       hold500, missing-profit, refunded-duplicate, instagram-late-permission, veto, unknown-receipt
+ *   npx tsx scripts/seed-cycle-demo.ts --case <name> --step <cutoff|settle|resend> --date <cycleDate>
+ *       the case's next moment through the real code: the 10 PM run, the later read-back, the order import sent again
  *
  * Each run uses the next cycle date that has no plan yet (a published plan never changes), and moves the demo
- * clock (sim_clock) to that evening. It prints one JSON line: brandId, cycleDate, planId, previousOffsetMs.
+ * clock (sim_clock) to that evening. It prints one JSON line: brandId, cycleDate, planId, previousOffsetMs (and "case" with
+ * what the case seeded, for --case).
  * It refuses unless APP_ENV=demo or DATABASE_URL is a test database, and refuses if any live Meta connection exists.
  */
 import { randomUUID } from "node:crypto";
@@ -26,11 +31,20 @@ import { promotedSkill, seedSkillFromRepo } from "@/skills/versions";
 import { BROAD_AUDIENCE, candidateVersion, hypothesisFor, refreshCandidates, type Candidate } from "@/autopilot/discovery";
 import { calendarFrom, calendarSentence, earliestStart, START_REASON } from "@/cycle/calendar";
 import { launchMoveId } from "@/cycle/moves";
+import { currentPlans } from "@/cycle/plans";
+import { afterPlan, beforePlan, CASES, step, STEPS, type CaseName, type StepName } from "./seed-cycle-cases";
 
 const ACCOUNT = "act_demo_ph";
 const args = process.argv.slice(2);
+const valueOf = (flag: string) => { const i = args.indexOf(flag); return i >= 0 ? args[i + 1] ?? null : args.find((a) => a.startsWith(`${flag}=`))?.split("=")[1] ?? null; };
+const caseName = valueOf("--case") as CaseName | null;
+const stepName = valueOf("--step") as StepName | null;
+const stepDate = valueOf("--date");
+if (caseName && !CASES.includes(caseName)) throw new Error(`--case must be one of ${CASES.join(", ")}`);
+if (stepName && (!STEPS.includes(stepName) || !caseName || !stepDate)) throw new Error(`--step needs --case, --date and one of ${STEPS.join(", ")}`);
+// an unknown receipt is a plan the 10 PM run finished
 const nothingSent = args.includes("--nothing-sent");
-const done = args.includes("--done") || nothingSent;
+const done = args.includes("--done") || nothingSent || caseName === "unknown-receipt";
 const afterCutoff = args.includes("--after-cutoff") || done;
 const restore = args.find((a) => a.startsWith("--restore-clock="));
 
@@ -65,6 +79,13 @@ async function main() {
     return [role, u?.id] as const;
   }))) as Record<keyof typeof DEMO_USERS, string>;
   const owner = { id: users.owner, role: "owner" };
+  const offerOf = async () => (await sql()<{ id: string }[]>`select id from offers where brand_id = ${B} and archived_at is null order by created_at limit 1`)[0].id;
+
+  if (caseName && stepName) {
+    const out = await step(caseName, stepName, { B, date: stepDate!, owner, offerId: await offerOf() });
+    console.log(JSON.stringify({ brandId: B, cycleDate: stepDate, case: caseName, step: stepName, ...out }, (_k, v) => (typeof v === "bigint" ? v.toString() : v)));
+    return;
+  }
 
   // the demo clock: a fresh cycle date after both real and simulated today, at 8:45 PM (or 10:20 PM) Manila
   const [clk] = await sql()<{ offset_ms: bigint }[]>`select offset_ms from sim_clock where id = 1`;
@@ -121,10 +142,18 @@ async function main() {
     await tx`insert into research_runs (brand_id, manila_date, mode, target) values (${B}, ${date}::date, 'daily', 10) on conflict do nothing`;
     await publishMorningSummary(tx, B, at("08:05"));
 
-    const planId = await seedPlan(tx, B, date, auth.id, auth.policy_version_id, auth.expires_at ? new Date(auth.expires_at) : null, users);
-    return { planId };
+    const ctx = { B, date, owner, offerId: offer.id };
+    const pre = caseName ? await beforePlan(tx, caseName, ctx) : { plan: true, out: {} };
+    const planId = pre.plan
+      ? await seedPlan(tx, B, date, auth.id, auth.policy_version_id, auth.expires_at ? new Date(auth.expires_at) : null, users)
+      : (await currentPlans(tx, B, date)).find((p) => p.adAccountMetaId === ACCOUNT)!.id;
+    const post = caseName ? await afterPlan(tx, caseName, ctx, planId) : {};
+    return { planId, seeded: caseName ? { ...pre.out, ...post } : null };
   });
-  console.log(JSON.stringify({ brandId: B, cycleDate: date, planId: out.planId, previousOffsetMs, now: now.toISOString() }));
+  // a case may have moved the clock through its day: it ends where the plain seed ends
+  await setOffset(now.getTime() - Date.now());
+  console.log(JSON.stringify({ brandId: B, cycleDate: date, planId: out.planId, previousOffsetMs, now: now.toISOString(), ...(caseName ? { case: caseName, seeded: out.seeded } : {}) },
+    (_k, v) => (typeof v === "bigint" ? v.toString() : v)));
 }
 
 interface MetaRow { meta_id: string; state_hash: string | null; status: string | null; daily_budget_minor: bigint | null }

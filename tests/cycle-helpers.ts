@@ -1,4 +1,4 @@
-import { db, freshDemo, sys } from "./helpers";
+import { db, DemoAdapter, freshDemo, sys } from "./helpers";
 import { adapterForConnection } from "@/meta";
 import type { MetaAdapter } from "@/meta/types";
 import type { AdapterFactory } from "@/domain/executor";
@@ -253,4 +253,20 @@ export async function approvedAudience(brand: string, acct: string, o: {
     values (${brand}, ${b.id}, ${o.key}, ${o.strategy}, ${o.funnel}, true, ${o.name}, ${db().json(o.targeting as never)}, 'Approved in an audience test', 'created', ${adset}, ${`user:${own.approved_by}`})
     returning id`;
   return a.id;
+}
+
+/** Every autopilot_decisions row of the brand whose key starts with `prefix`, oldest first. */
+export async function records(brand: string, prefix: string): Promise<Array<{ key: string; kind: string; status: string; status_reason: string | null; evidence: Record<string, unknown> }>> {
+  return db()<Array<{ key: string; kind: string; status: string; status_reason: string | null; evidence: Record<string, unknown> }>>`
+    select key, kind, status, status_reason, evidence from autopilot_decisions where brand_id = ${brand} and starts_with(key, ${prefix}) order by created_at, key`;
+}
+
+/**
+ * A person's edit in Ads Manager at `at`: the simulated clock moves to `at`, then the twin applies the patch and logs it in the
+ * account's activity journal (as someone else's change). `acct` names the account the object lives in (for the reader).
+ */
+export async function handEdit(acct: string, metaId: string, at: Date, patch: Record<string, unknown>): Promise<void> {
+  void acct;
+  await setNow(at);
+  await DemoAdapter.humanEdit(db(), metaId, patch);
 }

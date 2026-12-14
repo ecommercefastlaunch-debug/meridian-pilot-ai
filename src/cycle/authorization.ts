@@ -274,9 +274,10 @@ export async function pauseCycle(tx: Db, brandId: string, userId: string, reason
   await audit(tx, { brandId, actor: `user:${userId}`, action: "cycle.paused", target: `brand:${brandId}`, detail: { reason } });
 }
 
-export async function cycleState(tx: Db, brandId: string, now: Date): Promise<{
-  enabled: boolean; live: boolean; accounts: Array<{ id: string; manila: boolean; authorization: CycleAuthorization | null }>;
-}> {
+/** The cycle's switch, whether it is live, and each granted account's standing authorization (`cycleState`). */
+export interface CycleState { enabled: boolean; live: boolean; accounts: Array<{ id: string; manila: boolean; authorization: CycleAuthorization | null }> }
+
+export async function cycleState(tx: Db, brandId: string, now: Date): Promise<CycleState> {
   const [cs] = await tx<{ enabled: boolean }[]>`select enabled from cycle_settings where brand_id = ${brandId}`;
   const [ap] = await tx<{ status: string }[]>`select status from autopilot_settings where brand_id = ${brandId}`;
   const grants = await tx<{ meta_id: string; timezone_name: string | null }[]>`

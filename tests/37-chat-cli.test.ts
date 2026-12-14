@@ -261,6 +261,22 @@ describe("chat through the Claude CLI on the Mac", () => {
     }
   });
 
+  it("a reply asking for an unknown card kind is refused", async () => {
+    await online();
+    reply({ reply: "Here is a graph of your spend.", question: null, actions: [], show: "graph" });
+    const r = await turn("show me a graph");
+    // no card is built for a name outside the list; the reply text is still shown
+    expect(r.m.body).toBe("Here is a graph of your spend.");
+    expect((r.m.facts as { cards?: unknown } | null)?.cards ?? null).toBeNull();
+    expect(r.actions).toHaveLength(0);
+    // a card name from the list is built by the server, with its own links
+    reply({ reply: "Here is tonight's plan.", question: null, actions: [], show: "tonight" });
+    const ok = await turn("what will run tonight?");
+    const cards = (ok.m.facts as { cards?: { kind: string; title: string; actions: Array<{ href: string }> } } | null)?.cards;
+    expect(cards).toMatchObject({ kind: "tonight", title: "Tonight's plan" });
+    for (const a of cards!.actions) expect(a.href).toMatch(/^\/b\/[^/]+\/autopilot#act-[0-9a-f-]{36}$/);
+  });
+
   it("a question does not change anything; a command is bound to the selected account", async () => {
     const p = await publishedPlan();
     const pause = byMove(p.actions, `pause:${TEST}`);

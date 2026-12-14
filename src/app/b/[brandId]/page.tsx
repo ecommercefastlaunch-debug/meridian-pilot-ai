@@ -4,7 +4,7 @@ import { requireUser } from "@/server/session";
 import { brandRead, loadBrand } from "@/ui/data";
 import { FlashMessages, Tag } from "@/ui/components";
 import { FocusReturn } from "@/ui/dialog";
-import { buildKpis, change, goalFor, leadEvent, type Kpi } from "@/ui/kpis";
+import { buildKpis, change, goalFor, outcomeEvent, type Kpi } from "@/ui/kpis";
 import { loadReviewQueue, queuedCount, ReviewPanel, ReviewRow } from "@/ui/review";
 import { readScope } from "@/ui/scope";
 import { TrendChart } from "@/ui/trend";
@@ -17,6 +17,9 @@ import { historyFrom } from "@/domain/sync";
 import { HistoryNote } from "@/ui/history-note";
 import { localToday } from "@/ui/range";
 import { RefreshControl } from "@/ui/refresh-control";
+import { appNow } from "@/lib/clock";
+import { homeBlocks } from "@/ui/home-data";
+import { HomeBlocks } from "@/ui/home-blocks";
 
 interface TopCampaign {
   meta_id: string;
@@ -39,7 +42,7 @@ export default async function Home({ params, searchParams }: { params: Promise<{
   const scope = await readScope(brandId, ctx.accounts, sp);
   const preset = (ctx.brand.outcome_preset ?? "ecommerce") as Preset;
   const goal = goalFor(preset);
-  const event = goal === "sales" ? "purchase" : leadEvent(preset).event;
+  const event = outcomeEvent(preset);
   const actionType = EVENT_ACTION_TYPE[event] ?? event;
   const inScope = ctx.accounts.filter((a) => scope.accountIds.includes(a.metaId));
 
@@ -64,7 +67,9 @@ export default async function Home({ params, searchParams }: { params: Promise<{
       order by sum(d.spend_minor) desc nulls last limit 50`;
     const refresh = await refreshState(tx, scope.accountIds);
     const from = await historyFrom(tx, brandId, scope.accountIds);
-    return { tracking, cur, prior, queue, queued, refresh, from, top: sortTop([...top].sort(bySpend), topKey, topDir, goal).slice(0, 5) };
+    // the answer first (D18): the owner-numbers reader's figures for the same accounts and dates as the rest of the page
+    const home = await homeBlocks(tx, brandId, scope.accountIds, await appNow(tx), { from: scope.w.since, to: scope.w.until });
+    return { tracking, cur, prior, queue, queued, refresh, from, home, top: sortTop([...top].sort(bySpend), topKey, topDir, goal).slice(0, 5) };
   });
 
   const synced = inScope.length > 0 && inScope.every((a) => a.lastSync && a.connection === "active");
@@ -118,6 +123,8 @@ export default async function Home({ params, searchParams }: { params: Promise<{
         </div>
       </header>
       <FlashMessages msg={sp.msg} error={sp.error} />
+
+      <HomeBlocks blocks={data.home.blocks} verified={data.home.verified} verifiedError={data.home.verifiedError} button={data.home.button} brandId={brandId} owner={ctx.role === "owner"} />
 
       <section aria-label="Headline numbers" className="space-y-3">
         {rows.length === 0 ? (

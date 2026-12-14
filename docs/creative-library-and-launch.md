@@ -280,14 +280,41 @@ ranked route.
   offer. The ad's button is always "Learn more" and sends people to that offer's approved landing page. The
   launch's reason names both: "It is for <offer>; its button sends people to <landing page's host>.". Read the post's name on the card before 10 PM: if it is not a post for that offer,
   disapprove it.
-- At 10 PM the post is read from Meta once more before anything is made. Whether the Instagram account is the
-  brand's is judged from Ads Pilot's stored record of the post; that read does not ask Meta to confirm it. If
+- At 10 PM the post is read from Meta once more before anything is made. That read also asks Meta who owns the
+  media: when Meta names an owner other than the Instagram account the post was planned under, the post is
+  refused (the noon check does the same). When Meta names none, whether the Instagram account is the brand's is
+  judged from Ads Pilot's stored record of the post (UNVERIFIED: that Meta returns the owner on that read). If
   Meta refuses that read, the launch is skipped with "The Instagram post could not be checked with Meta, so it
   was not sent. The next plan can offer it again.".
 - Instagram posts have no picture on the review card yet, so the post's name is the only way to recognise it
   there.
 - **Before ticking it for a real account**, the Instagram creative must be checked once, live, with an
   account the owner owns (see "Needs a live, read-only check" below). It has never been sent to Meta.
+
+### 7. Next to test
+
+**Creatives** opens with **Next to test**: what the noon plan would try next, and why. It is read only:
+nothing on it ranks, approves, launches or reserves money. The rows are the plan's own answer, in this order:
+tonight's planned launches ("Tonight 10:30 PM"), then the candidates the plan would offer next ("Next plan",
+or "Waiting for a free slot"), then those testing, blocked and retired. Each row shows its picture, its name,
+its source ("Drive video", "Facebook post" or "Instagram post"), its organic signal for a post, and its status:
+
+- "Eligible", "Testing", or "Testing: a second audience can be tried".
+- "Blocked: <reason>", for example "Blocked: This Instagram post's account is no longer granted to this
+  brand".
+- "Retired, not retried automatically": a test that was judged and paused. Its creative is not tested again on
+  its own.
+- A new or unmeasured post says "New or unmeasured post: tried in a reserved slot".
+
+When no new test can start, the section says why once: "No new test can start right now: <reason>". An
+account without testing set up says "Testing is not set up for: <accounts>". "Review candidate" opens the
+details in place.
+
+**Pictures.** An Instagram picture is Meta's own address, shown only when it is https on Meta's picture hosts
+(`fbcdn.net`, `cdninstagram.com`). It is loaded by the owner's browser only, with no referrer: Ads Pilot never
+fetches, proxies or stores it, and never hands it to Duet, a connector or the chat. Meta's picture addresses
+expire. When a picture cannot be loaded, the image is removed on its error and the box reads "No preview",
+with no broken-image icon (the same on the Autopilot action card).
 
 ## The media-buyer skill
 
@@ -314,6 +341,7 @@ ranked route.
   - Delivery estimates.
   - Reading custom audiences.
   - The three reads added for section 6: a Page's published posts (`published_posts`), an Instagram account's media and one media (`{ig-user}/media`, `{ig-media}`), and the organic numbers (`insights`). Also: every metric name and the permission it needs (`docs/meta-capabilities.md`, section 9), the shape of Meta's "can be promoted" answer on Instagram media (`boost_eligibility_info`), and that both listings come newest first (a regular refresh relies on it to stop at 90 days).
+  - Whether Instagram picture addresses load in the owner's browser with no referrer, and how long one lasts before Meta expires it (section 7).
   - The Instagram creative: the body Ads Pilot sends to build an ad from an Instagram post's media id. It has never been sent to Meta. Check it once with an account the owner owns, before **Instagram posts** is ticked for a real account.
 - **Needs RD's go-ahead and `ads_management`:**
   - Creating lookalike and website audiences. The ad account may first need Meta's custom audience terms accepted, and only RD can accept them.

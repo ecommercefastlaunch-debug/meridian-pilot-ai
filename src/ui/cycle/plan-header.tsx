@@ -2,7 +2,6 @@ import { Button, Panel, Tag } from "@/ui/components";
 import { manilaAt } from "@/cycle/clock";
 import type { CycleView } from "@/ui/autopilot-data";
 import { enableCycleAction, pauseCycleAction, publishNowAction, refreshNowAction } from "@/app/b/[brandId]/autopilot/actions";
-import { Countdown } from "./countdown";
 import { clock, perDay, reviewOpen, ROUTINE_LABEL, when } from "./labels";
 
 const TONE = { On: "ok", Paused: "warn", Off: "neutral", "Not live": "warn" } as const;
@@ -61,7 +60,7 @@ export function PlanHeader({ c, role, hidden }: { c: CycleView; role: string; hi
           <dt className="text-ink-soft">{open ? "Tonight" : "Next"}</dt>
           <dd>
             {open && open.reviewClosesAt ? (
-              <span className="font-medium"><Countdown closesAt={open.reviewClosesAt.toISOString()} serverNow={c.now.toISOString()} /></span>
+              <span className="font-medium">Review closes at {clock(open.reviewClosesAt)}</span>
             ) : (
               <>Next review {nextReview}<span className="text-ink-soft"> · </span>Next run {nextRun}</>
             )}

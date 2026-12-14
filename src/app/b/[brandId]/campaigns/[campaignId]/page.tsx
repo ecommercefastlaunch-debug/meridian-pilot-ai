@@ -14,6 +14,9 @@ import { SubmitButton } from "@/ui/submit-button";
 import { adsManagerUrl, ago, money, num, pct, when } from "@/ui/format";
 import { attributionChoices, audienceTests } from "@/audience/monitor";
 import { AudienceTests } from "@/ui/audience-tests";
+import { appNow } from "@/lib/clock";
+import { sourceLine } from "@/cycle/numbers";
+import { campaignEvidence, campaignLines, EVIDENCE_HEADING, NO_EVIDENCE } from "@/ui/campaign-decisions";
 
 interface Child {
   meta_id: string;
@@ -88,10 +91,17 @@ export default async function CampaignDetail({ params, searchParams }: { params:
     const attribution = sp.attr && attrChoices.includes(sp.attr) ? sp.attr : attrChoices.includes("account_default") ? "account_default" : attrChoices[0];
     const tests = await audienceTests(tx, brandId, { campaignMetaId: campaignId, accountIds: scope.accountIds, since: scope.w.since, until: scope.w.until, attribution });
     const learnings = tests.length ? await tx<{ version: number; batch_id: string | null; finding: string; created_at: Date }[]>`select version, batch_id, finding, created_at from media_learnings where brand_id = ${brandId} and batch_id = any(${tests.map((g) => g.batchId)}) order by version` : [];
-    return { c, children, queue, experiments, history, tests, attribution, attrChoices, learnings };
+    // the evidence (D19): the last decision records of this campaign's ad sets, its last increase and where the figures come from
+    const now = await appNow(tx);
+    const evidence = {
+      items: await campaignEvidence(tx, brandId, campaignId, { viewer: { role: ctx.role, userId: user.id } }),
+      line: (await campaignLines(tx, brandId, [c.ad_account_meta_id], now, { viewer: { role: ctx.role, userId: user.id }, campaignMetaId: campaignId })).get(campaignId) ?? null,
+      source: await sourceLine(tx, brandId, [c.ad_account_meta_id], now),
+    };
+    return { c, children, queue, experiments, history, tests, attribution, attrChoices, learnings, evidence };
   });
   if (!data) notFound();
-  const { c, children, queue, experiments, history, tests, attribution, attrChoices, learnings } = data;
+  const { c, children, queue, experiments, history, tests, attribution, attrChoices, learnings, evidence } = data;
   const thumbs = new Map(await Promise.all(children.filter((x) => x.thumbnail_key).map(async (x) => [x.meta_id, await signedReadUrl(x.thumbnail_key!, 900)] as const)));
 
   const acct = ctx.accounts.find((a) => a.metaId === c.ad_account_meta_id);
@@ -213,6 +223,44 @@ export default async function CampaignDetail({ params, searchParams }: { params:
         )}
       </section>
 
+      <section id="evidence" aria-labelledby="c-evidence" className="mb-7 scroll-mt-24">
+        <h2 id="c-evidence" className="mb-1 text-[19px] font-semibold">{EVIDENCE_HEADING}</h2>
+        <p className="mb-2 text-[13px] text-ink-soft">{evidence.source}</p>
+        {evidence.line ? (
+          <p className="mb-2 flex flex-col gap-0.5 text-[14px] md:block">
+            {evidence.line.managed ? <span className="text-ink-soft md:mr-1.5">Last increase</span> : null}
+            <span className="break-words">{evidence.line.text}</span>
+          </p>
+        ) : null}
+        {evidence.items.length ? (
+          <ol className="rounded-[10px] border border-rule bg-card px-4 text-[14px] md:px-5">
+            {evidence.items.map((e, i) => (
+              <li key={i} className="border-t border-rule py-3 first:border-t-0">
+                <p className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-0.5">
+                  <span className="min-w-0 break-words font-medium">{e.status}</span>
+                  <span className="text-[13px] text-ink-soft">{e.when}</span>
+                </p>
+                <p className="mt-0.5 break-words">{e.text}</p>
+                <dl className="mt-1.5 grid gap-x-4 gap-y-1 text-[13px] sm:grid-cols-[8rem_1fr]">
+                  {e.audience ? <EvidencePair label="Audience">{e.audience}</EvidencePair> : null}
+                  {e.figures ? <EvidencePair label="Figures">{e.figures}</EvidencePair> : null}
+                  {e.failedChecks ? <EvidencePair label="Checks">{e.failedChecks}</EvidencePair> : null}
+                  {e.choice ? <EvidencePair label="Choice">{e.choice}</EvidencePair> : null}
+                  {e.receipt ? (
+                    <EvidencePair label="Receipt">
+                      {e.receipt}
+                      {e.adsManagerHref ? <> · <a className="text-steel underline-offset-2 hover:underline" target="_blank" rel="noreferrer" href={e.adsManagerHref}>Open in Ads Manager</a></> : null}
+                    </EvidencePair>
+                  ) : null}
+                </dl>
+              </li>
+            ))}
+          </ol>
+        ) : (
+          <p className="text-[14px] text-ink-soft">{NO_EVIDENCE}</p>
+        )}
+      </section>
+
       <AudienceTests groups={tests} attribution={attribution} choices={attrChoices} since={scope.w.since} until={scope.w.until} brandId={brandId} back={`${here}#audience-test`} canEdit={roleCanChange} learnings={learnings}
         filterHref={(a) => `${here}${listQs ? "&" : "?"}attr=${encodeURIComponent(a)}#audience-test`} />
 
@@ -309,6 +357,16 @@ export default async function CampaignDetail({ params, searchParams }: { params:
 
       {open ? <ReviewPanel item={open} ctx={ctx} brandId={brandId} userId={user.id} closeHref={here} /> : null}
       <FocusReturn open={!!open} />
+    </>
+  );
+}
+
+/** A label and its value, stacked on a phone and side by side from 640 px. */
+function EvidencePair({ label, children }: { label: string; children: React.ReactNode }) {
+  return (
+    <>
+      <dt className="text-ink-soft">{label}</dt>
+      <dd className="min-w-0 break-words">{children}</dd>
     </>
   );
 }

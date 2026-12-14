@@ -162,12 +162,14 @@ test("after the cutoff finished, the notice gives the real time and what was sen
   const sent = seedPlan("--done");
   await signIn(page, "owner");
   await page.goto(`/b/${sent.brandId}/autopilot`);
-  await expect(page.getByText("Ran at 10:01 PM", { exact: true })).toBeVisible();
+  // the plan's notice (the strip at the top says the same time in its own line)
+  const notice = page.locator("#plan");
+  await expect(notice.getByText("Ran at 10:01 PM", { exact: true })).toBeVisible();
   await expect(page.getByText(/^Ran at 10:00 PM/)).toHaveCount(0);
 
   seedPlan("--nothing-sent");
   await page.reload();
-  await expect(page.getByText("Review closed at 10:00 PM. Nothing was sent.")).toBeVisible();
+  await expect(notice.getByText("Review closed at 10:00 PM. Nothing was sent.")).toBeVisible();
   await expect(page.getByText(/^Ran at/)).toHaveCount(0);
 });
 

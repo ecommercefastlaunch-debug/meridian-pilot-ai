@@ -6,6 +6,34 @@ import type { MetaObjectSnapshot } from "@/meta/types";
 import { adsManagerUrl } from "@/meta/types";
 import { audit, raiseAlert } from "./audit";
 
+/** Days a managed object edited outside Ads Pilot is left alone (its `manual_override_until`, from the application clock). */
+export const OUTSIDE_EDIT_HOLD_DAYS = 7;
+/** The manual-edit alert (D13): it never promises a release, because nothing releases the hold before it ends. */
+export const OUTSIDE_EDIT_BODY = `This was changed outside Ads Pilot. Ads Pilot leaves it alone for ${OUTSIDE_EDIT_HOLD_DAYS} days and does not measure increases made before the change.`;
+export const OUTSIDE_EDIT_ACTION = "Nothing to do if the change was yours.";
+/** Stored beside `manual_override_until`. */
+export const OUTSIDE_EDIT_NOTE = `Edited outside Ads Pilot; left alone for ${OUTSIDE_EDIT_HOLD_DAYS} days`;
+
+/**
+ * The one manual-edit alert, raised by a snapshot difference (applySnapshot) and by an unmatched activity entry
+ * (cycle/outside-edits.ts): same kind and dedupe key, so one edit seen both ways is one alert.
+ */
+export async function manualEditAlert(db: Db, a: { brandId: string; adAccountMetaId: string; level: StoredObject["level"]; metaId: string; name: string; superseded?: number }): Promise<void> {
+  const n = a.superseded ?? 0;
+  await raiseAlert(db, {
+    brandId: a.brandId,
+    severity: "warning",
+    kind: "manual_override",
+    title: `Manual edit detected on ${a.name}`,
+    body: `${OUTSIDE_EDIT_BODY}${n ? ` ${n} pending change(s) were cancelled.` : ""}`,
+    dedupeKey: `manual:${a.metaId}`,
+    adAccountMetaId: a.adAccountMetaId,
+    targetMetaId: a.metaId,
+    link: adsManagerUrl(a.adAccountMetaId, a.level === "creative" ? "account" : a.level, a.metaId),
+    suggestedAction: OUTSIDE_EDIT_ACTION,
+  });
+}
+
 /** Fields whose change means "someone edited this object". */
 export function stateHash(s: Pick<MetaObjectSnapshot, "status" | "dailyBudgetMinor" | "lifetimeBudgetMinor" | "bidStrategy" | "optimizationGoal" | "name">): string {
   return hashObject({
@@ -99,8 +127,8 @@ export async function applySnapshot(db: Db, brandId: string, s: MetaObjectSnapsh
       last_synced_at = ${now},
       creative_meta_id = coalesce(${s.creativeMetaId ?? null}, creative_meta_id), meta_created_time = coalesce(${s.createdTime ?? null}, meta_created_time),
       local_version = local_version + ${changed ? 1 : 0},
-      manual_override_until = case when ${external} and management = 'managed' then ${now}::timestamptz + interval '7 days' else manual_override_until end,
-      manual_override_note = case when ${external} and management = 'managed' then 'Edited outside this app; automation respects the edit until released' else manual_override_note end
+      manual_override_until = case when ${external} and management = 'managed' then ${now}::timestamptz + make_interval(days => ${OUTSIDE_EDIT_HOLD_DAYS}::int) else manual_override_until end,
+      manual_override_note = case when ${external} and management = 'managed' then ${OUTSIDE_EDIT_NOTE} else manual_override_note end
     where id = ${prev.id}`;
   if (statusChanged && s.level === "ad")
     await audit(db, { brandId, actor: origin.kind === "sync" ? "system:sync" : "system:executor", action: "object.status_changed", target: `ad:${s.metaId}`, detail: { from: prev.effective_status, to: s.effectiveStatus } });
@@ -111,18 +139,7 @@ export async function applySnapshot(db: Db, brandId: string, s: MetaObjectSnapsh
       where target_meta_id = ${s.metaId} and status in ('pending','approved') returning id`;
     await audit(db, { brandId, actor: "system:sync", action: "object.external_edit_detected", target: `${s.level}:${s.metaId}`, detail: { previous_status: prev.status, status: s.status, previous_daily: prev.daily_budget_minor, daily: s.dailyBudgetMinor, superseded: superseded.length } });
     if (prev.management === "managed") {
-      await raiseAlert(db, {
-        brandId,
-        severity: "warning",
-        kind: "manual_override",
-        title: `Manual edit detected on ${s.name}`,
-        body: `This object was changed outside the app. Automation will not touch it for 7 days or until you release the override.${superseded.length ? ` ${superseded.length} pending change(s) were cancelled.` : ""}`,
-        dedupeKey: `manual:${s.metaId}`,
-        adAccountMetaId: s.accountMetaId,
-        targetMetaId: s.metaId,
-        link: adsManagerUrl(s.accountMetaId, s.level === "creative" ? "account" : s.level, s.metaId),
-        suggestedAction: "Review the change, then release the override in Campaigns if automation should resume.",
-      });
+      await manualEditAlert(db, { brandId, adAccountMetaId: s.accountMetaId, level: s.level, metaId: s.metaId, name: s.name, superseded: superseded.length });
     }
   }
   if (s.effectiveStatus === "DISAPPROVED" && prev.effective_status !== "DISAPPROVED") {

@@ -8,7 +8,8 @@ import { makeDemoVideo, type DemoIds } from "@/demo/seed";
 import { FixtureDriveClient } from "@/drive/fixture";
 import { createGoogleConnection } from "@/drive/inbox";
 import { createFolderBatch } from "@/launch/batch";
-import { syncLocalAssets } from "@/library/sync";
+import { startLibrarySync, syncLocalAssets } from "@/library/sync";
+import { ORGANIC_KINDS } from "./organic-helpers";
 import { refreshCandidates } from "@/autopilot/discovery";
 import { exchange, issueCode, principalFor, registerClient, type McpPrincipal, type Scope } from "@/mcp/oauth";
 import { handleRpc } from "@/mcp/server";
@@ -763,7 +764,32 @@ describe("several Manila days", () => {
   // discovery test, a test state or an increase record: everything below exists because Duet's routines made it. It changes
   // the owner's limits (step, lag, per-change cap) and keeps them, so it stays the file's last case. The reversal branch is
   // not driven here: tests/47 "a reversal that runs restores the last verified amount…" pins it.
-  it("a creative goes from launch to delivery, judgment, promotion, a measured hold and a final stop, with no seeded row and no operator input", async () => {
+  it("a published Facebook post wins its test slot, then goes from launch to delivery, judgment, promotion, a measured hold and a final stop, with no seeded test row and no operator input", async () => {
+    // the owner's published Page post is the creative: Posts switched on in the owner's settings, the Page read by the library
+    // refresh through its own jobs (simulated Meta). Through the connector (as Duet calls it): every routine of every day
+    // (refresh, summary, noon evidence and plan, publish, cutoff, learning). Through the library's own jobs and functions, not
+    // the connector: the Page read (startLibrarySync and its queued jobs) and the candidate refresh.
+    await setNow(at(PREV, "23:30"));
+    await DemoAdapter.seedOrganicFixture(db());
+    await sys((tx) => saveSettings(tx, brand, { creativeSources: ["drive", "posts"] }, `user:${owner.id}`));
+    await sys((tx) => startLibrarySync(tx, brand, { reason: "manual" }));
+    await drain(undefined, 200, ORGANIC_KINDS);
+    await sys((tx) => refreshCandidates(tx, brand));
+    const POST = "demo_page_rd_pub_3"; // the fixture's newest published video (posted a day ago)
+    const postKey = `post:${POST}:${ids.offers.masterclass}`;
+    // F21: the post competes with the other published posts on its own standing: no organic numbers yet, so it goes by the
+    // exploration route at the base rank of a reused post. The candidates on the ranked route (the file's prepared Drive
+    // creatives at 90, and a dark post, which has no organic numbers to explore with) take the ranked slot by design and belong
+    // to other cases: only they are set aside for this one (fixture data). The other published posts on the exploration route
+    // stay in, and the post wins the exploration slot against them because the route takes the newest published post first
+    // (exploreOrder): the fixture publishes it a day ago, the others 8 and 12 days ago
+    const [cand] = await db()<{ status: string; rank: number; organic: { standing?: { route?: string } } | null }[]>`
+      select status, rank::float as rank, organic from discovery_candidates where brand_id = ${brand} and key = ${postKey}`;
+    expect(cand).toMatchObject({ status: "eligible", rank: 55 });
+    expect(cand.organic?.standing?.route).toBe("explore");
+    expect((await db()<{ n: number }[]>`select count(*)::int as n from discovery_candidates where brand_id = ${brand} and source = 'post' and status = 'eligible' and key <> ${postKey}`)[0].n).toBeGreaterThan(0);
+    await db()`update discovery_candidates set status = 'excluded', blocked_reason = 'Set aside for this case' where brand_id = ${brand} and status = 'eligible'
+      and coalesce(organic->'standing'->>'route', 'ranked') <> 'explore'`;
     const m = countMeta();
     responses.length = 0;
     const before = new Set((await db()<{ id: string }[]>`select id from discovery_tests where brand_id = ${brand}`).map((r) => r.id));
@@ -848,14 +874,26 @@ describe("several Manila days", () => {
 
     // ---------------------------------------------------------------- day 1: the launch
     let n = 0;
-    const d1 = await runDay(day(n), (ev) => [launchMoveOf(ev)]);
+    const d1 = await runDay(day(n), (ev) => {
+      const offeredLaunches = (ev.allowedMoves as Array<{ moveId: string; kind: string }>).filter((x) => x.kind === "launch_test").map((x) => x.moveId);
+      expect(offeredLaunches).toEqual([`launch_test:${postKey}`]);
+      return offeredLaunches;
+    });
     expect(d1.done.map((a) => a.kind)).toEqual(["launch_test"]);
+    expect(d1.done[0].candidateKey).toBe(postKey);
     const receipt = d1.done[0].receipt as { test_id: string; campaign: string; adset: string; ad: string };
     testId = receipt.test_id;
     adset = receipt.adset;
     ad = receipt.ad;
     let t = await test();
     expect(t).toMatchObject({ state: "scheduled", adset_meta_id: adset, ad_meta_id: ad, created_by: "agent:cycle" });
+    // the ad is that post, by its id, and nothing else: no upload
+    const [src] = await db()<{ source: string; source_ref: string; candidate_key: string }[]>`select t.source, t.source_ref, c.key as candidate_key from discovery_tests t
+      join discovery_candidates c on c.id = t.candidate_id where t.id = ${testId}`;
+    expect(src).toEqual({ source: "post", source_ref: POST, candidate_key: postKey });
+    const [item] = await db()<{ source_post_id: string | null; video_id: string | null }[]>`select i.source_post_id, i.video_id from schedule_items i join discovery_tests t on t.schedule_item_id = i.id where t.id = ${testId}`;
+    expect(item).toEqual({ source_post_id: POST, video_id: null });
+    expect(m.writes.some((w) => /^upload(Video|Image):/.test(w))).toBe(false);
     // the creative sells: 6 purchases a day at PHP 600
     await DemoAdapter.setAdProfile(db(), ad, { cpmMinor: 10_000, ctrBp: 200, lpvRateBp: 10_000, purchaseRateBp: 650, purchaseValueMinor: 60_000 });
 
@@ -1008,6 +1046,22 @@ describe("several Manila days", () => {
     expect(responses.length).toBeGreaterThan(n * 20);
     for (const word of ["access_token", "refresh_token", "token_ciphertext", "Bearer "]) expect(all.includes(word), word).toBe(false);
     for (const secret of secrets) expect(all.includes(secret), "a secret value in a response").toBe(false);
+    // the decision records trace back to the post: each executed action's record and each judgment of its test name the
+    // candidate it came from; the holds and the later moves on its ad set name that ad set, which the launch record ties to the post
+    const recsOf = await db()<{ key: string; kind: string; status: string; links: Record<string, unknown> | null; target: string | null }[]>`
+      select key, kind, status, evidence->'links' as links, evidence->>'target' as target from autopilot_decisions
+      where brand_id = ${brand} and (adset_meta_id = ${adset} or test_id = ${testId} or evidence->'links'->>'candidateKey' = ${postKey}) order by created_at`;
+    for (const a of ran) {
+      const [rec] = recsOf.filter((r) => r.key === `cycle:${a.id}`);
+      expect(rec, `${a.kind}: its record`).toBeTruthy();
+      if (a.kind === "launch_test") expect(rec.links?.candidateKey).toBe(postKey);
+    }
+    const judged = recsOf.filter((r) => r.key.startsWith("cycle-test:"));
+    expect(judged.length).toBeGreaterThan(0);
+    for (const r of judged) expect(r.links?.candidateKey, r.key).toBe(postKey);
+    const holds = recsOf.filter((r) => r.key.startsWith("cycle-hold:"));
+    expect(holds.length).toBeGreaterThan(0);
+    for (const r of holds) expect(r.target, r.key).toBe(adset);
   });
 });
 

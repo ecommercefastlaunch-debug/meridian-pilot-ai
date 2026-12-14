@@ -355,6 +355,52 @@ describe("more Instagram cases (J2 review)", () => {
     }
   });
 
+  it("Meta's owner of the media, when it reports one, must be the account the post was planned under (carried item, A3)", async () => {
+    // Meta names another owner at 10 PM: refused with the mapping sentence, nothing is created
+    await reset("demo_ig_rd_image_1");
+    const day = addDaysLocal(TODAY, 20);
+    // the reel's test from the cases above holds the one test slot: set aside here and put back at the end
+    const open = await db()<{ id: string; state: string }[]>`select id, state from discovery_tests where brand_id = ${brand} and state <> 'cancelled'`;
+    await db()`update discovery_tests set state = 'cancelled' where id = any(${open.map((t) => t.id)})`;
+    try {
+    const p = await planned(key("demo_ig_rd_image_1"), day);
+    await db()`update demo_meta_state set data = data || '{"owner": "ig_someone_else"}'::jsonb where kind = 'ig_media' and meta_id = 'demo_ig_rd_image_1'`;
+    try {
+      const c = await cutoffOn(day);
+      expect(await actionOf(p.id)).toMatchObject({ execStatus: "skipped", skipReason: "This Instagram post belongs to another Instagram account, which is not the Instagram account mapped to this brand" });
+      expect(c.writes).toEqual([]);
+    } finally {
+      await db()`update demo_meta_state set data = data - 'owner' where kind = 'ig_media' and meta_id = 'demo_ig_rd_image_1'`;
+    }
+    // Meta returns no owner: judged on the stored record exactly as before, and the launch runs
+    await reset("demo_ig_rd_image_1");
+    const day2 = addDaysLocal(TODAY, 21);
+    const q = await planned(key("demo_ig_rd_image_1"), day2);
+    await sys((tx) => publishPlans(tx, brand, at(day2, "20:00"), "test"));
+    await stampSync(brand, acct, at(day2, "21:30"));
+    await setNow(at(day2, "22:00"));
+    const noOwner: AdapterFactory = async (connectionId, priority) => {
+      const inner = await adapterForConnection(connectionId, priority);
+      return new Proxy(inner, {
+        get(target, prop, receiver) {
+          const v = Reflect.get(target, prop, receiver);
+          if (prop !== "getInstagramMedia" || typeof v !== "function") return v;
+          return async (...args: unknown[]) => {
+            const m = await v.apply(target, args);
+            return m && !("missing" in m) ? { ...m, metaOwnerId: null } : m;
+          };
+        },
+      }) as MetaAdapter;
+    };
+    await runCutoff(brand, at(day2, "22:00"), { caller: "test", factory: noOwner });
+    const a = await actionOf(q.id);
+    expect(a.execStatus, JSON.stringify([a.skipReason, a.receipt])).toBe("executed");
+    await db()`update discovery_tests set state = 'cancelled' where id = ${(a.receipt as { test_id: string }).test_id}`;
+    } finally {
+      for (const t of open) await db()`update discovery_tests set state = ${t.state} where id = ${t.id}`;
+    }
+  });
+
   it("Meta refuses the 10 PM read (not a throttle): skipped with a fixed sentence, Meta's own text only in the receipt", async () => {
     await reset("demo_ig_rd_image_1");
     const p = await planned(key("demo_ig_rd_image_1"), NEXT7);

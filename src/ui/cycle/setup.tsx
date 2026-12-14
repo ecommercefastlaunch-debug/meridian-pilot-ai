@@ -11,6 +11,7 @@ import {
 import { promoteSkillAction, revokeAuthorizationAction, saveAuthorizationAction } from "@/app/b/[brandId]/autopilot/actions";
 import { dayLabel, perDay } from "./labels";
 import { REVOKE_SPEND_NOTE } from "@/cycle/authorization";
+import { USE_ACTIVITY_LOG_HELP, USE_ACTIVITY_LOG_LABEL } from "@/domain/activity";
 
 const ACTION_LABEL: Record<string, string> = {
   pause: "Pause ad sets that lose money", resume: "Resume paused winners", budget_decrease: "Lower budgets", budget_increase: "Raise budgets of winners",
@@ -235,6 +236,9 @@ export function Setup({ c, v, ctx, offers, videos, tactics, hidden, canChangeGui
                 <Field label="Between increases" hint="Hours"><input name="cooldown" type="number" min={24} max={168} defaultValue={s.scaleCooldownHours} className={inputCls} /></Field>
               </div>
               <label className="flex min-h-11 items-center gap-2 text-[14px]"><input type="checkbox" name="allowReverse" defaultChecked={s.allowReverse} /> Undo an increase that lost money (otherwise it only stops raising)</label>
+              {/* off until the owner ticks it: while off the log is read and stored only, and edits are checked by snapshots */}
+              <label className="flex min-h-11 items-center gap-2 text-[14px]"><input type="checkbox" name="useActivityLog" defaultChecked={s.useActivityLog} /> {USE_ACTIVITY_LOG_LABEL}</label>
+              <p className="-mt-2 text-[13px] text-ink-soft">{USE_ACTIVITY_LOG_HELP}</p>
             </fieldset>
             {isOwner ? <Button tone="quiet">Save limits</Button> : <p className="text-[13px] text-ink-soft">Only the owner can change spending limits.</p>}
             <p className="text-[13px] text-ink-soft">The noon plan uses these. The daily budget, the test amount and the amount kept unassigned are set for each ad account in its authorization. A plan already published keeps the amounts it was made with.</p>

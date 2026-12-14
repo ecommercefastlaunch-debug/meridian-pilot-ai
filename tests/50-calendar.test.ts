@@ -604,8 +604,24 @@ describe("the reviewed card states one calendar", () => {
     expect(untrustedText("Short bit.ly/abc link", 200)).toBe("Short link");
     expect(untrustedText("Visit example.ph today", 200)).toBe("Visit today");
     expect(untrustedText("See example.com.ph and sample.co.uk", 200)).toBe("See and");
-    expect(untrustedText("Read evah.test/buy first", 200)).toBe("Read first");
+    expect(untrustedText("Read example.test/buy first", 200)).toBe("Read first");
     expect(untrustedText("Anything at https://Dr.Wells or www.wells", 200)).toBe("Anything at or");
+  });
+
+  it("X3: a mixed-case bare word with a dot is kept; a link in one case, with a scheme, www. or a path is removed", () => {
+    for (const kept of ["Buy now.Shop today", "Dr.Me", "Mr.Co", "Dr.Wells Liver Cleanse", "Vol.2", "1.5 kg", "St.Louis"]) expect(untrustedText(kept, 200)).toBe(kept);
+    for (const removed of ["shop.example.com/buy", "bit.ly/abc", "example.ph", "EXAMPLE.COM", "example.com.ph", "http://x.y", "www.x.y"]) {
+      expect(untrustedText(`Go ${removed} now`, 200)).toBe("Go now");
+    }
+    expect(untrustedText("see example.com.", 200)).toBe("see");
+    expect(untrustedText("Shop now (example.com)", 200)).toBe("Shop now");
+  });
+
+  it("A1 review 6: the one-case test reads the dotted host part, so a word glued in front of an address does not save it", () => {
+    for (const glued of ["Order:example.ph", "Visit-example.ph", "(example.com)", "Buy:EXAMPLE.PH"]) expect(untrustedText(`Go ${glued} now`, 200)).toBe("Go now");
+    for (const kept of ["Buy now.Shop today", "Dr.Me", "Mr.Co", "Dr.Wells Liver Cleanse", "St.Louis"]) expect(untrustedText(kept, 200)).toBe(kept);
+    // a Title-case address reads as a name and may stay
+    expect(untrustedText("Example.com", 200)).toBe("Example.com");
   });
 
   it("the hypothesis names the creative by its name, never by an internal id; a name is untrusted text", () => {
@@ -624,7 +640,7 @@ describe("the reviewed card states one calendar", () => {
     try {
       const e = await sys((tx) => decisionEvidence(tx, brand, acct, at("2027-01-05", "12:00")));
       expect(e.allowedMoves.filter((m) => m.kind === "launch_test")).toEqual([]);
-      expect(e.holds).toContainEqual({ subject: "Testing", category: "authority", reason: DAYS_TOO_FEW });
+      expect(e.holds).toContainEqual({ subject: "Testing", category: "authority", testing: true, reason: DAYS_TOO_FEW });
       expect(JSON.stringify(e.holds)).not.toContain("Too close to the last day");
     } finally {
       await db()`update autopilot_settings set test_max_days = 5 where brand_id = ${brand}`;

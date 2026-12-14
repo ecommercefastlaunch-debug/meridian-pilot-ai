@@ -4,7 +4,7 @@ import { SubmitButton } from "@/ui/submit-button";
 import type { CycleActionView, CyclePlanView } from "@/ui/autopilot-data";
 import { approveAction, approveAll, cancelAction, disapproveAction, disapproveAll, editPlanAction, runApprovedNowAction } from "@/app/b/[brandId]/autopilot/actions";
 import { verdictWords, type BusinessVerdict } from "@/autopilot/economics";
-import { amount, calendarLine, change, chip, clock, effect, endDateLine, headline, isReviewState, notionUrl, ranNotice, settledReason, undispatched, when } from "./labels";
+import { amount, calendarLine, change, chip, clock, effect, endDateLine, headline, isReviewState, notionUrl, ranNotice, settledReason, undispatched, verdictLine, when } from "./labels";
 
 const LEVEL = { campaign: "Campaign", adset: "Ad set", ad: "Ad" } as const;
 
@@ -20,7 +20,7 @@ const VERDICTS: BusinessVerdict[] = ["increase_allowed", "hold", "reverse", "no_
 function metrics(e: Record<string, unknown> | null, currency: string | null): Array<[string, string]> {
   if (!e) return [];
   const out: Array<[string, string]> = [];
-  if (typeof e.verdict === "string" && (VERDICTS as string[]).includes(e.verdict)) out.push(["Verdict", verdictWords(e.verdict as BusinessVerdict)]);
+  if (typeof e.verdict === "string" && (VERDICTS as string[]).includes(e.verdict)) out.push(["Verdict", `${verdictLine(verdictWords(e.verdict as BusinessVerdict))}${typeof e.editsChecked === "string" && /^Edits checked by (the activity log|snapshots only)$/.test(e.editsChecked) ? ` · ${e.editsChecked}` : ""}`]);
   for (const [k, label, kind] of METRICS) {
     const v = e[k];
     if (v === null || v === undefined || v === "") continue;
@@ -67,7 +67,7 @@ export function ActionCard({ a, plan, state, role, today, now, hidden, thumbSrc 
     <article aria-labelledby={id} className="rounded-[10px] border border-rule bg-paper/40 p-3 md:p-4">
       <div className="grid grid-cols-[56px_minmax(0,1fr)] gap-x-3 sm:grid-cols-[72px_minmax(0,1fr)] sm:gap-x-4">
         <span className="relative block aspect-[4/5] w-full overflow-hidden rounded-md bg-raised" aria-hidden="true">
-          {thumbSrc ? <ThumbImg src={thumbSrc} fallback="No preview" /> : <span className="flex h-full items-center justify-center px-1 text-center text-[11px] leading-tight text-ink-soft">No preview</span>}
+          {thumbSrc ? <ThumbImg src={thumbSrc} /> : <span className="flex h-full items-center justify-center px-1 text-center text-[11px] leading-tight text-ink-soft">No preview</span>}
         </span>
         <div className="min-w-0">
           <div className="flex flex-wrap items-start justify-between gap-x-3 gap-y-1">

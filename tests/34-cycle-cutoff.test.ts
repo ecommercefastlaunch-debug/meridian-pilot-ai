@@ -21,11 +21,14 @@ import { decisionEvidence } from "@/cycle/evidence";
 import { currentPlans, editAction, publishPlans, reviewAction, submitPlan, type PlanActionRow } from "@/cycle/plans";
 import { refreshData } from "@/cycle/refresh";
 import { CUTOFF_DEADLINE_MS, eligibleActions, expireStalePlans, META_WAIT, NOT_READ, runApprovedNow, runCutoff } from "@/cycle/cutoff";
-import { CYCLE_MISSED_START, executeFolderBatch, LAUNCH_AD_REFUSED } from "@/launch/publish";
+import { CYCLE_MISSED_START, executeFolderBatch, LAUNCH_AD_REFUSED, NOT_SENT_TITLE } from "@/launch/publish";
+import { JOURNAL_NOT_SENT, journalSeam } from "@/meta/journal";
 import { cutoffSyncFactory, ensureFresh, SyncWriteRefused } from "@/cycle/freshness";
 import { withdrawAction } from "@/cycle/expire";
 import { reconcileUnknownWrites } from "@/cycle/unknown-writes";
 import { describeCutoff } from "@/ui/cycle/labels";
+import { ownerNumbers } from "@/cycle/numbers";
+import { lastChangeText } from "@/ui/home-data";
 
 /**
  * The 10 PM cutoff on the simulated Meta adapter (APP_ENV=demo): no money moves. The cutoff is the only
@@ -289,7 +292,7 @@ describe("the 10 PM cutoff", () => {
     expect((await actionsNow()).map((a) => a.execStatus)).toEqual(["executed", "executed"]);
   });
 
-  it("an overlapping call never skips an increase whose funding pause the other call is still sending", async () => {
+  it("a second 10 PM call that runs while the first is sending a funding pause sends nothing twice, and the increase still runs once after its pause", async () => {
     // the finished test is already off, so today's ledger has room for the 50% step on its own: the second call judges the
     // increase before the pause it depends on has run (its saving is not counted while the first call is sending it)
     await db()`update demo_meta_state set data = data || '{"status":"PAUSED"}'::jsonb where meta_id = ${TEST}`;
@@ -647,6 +650,31 @@ describe("the 10 PM cutoff", () => {
     const out = await executeFolderBatch(b.id, b.version, countingFactory().factory);
     expect(out).toMatchObject({ status: "missed", detail: CYCLE_MISSED_START });
     expect(out.detail).not.toMatch(/Choose a new start time/);
+  });
+
+  it("M1 / F15: a launch whose journal cannot be written is not sent, and never reads as Meta's refusal", async () => {
+    const launch = await launchMove();
+    await published([moveOf("pause", TEST), launch]);
+    const twinRows = async () => (await db()<{ n: number }[]>`select count(*)::int as n from demo_meta_state where kind in ('campaign', 'adset', 'ad', 'creative')`)[0].n;
+    const before = await twinRows();
+    journalSeam.beforeInsert = async () => { throw new Error("database unavailable: too many clients already"); };
+    try {
+      const c = countingFactory();
+      await cutoff(TEN, c.factory);
+      // the funding pause only stops spend: it is sent without its journal row. The launch's first call (counted here, outside
+      // the journal) is refused by the journal before it leaves: the simulated Meta holds nothing new
+      expect(c.writes).toEqual([`setStatus:${TEST}`, `createCampaign:${acct}`]);
+      expect(await twinRows()).toBe(before);
+    } finally {
+      journalSeam.beforeInsert = null;
+    }
+    const a = byMove(await actionsNow(), launch);
+    expect({ execStatus: a.execStatus, skipReason: a.skipReason }).toEqual({ execStatus: "failed", skipReason: JOURNAL_NOT_SENT });
+    expect(JSON.stringify(a.receipt)).not.toMatch(/database|too many clients/);
+    const [alert] = await db()<{ title: string; body: string }[]>`select title, body from alerts where brand_id = ${brand} and kind = 'launch_failed' order by created_at desc limit 1`;
+    expect(alert.title).toBe(NOT_SENT_TITLE);
+    expect(NOT_SENT_TITLE).toBe("A launch batch was not sent");
+    expect(JSON.stringify(alert)).not.toMatch(/Meta did not accept|Meta refused|database/);
   });
 
   it("a plan not run by 23:59 expires", async () => {
@@ -1207,6 +1235,51 @@ describe("fix wave (R31)", () => {
     expect(a.skipReason).toMatch(/^Read-back before switching on did not match: the end time of ad set \S+ on Meta differs from the approved one\. Nothing was switched on\./);
     const proposal = (a.receipt as { proposal_id: string }).proposal_id;
     expect((await db()`select count(*)::int as n from budget_reservations where proposal_id = ${proposal} and status = 'held'`)[0].n).toBe(0);
+  });
+
+  /** The structure sync after a launch: no hold on the launch's objects and no manual-edit alert for them. */
+  async function noOutsideEdit(objects: string[]) {
+    await setNow(at(NEXT, "00:05"));
+    await syncStructure(brand, acct);
+    const held = await db()<{ meta_id: string }[]>`select meta_id from meta_objects where meta_id = any(${objects}) and manual_override_until is not null`;
+    expect(held).toEqual([]);
+    const alerts = await db()<{ title: string }[]>`select title from alerts where brand_id = ${brand} and kind = 'manual_override' and dedupe_key = any(${objects.map((o) => `manual:${o}`)})`;
+    expect(alerts).toEqual([]);
+  }
+
+  it("C1 (I-1): a test the 10 PM run launches is its own write at the next structure sync, and Home's last change is Ads Pilot's", async () => {
+    const launch = await launchMove();
+    await published([moveOf("pause", TEST), launch]);
+    await cutoff(TEN);
+    const a = byMove(await actionsNow(), launch);
+    expect(a.execStatus).toBe("executed");
+    const r = a.receipt as { campaign: string; adset: string; ad: string };
+    const objects = [r.campaign, r.adset, r.ad];
+    expect(objects.every(Boolean)).toBe(true);
+    await noOutsideEdit(objects);
+    const n = await sys((tx) => ownerNumbers(tx, brand, acct, { from: D, to: D }, at(NEXT, "00:10")));
+    expect(lastChangeText(n.lastChange)).toMatch(/^New test at PHP [\d,.]+\/day by Ads Pilot, Dec 12$/);
+  });
+
+  it("C1 (I-1): a launch whose switch-on fails part-way and is paused back is its own write at the next structure sync", async () => {
+    const launch = await launchMove();
+    await published([moveOf("pause", TEST), launch]);
+    const switchedOn: string[] = [];
+    // the ad's read-back after the switch-on is refused: the ad, ad set and campaign already switched on are paused back
+    const h = hookFactory((prop, args) => {
+      if (prop === "setStatus" && args[2] === "ACTIVE") switchedOn.push(String(args[1]));
+      if (switchedOn.length && prop === "getObject" && args[0] === "ad") throw new MetaApiError("invalid", "Meta refused to read the ad");
+    });
+    await cutoff(TEN, h.factory);
+    const a = byMove(await actionsNow(), launch);
+    expect(a.execStatus).toBe("failed");
+    const objects = [...new Set(switchedOn)];
+    expect(objects.length).toBe(3); // the ad, its ad set and the campaign
+    for (const o of objects) {
+      const [st] = await db()<{ status: string }[]>`select data->>'status' as status from demo_meta_state where meta_id = ${o}`;
+      expect(st.status).toBe("PAUSED");
+    }
+    await noOutsideEdit(objects);
   });
 
   it("C1: a wait before anything reached Meta is still only deferred", async () => {
@@ -2055,6 +2128,34 @@ describe("test lifecycle (finish-core)", () => {
     }
   });
 
+  it("X2: a sign-in that expires during the switch-on says so on the card, in our own words, and the test is still followed", async () => {
+    const launch = await launchMove();
+    await published([moveOf("pause", TEST), launch]);
+    let switched = 0;
+    const h = hookFactory(async (prop, args) => {
+      if (prop === "setStatus" && args[2] === "ACTIVE" && ++switched === 2) await DemoAdapter.injectFault(db(), "revoked_mid_switch_on", { type: "token_revoked" });
+    });
+    try {
+      await cutoff(TEN, h.factory);
+      const a = byMove(await actionsNow(), launch);
+      const t = await cycleTest();
+      const made = await createdBy(t.batch_id);
+      // unchanged behaviour: unconfirmed, the test unknown, the money held
+      expect(a.execStatus).toBe("ambiguous");
+      expect(t.state).toBe("unknown");
+      const [res] = await db()<{ status: string }[]>`select r.status from budget_reservations r join schedule_batches b on b.proposal_id = r.proposal_id where b.id = ${t.batch_id}`;
+      expect(res.status).toBe("held");
+      // the card says what happened, from the alert's fixed sentence: never "Meta stopped answering", never Meta's own words
+      expect(a.skipReason).toMatch(/^Meta sign-in expired or was revoked while the launch was being switched on, so it could not be paused again: .+ may be on, and it will not be sent again\. Reconnect Meta in Connections and check it in Ads Manager\.$/);
+      expect(a.skipReason).not.toContain("stopped answering");
+      expect(a.skipReason).not.toContain("Error validating access token");
+      for (const m of made) expect(a.skipReason).toContain(m.meta_id);
+    } finally {
+      await DemoAdapter.clearFaults(db());
+      await db()`update meta_connections set status = 'active', status_detail = null where status = 'expired'`;
+    }
+  });
+
   /**
    * Final wave C2: a test the cycle paused at its spend limit, a refresh (the schedule monitor sees its paused ad set), then
    * judged ready; the next night's plan holds one resume carrying the end date at the test budget. `run` continues into
@@ -2276,6 +2377,90 @@ describe("test lifecycle (finish-core)", () => {
       expect((await events()).slice(before)).toEqual(first);
       expect((await itemOf(t.batch_id)).status).toBe("missed");
       expect((await cycleTest()).state).toBe("failed");
+    } finally {
+      await archive(created.map((s) => s.meta_id));
+    }
+  });
+
+  it("a lost-answer launch read back live closes its launch-failed alert", async () => {
+    const { a, t, created } = await switchOnAmbiguous(true);
+    try {
+      expect(t.state).toBe("unknown");
+      const [b] = await db()<{ version: number }[]>`select version from schedule_batches where id = ${t.batch_id}`;
+      const alertOf = async (key: string) => (await db()<{ resolved_at: Date | null }[]>`select resolved_at from alerts where brand_id = ${brand} and dedupe_key = ${key} order by created_at desc limit 1`)[0];
+      const failedKey = `launch_failed:${t.batch_id}:${b.version}`;
+      expect(await alertOf(failedKey)).toMatchObject({ resolved_at: null });
+      expect(await alertOf(`cycle_unconfirmed:${a.id}`)).toMatchObject({ resolved_at: null });
+      await setNow(at(NEXT, "00:00"));
+      await refreshData(brand, at(NEXT, "00:00"), { caller: "test", factory: countingFactory().factory });
+      expect((await cycleTest()).state).toMatch(/^(scheduled|testing)$/);
+      expect((await alertOf(failedKey)).resolved_at).not.toBeNull();
+      expect((await alertOf(`cycle_unconfirmed:${a.id}`)).resolved_at).not.toBeNull();
+    } finally {
+      await archive(created.map((s) => s.meta_id));
+    }
+  });
+
+  it("a launch only partly on Meta asks the owner to act, without names or ids", async () => {
+    const launch = await launchMove();
+    await published([moveOf("pause", TEST), launch]);
+    // the ad set is created but its answer is lost, and the search for it fails too: the launch stops with the campaign and
+    // ad set on Meta and no ad
+    await DemoAdapter.injectFault(db(), "partly_adset", { type: "write_timeout_after_apply", op: "createAdSet", times: 1 });
+    const h = hookFactory((prop, args) => {
+      if (prop === "findByClientRef" && args[1] === "adset") throw new MetaApiError("transient", "Meta is temporarily unavailable");
+    });
+    await cutoff(TEN, h.factory);
+    const a = byMove(await actionsNow(), launch);
+    const t = await cycleTest();
+    let created: string[] = [];
+    try {
+      expect(a.execStatus).toBe("ambiguous");
+      expect(t.state).toBe("unknown");
+      await setNow(at(NEXT, "00:00"));
+      await refreshData(brand, at(NEXT, "00:00"), { caller: "test", factory: countingFactory().factory });
+      const [b] = await db()<{ launch_id: string; name: string | null }[]>`select launch_id, name from schedule_batches where id = ${t.batch_id}`;
+      const steps = await db()<{ step_key: string; meta_id: string }[]>`select step_key, meta_id from launch_steps where launch_id = ${b.launch_id} and meta_id is not null
+        and (step_key in ('campaign', 'adset') or step_key like 'adset:%' or step_key like 'ad:%')`;
+      created = steps.map((x) => x.meta_id);
+      expect(steps.map((x) => x.step_key.replace(/:.*/, "")).sort()).toEqual(["adset", "campaign"]);
+      const alerts = await db()<{ kind: string; title: string; body: string; dedupe_key: string }[]>`
+        select kind, title, body, dedupe_key from alerts where brand_id = ${brand} and kind = 'launch_partly_on' and resolved_at is null`;
+      expect(alerts).toEqual([{
+        kind: "launch_partly_on", dedupe_key: `launch_partly:${a.id}`, title: "A test launch is only partly on Meta",
+        body: "Meta has the campaign and ad set of tonight's test but not all of it. Nothing of it can spend: it was left paused. Ads Pilot will not send it again or remove it. Remove it in Ads Manager if you do not want it.",
+      }]);
+      const body = alerts[0].body;
+      // no id of anything on the simulated Meta, and not the name of what this launch created
+      const onMeta = await db()<{ meta_id: string; name: string | null }[]>`select meta_id, data->>'name' as name from demo_meta_state where kind not in ('fault', 'counter')`;
+      for (const o of onMeta) {
+        expect(body).not.toContain(o.meta_id);
+        if (o.name && created.includes(o.meta_id)) expect(body).not.toContain(o.name);
+      }
+      if (b.name) expect(body).not.toContain(b.name);
+      // a second refresh raises it no second time
+      await setNow(at(NEXT, "06:00"));
+      await refreshData(brand, at(NEXT, "06:00"), { caller: "test", factory: countingFactory().factory });
+      const [n] = await db()<{ n: number }[]>`select count(*)::int as n from alerts where brand_id = ${brand} and dedupe_key = ${`launch_partly:${a.id}`}`;
+      expect(n.n).toBe(1);
+    } finally {
+      await DemoAdapter.clearFaults(db());
+      await archive(created);
+    }
+  });
+
+  it("a failed test never turns a scheduled batch into failed", async () => {
+    // a lost switch-on read back live (its batch scheduled), then its window ends without delivery: the test fails
+    const { t, created } = await switchOnAmbiguous(true);
+    try {
+      await db()`update demo_meta_state set data = data - 'activated_on' where meta_id = any(${created.map((x) => x.meta_id)})`;
+      const it0 = await itemOf(t.batch_id);
+      const after = new Date(it0.slot_end!.getTime() + 3_600_000);
+      await setNow(after);
+      await refreshData(brand, after, { caller: "test", factory: countingFactory().factory });
+      expect((await cycleTest()).state).toBe("failed");
+      const [b] = await db()<{ status: string }[]>`select status from schedule_batches where id = ${t.batch_id}`;
+      expect(b.status).toBe("scheduled");
     } finally {
       await archive(created.map((s) => s.meta_id));
     }

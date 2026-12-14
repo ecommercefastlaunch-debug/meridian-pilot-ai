@@ -387,7 +387,7 @@ describe("the morning summary", () => {
     // publishing again replaces the same summary and the same Notion entry
     await sys((tx) => publishMorningSummary(tx, brand, now));
     expect(await outboxFor(`morning:${D}`)).toHaveLength(1);
-    const [{ n: count }] = await db()<{ n: number }[]>`select count(*)::int as n from cycle_summaries where brand_id = ${brand}`;
+    const [{ n: count }] = await db()<{ n: number }[]>`select count(*)::int as n from cycle_summaries where brand_id = ${brand} and kind = 'morning'`;
     expect(count).toBe(1);
   });
 

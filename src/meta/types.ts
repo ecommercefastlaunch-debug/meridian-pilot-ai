@@ -355,6 +355,11 @@ export interface OrganicPost {
   ctaLink: string | null;
   eligibleForPromotion: boolean | null;
   ineligibleReason: string | null;
+  /**
+   * The single Instagram media read only (`getInstagramMedia`): the owner Meta itself reports for the media (`owner{id}`),
+   * null when Meta does not return it (its availability is UNVERIFIED). `ownerId` stays the account the read was asked for.
+   */
+  metaOwnerId?: string | null;
 }
 
 /** Organic numbers of one post. `reach` is the denominator. null means Meta gave none (never zero); its name is in `unavailable`. */
@@ -403,6 +408,25 @@ export function attachmentFormat(mediaType: unknown): OrganicFormat {
 export function postMedia(format: OrganicFormat, mediaRef: string | null): { mediaType: "video" | "image" | "other"; videoId: string | null } {
   if (format === "video") return { mediaType: "video", videoId: mediaRef };
   return { mediaType: format === "image" || format === "carousel" ? "image" : "other", videoId: null };
+}
+
+// ------------------------------------------------------------------------------- account activity log (read only)
+
+/**
+ * One entry of Meta's account activity log (`GET act_x/activities`). Every text field is untrusted and length-bounded by
+ * the adapter. Who made the edit (actor id or name) is never requested, and no object or application name is read.
+ */
+export interface AccountActivity {
+  /** ISO, from event_time. */
+  eventTime: string;
+  /** Raw event_type, untrusted, at most 80 characters. */
+  eventType: string;
+  objectId: string | null;
+  objectType: string | null;
+  /** A second signal only (its meaning is UNVERIFIED): it never decides whose change an entry was. */
+  applicationId: string | null;
+  /** Raw JSON string, untrusted, at most 2,000 characters. */
+  extraData: string | null;
 }
 
 export interface MetaAdapter {
@@ -471,6 +495,12 @@ export interface MetaAdapter {
   getInstagramMedia(igUserId: string, pageId: string, mediaId: string): Promise<OrganicPost | PostGone>;
   /** A post's organic numbers. A missing permission throws (never zeros). */
   getOrganicNumbers(platform: OrganicPlatform, ownerId: string, pageId: string, sourceId: string, format: OrganicFormat): Promise<OrganicNumbers>;
+
+  /**
+   * One page of the ad account's activity log, Meta's default window (one week, per Meta's docs). A cursor is followed only
+   * when Meta returned one (an UNVERIFIED parameter). A next page without a cursor throws a PagingFault.
+   */
+  listAccountActivity(adAccountId: string, cursor: string | null): Promise<Page<AccountActivity>>;
 }
 
 export function adsManagerUrl(adAccountId: string, level: ObjectLevel | "account", metaId?: string): string {

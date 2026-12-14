@@ -8,6 +8,10 @@ import { advanceSimClock, appNow, resetSimClock } from "@/lib/clock";
 import { enqueue } from "@/jobs/queue";
 import { syncInsights, syncStructure } from "@/domain/sync";
 import { DemoAdapter } from "@/meta/demo-adapter";
+import { MetaApiError } from "@/meta/errors";
+import type { AdapterFactory } from "@/domain/executor";
+import type { MetaAdapter } from "@/meta/types";
+import { MONEY_STAYS } from "@/launch/publish";
 import { adapterForConnection } from "@/meta";
 import { approveBatch, amendItem, cancelItem, createBatch, executeItem, getItems, listSlotsForTemplate, monitorSchedules, saveTemplate, type ItemRow } from "@/domain/schedule";
 import { listSlots, maxCommitmentMinor, resolveLocal } from "@/domain/slots";
@@ -205,6 +209,51 @@ describe("parent campaign, quota and overlapping budgets", () => {
     expect(it.status_reason).toMatch(/parent campaign was paused by a person/);
     expect((await demoObj(parentId)).status).toBe("PAUSED");
     expect((await demoObj(it.adset_meta_id!)).status).toBe("ACTIVE");
+  });
+
+  it("A1 review 5: a failed pause-back keeps the item's money held (it may be live) until the next complete structure sync settles it", async () => {
+    const t = await sys((tx) => saveTemplate(tx, ids.brands.sidehustle, {
+      offerId: ids.offers.sidehustle, name: "Pause-back test", adAccountId: "act_demo_ash", pageId: "demo_page_ash", destinationUrl: "https://rdmorales.example/ai-side-hustle",
+      countries: ["PH"], testDailyBudgetMinor: 10_000n, slotRules: [0, 1, 2, 3, 4, 5, 6].map((weekday) => ({ weekday, time: "20:00" })), durationHours: 24, reviewLeadHours: 2, maxSimultaneousTests: 1,
+    }, ids.users.owner));
+    const v = await newReadyVideo("pause-back-test.mp4");
+    const b = await sys((tx) => createBatch(tx, { brandId: ids.brands.sidehustle, templateId: t.id, videoIds: [v], source: "dashboard", requestedBy: `user:${ids.users.owner}` }));
+    await drain(undefined, 10, ["schedule_prepare"]);
+    const [bv] = await db()<{ version: number }[]>`select version from schedule_batches where id = ${b.batchId}`;
+    await sys((tx) => approveBatch(tx, b.batchId, bv.version, approver()));
+    const [it] = await sys((tx) => getItems(tx, b.batchId));
+    // after the switch-on, reading the ad set back fails, and so does pausing that ad set again
+    let on = false;
+    const factory: AdapterFactory = async (connectionId, priority) => {
+      const inner = await adapterForConnection(connectionId, priority);
+      return new Proxy(inner, {
+        get(target, prop, receiver) {
+          const v2 = Reflect.get(target, prop, receiver);
+          if (typeof prop !== "string" || typeof v2 !== "function") return v2;
+          return async (...args: unknown[]) => {
+            if (prop === "setStatus" && args[2] === "ACTIVE") on = true;
+            if (on && prop === "getObject" && args[0] === "adset") throw new MetaApiError("invalid", "Read-back of the ad set failed");
+            if (prop === "setStatus" && args[0] === "adset" && args[2] === "PAUSED") throw new MetaApiError("invalid", "Pausing failed");
+            return v2.apply(target, args);
+          };
+        },
+      }) as MetaAdapter;
+    };
+    // fresh data for the guards (the case before moved the simulated clock on)
+    await syncStructure(ids.brands.sidehustle, "act_demo_ash");
+    await syncInsights(ids.brands.sidehustle, "act_demo_ash");
+    const out = await executeItem(it.id, it.version, factory);
+    expect(out).toMatchObject({ status: "failed" });
+    await db()`delete from jobs where kind = 'schedule_item_execute' and payload->>'itemId' = ${it.id} and status = 'queued'`;
+    const reservation = async () => (await db()<{ status: string }[]>`select status from budget_reservations where schedule_item_id = ${it.id} order by created_at desc limit 1`)[0]?.status;
+    expect(await reservation()).toBe("held");
+    const [alert] = await db()<{ body: string; status: string }[]>`select body, status from alerts where kind = 'schedule_failed' and dedupe_key like ${`schedule_failed:${it.id}:%`}`;
+    expect(alert.body.endsWith(MONEY_STAYS)).toBe(true);
+    // the ad was paused again; the ad set may still be on: nothing of it can spend without an active ad, so the read-back releases it
+    await syncStructure(ids.brands.sidehustle, "act_demo_ash");
+    expect(await reservation()).toBe("released");
+    const [after] = await db()<{ status: string }[]>`select status from alerts where kind = 'schedule_failed' and dedupe_key like ${`schedule_failed:${it.id}:%`}`;
+    expect(after.status).toBe("resolved");
   });
 });
 
