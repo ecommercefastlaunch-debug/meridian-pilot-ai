@@ -24,11 +24,14 @@ const NOW = new Date("2026-12-10T02:00:00Z");
 const ACCT = "act_demo_ph";
 const LEAK_IP = "203.0.113.9";
 const NO_SHOP_BRAND = "This shop is already connected to another brand. Disconnect it there first.";
+const NO_CONNECTION = "That Pancake connection does not exist.";
 
 let ids: DemoIds;
 let brand: string;
 let owner: { id: string; role: Role };
 let operator: { id: string; role: Role };
+/** A brand of another tenant (made in beforeAll): its owner must not reach the masterclass brand's connections. */
+let foreignBrand: string;
 
 const connect = (shopId: string, o: { brandId?: string; accounts?: string[]; actor?: { id: string; role: Role }; key?: string; now?: Date } = {}) =>
   sys((tx) => connectPos(tx, { brandId: o.brandId ?? brand, shopId, apiKey: o.key ?? PLANTED_KEY, adAccountIds: o.accounts ?? [ACCT], actor: o.actor ?? owner, now: o.now ?? NOW }));
@@ -48,7 +51,19 @@ beforeAll(async () => {
   owner = { id: ids.users.owner, role: "owner" };
   operator = { id: ids.users.operator, role: "operator" };
   await enableAttribution(brand, ids.users.owner);
+  foreignBrand = await sys(async (tx) => {
+    const [t] = await tx<{ id: string }[]>`insert into tenants (name) values ('Other test tenant') returning id`;
+    const [b] = await tx<{ id: string }[]>`insert into brands (tenant_id, name, slug) values (${t.id}, 'Other test brand', 'other-test-brand') returning id`;
+    return b.id;
+  });
 });
+/** A Pancake-adapter connection of the masterclass brand with a queued pos_check (its client needs an injected fetch). */
+async function pancakeConnection(shopId: string, environment?: string): Promise<string> {
+  const { id } = await seedPosConnection(brand, { shopId, status: "checking" });
+  await sys((tx) => tx`update pos_connections set adapter = 'pancake', environment = coalesce(${environment ?? null}, environment) where id = ${id}`);
+  await sys((tx) => replaceKey(tx, brand, id, PLANTED_KEY, owner, NOW));
+  return id;
+}
 
 afterEach(() => {
   vi.restoreAllMocks();
@@ -86,32 +101,33 @@ describe("sales attribution: the connection store and its key", () => {
   it("the webhook secret can be taken once, by an owner, and is never returned or stored in the clear", async () => {
     const r = await connect(SHOP_SECRET);
     expect(Object.keys(r)).toEqual(["connectionId", "hookId", "created"]);
-    await expect(sys((tx) => takePendingSecret(tx, r.connectionId, operator))).rejects.toBeInstanceOf(AuthError);
+    await expect(sys((tx) => takePendingSecret(tx, brand, r.connectionId, operator))).rejects.toBeInstanceOf(AuthError);
     const before = await row(r.connectionId);
     expect(before.pending_secret_ciphertext).not.toBeNull();
     expect(before.pending_secret_key_version).not.toBeNull();
 
-    const secret = await sys((tx) => takePendingSecret(tx, r.connectionId, owner));
+    const secret = await sys((tx) => takePendingSecret(tx, brand, r.connectionId, owner));
     expect(typeof secret).toBe("string");
     expect(sha256Hex(secret!)).toBe(before.hook_secret_sha256);
-    expect(await sys((tx) => takePendingSecret(tx, r.connectionId, owner))).toBeNull();
+    expect(await sys((tx) => takePendingSecret(tx, brand, r.connectionId, owner))).toBeNull();
     const after = await row(r.connectionId);
     expect(after.pending_secret_ciphertext).toBeNull();
     expect(after.pending_secret_key_version).toBeNull();
     for (const table of ["pos_connections", "audit_log", "jobs"]) for (const t of await tableText(table)) expect(t).not.toContain(secret!);
 
     // a new secret: new hash, same hook id, and it can be taken once
-    await expect(sys((tx) => newHookSecret(tx, r.connectionId, operator, NOW))).rejects.toBeInstanceOf(AuthError);
-    await sys((tx) => newHookSecret(tx, r.connectionId, owner, NOW));
+    await expect(sys((tx) => newHookSecret(tx, brand, r.connectionId, operator, NOW))).rejects.toBeInstanceOf(AuthError);
+    const replacedAt = new Date(NOW.getTime() + 5_000);
+    await sys((tx) => newHookSecret(tx, brand, r.connectionId, owner, replacedAt));
     const renewed = await row(r.connectionId);
     expect(renewed.hook_id).toBe(r.hookId);
     expect(renewed.hook_secret_sha256).not.toBe(before.hook_secret_sha256);
-    const second = await sys((tx) => takePendingSecret(tx, r.connectionId, owner));
+    const second = await sys((tx) => takePendingSecret(tx, brand, r.connectionId, owner));
     expect(second).not.toBe(secret);
     expect(sha256Hex(second!)).toBe(renewed.hook_secret_sha256);
-    expect(await sys((tx) => takePendingSecret(tx, r.connectionId, owner))).toBeNull();
+    expect(await sys((tx) => takePendingSecret(tx, brand, r.connectionId, owner))).toBeNull();
     const [a] = await db()<{ detail: Record<string, unknown> }[]>`select detail from audit_log where action = 'pos.hook_secret_replaced' and target = ${r.connectionId}`;
-    expect(a.detail).toEqual({});
+    expect(a.detail).toEqual({ at: replacedAt.toISOString() });
     for (const table of ["pos_connections", "audit_log", "jobs"]) for (const t of await tableText(table)) {
       expect(t).not.toContain(secret!);
       expect(t).not.toContain(second!);
@@ -119,13 +135,47 @@ describe("sales attribution: the connection store and its key", () => {
   });
 
   it("only an owner connects", async () => {
-    await expect(connect(SHOP_AUTH, { actor: operator })).rejects.toBeInstanceOf(AuthError);
+    const others: Array<{ id: string; role: Role }> = [
+      { id: ids.users.viewer, role: "viewer" }, { id: ids.users.approver, role: "approver" }, operator,
+    ];
+    for (const actor of others) await expect(connect(SHOP_AUTH, { actor })).rejects.toBeInstanceOf(AuthError);
     expect(await db()`select id from pos_connections where shop_external_id = ${SHOP_AUTH}`).toEqual([]);
-    // and only an owner replaces or removes a key
+    // and only an owner of the brand sees the secret, replaces it, replaces or removes the key
     const r = await connect(SHOP_AUTH);
-    await expect(sys((tx) => replaceKey(tx, r.connectionId, "PK_TEST_OTHER_0000", operator, NOW))).rejects.toBeInstanceOf(AuthError);
-    await expect(sys((tx) => disconnectPos(tx, r.connectionId, operator))).rejects.toBeInstanceOf(AuthError);
-    expect((await row(r.connectionId)).status).toBe("checking");
+    const before = await row(r.connectionId);
+    for (const actor of others) {
+      await expect(sys((tx) => takePendingSecret(tx, brand, r.connectionId, actor))).rejects.toBeInstanceOf(AuthError);
+      await expect(sys((tx) => newHookSecret(tx, brand, r.connectionId, actor, NOW))).rejects.toBeInstanceOf(AuthError);
+      await expect(sys((tx) => replaceKey(tx, brand, r.connectionId, "PK_TEST_OTHER_0000", actor, NOW))).rejects.toBeInstanceOf(AuthError);
+      await expect(sys((tx) => disconnectPos(tx, brand, r.connectionId, actor))).rejects.toBeInstanceOf(AuthError);
+    }
+    expect(await row(r.connectionId)).toEqual(before);
+  });
+
+  it("a connection of another brand or tenant reads as not found", async () => {
+    const r = await connect("900026");
+    const before = await row(r.connectionId);
+    const outsiders = [
+      { brandId: ids.brands.shop, actor: { id: ids.users.owner, role: "owner" as Role } },
+      { brandId: foreignBrand, actor: { id: ids.users.owner, role: "owner" as Role } },
+    ];
+    for (const { brandId, actor } of outsiders)
+      for (const run of [sys, <T,>(fn: Parameters<typeof sys<T>>[0]) => withBrandScope([brandId], fn)]) {
+        expect(await run((tx) => takePendingSecret(tx, brandId, r.connectionId, actor))).toBeNull();
+        for (const attempt of [
+          () => run((tx) => newHookSecret(tx, brandId, r.connectionId, actor, NOW)),
+          () => run((tx) => replaceKey(tx, brandId, r.connectionId, "PK_TEST_OTHER_0000", actor, NOW)),
+          () => run((tx) => disconnectPos(tx, brandId, r.connectionId, actor)),
+        ]) {
+          const err = await attempt().catch((e) => e);
+          expect(err).toBeInstanceOf(UserError);
+          expect(err.message).toBe(NO_CONNECTION);
+        }
+      }
+    expect(await row(r.connectionId)).toEqual(before);
+    expect(await jobsOf(r.connectionId, "pos_check")).toHaveLength(1);
+    // the brand's own owner still reaches it, inside the brand's scope
+    expect(typeof (await withBrandScope([brand], (tx) => takePendingSecret(tx, brand, r.connectionId, owner)))).toBe("string");
   });
 
   it("an ad account of another brand is refused", async () => {
@@ -150,11 +200,15 @@ describe("sales attribution: the connection store and its key", () => {
     expect(second).toEqual({ connectionId: first.connectionId, hookId: first.hookId, created: false });
     expect((await row(first.connectionId)).hook_secret_sha256).toBe(hash);
     expect((await db()<{ n: number }[]>`select count(*)::int as n from pos_connections where shop_external_id = ${SHOP_TWICE}`)[0].n).toBe(1);
-    // the same key saved twice is one saved key: one pos_check job
-    expect(await jobsOf(first.connectionId, "pos_check")).toHaveLength(1);
-    // a different key saved through the form is a new saved key: one more job, still one connection and one webhook
-    await connect(SHOP_TWICE, { key: "PK_TEST_SECOND_000000", now: new Date(NOW.getTime() + 120_000) });
+    // every save through the form is a saved key (the stored key is never decrypted to compare): one pos_check job per save
+    expect((await jobsOf(first.connectionId, "pos_check")).map((j) => j.idempotency_key)).toEqual([
+      `pos_check:${first.connectionId}:${NOW.toISOString()}`, `pos_check:${first.connectionId}:${new Date(NOW.getTime() + 60_000).toISOString()}`,
+    ]);
+    // the same save twice in one instant is one job
+    await connect(SHOP_TWICE, { now: new Date(NOW.getTime() + 60_000) });
     expect(await jobsOf(first.connectionId, "pos_check")).toHaveLength(2);
+    await connect(SHOP_TWICE, { key: "PK_TEST_SECOND_000000", now: new Date(NOW.getTime() + 120_000) });
+    expect(await jobsOf(first.connectionId, "pos_check")).toHaveLength(3);
     expect((await row(first.connectionId)).hook_secret_sha256).toBe(hash);
     expect((await db()<{ n: number }[]>`select count(*)::int as n from pos_connections where shop_external_id = ${SHOP_TWICE}`)[0].n).toBe(1);
   });
@@ -164,7 +218,7 @@ describe("sales attribution: the connection store and its key", () => {
     const before = await row(r.connectionId);
     await sys((tx) => tx`update pos_connections set status = 'needs_attention', status_code = 'key_refused' where id = ${r.connectionId}`);
     const later = new Date(NOW.getTime() + 3_600_000);
-    await sys((tx) => replaceKey(tx, r.connectionId, "PK_TEST_REPLACED_00000", owner, later));
+    await sys((tx) => replaceKey(tx, brand, r.connectionId, "PK_TEST_REPLACED_00000", owner, later));
     const after = await row(r.connectionId);
     expect({ hook_id: after.hook_id, hook_secret_sha256: after.hook_secret_sha256, pending_secret_ciphertext: after.pending_secret_ciphertext, pending_secret_key_version: after.pending_secret_key_version })
       .toEqual({ hook_id: before.hook_id, hook_secret_sha256: before.hook_secret_sha256, pending_secret_ciphertext: before.pending_secret_ciphertext, pending_secret_key_version: before.pending_secret_key_version });
@@ -195,13 +249,18 @@ describe("sales attribution: the connection store and its key", () => {
     const r = await connect(SHOP_RECONNECT);
     const ctx = (await sys((tx) => loadConnectionCtx(tx, r.connectionId)))!;
     await sys((tx) => applyOrderSnapshot(tx, ctx, order({ id: "51", shop_id: SHOP_RECONNECT, status: 3 }), "detail", NOW));
-    await sys((tx) => disconnectPos(tx, r.connectionId, owner));
+    await sys((tx) => disconnectPos(tx, brand, r.connectionId, owner));
     const gone = await row(r.connectionId);
     expect(gone).toMatchObject({ status: "disconnected", key_ciphertext: null, key_version: null });
     expect(await db()`select order_external_id from pos_orders where connection_id = ${r.connectionId}`).toEqual([{ order_external_id: "51" }]);
     // a disconnected connection is not checked and cannot have its key replaced
     expect(await runPosCheck(r.connectionId, NOW)).toEqual({ skipped: "not active" });
-    await expect(sys((tx) => replaceKey(tx, r.connectionId, PLANTED_KEY, owner, NOW))).rejects.toBeInstanceOf(UserError);
+    await expect(sys((tx) => replaceKey(tx, brand, r.connectionId, PLANTED_KEY, owner, NOW))).rejects.toBeInstanceOf(UserError);
+    const hashBefore = (await row(r.connectionId)).hook_secret_sha256;
+    const noSecret = await sys((tx) => newHookSecret(tx, brand, r.connectionId, owner, NOW)).catch((e) => e);
+    expect(noSecret).toBeInstanceOf(UserError);
+    expect(noSecret.message).toBe(NO_CONNECTION);
+    expect((await row(r.connectionId)).hook_secret_sha256).toBe(hashBefore);
 
     const again = await connect(SHOP_RECONNECT, { now: new Date(NOW.getTime() + 86_400_000) });
     expect(again).toEqual({ connectionId: r.connectionId, hookId: r.hookId, created: false });
@@ -352,6 +411,61 @@ describe("sales attribution: the connect check", () => {
     expect((await row(r.connectionId)).status).toBe("checking");
   });
 
+  it("a refusal that arrives after a disconnect leaves the shop disconnected", async () => {
+    const id = await pancakeConnection("900027");
+    setPosFetchForTests((async () => {
+      await sys((tx) => disconnectPos(tx, brand, id, owner));
+      return json({ success: false, error_code: 105 }, 403);
+    }) as typeof fetch);
+    await drain(undefined, 2, ["pos_check"]);
+    expect(await jobsOf(id, "pos_check")).toMatchObject([{ status: "failed", error_class: "non_retryable" }]);
+    expect(await row(id)).toMatchObject({ status: "disconnected", status_code: null });
+    // the one-shop-one-brand index stays free: another brand can connect the shop
+    expect((await connect("900027", { brandId: ids.brands.shop, accounts: ["act_demo_us"] })).created).toBe(true);
+    // and a paused shop is not woken either
+    const paused = await pancakeConnection("900028");
+    setPosFetchForTests((async () => {
+      await sys((tx) => tx`update pos_connections set status = 'paused' where id = ${paused}`);
+      return json({ success: false, error_code: 114 }, 403);
+    }) as typeof fetch);
+    await drain(undefined, 2, ["pos_check"]);
+    expect(await row(paused)).toMatchObject({ status: "paused", status_code: null });
+  });
+
+  it("a check that keeps failing ends in needs attention, never checking", async () => {
+    const lastAttempt = (id: string) => sys((tx) => tx`update jobs set attempts = max_attempts - 1, run_after = now() where kind = 'pos_check' and status = 'queued' and payload->>'connectionId' = ${id}`);
+    // a server error before the last attempt is retried, and the shop is still being checked
+    const server = await pancakeConnection("900029");
+    setPosFetchForTests((async () => json({ success: false }, 500)) as typeof fetch);
+    await drain(undefined, 1, ["pos_check"]);
+    expect(await jobsOf(server, "pos_check")).toMatchObject([{ status: "queued", error_class: "error" }]);
+    expect((await row(server)).status).toBe("checking");
+    // on the last attempt it is unreachable, in our own words
+    await lastAttempt(server);
+    await drain(undefined, 1, ["pos_check"]);
+    expect(await jobsOf(server, "pos_check")).toMatchObject([{ status: "failed", error_class: "non_retryable", last_error: POS_STATUS_TEXT.unreachable }]);
+    expect(await row(server)).toMatchObject({ status: "needs_attention", status_code: "unreachable" });
+    // an answer that is not the provider's JSON, on the last attempt: the contract did not hold
+    const badJson = await pancakeConnection("900031");
+    setPosFetchForTests((async () => new Response("<html>gateway</html>", { status: 200 })) as typeof fetch);
+    await lastAttempt(badJson);
+    await drain(undefined, 1, ["pos_check"]);
+    expect(await jobsOf(badJson, "pos_check")).toMatchObject([{ status: "failed", last_error: POS_STATUS_TEXT.contract_violation }]);
+    expect(await row(badJson)).toMatchObject({ status: "needs_attention", status_code: "contract_violation" });
+    // a failure that is not the provider's (here: no client can be built), on the last attempt
+    const broken = await pancakeConnection("900032");
+    setPosFetchForTests(null);
+    await lastAttempt(broken);
+    await drain(undefined, 1, ["pos_check"]);
+    expect(await jobsOf(broken, "pos_check")).toMatchObject([{ status: "failed", last_error: POS_STATUS_TEXT.unreachable }]);
+    expect(await row(broken)).toMatchObject({ status: "needs_attention", status_code: "unreachable" });
+    // a refusal to build the adapter ends the job at once: the shop is not left checking either
+    const elsewhere = await pancakeConnection("900033", "preview");
+    await drain(undefined, 1, ["pos_check"]);
+    expect(await jobsOf(elsewhere, "pos_check")).toMatchObject([{ status: "failed", error_class: "non_retryable", last_error: "This Pancake connection was made for another environment." }]);
+    expect(await row(elsewhere)).toMatchObject({ status: "needs_attention", status_code: "unreachable" });
+  });
+
   it("nothing leaks the key", async () => {
     const { id } = await seedPosConnection(brand, { shopId: SHOP_LEAK, status: "checking" });
     await sys((tx) => tx`update pos_connections set adapter = 'pancake' where id = ${id}`);
@@ -378,7 +492,7 @@ describe("sales attribution: the connect check", () => {
       await sys(async (tx) => {
         await tx`delete from lane_state where lane = ${posLane(id)}`;
         await tx`update jobs set status = 'cancelled' where kind = 'pos_check' and status = 'queued' and payload->>'connectionId' = ${id}`;
-        await replaceKey(tx, id, PLANTED_KEY, owner, new Date(NOW.getTime() + ++i * 1000));
+        await replaceKey(tx, brand, id, PLANTED_KEY, owner, new Date(NOW.getTime() + ++i * 1000));
       });
       await drain(undefined, 2, ["pos_check"]);
     }
