@@ -108,8 +108,16 @@ export const partialLine = (covered: number, total: number) => `Complete for ${c
 export const matchedLine = (m: number, t: number) => `${m} of ${t} orders matched to an ad`;
 export const MULTI_OFFER = "Not shown for accounts with more than one offer";
 export const untiedLine = (n: number) => `${n} purchases are not tied to an offer, so they are left out`;
-/** Beside the estimate when the counted event is not the goal event: what the estimate (and ROAS) is computed from (I-3). */
-export const estFromLine = (n: number, goalEvent: string) => `(from ${n} ${countLabels(goalEvent).count.toLowerCase()})`;
+/** One of the event, in the words `countLabels` uses: "purchase", "lead", "registration" or "result (<event>)". */
+function countOne(event: string): string {
+  const e = event.toLowerCase();
+  return ["purchase", "lead", "registration"].includes(e) ? e : `result (${e.replace(/_/g, " ")})`;
+}
+/**
+ * Beside the estimate when the counted event is not the goal event: what the estimate (and ROAS) is computed from (I-3).
+ * "(from 1 purchase)" for one, "(from N purchases)" otherwise (M-5).
+ */
+export const estFromLine = (n: number, goalEvent: string) => `(from ${n} ${n === 1 ? countOne(goalEvent) : countLabels(goalEvent).count.toLowerCase()})`;
 /** No insights for the window (chosen here). */
 export const NO_DATA = "No figures from Meta for these dates yet";
 export const LAST_CHANGE_US = "Ads Pilot";

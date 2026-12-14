@@ -2,12 +2,14 @@ import { createServer } from "node:http";
 import { closeDb, sql } from "@/lib/db";
 import { env } from "@/lib/env";
 import { log } from "@/lib/log";
-import { runOnce } from "./run";
+import { createReaper, workerStep } from "./run";
 import { beat, HEARTBEAT_MS } from "./heartbeat";
 
 /**
  * Long-running worker (runs on the owner's Mac). Claims jobs, runs ffmpeg and Meta calls, and reaps
- * dead leases. It runs no scheduler. A small HTTP server answers health checks on $PORT, on
+ * dead leases: at start-up and then about once a minute, jobs left `running` past their lease (a worker
+ * stopped mid-job) are reclaimed; reads are requeued, writes become `blocked` for reconciliation and are
+ * never re-sent. It runs no scheduler and enqueues nothing new. A small HTTP server answers health checks on $PORT, on
  * 127.0.0.1 only unless WORKER_HEALTH_HOST says otherwise.
  * Every 30 s it records a heartbeat so the dashboard can show whether this machine is online.
  */
@@ -16,6 +18,7 @@ let stopping = false;
 let lastLoopAt = Date.now();
 let lastBeat = 0;
 const startedAt = new Date();
+const reapIfDue = createReaper();
 
 async function loop() {
   while (!stopping) {
@@ -24,7 +27,7 @@ async function loop() {
         lastBeat = Date.now();
         await beat(sql(), { workerId: e.WORKER_ID, environment: e.APP_ENV, startedAt, version: process.env.APP_VERSION ?? null });
       }
-      const r = await runOnce(e.WORKER_ID, e.WORKER_CONCURRENCY);
+      const r = await workerStep(e.WORKER_ID, e.WORKER_CONCURRENCY, reapIfDue, Date.now());
       lastLoopAt = Date.now();
       if (r.ran === 0) await new Promise((res) => setTimeout(res, 2_000));
     } catch (err) {

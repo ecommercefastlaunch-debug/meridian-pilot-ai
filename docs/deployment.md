@@ -68,7 +68,7 @@ Preview and production refuse to start without `SESSION_SECRET`, `TOKEN_ENCRYPTI
 ## 5. Mac worker
 
 1. On the Mac, run `bash scripts/mac-worker/install.sh <staging|production>`. It pulls the Vercel variables and sets `WORKER_CONCURRENCY`.
-2. Run exactly one worker per environment. More are safe (jobs are claimed with leases and idempotency keys) but not needed.
+2. Run exactly one worker per environment. A second worker can reclaim a job the first is still running once it passes its 15-minute lease: a read would run twice, and a write would become `blocked` while it is still being sent.
 
 ## 6. Meta app
 
@@ -167,6 +167,9 @@ check that this returns one row:
 - **Health:** `/api/healthz` (web, checks the database) and the worker's `/healthz` (database plus a loop heartbeat, and the commit it runs as `version`; `install.sh` waits for the old worker to exit and only reports success when the new commit answers). Point an uptime monitor at both.
 - **Logs:** JSON lines on stdout in both services. Tokens, signed URLs, emails, phones and raw lead details are redacted before logging.
 - **In the app:** each brand shows stale-data and disconnected banners, tracking health and open alerts. Failed jobs and refused changes appear in **Decisions** and **History**.
+- **Expired leases:** the worker reclaims jobs left `running` past their 15-minute lease (for example after it was restarted mid-job) at start-up and then about once a minute: reads are queued again, writes become `blocked` and are never sent again. It enqueues nothing new.
+- **A reclaimed write blocks that brand's spending changes.** While a write job is `blocked` with an unknown outcome, every later change that adds spend for that brand (a launch, an activation, a resume, a budget change, a scheduled delivery) is refused with "An earlier write has an unknown outcome; resolve the operator task first". Pauses and budget decreases still run. Nothing reconciles the job and no screen clears it today, and nothing alerts the owner yet (the worker only logs "reaped expired jobs"). An operator resolves it by hand: check in Ads Manager what that write did, correct the object in the app if needed, then mark the job finished in the database (for example `update jobs set status = 'failed', last_error = 'resolved by hand: <what you found>' where id = '<job id>' and status = 'blocked'`). To find them: `select id, kind, brand_id, finished_at from jobs where status = 'blocked' and error_class = 'ambiguous'`.
+- Do not run the install script while a launch or the 10 PM run is in progress: restarting the worker in the middle of a write leaves that write `blocked` as above.
 - Watch for: jobs stuck in `queued` (worker down), repeated `throttled` lanes (Meta rate limits), `evidence_incomplete` decisions (tracking).
 
 ## Backup and restore
@@ -208,5 +211,6 @@ Demo fixtures cost nothing. Ad spend is separate and controlled by the envelopes
 
 - Insights are synced at account and object level. Breakdowns (age, placement and so on) are checked for compatibility but not synced on a schedule yet.
 - Organic posting and comment replies are not built; the flags exist and default to off.
+- A read job that crashes the worker process is reclaimed when its lease expires and run again, about every 15 minutes, with no limit on attempts, until someone notices (the reclaim does not count `max_attempts`).
 - Nothing has run against the real Meta API, Google Drive API or the Claude API with a production key; the staging verification script is the first live check of each.
 - The chat connector has been tested with the protocol's JSON-RPC messages and the OAuth flow in automated tests, not yet from Claude itself. The first live check above is the way to find differences between the documentation and real responses.

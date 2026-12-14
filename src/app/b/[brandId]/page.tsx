@@ -4,7 +4,7 @@ import { requireUser } from "@/server/session";
 import { brandRead, loadBrand } from "@/ui/data";
 import { FlashMessages, Tag } from "@/ui/components";
 import { FocusReturn } from "@/ui/dialog";
-import { buildKpis, change, goalFor, outcomeEvent, type Kpi } from "@/ui/kpis";
+import { buildKpis, change, goalFor, homeTableLabels, outcomeEvent, type Kpi } from "@/ui/kpis";
 import { loadReviewQueue, queuedCount, ReviewPanel, ReviewRow } from "@/ui/review";
 import { readScope } from "@/ui/scope";
 import { TrendChart } from "@/ui/trend";
@@ -43,6 +43,7 @@ export default async function Home({ params, searchParams }: { params: Promise<{
   const preset = (ctx.brand.outcome_preset ?? "ecommerce") as Preset;
   const goal = goalFor(preset);
   const event = outcomeEvent(preset);
+  const labels = homeTableLabels(preset);
   const actionType = EVENT_ACTION_TYPE[event] ?? event;
   const inScope = ctx.accounts.filter((a) => scope.accountIds.includes(a.metaId));
 
@@ -185,7 +186,7 @@ export default async function Home({ params, searchParams }: { params: Promise<{
 
       <section aria-labelledby="top-campaigns" className="mt-7">
         <div className="mb-2 flex flex-wrap items-baseline justify-between gap-3">
-          <h2 id="top-campaigns" className="text-[19px] font-semibold">Top campaigns {topKey !== "spend" || topDir !== "desc" ? <span className="text-[14px] font-normal text-ink-soft">by {({ spend: "spend", results: goal === "sales" ? "purchases" : "leads", status: "status", cpr: goal === "sales" ? "cost per purchase" : "cost per lead" } as const)[topKey]}, {SORT_WORDS[topKey][topDir]}</span> : null}</h2>
+          <h2 id="top-campaigns" className="text-[19px] font-semibold">Top campaigns {topKey !== "spend" || topDir !== "desc" ? <span className="text-[14px] font-normal text-ink-soft">by {({ spend: "spend", results: labels.sortCount, status: "status", cpr: labels.sortCost } as const)[topKey]}, {SORT_WORDS[topKey][topDir]}</span> : null}</h2>
           <Link href={`${base}/campaigns${qs({})}`} className="inline-flex min-h-11 items-center text-[14px] text-steel underline-offset-2 hover:underline">All campaigns</Link>
         </div>
         {data.top.length === 0 ? (
@@ -198,8 +199,8 @@ export default async function Home({ params, searchParams }: { params: Promise<{
                   <th scope="col" className="px-5 py-2.5 font-medium">Campaign</th>
                   <th scope="col" aria-sort={ariaSort("status")} className="px-3 py-2.5 font-medium"><SortHeader label="Status" k="status" active={topKey} dir={topDir} href={topHref} /></th>
                   <th scope="col" aria-sort={ariaSort("spend")} className="px-3 py-2.5 text-right font-medium"><SortHeader label="Spend" k="spend" active={topKey} dir={topDir} href={topHref} /></th>
-                  <th scope="col" aria-sort={ariaSort("results")} className="px-3 py-2.5 text-right font-medium"><SortHeader label={goal === "sales" ? "Purchases" : "Leads"} k="results" active={topKey} dir={topDir} href={topHref} /></th>
-                  <th scope="col" aria-sort={ariaSort("cpr")} className="px-5 py-2.5 text-right font-medium"><SortHeader label={goal === "sales" ? "Cost per purchase" : "Cost per lead"} k="cpr" active={topKey} dir={topDir} href={topHref} /></th>
+                  <th scope="col" aria-sort={ariaSort("results")} className="px-3 py-2.5 text-right font-medium"><SortHeader label={labels.count} k="results" active={topKey} dir={topDir} href={topHref} /></th>
+                  <th scope="col" aria-sort={ariaSort("cpr")} className="px-5 py-2.5 text-right font-medium"><SortHeader label={labels.cost} k="cpr" active={topKey} dir={topDir} href={topHref} /></th>
                 </tr>
               </thead>
               <tbody>
@@ -235,7 +236,7 @@ export default async function Home({ params, searchParams }: { params: Promise<{
               <TrendChart key={`spend-${currency}`} title={`Spend per day${oneCurrency ? "" : ` (${currency})`}`} since={scope.w.since} until={scope.w.until} points={new Map(s.map((p) => [p.date, Number(p.spendMinor)]))} format={(v) => money(Math.round(v), currency)} />
             ))}
             {[...data.cur.daily.entries()].map(([currency, s]) => (
-              <TrendChart key={`res-${currency}`} title={`${goal === "sales" ? "Purchases" : "Leads"} per day${oneCurrency ? "" : ` (${currency})`}`} since={scope.w.since} until={scope.w.until} points={new Map(s.map((p) => [p.date, p.conversions]))} format={(v) => num(Math.round(v))} />
+              <TrendChart key={`res-${currency}`} title={`${labels.perDay}${oneCurrency ? "" : ` (${currency})`}`} since={scope.w.since} until={scope.w.until} points={new Map(s.map((p) => [p.date, p.conversions]))} format={(v) => num(Math.round(v))} />
             ))}
           </div>
         </details>

@@ -189,7 +189,7 @@ test("hold500: every screen shows the PHP 500 hold the same way", async ({ page 
     await expect(answer.getByText(`Est. profit after ads, ${short(addDays(s.cycleDate, -7))} to ${short(addDays(s.cycleDate, -1))}`, { exact: true })).toBeVisible();
     await expect(answer.getByText("Estimate. Not verified profit.", { exact: true })).toBeVisible();
     // the demo brand counts registrations: the estimate (and ROAS) is from purchases, and says so (I-3)
-    await expect(answer.getByText(/^\(from \d+ purchases\)$/)).toBeVisible();
+    await expect(answer.getByText(/^\(from \d+ purchases?\)$/)).toBeVisible();
 
     await page.goto(`/b/${s.brandId}/campaigns?days=${addDays(s.cycleDate, -7)}_${addDays(s.cycleDate, -1)}`);
     await expect(page.getByText(line, { exact: true })).toBeVisible();
