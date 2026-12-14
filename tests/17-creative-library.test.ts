@@ -5,7 +5,7 @@ import { db, DemoAdapter, drain, freshDemo, sys } from "./helpers";
 import type { DemoIds } from "@/demo/seed";
 import { startLibrarySync } from "@/library/sync";
 import { listLibrary, libraryCoverage, libraryDetail, sourcesNeedingAttention, type LibraryFilters } from "@/library/query";
-import { ADS_POSTS_NOT_LISTED } from "@/meta/page-posts";
+import { ADS_POSTS_NOT_ACCEPTED, ADS_POSTS_NOT_LISTED } from "@/meta/page-posts";
 import { ImportSourceStatus } from "@/ui/import-status";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
@@ -359,6 +359,29 @@ describe("creative library: Page posts come from published_posts and ads_posts (
     await syncAll(ids.brands.masterclass);
     expect(await postsRow(ids.brands.masterclass)).toMatchObject({ lastError: null, attention: null, complete: true });
     expect(await listedPost(`${PAGE}_dark_1`)).toBe(true);
+  });
+
+  it("Meta's invalid-request refusal (code 100) of ads_posts: the published posts are imported and the import completes with its own reason", async () => {
+    const ids = await pageSetup();
+    await DemoAdapter.injectFault(db(), "ads-100", { type: "read_invalid", path: `${PAGE}/ads_posts`, times: 10 });
+    await syncAll(ids.brands.masterclass);
+    const row = await postsRow(ids.brands.masterclass);
+    expect(row).toMatchObject({ lastError: null, complete: true, attention: ADS_POSTS_NOT_ACCEPTED });
+    expect(row.lastSuccessAt).not.toBeNull();
+    for (const k of [`${PAGE}_post_1`, `${PAGE}_hidden_1`, `${PAGE}_both_1`]) expect(await listedPost(k)).toBe(true);
+    expect(await listedPost(`${PAGE}_dark_1`)).toBe(false);
+    expect(renderToStaticMarkup(createElement(ImportSourceStatus, { row }))).not.toMatch(/#100|nonexisting|DEMO/);
+  });
+
+  it("Meta's invalid-request refusal (code 100) of published_posts still fails the import: no success, no reason", async () => {
+    const ids = await pageSetup();
+    await DemoAdapter.injectFault(db(), "pub-100", { type: "read_invalid", path: `${PAGE}/published_posts`, times: 10 });
+    await syncAll(ids.brands.masterclass);
+    const row = await postsRow(ids.brands.masterclass);
+    expect(row.lastSuccessAt).toBeNull();
+    expect(row.complete).toBe(false);
+    expect(row.attention).toBeNull();
+    expect(row.lastError).toMatch(/#100/);
   });
 
   it("a throttle on ads_posts is a deferral, never a silent success; the retried run then lists the ads posts", async () => {

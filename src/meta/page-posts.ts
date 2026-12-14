@@ -9,10 +9,19 @@
  * The cursor the caller holds says which edge the listing is in and that edge's own Meta cursor. It never carries a
  * paging URL or a token.
  */
+import { MetaApiError, PagingFault } from "./errors";
+
 export type PagePostsEdge = "published_posts" | "ads_posts";
 
 /** The plain reason recorded for the Page's posts when Meta refuses ads_posts for lack of permission (never Meta's text). */
 export const ADS_POSTS_NOT_LISTED = "Posts made inside ads are not listed: Meta needs campaign management allowed for that.";
+/** The plain reason recorded when Meta answers ads_posts with its invalid-request refusal (#100), for example a field it does not accept. */
+export const ADS_POSTS_NOT_ACCEPTED = "Posts made inside ads are not listed: Meta did not accept the request for them.";
+
+/** Meta's invalid-request refusal (#100, class invalid), never a paging fault (which has no Meta code). */
+export function isInvalidRequest(err: unknown): boolean {
+  return err instanceof MetaApiError && err.errorClass === "invalid" && err.info.code === 100 && !(err instanceof PagingFault);
+}
 
 const PREFIX: Record<PagePostsEdge, string> = { published_posts: "published:", ads_posts: "ads:" };
 

@@ -3,7 +3,7 @@ import { db, DemoAdapter, sys } from "./helpers";
 import { grantScopes, organicBrand, secondPage } from "./organic-helpers";
 import { GraphAdapter, IG_MEDIA_FIELDS, IG_MEDIA_SINGLE_FIELDS, metricValue, PUBLISHED_POST_FIELDS } from "@/meta/graph-adapter";
 import { PagingFault } from "@/meta/errors";
-import { ADS_POSTS_NOT_LISTED, pagePostsCursor } from "@/meta/page-posts";
+import { ADS_POSTS_NOT_ACCEPTED, ADS_POSTS_NOT_LISTED, pagePostsCursor } from "@/meta/page-posts";
 import { GraphClient } from "@/meta/graph-client";
 import { ensureOrganicSource, storeOrganicPosts } from "@/library/organic";
 import type { OrganicFormat, OrganicPlatform } from "@/meta/types";
@@ -399,6 +399,23 @@ describe("Page posts for the library (live adapter, injected fetch): published_p
     expect(ADS_POSTS_NOT_LISTED).toBe("Posts made inside ads are not listed: Meta needs campaign management allowed for that.");
     expect(JSON.stringify(pages)).not.toMatch(/#200|pages_manage_ads/);
     expect(seen.some((u) => u.pathname.endsWith("/promotable_posts"))).toBe(false);
+  });
+
+  it("Meta's invalid-request refusal (code 100) of ads_posts ends the listing with its own fixed reason, never Meta's text; on published_posts it stays the error", async () => {
+    const nonexisting = () => metaError(400, 100, "(#100) Tried accessing nonexisting field (promotable_id) on node type (PagePost)");
+    const pages = await listAll(pagePostsAdapter([], nonexisting));
+    expect(pages.flatMap((p) => p.items.map((i) => i.id))).toEqual(["1000_1", "1000_2", "1000_9"]);
+    expect(pages.at(-1)).toMatchObject({ items: [], nextCursor: null, attention: ADS_POSTS_NOT_ACCEPTED });
+    expect(ADS_POSTS_NOT_ACCEPTED).toBe("Posts made inside ads are not listed: Meta did not accept the request for them.");
+    expect(JSON.stringify(pages)).not.toMatch(/#100|nonexisting|promotable_id/);
+    // the same answer on the published edge, or on the Page token read, fails the listing as before
+    const onPublished = new GraphAdapter("TOKEN", undefined, async (u) => { const url = new URL(String(u));
+      if (url.pathname.endsWith("/published_posts")) return nonexisting();
+      return json({ access_token: "PAGE" });
+    });
+    await expect(onPublished.listPagePosts("1000", null)).rejects.toMatchObject({ errorClass: "invalid", info: { code: 100 } });
+    const onToken = new GraphAdapter("TOKEN", undefined, async () => nonexisting());
+    await expect(onToken.listPagePosts("1000", pagePostsCursor("ads_posts", null))).rejects.toMatchObject({ errorClass: "invalid", info: { code: 100 } });
   });
 
   it("any other error on ads_posts stays the error it is (throttle, outage, expired sign-in)", async () => {

@@ -1,7 +1,7 @@
 import { env } from "@/lib/env";
 import { parseDecimalToMinor, toBig } from "@/lib/money";
 import { MetaApiError, nextAfter, PagingFault } from "./errors";
-import { ADS_POSTS_NOT_LISTED, nextPagePostsCursor, readPagePostsCursor } from "./page-posts";
+import { ADS_POSTS_NOT_ACCEPTED, ADS_POSTS_NOT_LISTED, isInvalidRequest, nextPagePostsCursor, readPagePostsCursor } from "./page-posts";
 import { GraphClient, type GraphClientHooks } from "./graph-client";
 import type {
   AccountActivity,
@@ -557,9 +557,11 @@ export class GraphAdapter implements MetaAdapter {
       r = await pageClient.get<Paged<Record<string, unknown>>>(`${pageId}/ads_posts`, { fields: POST_FIELDS, include_inline_create: "true", limit: 50, after: after ?? undefined });
     } catch (err) {
       // Meta lists ads posts only for a connection allowed to manage campaigns (pages_manage_ads, ads_management): without
-      // it the published posts already listed are kept and the listing ends with a plain reason. Any other error (a
-      // throttle, an outage, an expired sign-in) stays the error it is.
+      // it the published posts already listed are kept and the listing ends with a plain reason. Meta's invalid-request
+      // refusal (#100, for example a field this edge does not accept) ends it the same way with its own reason (on this edge
+      // only; a paging fault is not one). Any other error (a throttle, an outage, an expired sign-in) stays the error it is.
       if (err instanceof MetaApiError && err.errorClass === "permission") return { items: [], nextCursor: null, attention: ADS_POSTS_NOT_LISTED };
+      if (isInvalidRequest(err)) return { items: [], nextCursor: null, attention: ADS_POSTS_NOT_ACCEPTED };
       throw err;
     }
     // every post on this edge is unpublished unless Meta says otherwise (a post on both edges keeps Meta's own answer)
