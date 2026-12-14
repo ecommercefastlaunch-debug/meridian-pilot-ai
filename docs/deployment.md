@@ -135,7 +135,9 @@ Live spend is never enabled by installing: a new brand starts in Observe, stagin
 
 Four migrations, applied in this order: `0014_finish_core.sql`, `0015_candidate_calendar.sql`,
 `0016_organic_inventory.sql`, `0017_account_activity.sql`. `npm run db:migrate` applies whichever are missing,
-in order. Part 3 (decision records, the owner's numbers and the screens) adds no migration of its own.
+in order. Part 3 adds migration 0017 (the account activity log, the journal of Ads Pilot's own writes, and the
+owner's switch "Use Meta's activity log to notice changes made outside Ads Pilot", off for every brand); its
+decision records, the owner's numbers and the screens need no migration.
 
 1. Take a restore point (point-in-time recovery or `pg_dump`).
 2. `DATABASE_URL=... npm run db:migrate`.
@@ -147,11 +149,11 @@ in order. Part 3 (decision records, the owner's numbers and the screens) adds no
 
 **Rollback:** roll back the web app and the worker together first (the previous deployment and the previous
 commit). To remove the schema too, run the rollbacks newest first: `migrations/rollback/0017_down.sql`, then
-`0016_down.sql`, then `0015_down.sql`, then `0014_down.sql`. `0017`, `0016` and `0015` each refuse, and
-change nothing, while history they would remove exists (an outside edit that held something, Instagram tests,
-plan actions with a candidate key or calendar). `0014_down.sql` does not refuse; it removes the increase
-records. Each file runs once: `0014_down.sql` cannot run twice (its first step reads columns it removes, so a
-second run stops with an error and changes nothing). Details: [daily cycle, section 7](daily-cycle.md#7-rollback).
+`0016_down.sql`, then `0015_down.sql`, then `0014_down.sql`. Each refuses, and changes nothing, while history it
+would remove exists: `0017` an outside edit that held something (or an increase record that says how its edits
+were checked), `0016` Instagram tests, `0015` plan actions with a candidate key or calendar, and `0014` any
+increase record or any test that is scheduled or unknown. Each file runs once: `0014_down.sql` cannot run twice
+(its first step reads columns it removes, so a second run stops with an error and changes nothing). Details: [daily cycle, section 7](daily-cycle.md#7-rollback).
 
 ## Monitoring
 

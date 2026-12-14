@@ -280,8 +280,10 @@ ranked route.
   offer. The ad's button is always "Learn more" and sends people to that offer's approved landing page. The
   launch's reason names both: "It is for <offer>; its button sends people to <landing page's host>.". Read the post's name on the card before 10 PM: if it is not a post for that offer,
   disapprove it.
-- At 10 PM the post is read from Meta once more before anything is made. Whether the Instagram account is the
-  brand's is judged from Ads Pilot's stored record of the post; that read does not ask Meta to confirm it. If
+- At 10 PM the post is read from Meta once more before anything is made. That read also asks Meta who owns the
+  media: when Meta names an owner other than the Instagram account the post was planned under, the post is
+  refused (the noon check does the same). When Meta names none, whether the Instagram account is the brand's is
+  judged from Ads Pilot's stored record of the post (UNVERIFIED: that Meta returns the owner on that read). If
   Meta refuses that read, the launch is skipped with "The Instagram post could not be checked with Meta, so it
   was not sent. The next plan can offer it again.".
 - Instagram posts have no picture on the review card yet, so the post's name is the only way to recognise it
