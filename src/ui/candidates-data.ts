@@ -97,11 +97,6 @@ export const instagramPicture = (u: string | null | undefined): string | null =>
   return x && META_PICTURE_HOST.test(x.hostname) ? u! : null;
 };
 
-/** The attributes of a candidate's picture: never a referrer, loaded only when it scrolls into view. */
-export function thumbAttrs(src: string): { src: string; referrerPolicy: "no-referrer"; alt: ""; loading: "lazy" } {
-  return { src, referrerPolicy: "no-referrer", alt: "", loading: "lazy" };
-}
-
 const CANDIDATE_COLUMNS = "id, key, source, asset_id, video_id, variant_id, post_id, offer_id, hook, rank::float as rank, reasons, status, blocked_reason, organic";
 
 /** One entry before its details are read: the candidate, which part of the list it is in, and its status and slot. */

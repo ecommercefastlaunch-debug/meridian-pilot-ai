@@ -1,3 +1,4 @@
+import { thumbImgAttrs } from "@/ui/thumb-img";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { db, sys } from "./helpers";
 import { createElement } from "react";
@@ -15,7 +16,7 @@ import { setAgentProvider } from "@/agents/llm";
 import { resetEnvCache } from "@/lib/env";
 import {
   blocked, candidateSources, EXPLORE_NOTE, NEXT_TO_TEST, nextToTest, nextToTestView, noNewTest, notSetUpFor, NO_PREVIEW, RETIRED_LABEL, REVIEW_CANDIDATE, SLOT_EDIT_WAITING, SLOT_NEXT_PLAN,
-  SLOT_NOT_SET_UP, SLOT_WAITING, slotTonight, SOURCE_LABEL, sourceLine, STATUS, thumbAttrs, type CandidateRow,
+  SLOT_NOT_SET_UP, SLOT_WAITING, slotTonight, SOURCE_LABEL, sourceLine, STATUS, type CandidateRow,
 } from "@/ui/candidates-data";
 
 /**
@@ -176,7 +177,8 @@ describe("Next to test", () => {
   it("an Instagram thumbnail is a plain image with no referrer", async () => {
     const ig = (await view(at(D, "13:00"))).find((r) => r.source === "instagram")!;
     expect(ig.thumb).toEqual({ kind: "meta", src: IG_PIC });
-    expect(thumbAttrs(ig.thumb!.src)).toEqual({ src: ig.thumb!.src, referrerPolicy: "no-referrer", alt: "", loading: "lazy" });
+    // the attributes the screens' own picture component puts on it (F18: the test reads what the screens use)
+    expect(thumbImgAttrs(ig.thumb!.src)).toEqual({ src: ig.thumb!.src, referrerPolicy: "no-referrer", alt: "" });
   });
 
   it("an Instagram picture that is missing, not https or not on Meta's picture hosts is no picture", async () => {

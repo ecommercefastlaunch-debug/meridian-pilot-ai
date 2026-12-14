@@ -296,14 +296,21 @@ export async function campaignEvidence(tx: Db, brandId: string, campaignMetaId: 
   if (!rows.length) return [];
   const linkOf = (e: Record<string, unknown>) => (e.links && typeof e.links === "object" ? e.links as Record<string, unknown> : {});
   const actionIds = [...new Set(rows.map((r) => linkOf(r.evidence).actionId).filter((x): x is string => typeof x === "string" && /^[0-9a-f-]{36}$/.test(x)))];
-  // who made the last choice on each linked action (its own event, or one for its whole plan): the record stores the choice, not who
+  // the approve/disapprove events on each linked action (its own, or one for its whole plan), newest first: the record stores the
+  // choice and its time, not who; who is read from the event behind the STORED choice (F17), never simply the latest one
   const choices = actionIds.length ? await tx<{ action: string; choice: string; via: string; at: Date; user_id: string | null; who: string | null }[]>`
-    select distinct on (a.id) a.id as action, e.choice, e.via, e.at, e.user_id, u.name as who
+    select a.id as action, e.choice, e.via, e.at, e.user_id, u.name as who
     from plan_actions a join plan_review_events e on e.plan_id = a.plan_id and e.brand_id = a.brand_id and (e.action_id = a.id or e.action_id is null)
       left join users u on u.id = e.user_id
     where a.brand_id = ${brandId} and a.id = any(${actionIds}) and e.choice in ('approve', 'disapprove')
     order by a.id, e.at desc, e.created_at desc` : [];
-  const choiceOf = new Map(choices.map((c) => [c.action, c]));
+  const eventsOf = (actionId: string) => choices.filter((c) => c.action === actionId);
+  /** The event behind a stored choice: the same choice at the stored time (to the second), else the latest of that choice before it. */
+  const eventBehind = (actionId: string, choice: string, at: Date | null) => {
+    const same = eventsOf(actionId).filter((c) => c.choice === choice);
+    if (!at) return same[0];
+    return same.find((c) => Math.abs(new Date(c.at).getTime() - at.getTime()) < 1000) ?? same.find((c) => new Date(c.at) <= at);
+  };
   const actions = actionIds.length ? await tx<{ id: string; receipt: Record<string, unknown> | null; ad_account_meta_id: string; meta_id: string | null; campaign_meta_id: string | null }[]>`
     select id, receipt, ad_account_meta_id, meta_id, campaign_meta_id from plan_actions where brand_id = ${brandId} and id = any(${actionIds})` : [];
   const actionOf = new Map(actions.map((r) => [r.id, r]));
@@ -322,7 +329,11 @@ export async function campaignEvidence(tx: Db, brandId: string, campaignMetaId: 
     const target = untrustedText(names.get(r.adset_meta_id ?? campaign.meta_id), 80) || "An ad set";
     const reason = untrustedText(r.rationale, 300);
     const actionId = typeof links.actionId === "string" ? links.actionId : null;
-    const ev = actionId ? choiceOf.get(actionId) : undefined;
+    // the choice as the record stored it (its links), else, for an older record without one, the latest event
+    const review = links.review && typeof links.review === "object" ? links.review as Record<string, unknown> : null;
+    const storedChoice = review && (review.choice === "approve" || review.choice === "disapprove") ? review.choice as string : null;
+    const storedAt = review && typeof review.at === "string" && !Number.isNaN(Date.parse(review.at)) ? new Date(review.at) : null;
+    const ev = !actionId ? undefined : storedChoice ? eventBehind(actionId, storedChoice, storedAt) : review ? undefined : eventsOf(actionId)[0];
     const mine = !!ev && !!o.viewer.userId && ev.user_id === o.viewer.userId;
     const notRun = disposition && !["ran", "held", "judged", "retired"].includes(disposition);
     // a veto's label already says it was disapproved: its stored reason ("Disapproved") is not repeated
@@ -331,9 +342,8 @@ export async function campaignEvidence(tx: Db, brandId: string, campaignMetaId: 
     const status = `${label}${why && why !== reason ? `: ${why}` : ""}`;
     const failed = Array.isArray(e.failedChecks) ? e.failedChecks.filter((x): x is string => typeof x === "string").map((x) => untrustedText(x, 60)).filter(Boolean) : [];
     // the choice as the record stored it; who made it from the event behind it ("You" for the viewer)
-    const review = links.review && typeof links.review === "object" ? links.review as Record<string, unknown> : null;
-    const stored = review && (review.choice === "approve" || review.choice === "disapprove")
-      ? { choice: review.choice as string, via: review.via === "chat" ? "chat" : "app", at: typeof review.at === "string" && !Number.isNaN(Date.parse(review.at)) ? new Date(review.at) : null }
+    const stored = storedChoice && review
+      ? { choice: storedChoice, via: review.via === "chat" ? "chat" : "app", at: storedAt }
       : !review && ev ? { choice: ev.choice, via: ev.via === "chat" ? "chat" : "app", at: new Date(ev.at) } : null;
     const who = mine ? "You" : untrustedText(ev?.who, 60) || "Someone";
     const choice = stored

@@ -79,11 +79,21 @@ export const WRITE_JOURNAL: Record<string, (args: unknown[]) => Described> = {
   }),
 };
 
-/** Raised (and nothing is sent) when a write cannot be journaled. */
+/** What the owner reads when a write was not sent because its journal row could not be written (M1; never Meta's refusal). */
+export const JOURNAL_NOT_SENT = "Not sent: Ads Pilot could not record the change first.";
+/** The same, for the operator, when the journal's table is missing (migration 0017 not applied). */
+export const JOURNAL_NOT_INSTALLED = "Not sent: the own-writes journal is not installed: apply migration 0017.";
+
+/**
+ * Raised (and nothing is sent) when a write cannot be journaled. Its message is one of the two fixed sentences above: a database
+ * error's own text never reaches a reason, a card or a report (only its class is logged, by `journaled`).
+ */
 export class JournalUnavailable extends Error {
-  constructor(method: string, why: string) {
-    super(`Not sent to Meta: Ads Pilot could not record its own ${method} write (${why})`);
+  readonly missing: boolean;
+  constructor(readonly method: string, missing: boolean) {
+    super(missing ? JOURNAL_NOT_INSTALLED : JOURNAL_NOT_SENT);
     this.name = "JournalUnavailable";
+    this.missing = missing;
   }
 }
 
@@ -142,11 +152,10 @@ export function onlyStopsSpend(method: string, args: unknown[]): boolean {
   return method === "setStatus" && args[2] === "PAUSED";
 }
 
-/** The plain cause of a journal failure, for the operator: a missing table means the migration was not applied. */
-function causeOf(err: unknown): string {
+/** A journal failure because its table is missing (the migration was not applied): the operator's sentence names it. */
+function missingTable(err: unknown): boolean {
   const m = err instanceof Error ? err.message : String(err);
-  if (/relation "?meta_write_journal"? does not exist|relation "?meta_journal_start"? does not exist/.test(m)) return "the own-writes journal is not installed: apply migration 0017";
-  return m.slice(0, 120);
+  return /relation "?meta_write_journal"? does not exist|relation "?meta_journal_start"? does not exist/.test(m);
 }
 
 /** Test seam: runs just before the journal insert (to make it fail). */
@@ -202,7 +211,7 @@ export function journaled(adapter: MetaAdapter, requestsSent: () => number, scop
       if (typeof prop !== "string" || (ADAPTER_METHODS as Record<string, string>)[prop] !== "write") return value;
       return async (...args: unknown[]) => {
         const describe = Object.prototype.hasOwnProperty.call(WRITE_JOURNAL, prop) ? WRITE_JOURNAL[prop] : null;
-        if (!describe) throw new JournalUnavailable(prop, "no journal kind for this method");
+        if (!describe) throw new JournalUnavailable(prop, false);
         const d = describe(args);
         const pause = onlyStopsSpend(prop, args);
         let id: string | null = null;
@@ -216,7 +225,10 @@ export function journaled(adapter: MetaAdapter, requestsSent: () => number, scop
           sentAt = await withSystem((tx) => appNow(tx));
           id = await insertRow(owner, prop, d, sentAt, "unknown", null);
         } catch (err) {
-          if (!pause) throw new JournalUnavailable(prop, causeOf(err));
+          if (!pause) {
+            log.warn("journal: a write is not sent without its journal row", { method: prop, level: d.level, error: err instanceof Error ? err.name : "unknown" });
+            throw new JournalUnavailable(prop, missingTable(err));
+          }
           // a pause only stops spend: it is sent anyway, and journaled after the call if that is possible by then
           log.warn("journal: a pause is sent without its journal row", { method: prop, level: d.level, objectId: d.objectId, error: err instanceof Error ? err.name : "unknown" });
         }

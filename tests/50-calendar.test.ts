@@ -604,7 +604,7 @@ describe("the reviewed card states one calendar", () => {
     expect(untrustedText("Short bit.ly/abc link", 200)).toBe("Short link");
     expect(untrustedText("Visit example.ph today", 200)).toBe("Visit today");
     expect(untrustedText("See example.com.ph and sample.co.uk", 200)).toBe("See and");
-    expect(untrustedText("Read evah.test/buy first", 200)).toBe("Read first");
+    expect(untrustedText("Read example.test/buy first", 200)).toBe("Read first");
     expect(untrustedText("Anything at https://Dr.Wells or www.wells", 200)).toBe("Anything at or");
   });
 
@@ -618,7 +618,7 @@ describe("the reviewed card states one calendar", () => {
   });
 
   it("A1 review 6: the one-case test reads the dotted host part, so a word glued in front of an address does not save it", () => {
-    for (const glued of ["Order:evah.ph", "Visit-evah.ph", "(example.com)", "Buy:EVAH.PH"]) expect(untrustedText(`Go ${glued} now`, 200)).toBe("Go now");
+    for (const glued of ["Order:example.ph", "Visit-example.ph", "(example.com)", "Buy:EXAMPLE.PH"]) expect(untrustedText(`Go ${glued} now`, 200)).toBe("Go now");
     for (const kept of ["Buy now.Shop today", "Dr.Me", "Mr.Co", "Dr.Wells Liver Cleanse", "St.Louis"]) expect(untrustedText(kept, 200)).toBe(kept);
     // a Title-case address reads as a name and may stay
     expect(untrustedText("Example.com", 200)).toBe("Example.com");

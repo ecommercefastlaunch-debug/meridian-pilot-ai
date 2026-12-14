@@ -21,7 +21,8 @@ import { decisionEvidence } from "@/cycle/evidence";
 import { currentPlans, editAction, publishPlans, reviewAction, submitPlan, type PlanActionRow } from "@/cycle/plans";
 import { refreshData } from "@/cycle/refresh";
 import { CUTOFF_DEADLINE_MS, eligibleActions, expireStalePlans, META_WAIT, NOT_READ, runApprovedNow, runCutoff } from "@/cycle/cutoff";
-import { CYCLE_MISSED_START, executeFolderBatch, LAUNCH_AD_REFUSED } from "@/launch/publish";
+import { CYCLE_MISSED_START, executeFolderBatch, LAUNCH_AD_REFUSED, NOT_SENT_TITLE } from "@/launch/publish";
+import { JOURNAL_NOT_SENT, journalSeam } from "@/meta/journal";
 import { cutoffSyncFactory, ensureFresh, SyncWriteRefused } from "@/cycle/freshness";
 import { withdrawAction } from "@/cycle/expire";
 import { reconcileUnknownWrites } from "@/cycle/unknown-writes";
@@ -647,6 +648,31 @@ describe("the 10 PM cutoff", () => {
     const out = await executeFolderBatch(b.id, b.version, countingFactory().factory);
     expect(out).toMatchObject({ status: "missed", detail: CYCLE_MISSED_START });
     expect(out.detail).not.toMatch(/Choose a new start time/);
+  });
+
+  it("M1 / F15: a launch whose journal cannot be written is not sent, and never reads as Meta's refusal", async () => {
+    const launch = await launchMove();
+    await published([moveOf("pause", TEST), launch]);
+    const twinRows = async () => (await db()<{ n: number }[]>`select count(*)::int as n from demo_meta_state where kind in ('campaign', 'adset', 'ad', 'creative')`)[0].n;
+    const before = await twinRows();
+    journalSeam.beforeInsert = async () => { throw new Error("database unavailable: too many clients already"); };
+    try {
+      const c = countingFactory();
+      await cutoff(TEN, c.factory);
+      // the funding pause only stops spend: it is sent without its journal row. The launch's first call (counted here, outside
+      // the journal) is refused by the journal before it leaves: the simulated Meta holds nothing new
+      expect(c.writes).toEqual([`setStatus:${TEST}`, `createCampaign:${acct}`]);
+      expect(await twinRows()).toBe(before);
+    } finally {
+      journalSeam.beforeInsert = null;
+    }
+    const a = byMove(await actionsNow(), launch);
+    expect({ execStatus: a.execStatus, skipReason: a.skipReason }).toEqual({ execStatus: "failed", skipReason: JOURNAL_NOT_SENT });
+    expect(JSON.stringify(a.receipt)).not.toMatch(/database|too many clients/);
+    const [alert] = await db()<{ title: string; body: string }[]>`select title, body from alerts where brand_id = ${brand} and kind = 'launch_failed' order by created_at desc limit 1`;
+    expect(alert.title).toBe(NOT_SENT_TITLE);
+    expect(NOT_SENT_TITLE).toBe("A launch batch was not sent");
+    expect(JSON.stringify(alert)).not.toMatch(/Meta did not accept|Meta refused|database/);
   });
 
   it("a plan not run by 23:59 expires", async () => {

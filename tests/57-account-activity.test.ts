@@ -9,7 +9,7 @@ import { enqueue } from "@/jobs/queue";
 import { makeDemoVideo, uploadDemoVideo } from "@/demo/seed";
 import { approveBatch, createBatch, executeItem, getItems, saveTemplate } from "@/domain/schedule";
 import { decideAndQueue, optInManagement, requestLaunchActivation } from "@/domain/workflow";
-import { checkPost, journalSeam, JournalUnavailable, onlyStopsSpend, READ_POSTS, UnjournaledWrite, WRITE_JOURNAL } from "@/meta/journal";
+import { checkPost, JOURNAL_NOT_INSTALLED, JOURNAL_NOT_SENT, journalSeam, JournalUnavailable, onlyStopsSpend, READ_POSTS, UnjournaledWrite, WRITE_JOURNAL } from "@/meta/journal";
 import { ADAPTER_METHODS, WRITE_METHODS } from "@/meta/methods";
 import { GraphClient } from "@/meta/graph-client";
 import { withBrandScope } from "@/lib/db";
@@ -498,6 +498,23 @@ describe("the app's own writes, through the real write paths", () => {
     ]);
   });
 
+  it("M1 / F15: a change the journal refused is never worded as Meta's refusal, and no database text reaches its reason", async () => {
+    await stampSync(brand, acct, at(D, "09:00"));
+    await setNow(at(D, "10:00"));
+    journalSeam.beforeInsert = async () => { throw new Error("database unavailable: password authentication failed for user mab"); };
+    const id = await propose("change_budget", { new_daily_budget_minor: "90000" });
+    expect(await executeProposal(id, ownerActor())).toMatchObject({ status: "failed", detail: JOURNAL_NOT_SENT });
+    const [pr] = await db()<{ status_reason: string }[]>`select status_reason from proposals where id = ${id}`;
+    expect(pr.status_reason).toBe("Not sent: Ads Pilot could not record the change first.");
+    expect(JSON.stringify(await db()`select status_reason from proposals where brand_id = ${brand}`)).not.toMatch(/database unavailable|password|Meta refused/);
+    expect((await db()<{ data: { daily_budget: string } }[]>`select data from demo_meta_state where meta_id = ${SCALE}`)[0].data.daily_budget).toBe("100000");
+    // the table missing: the operator's sentence
+    journalSeam.beforeInsert = async () => { throw new Error('relation "meta_write_journal" does not exist'); };
+    const id2 = await propose("change_budget", { new_daily_budget_minor: "91000" });
+    expect(await executeProposal(id2, ownerActor())).toMatchObject({ status: "failed", detail: JOURNAL_NOT_INSTALLED });
+    expect(JOURNAL_NOT_INSTALLED).toBe("Not sent: the own-writes journal is not installed: apply migration 0017.");
+  });
+
   it("an emergency pause of two campaigns is ours", async () => {
     const OTHER_C = "act57_other_campaign";
     await demoAdset(brand, acct, owner, { adset: "act57_other_adset", campaign: OTHER_C, name: "Other (DEMO)", budget: 50_000n });
@@ -530,6 +547,37 @@ describe("the app's own writes, through the real write paths", () => {
     expect(await matches(camp.meta_id)).toEqual([["created", "ours", "createCampaign"], ["status", "ours", "setStatus"]]);
     expect(ads.length).toBeGreaterThan(0);
     for (const ad of ads) expect(await matches(ad)).toEqual([["created", "ours", "createAd"], ["status", "ours", "setStatus"]]);
+  });
+
+  it("M1 / F15: a scheduled test whose journal cannot be written is not sent, and never reads as Meta's refusal", async () => {
+    const SH = ids.brands.sidehustle;
+    const ASH = "act_demo_ash";
+    const t = await sys((tx) => saveTemplate(tx, SH, {
+      offerId: ids.offers.sidehustle, name: "T57 not sent", adAccountId: ASH, pageId: "demo_page_ash", destinationUrl: "https://rdmorales.example/ai-side-hustle",
+      countries: ["PH"], testDailyBudgetMinor: 40_000n, slotRules: [0, 1, 2, 3, 4, 5, 6].map((weekday) => ({ weekday, time: "20:00" })), durationHours: 24, reviewLeadHours: 2, maxSimultaneousTests: 1,
+    }, ids.users.owner));
+    const bytes = await makeDemoVideo(6, "A", 720, 1280);
+    const v = await sys(async (tx) => {
+      const id = await uploadDemoVideo(tx, SH, ids.offers.sidehustle, "t57n.mp4", Buffer.concat([bytes, Buffer.from("t57n")]), [{ start_ms: 0, end_ms: 6000, text: "Join the live workshop." }], ids.users.owner);
+      await enqueue(tx, { kind: "process_video", lane: "media", brandId: SH, payload: { videoId: id, offerId: ids.offers.sidehustle, variantCount: 1 }, idempotencyKey: `process:${id}` });
+      return id;
+    });
+    await drain(undefined, 10, ["process_video"]);
+    const b = await sys((tx) => createBatch(tx, { brandId: SH, templateId: t.id, videoIds: [v], source: "dashboard", requestedBy: `user:${ids.users.owner}` }));
+    await drain(undefined, 10, ["schedule_prepare"]);
+    const [bv] = await db()<{ version: number }[]>`select version from schedule_batches where id = ${b.batchId}`;
+    await sys((tx) => approveBatch(tx, b.batchId, bv.version, { id: ids.users.approver, role: "approver" }));
+    const [it1] = await sys((tx) => getItems(tx, b.batchId));
+    journalSeam.beforeInsert = async () => { throw new Error("database unavailable: deadlock detected"); };
+    expect(await executeItem(it1.id, it1.version)).toMatchObject({ status: "failed", detail: JOURNAL_NOT_SENT });
+    journalSeam.beforeInsert = null;
+    const [item] = await db()<{ status: string; status_reason: string; campaign_meta_id: string | null }[]>`select status, status_reason, campaign_meta_id from schedule_items where id = ${it1.id}`;
+    expect(item.status).toBe("failed");
+    expect(item.status_reason).toBe("Not sent: Ads Pilot could not record the change first. The draft is kept; correct it and approve again.");
+    expect(item.campaign_meta_id).toBeNull(); // nothing was created
+    const [alert] = await db()<{ title: string; body: string }[]>`select title, body from alerts where brand_id = ${SH} and kind = 'schedule_failed' order by created_at desc limit 1`;
+    expect(alert.title).toBe("A scheduled test was not sent");
+    expect(JSON.stringify(alert)).not.toMatch(/database|deadlock|Meta did not accept/);
   });
 
   it("a scheduled test created and switched on by the scheduler is ours", async () => {
@@ -697,7 +745,9 @@ describe("the journal itself", () => {
 
   it("a write whose journal row cannot be written is not sent", async () => {
     journalSeam.beforeInsert = async () => { throw new Error("database unavailable"); };
-    await expect((await writer()).setDailyBudget("adset", SCALE, 150_000n)).rejects.toThrow(/Not sent to Meta/);
+    // F15 (changed by ruling: the message was "Not sent to Meta: … (<the database's own error>)"): the fixed sentence only
+    await expect((await writer()).setDailyBudget("adset", SCALE, 150_000n)).rejects.toThrow(new JournalUnavailable("setDailyBudget", false).message);
+    await expect((await writer()).setDailyBudget("adset", SCALE, 150_000n)).rejects.not.toThrow(/database unavailable/);
     journalSeam.beforeInsert = null;
     expect((await db()<{ data: { daily_budget: string } }[]>`select data from demo_meta_state where meta_id = ${SCALE}`)[0].data.daily_budget).toBe("100000");
     expect((await journal(acct)).filter((j) => j.object_id === SCALE)).toEqual([]);
@@ -787,7 +837,7 @@ describe("when the journal cannot be written (fix round 3)", () => {
   it("an activation whose journal insert fails is not sent", async () => {
     await (await writer()).setStatus("adset", SCALE, "PAUSED");
     journalSeam.beforeInsert = async () => { throw new Error("database unavailable"); };
-    await expect((await writer()).setStatus("adset", SCALE, "ACTIVE")).rejects.toThrow(/Not sent to Meta/);
+    await expect((await writer()).setStatus("adset", SCALE, "ACTIVE")).rejects.toThrow(JOURNAL_NOT_SENT); // F15, by ruling
     expect(await twinStatus(SCALE)).toBe("PAUSED");
   });
 
@@ -808,7 +858,7 @@ describe("when the journal cannot be written (fix round 3)", () => {
 
   it("a write on an object the one read cannot place is refused, not sent", async () => {
     await ghost("act57_not_granted", "PAUSED");
-    await expect((await writer()).setStatus("adset", GHOST, "ACTIVE")).rejects.toThrow(/Not sent to Meta.*no brand or ad account/);
+    await expect((await writer()).setStatus("adset", GHOST, "ACTIVE")).rejects.toThrow(JOURNAL_NOT_SENT); // F15, by ruling (was the cause in the message)
     expect(await twinStatus(GHOST)).toBe("PAUSED");
     expect(await reads(GHOST)).toBe(1);
   });

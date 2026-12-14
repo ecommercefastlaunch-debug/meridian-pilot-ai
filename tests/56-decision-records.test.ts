@@ -575,8 +575,8 @@ describe("days and readers", () => {
   });
 
   it("an address glued to a name with a dot is removed; the name alone is kept", () => {
-    expect(untrustedText("Mr.Smith-evah.ph", 200)).not.toMatch(/evah\.ph/);
-    expect(untrustedText("Order from Mr.Smith-evah.ph today", 200)).toBe("Order from today");
+    expect(untrustedText("Mr.Smith-example.ph", 200)).not.toMatch(/example\.ph/);
+    expect(untrustedText("Order from Mr.Smith-example.ph today", 200)).toBe("Order from today");
     expect(untrustedText("Mr.Smith", 200)).toBe("Mr.Smith");
     for (const kept of ["Buy now.Shop today", "Dr.Me", "Mr.Co", "St.Louis"]) expect(untrustedText(kept, 200)).toBe(kept);
   });

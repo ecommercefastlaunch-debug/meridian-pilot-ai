@@ -8,6 +8,7 @@ import { formatMoney } from "@/lib/money";
 import { enqueue } from "@/jobs/queue";
 import { adapterForConnection } from "@/meta";
 import { MetaApiError } from "@/meta/errors";
+import { JournalUnavailable } from "@/meta/journal";
 import { LaneDeferred, laneForAccount } from "@/meta/lanes";
 import { adsManagerUrl, type MetaAdapter } from "@/meta/types";
 import { audit, raiseAlert, resolveAlert } from "./audit";
@@ -705,8 +706,10 @@ export async function executeItem(itemId: string, version: number, factory: Adap
       if (!mayBeLive) await settleReservation(tx, p.id, pausedBack ? "released" : "committed");
       const since = mayBeLive ? { may_be_live: { since: (await appNow(tx)).toISOString(), launch_id: cur.launch_id, batch_id: null, alert: alertKey } } : {};
       await tx`update proposals set status = 'failed', status_reason = ${message.slice(0, 500)}, result = coalesce(result, '{}'::jsonb) || ${tx.json(since as never)} where id = ${p.id}`;
-      await transition(tx, cur, "failed", `Meta did not accept the schedule: ${message}. The draft is kept; correct it and approve again.${pausedBack ? "" : " Some objects could not be paused back: check Ads Manager."}`, "system:scheduler");
-      await raiseAlert(tx, { brandId: it.brand_id, severity: pausedBack ? "warning" : "critical", kind: "schedule_failed", title: "Meta did not accept a scheduled test", body: mayBeLive ? `${message} ${MONEY_STAYS}` : message, dedupeKey: alertKey, link: metaLink(t.ad_account_meta_id, cur.campaign_meta_id) });
+      // a write the journal refused first never left (M1): its fixed sentence, never worded as Meta's refusal
+      const notSent = err instanceof JournalUnavailable;
+      await transition(tx, cur, "failed", `${notSent ? message : `Meta did not accept the schedule: ${message}.`} The draft is kept; correct it and approve again.${pausedBack ? "" : " Some objects could not be paused back: check Ads Manager."}`, "system:scheduler");
+      await raiseAlert(tx, { brandId: it.brand_id, severity: pausedBack ? "warning" : "critical", kind: "schedule_failed", title: notSent ? "A scheduled test was not sent" : "Meta did not accept a scheduled test", body: mayBeLive ? `${message} ${MONEY_STAYS}` : message, dedupeKey: alertKey, link: metaLink(t.ad_account_meta_id, cur.campaign_meta_id) });
     });
     return { status: "failed", detail: message };
   }

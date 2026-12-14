@@ -314,6 +314,17 @@ describe("the evidence section", () => {
     // the record's stored choice (in the app, 8:40 PM) wins over a later event on the plan (in chat)
     await db()`insert into plan_review_events (brand_id, plan_id, action_id, plan_version, user_id, choice, via, at) values (${brand}, ${p.id}, null, 1, ${owner.id}, 'approve', 'chat', ${at("2026-12-10", "21:00")})`;
     expect((await sys((tx) => campaignEvidence(tx, brand, "camp61_a", { viewer: { role: "owner", userId: owner.id } })))[0].choice).toMatch(/disapproved in the app, Dec 10, 8:40 PM$/);
+    // F17: who and "you" come from the event behind the stored choice, never the latest one: a later disapproval by another
+    // person (after the stored one) leaves the owner's veto worded as the owner's
+    const [{ id: other2 }] = await db()<{ id: string }[]>`select user_id as id from brand_memberships where brand_id = ${brand} and user_id <> ${owner.id} limit 1`;
+    await db()`insert into plan_review_events (brand_id, plan_id, action_id, plan_version, user_id, choice, via, at) values (${brand}, ${p.id}, ${vetoed.id}, 1, ${other2}, 'disapprove', 'chat', ${at("2026-12-10", "21:10")})`;
+    const after = await sys((tx) => campaignEvidence(tx, brand, "camp61_a", { viewer: { role: "owner", userId: owner.id } }));
+    expect(after[0]).toMatchObject({ status: "Not run: you disapproved it", choice: "You disapproved in the app, Dec 10, 8:40 PM" });
+    const [{ name: otherName }] = await db()<{ name: string }[]>`select name from users where id = ${other2}`;
+    const asOther = await sys((tx) => campaignEvidence(tx, brand, "camp61_a", { viewer: { role: "owner", userId: other2 } }));
+    expect(asOther[0].status).toBe("Not run: it was disapproved");
+    expect(asOther[0].choice).not.toContain(otherName);
+    expect(asOther[0].choice).not.toMatch(/^You/);
     // a change that ran with no choice recorded ran because nobody disapproved it
     const silent = await action("budget_increase");
     await record({ key: `cycle:${silent.id}`, kind: "increase", adset: "adset61_a", campaign: "camp61_a", rationale: "Raise", status: "executed",

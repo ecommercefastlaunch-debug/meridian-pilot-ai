@@ -23,7 +23,7 @@ export function untrustedText(t: string | null | undefined, max: number): string
 
 /**
  * A bare word that is a host name: a dot and a real-looking ending from a short list (with an optional two-letter country
- * part, as in "com.ph"), or any two-letter-or-longer ending followed by a path ("evah.test/buy"). A dot between two words
+ * part, as in "com.ph"), or any two-letter-or-longer ending followed by a path ("example.test/buy"). A dot between two words
  * ("Dr.Wells", "St.Louis") and a media file's extension are not links.
  */
 const MEDIA = "mp4|mov|m4v|webm|avi|mkv|jpe?g|png|gif|webp|heic|svg|txt|pdf|docx?";
@@ -32,7 +32,7 @@ const BARE_DOMAIN = new RegExp(
   `\\S*[a-z0-9-]\\.(?:(?:${TLD})(?:\\.[a-z]{2})?(?![a-z0-9-])|(?!(?:${MEDIA})(?![a-z0-9-]))[a-z]{2,}(?=/))\\S*`, "gi");
 /**
  * A bare word the BARE_DOMAIN pattern matched is a link when it has a path after the domain, or when its dotted host part
- * (the letters and digits joined by dots, as "evah.ph" in "Order:evah.ph", "Visit-evah.ph" or "(example.com)") is written in
+ * (the letters and digits joined by dots, as "example.ph" in "Order:example.ph", "Visit-example.ph" or "(example.com)") is written in
  * one case, all lowercase or all uppercase, as a typed address is. Only the host is judged, so a word glued in front of it
  * does not save it. A mixed-case host ("now.Shop" in "Buy now.Shop today", "Dr.Me", "Mr.Co") is two words glued by a dot or
  * a name, and is kept; so is a Title-case address ("Example.com"), which reads as a name.
@@ -40,7 +40,7 @@ const BARE_DOMAIN = new RegExp(
 const HOST = /[\p{L}\p{N}]+(?:\.[\p{L}\p{N}]+)+/gu;
 const ENDING = new RegExp(`\\.(?:${TLD})(?:\\.[a-z]{2})?$`, "i");
 /**
- * Every dotted run of the token whose ending is on the list is judged ("Mr.Smith-evah.ph" judges "evah.ph", not "Mr.Smith"):
+ * Every dotted run of the token whose ending is on the list is judged ("Mr.Smith-example.ph" judges "example.ph", not "Mr.Smith"):
  * the token is a link when any of them is written in one case. With no such run, the first dotted run is judged.
  */
 function bareLink(token: string): boolean {
