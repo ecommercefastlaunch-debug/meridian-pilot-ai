@@ -568,6 +568,34 @@ export async function applyOrderSnapshot(
   return { orderId, outcome: cur ? "updated" : "created", dirty, rematch };
 }
 
+/**
+ * The shop says an order does not exist (its detail read answered 404): the order is removed exactly as a clean read of
+ * "this order is removed" would remove it, in the caller's transaction and under the order's lock. Stage `removed`; as a
+ * return it no longer puts a value on the order(s) it points to, so each original's retained value is settled again; every
+ * derived column follows; the order and every original whose retained value moved are queued for a re-match. Its own money,
+ * status history and evidence stay as last read. An order the ledger never held: nothing to remove.
+ */
+export async function markRemoved(tx: Db, conn: ConnectionCtx, orderExternalId: string, now: Date): Promise<{ orderId: string | null; changed: boolean }> {
+  if (!inTransaction(tx)) throw new Error("markRemoved needs a transaction");
+  await lockOrder(tx, conn.id, orderExternalId);
+  const cur = await readRow(tx, conn.id, orderExternalId, true);
+  if (!cur) return { orderId: null, changed: false };
+  if (cur.removed && cur.stage === "removed") return { orderId: cur.id, changed: false };
+  await tx`update pos_orders set removed = true, stage = 'removed', applied_at = ${now}, applied_from = 'detail' where id = ${cur.id}`;
+  const self = (await readRow(tx, conn.id, orderExternalId))!;
+  const links = (await tx<{ related_external_id: string }[]>`
+    select related_external_id from pos_order_links where order_id = ${cur.id} and kind = 'return_of'`).map((l) => l.related_external_id);
+  const originalsMoved = links.length > 0 ? await syncReturnValue(tx, conn, self, links, links, now) : [];
+  await refreshRetained(tx, cur.id);
+  const reason = `removed:${now.toISOString()}`;
+  await enqueueRematch(tx, { orderId: cur.id, brandId: cur.brand_id, tenantId: conn.tenantId }, reason);
+  for (const o of originalsMoved) {
+    const [orig] = await tx<{ brand_id: string }[]>`select brand_id from pos_orders where id = ${o}`;
+    await enqueueRematch(tx, { orderId: o, brandId: orig.brand_id, tenantId: conn.tenantId }, reason);
+  }
+  return { orderId: cur.id, changed: true };
+}
+
 /** Asks for a fresh detail read of one order: `requested_seq + 1`. The row is dirty while `applied_seq < requested_seq`. */
 export async function markDirty(tx: Db, conn: { id: string; brandId: string }, orderExternalId: string, reason: DirtyReason, now: Date): Promise<void> {
   await tx`insert into pos_order_refresh (connection_id, order_external_id, brand_id, requested_seq, applied_seq, requested_at, reason)

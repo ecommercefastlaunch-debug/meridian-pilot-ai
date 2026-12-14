@@ -1,12 +1,11 @@
-import { sql, withSystem, type Db, type Tx } from "@/lib/db";
+import { withSystem, type Db, type Tx } from "@/lib/db";
 import { env } from "@/lib/env";
 import { appNow } from "@/lib/clock";
 import { enqueue, NonRetryableError, type JobRow } from "@/jobs/queue";
-import { LaneDeferred } from "@/meta/lanes";
 import { historyFrom } from "@/domain/sync";
 import { attributionOn } from "@/attribution/settings";
-import { applyOrderSnapshot, dirtyBatch, enqueueRematch, loadConnectionCtx, markApplied, markDirty, type ConnectionCtx } from "./ledger";
-import { POS_STATUS_TEXT, loadConnection, posAdapterFor, posSettled, type PosConnection, type PosStatusCode } from "./connect";
+import { applyOrderSnapshot, dirtyBatch, enqueueRematch, loadConnectionCtx, markApplied, markDirty, markRemoved, type ConnectionCtx } from "./ledger";
+import { keyStamp, loadConnection, posAdapterFor, posSettled, type PosConnection, type PosStatusCode } from "./connect";
 import { enqueueDrain, enqueuePosJob, posLane, reconcileSlot, type ConnRef } from "./keys";
 import { normalizeOrder, parsePosTime, PANCAKE_FIELDS_V1 as F } from "./pancake/normalize";
 import { PosApiError, type PosAdapter, type RawOrder } from "./types";
@@ -85,7 +84,7 @@ interface Reader {
   pageSize: number;
   pages: number;
   proven: boolean;
-  /** `key_saved_at` as the database's own text (exact to the microsecond): which key this run reads with. */
+  /** `keyStamp` of the key this run reads with (exact UTC text, compared as `::text::timestamptz`). */
   keyText: string | null;
 }
 
@@ -93,8 +92,8 @@ const overBudget = (r: Reader) => r.pages > 0 && Date.now() - r.started >= r.bud
 
 async function openReader(connectionId: string, now: Date, o: { budgetMs?: number; pageSize?: number }): Promise<Reader> {
   const started = Date.now();
-  const { adapter, conn } = await posAdapterFor(connectionId);
-  const { ctx, keyText } = await withSystem(async (tx) => ({ ctx: await loadConnectionCtx(tx, connectionId), keyText: await keyOf(tx, connectionId) }));
+  const { adapter, conn, keyStamp: keyText } = await posAdapterFor(connectionId);
+  const ctx = await withSystem((tx) => loadConnectionCtx(tx, connectionId));
   if (!ctx) throw new NonRetryableError("That Pancake connection does not exist.");
   return {
     adapter, conn, ctx, now, started, pages: 0, proven: proven(conn.contract), keyText,
@@ -103,20 +102,13 @@ async function openReader(connectionId: string, now: Date, o: { budgetMs?: numbe
   };
 }
 
-/** The saved key's time as the database's text, so a comparison is exact (a JavaScript Date keeps only milliseconds). */
-async function keyOf(tx: Db, connectionId: string): Promise<string | null> {
-  if (!UUID.test(connectionId)) return null;
-  const [k] = await tx<{ k: string | null }[]>`select key_saved_at::text as k from pos_connections where id = ${connectionId}`;
-  return k?.k ?? null;
-}
-
 /**
  * Stops the feed: the connection becomes needs_attention with our own code. Only a connection that is not disconnected or
  * paused, and whose key is still the one this run read with, is changed: a late answer never speaks for a newer key.
  */
 async function stopFeed(connectionId: string, keyText: string | null, code: PosStatusCode): Promise<void> {
   await withSystem((tx) => tx`update pos_connections set status = 'needs_attention', status_code = ${code}
-    where id = ${connectionId} and status not in ('disconnected', 'paused') and key_saved_at::text is not distinct from ${keyText}`);
+    where id = ${connectionId} and status not in ('disconnected', 'paused') and key_saved_at is not distinct from ${keyText}::text::timestamptz`);
 }
 
 const setIntervalState = (id: string, state: string, errorCode: string | null, extra: { nextPage?: number; resetTotal?: boolean } = {}) =>
@@ -142,7 +134,7 @@ async function prove(r: Reader, orders: RawOrder[]): Promise<boolean> {
     return false;
   }
   await withSystem((tx) => tx`update pos_connections set contract = contract || ${tx.json({ listDetailAgree: true, idField: "id" } as never)}
-    where id = ${r.conn.id} and status not in ('disconnected', 'paused') and key_saved_at::text is not distinct from ${r.keyText}`);
+    where id = ${r.conn.id} and status not in ('disconnected', 'paused') and key_saved_at is not distinct from ${r.keyText}::text::timestamptz`);
   r.proven = true;
   return true;
 }
@@ -184,7 +176,9 @@ async function readInterval(r: Reader, iv: Interval, basis: Basis, onDone?: (tx:
       }
       const res = await r.adapter.listOrders({ basis, from: iv.range_start, to: iv.range_end, page, pageSize: r.pageSize, newestFirst: basis === "inserted_at" });
       r.pages++;
-      if (total !== null && res.totalEntries !== total) {
+      // an empty page before the last one says the pages moved under us as surely as a changed count does
+      const hollow = res.orders.length === 0 && page < res.totalPages;
+      if ((total !== null && res.totalEntries !== total) || hollow) {
         if (restarts >= MAX_DRIFT_RESTARTS) {
           await setIntervalState(iv.id, "pending", "page_drift", { nextPage: 1, resetTotal: true });
           return { end: "drift", orders: applied };
@@ -290,8 +284,11 @@ export async function runBackfill(connectionId: string, now: Date, o: { budgetMs
 
 /**
  * The windows from the watermark (less the overlap) to `now`, oldest first, each at most WINDOW_MS. An unfinished window of
- * an earlier run that starts at the same place is read again first (from its saved page); other unfinished incremental rows
- * are superseded by this plan and removed. Contract violations stay on record.
+ * an earlier run is read again first, from its saved page: the first window of that run started at the watermark less the
+ * overlap, a later one at the watermark (the end of the window before it), so a row starting anywhere in that range is
+ * the one. Other unfinished incremental rows are superseded by this plan and removed. Contract violations stay on record: a
+ * planned window that would land on one exactly (same range: the watermark has not moved since) ends a second earlier, so
+ * it is read under a row of its own.
  */
 async function planWindows(tx: Tx, conn: PosConnection, now: Date): Promise<Interval[]> {
   const [c] = await tx<{ wm: Date }[]>`update pos_connections set backfill_cutoff_at = coalesce(backfill_cutoff_at, ${now}),
@@ -299,26 +296,35 @@ async function planWindows(tx: Tx, conn: PosConnection, now: Date): Promise<Inte
     where id = ${conn.id} returning watermark_at as wm`;
   const ws = new Date(c.wm.getTime() - OVERLAP_MS);
   const [open] = await tx<Interval[]>`select id, range_start, range_end, state, next_page, total_entries from pos_sync_intervals
-    where connection_id = ${conn.id} and kind = 'incremental' and state in ('pending', 'running', 'failed') and range_start = ${ws} and range_end <= ${now}
-    order by range_end desc limit 1`;
+    where connection_id = ${conn.id} and kind = 'incremental' and state in ('pending', 'running', 'failed')
+      and range_start >= ${ws} and range_start <= ${c.wm} and range_end <= ${now}
+    order by range_start desc, range_end desc limit 1`;
   await tx`delete from pos_sync_intervals where connection_id = ${conn.id} and kind = 'incremental' and state in ('pending', 'running', 'failed')
     and id is distinct from ${open?.id ?? null}::uuid`;
+  const violations = new Set((await tx<{ a: Date; b: Date }[]>`select range_start as a, range_end as b from pos_sync_intervals
+    where connection_id = ${conn.id} and kind = 'incremental' and state = 'contract_violation'`).map((v) => `${v.a.getTime()}:${v.b.getTime()}`));
   const spans: Array<[Date, Date]> = [];
   let s = ws.getTime();
   if (open) {
     spans.push([open.range_start, open.range_end]);
     s = open.range_end.getTime();
   }
-  for (; s < now.getTime(); s = Math.min(s + WINDOW_MS, now.getTime())) spans.push([new Date(s), new Date(Math.min(s + WINDOW_MS, now.getTime()))]);
+  while (s < now.getTime()) {
+    let e = Math.min(s + WINDOW_MS, now.getTime());
+    if (violations.has(`${s}:${e}`) && e - 1000 > s) e -= 1000;
+    spans.push([new Date(s), new Date(e)]);
+    s = e;
+  }
   return spans.map(([a, b]) => ({ id: "", range_start: a, range_end: b, state: "pending", next_page: 1, total_entries: null }));
 }
 
-/** The interval row of one window: created, or (same range) found again; a finished row stays finished. */
+/** The interval row of one window: created, or (same range) found again; a finished row stays finished and a contract violation stays on record. */
 async function windowRow(conn: PosConnection, w: Interval): Promise<Interval> {
   return withSystem(async (tx) => {
     const [row] = await tx<Interval[]>`insert into pos_sync_intervals (brand_id, connection_id, kind, basis, range_start, range_end)
       values (${conn.brandId}, ${conn.id}, 'incremental', 'updated_at', ${w.range_start}, ${w.range_end})
-      on conflict (connection_id, kind, range_start, range_end) do update set state = case when pos_sync_intervals.state = 'done' then 'done' else 'pending' end
+      on conflict (connection_id, kind, range_start, range_end) do update
+        set state = case when pos_sync_intervals.state in ('done', 'contract_violation') then pos_sync_intervals.state else 'pending' end
       returning id, range_start, range_end, state, next_page, total_entries`;
     return row;
   });
@@ -340,7 +346,7 @@ export async function runReconcile(
   if (g.skipped) return skip(g.skipped);
   const [claim] = await withSystem((tx) => tx<{ t: string }[]>`update pos_connections set reconcile_started_at = now()
     where id = ${connectionId} and (reconcile_started_at is null or reconcile_started_at < now() - interval '15 minutes')
-    returning reconcile_started_at::text as t`);
+    returning to_char(reconcile_started_at at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') as t`);
   if (!claim) return skip("already running");
   try {
     const r = await openReader(connectionId, now, o);
@@ -361,6 +367,11 @@ export async function runReconcile(
         await withSystem(advance);
         done++;
         continue;
+      }
+      if (iv.state === "contract_violation") {
+        // on record from an earlier run and never read again here: the window waits for the owner
+        stop = "contract";
+        break;
       }
       const res = await readInterval(r, iv, "updated_at", advance);
       orders += res.orders;
@@ -383,7 +394,7 @@ export async function runReconcile(
       watermark: wm?.w ? wm.w.toISOString() : null,
     };
   } finally {
-    await withSystem((tx) => tx`update pos_connections set reconcile_started_at = null where id = ${connectionId} and reconcile_started_at::text = ${claim.t}`);
+    await withSystem((tx) => tx`update pos_connections set reconcile_started_at = null where id = ${connectionId} and reconcile_started_at = ${claim.t}::text::timestamptz`);
   }
 }
 
@@ -448,45 +459,37 @@ async function countCheck(r: Reader): Promise<void> {
 }
 
 /**
- * An order the shop says does not exist (404 on its detail): it reads as removed. Locked as the ledger locks an order; a
- * change of stage queues its re-match. An order the ledger never held is only marked applied.
+ * The drain: one detail read per dirty order (oldest request first), applied through the ledger (a 404 through
+ * `markRemoved`), then marked applied with the sequence read before the fetch, so a hint that arrived during the read keeps
+ * the order dirty. Duplicate hints are one row, so one read. An order that turns dirty while the drain runs, or is hinted
+ * again after its read, is read (again) in the same run, up to `limit` reads in all.
+ *
+ * One drain per shop at a time, by the queue's own lease: a drain whose job started after another drain job of the same shop
+ * that is still running (lease not expired) skips as "already running", and the earlier one reads what it would have read.
+ * A drain whose worker died loses its lease (15 minutes) and holds nothing back. Waits (reads nothing) while the contract is
+ * unproven.
  */
-async function markRemoved(tx: Tx, ctx: ConnectionCtx, orderExternalId: string, now: Date): Promise<void> {
-  await tx`select pg_advisory_xact_lock(hashtextextended(${ctx.id}::text || ':' || ${orderExternalId}::text, 0))`;
-  const [o] = await tx<{ id: string; brand_id: string; stage: string; removed: boolean }[]>`
-    select id, brand_id, stage, removed from pos_orders where connection_id = ${ctx.id} and order_external_id = ${orderExternalId} for update`;
-  if (!o || (o.removed && o.stage === "removed")) return;
-  await tx`update pos_orders set removed = true, stage = 'removed', applied_at = ${now}, applied_from = 'detail' where id = ${o.id}`;
-  await enqueueRematch(tx, { orderId: o.id, brandId: o.brand_id, tenantId: ctx.tenantId }, `removed:${now.toISOString()}`);
-}
-
-/**
- * The drain: one detail read per dirty order (oldest request first), applied through the ledger, then marked applied with
- * the sequence read before the fetch, so a hint that arrived during the read keeps the order dirty. Duplicate hints are one
- * row, so one read, and no order is read twice in one run. Orders that turn dirty while it runs are read too, up to `limit`.
- * One drain per shop at a time (a second one finds it running and skips: the first reads what it would have read). Waits
- * (reads nothing) while the contract is unproven.
- */
-export async function runDrain(connectionId: string, now: Date, o: { limit?: number } = {}): Promise<{ read: number; more: boolean; skipped?: string }> {
+export async function runDrain(connectionId: string, now: Date, o: { limit?: number; jobId?: string } = {}): Promise<{ read: number; more: boolean; skipped?: string }> {
   const limit = Math.max(1, o.limit ?? DRAIN_LIMIT);
+  const jobId = o.jobId && UUID.test(o.jobId) ? o.jobId : null;
   const skipped = await withSystem(async (tx) => {
     const g = await gate(tx, connectionId);
     if (g.skipped) return g.skipped;
-    return proven(g.conn!.contract) ? null : "contract not proven";
+    if (!proven(g.conn!.contract)) return "contract not proven";
+    const [earlier] = await tx`select 1 from jobs j
+      where j.kind = 'pos_drain' and j.payload->>'connectionId' = ${connectionId} and j.status = 'running' and j.locked_until > now()
+        and j.id is distinct from ${jobId}::uuid
+        and (${jobId}::uuid is null or (j.started_at, j.id) < (select m.started_at, m.id from jobs m where m.id = ${jobId}::uuid))
+      limit 1`;
+    return earlier ? "already running" : null;
   });
   if (skipped) return { read: 0, more: false, skipped };
-  // the lock is held by its own transaction for the run and released when it ends, however the run ends
-  return sql().begin(async (lock) => {
-    const [l] = await lock<{ ok: boolean }[]>`select pg_try_advisory_xact_lock(hashtextextended(${`pos_drain:${connectionId}`}, 0)) as ok`;
-    if (!l.ok) return { read: 0, more: false, skipped: "already running" };
-    return drainLocked(connectionId, now, limit);
-  }) as Promise<{ read: number; more: boolean; skipped?: string }>;
-}
 
-async function drainLocked(connectionId: string, now: Date, limit: number): Promise<{ read: number; more: boolean }> {
   const started = Date.now();
   const budgetMs = testLimits?.budgetMs ?? JOB_BUDGET_MS;
-  const attempted = new Set<string>();
+  /** each order read in this run, with the request it answered */
+  const attempted = new Map<string, bigint>();
+  const due = (b: { orderExternalId: string; requestedSeq: bigint }) => !attempted.has(b.orderExternalId) || b.requestedSeq > attempted.get(b.orderExternalId)!;
   let r: Reader | null = null;
   let read = 0;
   let stopped = false;
@@ -495,9 +498,7 @@ async function drainLocked(connectionId: string, now: Date, limit: number): Prom
       stopped = true;
       break;
     }
-    const next = (await withSystem((tx) => dirtyBatch(tx, connectionId, limit - read + attempted.size)))
-      .filter((b) => !attempted.has(b.orderExternalId))
-      .slice(0, limit - read);
+    const next = (await withSystem((tx) => dirtyBatch(tx, connectionId, limit - read + attempted.size))).filter(due).slice(0, limit - read);
     if (next.length === 0) break;
     r ??= await openReader(connectionId, now, {});
     for (const b of next) {
@@ -505,7 +506,7 @@ async function drainLocked(connectionId: string, now: Date, limit: number): Prom
         stopped = true;
         break reading;
       }
-      attempted.add(b.orderExternalId);
+      attempted.set(b.orderExternalId, b.requestedSeq);
       const raw = await r.adapter.getOrder(b.orderExternalId);
       read++;
       if (raw !== null && idText(raw[F.id]) !== b.orderExternalId) {
@@ -524,48 +525,29 @@ async function drainLocked(connectionId: string, now: Date, limit: number): Prom
   const more = await withSystem(async (tx) => {
     if (read > 0) await tx`update pos_connections set last_applied_at = ${now} where id = ${connectionId}`;
     if (!stopped) return false;
-    const [left] = await tx`select 1 from pos_order_refresh where connection_id = ${connectionId} and applied_seq < requested_seq
-      and not (order_external_id = any(${[...attempted]}::text[])) limit 1`;
-    return left !== undefined;
+    // at most `attempted.size` dirty rows can be ones this run already answered: one more row settles the question
+    return (await dirtyBatch(tx, connectionId, attempted.size + 1)).some(due);
   });
   return { read, more };
 }
 
 /**
- * A POS sync job (pos_backfill, pos_reconcile, pos_drain): the run, settled by `posSettled` (a rate limit or a lock defers the
- * lane without using an attempt), and its immediate continuation `<key>:+` when, and only when, it stopped for its own budget.
+ * A POS sync job (pos_backfill, pos_reconcile, pos_drain): the run, settled by `posSettled` with the key saved when the job
+ * started, and its immediate continuation `<key>:+` when, and only when, it stopped for its own budget.
  *
- * Its end state is its own. A refused key, IP or permission stops the feed with our own code and fails the job; on the last
- * attempt, or when the job cannot run at all, the connection becomes needs_attention (`contract_violation` for an answer that
- * is not the provider's JSON, else `unreachable`), so a sync that keeps failing never stalls silently. Each of these writes
- * changes only a connection that is not disconnected or paused and whose key is still the one saved when the job started.
- * A skipped run returns just `{ skipped }`.
+ * Its end state is its own (`posSettled`): a rate limit or a lock defers the lane without using an attempt; a refused key, IP
+ * or permission stops the feed with our own code and fails the job; on the last attempt, or when the job cannot run at all,
+ * the connection becomes needs_attention (`contract_violation` for an answer that is not the provider's JSON, else
+ * `unreachable`), so a sync that keeps failing never stalls silently. Each of these writes changes only a connection that is
+ * not disconnected or paused and whose key is still the one saved when the job started. A skipped run returns `{ skipped }`.
  */
 export async function runSyncJob<R extends { more: boolean; skipped?: string }>(job: JobRow, run: (connectionId: string, now: Date) => Promise<R>): Promise<R | { skipped: string }> {
   const connectionId = String(job.payload?.connectionId ?? "");
-  const keyText = await withSystem((tx) => keyOf(tx, connectionId));
-  const finalAttempt = (job.attempts ?? 0) >= (job.max_attempts ?? 5);
-  let r: R;
-  try {
-    r = await posSettled(connectionId, async () => {
-      try {
-        return await run(connectionId, await withSystem((tx) => appNow(tx)));
-      } catch (err) {
-        const code: PosStatusCode | null = !(err instanceof PosApiError) ? null
-          : err.kind === "auth" ? "key_refused" : err.kind === "ip" ? "ip_not_allowed" : err.kind === "permission" ? "permission_missing" : null;
-        if (!code) throw err;
-        if (UUID.test(connectionId)) await stopFeed(connectionId, keyText, code);
-        throw new NonRetryableError(POS_STATUS_TEXT[code]);
-      }
-    });
-  } catch (err) {
-    if (err instanceof LaneDeferred || !(finalAttempt || err instanceof NonRetryableError)) throw err;
-    const code: PosStatusCode = err instanceof PosApiError && err.kind === "bad_json" ? "contract_violation" : "unreachable";
-    if (UUID.test(connectionId))
-      await withSystem((tx) => tx`update pos_connections set status = 'needs_attention', status_code = ${code}
-        where id = ${connectionId} and status_code is null and status not in ('disconnected', 'paused') and key_saved_at::text is not distinct from ${keyText}`);
-    throw err instanceof NonRetryableError ? err : new NonRetryableError(POS_STATUS_TEXT[code]);
-  }
+  const keySavedAt = await withSystem((tx) => keyStamp(tx, connectionId));
+  const r = await posSettled(connectionId, async () => run(connectionId, await withSystem((tx) => appNow(tx))), {
+    finalAttempt: (job.attempts ?? 0) >= (job.max_attempts ?? 5),
+    keySavedAt,
+  });
   if (r.skipped) return { skipped: r.skipped };
   if (r.more === true)
     await withSystem((tx) => enqueue(tx, {

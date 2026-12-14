@@ -5,7 +5,7 @@ import type { DemoIds } from "@/demo/seed";
 import { stableStringify } from "@/lib/crypto";
 import { SimPosAdapter, SimShop, type SimFault } from "@/pos/sim";
 import { dirtyBatch, markDirty } from "@/pos/ledger";
-import { enqueueReconcile, posLane } from "@/pos/keys";
+import { enqueueDrain, enqueueReconcile, posLane } from "@/pos/keys";
 import { POS_STATUS_TEXT, loadConnection } from "@/pos/connect";
 import { PosApiError, type PosListQuery, type RawOrder } from "@/pos/types";
 import {
@@ -344,6 +344,80 @@ describe("sales attribution: backfill, reconcile and drain", () => {
     expect((await conn(queued.id)).watermarkAt!.getTime()).toBeGreaterThanOrEqual(now.getTime());
   });
 
+  it("a failure on page 2 of window 2 resumes at page 2 of window 2", async () => {
+    await fresh();
+    const { id } = await shop({ watermarkAt: at(NOW.getTime() - 30 * H), contract: PROVEN });
+    // window 1 holds one order (one page); window 2 holds three (three pages of one)
+    await put(id, rev(simple("8901", at(NOW.getTime() - 28 * H))));
+    for (const h of [5, 4, 3]) await put(id, rev(simple(`890${h}`, at(NOW.getTime() - h * H))));
+    await fault(id, { type: "server_error", times: 1, atPage: 2 });
+    const lists = recordLists();
+    await expect(runReconcile(id, NOW, { pageSize: 1 })).rejects.toMatchObject({ kind: "server" });
+    const wm = (await conn(id)).watermarkAt!;
+    expect(wm.getTime()).toBeLessThan(NOW.getTime());
+    const open = (await intervals(id, "incremental")).filter((x) => x.state !== "done");
+    expect(open).toMatchObject([{ state: "pending", next_page: 2, range_start: wm }]);
+    const before = await calls(id, LIST);
+    lists.length = 0;
+    expect(await runReconcile(id, NOW, { pageSize: 1 })).toMatchObject({ windows: 1, orders: 2, pending: 0, more: false, watermark: NOW.toISOString() });
+    // pages 2 and 3 of window 2 only: no page is read twice
+    expect(lists.filter((q) => q.basis === "updated_at").map((q) => [q.from.toISOString(), q.page])).toEqual([[wm.toISOString(), 2], [wm.toISOString(), 3]]);
+    expect((await calls(id, LIST)) - before).toBe(2);
+    expect((await orderIds(id)).length).toBe(4);
+  });
+
+  it("an empty page before the last one is drift, never the end of the window", async () => {
+    await fresh();
+    const wm = at(NOW.getTime() - 6 * H);
+    const { id } = await shop({ watermarkAt: wm, contract: PROVEN });
+    for (const h of [5, 4, 3]) await put(id, rev(simple(`891${h}`, at(NOW.getTime() - h * H))));
+    const real = SimPosAdapter.prototype.listOrders;
+    vi.spyOn(SimPosAdapter.prototype, "listOrders").mockImplementation(async function (this: SimPosAdapter, q: PosListQuery) {
+      const page = await real.call(this, q);
+      return q.page === 2 ? { ...page, orders: [] } : page;
+    });
+    const r = await runReconcile(id, NOW, { pageSize: 1 });
+    expect(r).toMatchObject({ windows: 0, pending: 1, more: false, watermark: wm.toISOString() });
+    expect(await intervals(id, "incremental")).toMatchObject([{ state: "pending", next_page: 1 }]);
+  });
+
+  it("a contract violation stays on record; once the shop is active again the window is read under a new row", async () => {
+    await fresh();
+    const wm = at(NOW.getTime() - 30 * H);
+    const { id } = await shop({ watermarkAt: wm, contract: PROVEN });
+    await put(id, rev(simple("8921", at(NOW.getTime() - 29 * H))));
+    await put(id, rev(simple("8922", at(NOW.getTime() - 60 * DAY))));
+    await fault(id, { type: "window_ignored" });
+    await runReconcile(id, NOW);
+    const [violation] = await intervals(id, "incremental");
+    expect(violation.state).toBe("contract_violation");
+    // the owner fixes it (a new key passes the check): the same 24-hour window is planned again
+    await sys((tx) => SimShop.clearFaults(tx, id));
+    await sys((tx) => tx`delete from pos_sim_state where connection_id = ${id} and kind = 'order' and key = '8922'`);
+    await sys((tx) => tx`update pos_connections set status = 'active', status_code = null where id = ${id}`);
+    expect(await runReconcile(id, NOW)).toMatchObject({ pending: 0, more: false, watermark: NOW.toISOString() });
+    const rows = await intervals(id, "incremental");
+    expect(rows.filter((x) => x.state === "contract_violation")).toEqual([violation]);
+    expect(rows.filter((x) => x.state !== "contract_violation").every((x) => x.state === "done")).toBe(true);
+    expect(await orderIds(id)).toEqual(["8921"]);
+  });
+
+  it("T6-R3 a return the shop no longer has gives its value back to its original", async () => {
+    await fresh();
+    const { id } = await shop({ watermarkAt: NOW, contract: PROVEN });
+    const placed = at(NOW.getTime() - 5 * DAY);
+    await put(id, rev({ id: "8931", placed, events: [[0, placed], [16, at(placed.getTime() + DAY)]] }));
+    await put(id, { ...rev(simple("8932", at(NOW.getTime() - 2 * DAY))), total_price: 300, order_returned_ids: ["8931"] });
+    await runBackfill(id, NOW);
+    const retained = async () => (await db()<{ r: bigint | null }[]>`select retained_minor as r from pos_orders where connection_id = ${id} and order_external_id = '8931'`)[0].r;
+    expect(await retained()).toBe(70000n);
+    await fault(id, { type: "detail_404", orderId: "8932" });
+    await sys((tx) => markDirty(tx, { id, brandId: brand }, "8932", "hint", NOW));
+    expect(await runDrain(id, NOW)).toEqual({ read: 1, more: false });
+    expect(await retained()).toBe(100000n);
+    expect((await db()<{ stage: string }[]>`select stage from pos_orders where connection_id = ${id} and order_external_id = '8932'`)[0].stage).toBe("removed");
+  });
+
   it("a window that returns orders outside it stops the feed", async () => {
     await fresh();
     const wm = at(NOW.getTime() - 2 * H);
@@ -472,19 +546,30 @@ describe("sales attribution: backfill, reconcile and drain", () => {
     expect(await orderIds(id)).toEqual(["8301"]);
     expect(await sys((tx) => dirtyBatch(tx, id, 10))).toEqual([]);
     expect((await conn(id)).lastAppliedAt?.toISOString()).toBe(NOW.toISOString());
-    // a hint that arrives during the read keeps the order dirty
+    // a hint that arrives during the read keeps the order dirty, and the running drain reads it again (within its limit)
     const real = SimPosAdapter.prototype.getOrder;
+    let rehint = 0;
     vi.spyOn(SimPosAdapter.prototype, "getOrder").mockImplementation(async function (this: SimPosAdapter, orderId: string) {
       const raw = await real.call(this, orderId);
-      await sys((tx) => markDirty(tx, { id, brandId: brand }, orderId, "hint", NOW));
+      if (rehint-- > 0) await sys((tx) => markDirty(tx, { id, brandId: brand }, orderId, "hint", NOW));
       return raw;
     });
+    rehint = 1;
     await sys((tx) => markDirty(tx, { id, brandId: brand }, "8301", "hint", NOW));
-    expect(await runDrain(id, NOW)).toEqual({ read: 1, more: false });
+    const reads = await calls(id, DETAIL);
+    expect(await runDrain(id, NOW)).toEqual({ read: 2, more: false });
+    expect((await calls(id, DETAIL)) - reads).toBe(2);
+    expect(await sys((tx) => dirtyBatch(tx, id, 10))).toEqual([]);
+    // with no room left for the second read, the order stays dirty and the drain continues itself
+    rehint = 1;
+    await sys((tx) => markDirty(tx, { id, brandId: brand }, "8301", "hint", NOW));
+    expect(await runDrain(id, NOW, { limit: 1 })).toEqual({ read: 1, more: true });
     expect((await sys((tx) => dirtyBatch(tx, id, 10))).map((b) => b.orderExternalId)).toEqual(["8301"]);
+    expect(await runDrain(id, NOW)).toEqual({ read: 1, more: false });
     vi.restoreAllMocks();
     // an order the shop no longer has reads as removed, and is no longer dirty
     await fault(id, { type: "detail_404", orderId: "8301" });
+    await sys((tx) => markDirty(tx, { id, brandId: brand }, "8301", "hint", NOW));
     expect(await runDrain(id, NOW)).toEqual({ read: 1, more: false });
     expect((await db()<{ stage: string; removed: boolean }[]>`select stage, removed from pos_orders where connection_id = ${id}`)[0]).toEqual({ stage: "removed", removed: true });
     expect(await sys((tx) => dirtyBatch(tx, id, 10))).toEqual([]);
@@ -543,10 +628,33 @@ describe("sales attribution: backfill, reconcile and drain", () => {
     expect(await calls(id, LIST)).toBe(3);
     expect((await orderIds(id)).length).toBe(6);
     for (const o of await orderIds(id)) await sys((tx) => markDirty(tx, { id, brandId: brand }, o, "hint", NOW));
-    const drains = await Promise.all([runDrain(id, NOW), runDrain(id, NOW)]);
-    expect(drains[0].read + drains[1].read).toBe(6);
-    expect(await calls(id, DETAIL)).toBe(6);
+    // two drain jobs claimed together (two webhook minutes): the later one finds the first running and skips; an order
+    // re-hinted while the first reads it is read again by the first, so the skip strands nothing
+    const real = SimPosAdapter.prototype.getOrder;
+    let rehint = true;
+    vi.spyOn(SimPosAdapter.prototype, "getOrder").mockImplementation(async function (this: SimPosAdapter, orderId: string) {
+      const raw = await real.call(this, orderId);
+      if (rehint) {
+        rehint = false;
+        await sys((tx) => markDirty(tx, { id, brandId: brand }, orderId, "hint", NOW));
+      }
+      return raw;
+    });
+    const t = new Date();
+    await sys((tx) => enqueueDrain(tx, ref(id), t));
+    await sys((tx) => enqueueDrain(tx, ref(id), at(t.getTime() - 60_000)));
+    await drain(undefined, 1, ["pos_drain"]);
+    const jobs = await jobsLike(`pos_drain:${id}:%`);
+    expect(jobs.map((j) => j.status)).toEqual(["succeeded", "succeeded"]);
+    expect(jobs.map((j) => j.result).filter((r) => r?.skipped === "already running").length).toBe(1);
+    expect(jobs.map((j) => j.result).filter((r) => r?.read === 7).length).toBe(1);
+    expect(await calls(id, DETAIL)).toBe(7);
     expect(await sys((tx) => dirtyBatch(tx, id, 10))).toEqual([]);
+    // a drain whose lease ran out (its worker died) does not hold the next one back
+    await sys((tx) => tx`update jobs set status = 'running', locked_until = now() - interval '1 minute', started_at = now() - interval '20 minutes'
+      where idempotency_key like ${`pos_drain:${id}:%`}`);
+    await sys((tx) => markDirty(tx, { id, brandId: brand }, "8801", "hint", NOW));
+    expect(await runDrain(id, NOW)).toEqual({ read: 1, more: false });
   });
 
   it("after the windows: stuck orders are marked for a re-read, unknown ads re-matched, the drain and a resumed backfill queued", async () => {
@@ -687,6 +795,9 @@ describe("sales attribution: recovery equals one clean sync", () => {
     await hint(id, "9009", T3);
     expect(await runDrain(id, T3)).toMatchObject({ read: 2 });
     vi.restoreAllMocks();
+    // the older revision changed nothing: 9001 still holds what it had at T3
+    expect((await db()<{ stage: string; source_updated_at: Date }[]>`select stage, source_updated_at from pos_orders where connection_id = ${id} and order_external_id = '9001'`)[0])
+      .toEqual({ stage: "collected", source_updated_at: h(25) });
     // the Mac comes back: a rate limit, then one reconcile reads the three days in 24-hour windows
     await showAt(id, s, NOW);
     await fault(id, { type: "rate_limit", times: 1, retryAfterS: 1 });

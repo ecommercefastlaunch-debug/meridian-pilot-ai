@@ -6,4 +6,4 @@ import { runDrain, runSyncJob } from "@/pos/sync";
  * ambiguous pair, a stuck order), applied through the ledger. Payload `{ connectionId }`. A run that had no room for every
  * dirty order queues its continuation (`<key>:+`). Skipped while the switch is off.
  */
-export const handler: Handler = (j) => runSyncJob(j, (id, now) => runDrain(id, now));
+export const handler: Handler = (j) => runSyncJob(j, (id, now) => runDrain(id, now, { jobId: j.id }));

@@ -331,6 +331,19 @@ export async function setConnectionStatus(tx: Db, connectionId: string, status: 
   await tx`update pos_connections set status = ${status}, status_code = ${code} where id = ${connectionId} and status not in ('disconnected', 'paused')`;
 }
 
+/**
+ * When the connection's key was saved, as exact UTC text (microseconds kept, independent of the session's time zone and date
+ * style): the value a later write compares against, `key_saved_at is not distinct from ${stamp}::text::timestamptz`. A
+ * JavaScript Date keeps only milliseconds, and the driver rounds a timestamptz parameter to a Date, so neither can match a
+ * time the database wrote with now(); the `::text` cast keeps the parameter text until Postgres parses it. Null without a key.
+ */
+export async function keyStamp(tx: Db, connectionId: string): Promise<string | null> {
+  if (!UUID.test(connectionId)) return null;
+  const [k] = await tx<{ k: string | null }[]>`
+    select to_char(key_saved_at at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') as k from pos_connections where id = ${connectionId}`;
+  return k?.k ?? null;
+}
+
 let testFetch: typeof fetch | null = null;
 /** Tests inject the fetch a `pancake` connection's client uses (the client refuses to build without one in tests). */
 export function setPosFetchForTests(f: typeof fetch | null): void {
@@ -360,15 +373,15 @@ class SystemSimAdapter implements PosAdapter {
  * status, committed on its own so a failed job keeps its record). The key is decrypted here, handed to the client and never
  * returned. A simulated shop is refused in production, and a Pancake connection made for another environment is refused.
  */
-export async function posAdapterFor(connectionId: string): Promise<{ adapter: PosAdapter; conn: PosConnection }> {
+export async function posAdapterFor(connectionId: string): Promise<{ adapter: PosAdapter; conn: PosConnection; keyStamp: string | null }> {
   const found = await withSystem(async (tx) => {
     const conn = await loadConnection(tx, connectionId);
     if (!conn) return null;
     const [k] = await tx<{ key_ciphertext: string | null; key_version: number | null }[]>`select key_ciphertext, key_version from pos_connections where id = ${connectionId}`;
-    return { conn, sealed: k?.key_ciphertext && k.key_version !== null ? { c: k.key_ciphertext, v: k.key_version } : null };
+    return { conn, stamp: await keyStamp(tx, connectionId), sealed: k?.key_ciphertext && k.key_version !== null ? { c: k.key_ciphertext, v: k.key_version } : null };
   });
   if (!found) throw new NonRetryableError(NO_CONNECTION);
-  const { conn, sealed } = found;
+  const { conn, sealed, stamp } = found;
   if (conn.status === "disconnected" || !sealed) throw new NonRetryableError("This shop has no saved key. Connect it again with the form.");
   const appEnv = env().APP_ENV;
   if (conn.adapter === "sim" && appEnv === "production") throw new NonRetryableError("A simulated shop cannot be read in production.");
@@ -380,9 +393,9 @@ export async function posAdapterFor(connectionId: string): Promise<{ adapter: Po
       await withSystem((tx) => tx`insert into pos_calls (brand_id, connection_id, endpoint, http_status) values (${conn.brandId}, ${conn.id}, ${template}, ${httpStatus})`);
     },
   };
-  if (conn.adapter === "sim") return { adapter: new SystemSimAdapter(conn.id, hooks), conn };
+  if (conn.adapter === "sim") return { adapter: new SystemSimAdapter(conn.id, hooks), conn, keyStamp: stamp };
   const adapter = new PancakeAdapter({ shopId: conn.shopExternalId, apiKey: decryptSecret(sealed.c, sealed.v), hooks, fetchImpl: testFetch ?? undefined });
-  return { adapter, conn };
+  return { adapter, conn, keyStamp: stamp };
 }
 
 const RATE_REASON = "Pancake rate limit";
@@ -399,8 +412,24 @@ const LOCK_MS = 6 * 60_000;
  * leaves the connection 'checking': a refusal to run at all (NonRetryableError, e.g. the adapter cannot be built here) or
  * any other failure on the last attempt moves it to 'needs_attention', code 'contract_violation' for an answer that is not
  * the provider's JSON and 'unreachable' otherwise, and the job fails with our own words. A code already set is kept.
+ *
+ * `end.keySavedAt` (a `keyStamp` read when the job started) gates every status write here: the refusal or give-up of a read
+ * made with an old key never speaks for a key saved since. Every POS job passes it.
  */
-export async function posSettled<T>(connectionId: string, fn: () => Promise<T>, end?: { finalAttempt: boolean }): Promise<T> {
+export type SettleEnd = { finalAttempt: boolean; keySavedAt?: string | null };
+
+/** Sets status and code on a connection that is not disconnected or paused, and (with a key stamp) whose key is still that one. */
+async function settleStatus(connectionId: string, code: PosStatusCode, end: SettleEnd | undefined, onlyWithoutCode: boolean): Promise<void> {
+  if (!UUID.test(connectionId)) return;
+  const gated = end !== undefined && "keySavedAt" in end;
+  const stamp = gated ? (end.keySavedAt ?? null) : null;
+  await withSystem((tx) => tx`update pos_connections set status = 'needs_attention', status_code = ${code}
+    where id = ${connectionId} and status not in ('disconnected', 'paused')
+      and (${!onlyWithoutCode} or status_code is null)
+      and (${!gated} or key_saved_at is not distinct from ${stamp}::text::timestamptz)`);
+}
+
+export async function posSettled<T>(connectionId: string, fn: () => Promise<T>, end?: SettleEnd): Promise<T> {
   try {
     return await fn();
   } catch (err) {
@@ -418,7 +447,7 @@ export async function posSettled<T>(connectionId: string, fn: () => Promise<T>, 
     }
     const code: PosStatusCode | null = err.kind === "auth" ? "key_refused" : err.kind === "ip" ? "ip_not_allowed" : err.kind === "permission" ? "permission_missing" : null;
     if (code) {
-      await withSystem((tx) => setConnectionStatus(tx, connectionId, "needs_attention", code));
+      await settleStatus(connectionId, code, end, false);
       throw new NonRetryableError(POS_STATUS_TEXT[code]);
     }
     return giveUp(connectionId, err, end);
@@ -426,12 +455,10 @@ export async function posSettled<T>(connectionId: string, fn: () => Promise<T>, 
 }
 
 /** The end of a job that will not run again: see `posSettled`. Without `end`, or before the last attempt, the error goes on to the queue. */
-async function giveUp(connectionId: string, err: unknown, end: { finalAttempt: boolean } | undefined): Promise<never> {
+async function giveUp(connectionId: string, err: unknown, end: SettleEnd | undefined): Promise<never> {
   if (!end || !(end.finalAttempt || err instanceof NonRetryableError)) throw err;
   const code: PosStatusCode = err instanceof PosApiError && err.kind === "bad_json" ? "contract_violation" : "unreachable";
-  if (UUID.test(connectionId))
-    await withSystem((tx) => tx`update pos_connections set status = 'needs_attention', status_code = ${code}
-      where id = ${connectionId} and status_code is null and status not in ('disconnected', 'paused')`);
+  await settleStatus(connectionId, code, end, true);
   throw err instanceof NonRetryableError ? err : new NonRetryableError(POS_STATUS_TEXT[code]);
 }
 
@@ -474,7 +501,7 @@ export async function runPosCheck(connectionId: string, now: Date): Promise<{ st
   });
   if (pre) return pre;
 
-  const { adapter, conn } = await posAdapterFor(connectionId);
+  const { adapter, conn, keyStamp: stamp } = await posAdapterFor(connectionId);
   const info = await adapter.shopInfo();
   const patch: PosContract = {};
   let code: PosStatusCode | null = null;
@@ -516,7 +543,7 @@ export async function runPosCheck(connectionId: string, now: Date): Promise<{ st
     // a key replaced or a shop disconnected while this check read: its result is not written
     const done = await tx`update pos_connections set shop_label = ${label}, shop_currency_raw = ${currencyRaw},
         contract = (contract - ${CHECK_KEYS}::text[]) || ${tx.json(patch as never)}, status = ${status}, status_code = ${code}
-      where id = ${conn.id} and key_saved_at is not distinct from ${conn.keySavedAt} and status not in ('disconnected', 'paused')
+      where id = ${conn.id} and key_saved_at is not distinct from ${stamp}::text::timestamptz and status not in ('disconnected', 'paused')
       returning id`;
     if (!done.length || code) return;
     const ref: ConnRef = { id: conn.id, brandId: conn.brandId, tenantId: conn.tenantId };

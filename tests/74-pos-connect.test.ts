@@ -7,7 +7,7 @@ import { decryptSecret, sha256Hex } from "@/lib/crypto";
 import { withBrandScope } from "@/lib/db";
 import { UserError } from "@/lib/errors";
 import { AuthError, type Role } from "@/server/auth";
-import { SimShop } from "@/pos/sim";
+import { SimPosAdapter, SimShop } from "@/pos/sim";
 import { applyOrderSnapshot, loadConnectionCtx } from "@/pos/ledger";
 import {
   POS_STATUS_TEXT, connectPos, disconnectPos, loadConnection, newHookSecret, replaceKey, runPosCheck, setPosFetchForTests, takePendingSecret,
@@ -464,6 +464,30 @@ describe("sales attribution: the connect check", () => {
     await drain(undefined, 1, ["pos_check"]);
     expect(await jobsOf(elsewhere, "pos_check")).toMatchObject([{ status: "failed", error_class: "non_retryable", last_error: "This Pancake connection was made for another environment." }]);
     expect(await row(elsewhere)).toMatchObject({ status: "needs_attention", status_code: "unreachable" });
+  });
+
+  it("T6-R2 a key saved by the database clock is matched by the check's own gate", async () => {
+    // key_saved_at written by now() has microseconds a JavaScript Date cannot hold
+    const { id } = await seedPosConnection(brand, { shopId: "900041", status: "checking" });
+    const [k] = await db()<{ us: number }[]>`select extract(microseconds from key_saved_at)::int % 1000 as us from pos_connections where id = ${id}`;
+    expect(typeof k.us).toBe("number");
+    expect(await runPosCheck(id, NOW)).toEqual({ status: "active", code: null });
+    expect(await row(id)).toMatchObject({ status: "active", status_code: null });
+  });
+
+  it("a refusal read with a key replaced during the check says nothing about the new key", async () => {
+    const { id } = await seedPosConnection(brand, { shopId: "900042", status: "checking" });
+    await sys((tx) => SimShop.fault(tx, id, { type: "forbidden", code: 105 }));
+    const real = SimPosAdapter.prototype.shopInfo;
+    vi.spyOn(SimPosAdapter.prototype, "shopInfo").mockImplementation(async function (this: SimPosAdapter) {
+      // the owner replaces the key while the old one is being refused
+      await sys((tx) => tx`update pos_connections set key_saved_at = now() + interval '1 second', status = 'checking', status_code = null where id = ${id}`);
+      return real.call(this);
+    });
+    await sys((tx) => enqueuePosJob(tx, { id, brandId: brand, tenantId: ids.tenantId }, "pos_check", `pos_check:${id}:replaced`));
+    await drain(undefined, 1, ["pos_check"]);
+    expect(await jobsOf(id, "pos_check")).toMatchObject([{ status: "failed", error_class: "non_retryable" }]);
+    expect(await row(id)).toMatchObject({ status: "checking", status_code: null });
   });
 
   it("nothing leaks the key", async () => {

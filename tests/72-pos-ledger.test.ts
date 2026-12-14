@@ -9,7 +9,7 @@ import { classifyRoute, MARKETPLACE_SOURCES, ROUTE_RULE_VERSION } from "@/pos/ro
 import { GROUP_OF, STATUS_MAP_V1, stageOf, type Stage } from "@/pos/status";
 import { isKept, retainedMinor } from "@/pos/money";
 import {
-  LEDGER_FIELDS, applyOrderSnapshot, dirtyBatch, enqueueRematch, loadConnectionCtx, markApplied, markDirty, xrefBrandClashes, type ConnectionCtx,
+  LEDGER_FIELDS, applyOrderSnapshot, dirtyBatch, enqueueRematch, loadConnectionCtx, markApplied, markDirty, markRemoved, xrefBrandClashes, type ConnectionCtx,
 } from "@/pos/ledger";
 
 /**
@@ -650,5 +650,26 @@ describe("sales attribution: the order ledger", () => {
 
   it("applying outside a transaction is refused", async () => {
     await expect(applyOrderSnapshot(db(), ctxA, order({ id: "590" }), "detail", NOW)).rejects.toThrow(/transaction/);
+  });
+
+  it("T6-R3 an order the shop no longer has is removed as a clean read would remove it: a removed return gives its value back", async () => {
+    const t = (d: number) => `2026-12-0${d}T04:00:00`;
+    const original = order({ id: "690", status: 16, status_history: [{ status: 0, updated_at: t(1) }, { status: 16, updated_at: t(2) }], updated_at: t(2), total_price: 1000, cod: 1000 });
+    const ret = order({ id: "691", status: 0, status_history: [{ status: 0, updated_at: t(3) }], inserted_at: t(3), updated_at: t(3), total_price: 300, order_returned_ids: ["690"] });
+    await sys((tx) => applyOrderSnapshot(tx, ctxA, original, "list", NOW));
+    await sys((tx) => applyOrderSnapshot(tx, ctxA, ret, "list", NOW));
+    const retained = async (id: string) => (await db()<{ retained_minor: bigint | null }[]>`select retained_minor from pos_orders where connection_id = ${ctxA.id} and order_external_id = ${id}`)[0].retained_minor;
+    expect(await retained("690")).toBe(70000n);
+    const r = await sys((tx) => markRemoved(tx, ctxA, "691", NOW));
+    expect(r.orderId).not.toBeNull();
+    expect((await orderRow("691"))[0]).toMatchObject({ stage: "removed", removed: true });
+    expect(await retained("690")).toBe(100000n);
+    expect((await adjustmentKeys("690")).map((a) => a.event_key)).not.toContain("ret:691");
+    // the original is re-matched, and removing twice changes nothing more
+    const [orig] = await orderRow("690");
+    expect((await db()<{ n: number }[]>`select count(*)::int as n from jobs where kind = 'attr_rematch' and payload->>'orderId' = ${orig.id as string}`)[0].n).toBeGreaterThan(0);
+    expect(await sys((tx) => markRemoved(tx, ctxA, "691", NOW))).toEqual({ orderId: r.orderId, changed: false });
+    // an order the ledger never held: nothing to remove
+    expect(await sys((tx) => markRemoved(tx, ctxA, "699", NOW))).toEqual({ orderId: null, changed: false });
   });
 });
