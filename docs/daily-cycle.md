@@ -850,10 +850,11 @@ summary; the full list, with each Graph contract and what goes wrong if the assu
 
 1. Published Page posts (`{page}/published_posts`): the field set the edge accepts, and its paging. If wrong,
    the library refresh fails for posts and says so; nothing is launched from them.
-   The library's Page posts listing reads `published_posts` and then `ads_posts` (`include_inline_create=true`);
+   The library's Page posts listing reads `published_posts` and then `ads_posts` (`include_inline_create=true`,
+   `exclude_dynamic_ads=true`);
    `promotable_posts` no longer exists. Not verified: the fields both edges accept (in particular
    `is_eligible_for_promotion`, `promotable_id`, `call_to_action` and the `attachments{media_type,target{id}}`
-   expansion), that `ads_posts` pages with cursors, which error Meta gives on `ads_posts` without `pages_manage_ads`
+   expansion), that `ads_posts` pages with cursors, that Meta accepts `exclude_dynamic_ads=true` on `ads_posts`, which error Meta gives on `ads_posts` without `pages_manage_ads`
    and `ads_management` (only a permission error ends the listing with "Posts made inside ads are not listed: Meta
    needs campaign management allowed for that."; another error fails the posts import and says so), and Meta's note
    that `published_posts` returns about 600 ranked posts a year (older published posts may not be listed).

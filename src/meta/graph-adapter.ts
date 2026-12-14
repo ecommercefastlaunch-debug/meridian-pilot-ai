@@ -554,7 +554,7 @@ export class GraphAdapter implements MetaAdapter {
     }
     let r: Paged<Record<string, unknown>>;
     try {
-      r = await pageClient.get<Paged<Record<string, unknown>>>(`${pageId}/ads_posts`, { fields: POST_FIELDS, include_inline_create: "true", limit: 50, after: after ?? undefined });
+      r = await pageClient.get<Paged<Record<string, unknown>>>(`${pageId}/ads_posts`, { fields: POST_FIELDS, include_inline_create: "true", exclude_dynamic_ads: "true", limit: 50, after: after ?? undefined });
     } catch (err) {
       // Meta lists ads posts only for a connection allowed to manage campaigns (pages_manage_ads, ads_management): without
       // it the published posts already listed are kept and the listing ends with a plain reason. Meta's invalid-request
