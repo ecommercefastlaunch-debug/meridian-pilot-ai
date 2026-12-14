@@ -714,7 +714,7 @@ Thirteen tasks. Each is testable alone against the simulated shop. "Owns" lists 
 
 | # | Task | Delivers | Files | Owns | After |
 |---|---|---|---|---|---|
-| 1 | Schema and switch | Migration 0018 and its guarded rollback; `attribution_settings`; RLS on every new table; a job registry with stubs so later tasks add no shared lines; the Pancake hosts in the test fetch guard | `migrations/0018_sales_attribution.sql`, `migrations/rollback/0018_down.sql`, `src/attribution/settings.ts`, `src/pos/jobs.ts`, `src/pos/jobs/*.ts` (stubs), `src/jobs/handlers/index.ts` (one line), `tests/setup-env.ts`, `src/lib/env.ts` (`POS_LIVE_ADAPTER`) | A1.2, A6.6 (rollback part), R8 | — |
+| 1 | Schema and switch | Migration 0019 and its guarded rollback; `attribution_settings`; RLS on every new table; a job registry with stubs so later tasks add no shared lines; the Pancake hosts in the test fetch guard | `migrations/0018_sales_attribution.sql`, `migrations/rollback/0018_down.sql`, `src/attribution/settings.ts`, `src/pos/jobs.ts`, `src/pos/jobs/*.ts` (stubs), `src/jobs/handlers/index.ts` (one line), `tests/setup-env.ts`, `src/lib/env.ts` (`POS_LIVE_ADAPTER`) | A1.2, A6.6 (rollback part), R8 | — |
 | 2 | Provider contract | `PosAdapter`; Pancake client (GET only, fixed host, typed errors); simulated shop with fault injection; normalizer for ids, times, money and evidence; synthetic fixtures; key redaction and its leak test | `src/pos/types.ts`, `src/pos/pancake/client.ts`, `adapter.ts`, `normalize.ts`, `src/pos/sim.ts`, `src/lib/log.ts` (two patterns), `tests/fixtures/pos/*` | A5.7, A4.2 (parse), A3.6 (client) | 1 |
 | 3 | Ledger | `applyOrderSnapshot`; status events; adjustments; links; kinds; kept and retained value; dirty-set helpers | `src/pos/ledger.ts`, `src/pos/status.ts`, `src/pos/money.ts` | A4.1, A5.2, A5.3, A5.4, A5.5, A5.6 | 2 |
 | 4 | Meta-side history and tag audit | `url_tags` read; audience capture hook; creative and audience history; `attr_snapshot`; `attr_tag_audit`; known-ad lookup | `src/meta/graph-adapter.ts` (field list), `src/meta/types.ts`, `src/meta/demo-adapter.ts`, `src/library/sync.ts`, `src/domain/sync.ts` (one hook), `src/attribution/history.ts`, `src/attribution/tag-audit.ts`, `src/pos/jobs/attr_snapshot.ts`, `attr_tag_audit.ts` | A4.4 (history), A2.6 (audit), R1, R7 | 1 |
@@ -787,7 +787,7 @@ RD's additions: R1 hand-made and historical campaigns, read-only (4, 7); R2 Panc
 
 Nothing below is needed for the offline build.
 
-1. **Apply migration 0018 on staging** (the controller, with RD's go-ahead).
+1. **Apply migration 0019 on staging** (the controller, with RD's go-ahead).
 2. **Create a shop API key in POS**: Settings › Apps › Webhook/API › API Key › Add. In Limits: read-only; no "View customers" permission; only the warehouses that ship this brand. An IP allow-list is not advised, because the Mac's address changes.
 3. **Save the shop id and key** in Connections › Pancake POS, and tick the ad accounts that advertise this shop.
 4. **Paste the webhook URL and the secret header** into POS (Settings › Apps › Webhook/API › Webhook URL), data type "orders" only.
