@@ -15,14 +15,14 @@ const HOUR = 3_600_000;
 /** A connection not read for longer than this is caught up by worker recovery. */
 export const RECOVER_AFTER_MS = 6 * HOUR;
 
-/** Active connections of active brands whose switch is on; with `staleBefore`, only those whose watermark is older. */
+/** Active connections of active brands whose switch is on; with `staleBefore`, only those whose watermark is older or unset. */
 async function enabledConnections(tx: Db, staleBefore?: Date): Promise<ConnRef[]> {
   const rows = await tx<{ id: string; brand_id: string; tenant_id: string }[]>`
     select c.id, c.brand_id, b.tenant_id from pos_connections c
     join brands b on b.id = c.brand_id
     join attribution_settings s on s.brand_id = c.brand_id
     where c.status = 'active' and s.enabled and b.status = 'active'
-      and (${staleBefore ?? null}::timestamptz is null or c.watermark_at < ${staleBefore ?? null}::timestamptz)
+      and (${staleBefore ?? null}::timestamptz is null or c.watermark_at is null or c.watermark_at < ${staleBefore ?? null}::timestamptz)
     order by c.id`;
   return rows.map((r) => ({ id: r.id, brandId: r.brand_id, tenantId: r.tenant_id }));
 }
@@ -51,7 +51,8 @@ export async function enqueuePosWork(tx: Db, now: Date): Promise<number> {
 
 /**
  * Worker recovery: the current slot's `pos_reconcile` for every active connection of an enabled, active brand whose
- * watermark is more than six hours old, and nothing else (`pos_reconcile` resumes an unfinished backfill or drain itself).
+ * watermark is more than six hours old or was never set (never reconciled), and nothing else (`pos_reconcile` resumes an
+ * unfinished backfill or drain itself).
  * Returns the number of jobs created; 0 at once when migration 0019 is not installed.
  */
 export async function recoverPosWork(tx: Db, now: Date): Promise<number> {

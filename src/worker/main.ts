@@ -11,8 +11,8 @@ import { beat, HEARTBEAT_MS } from "./heartbeat";
  * stopped mid-job) are reclaimed; reads are requeued, writes become `blocked` for reconciliation and are
  * never re-sent. It runs no scheduler. The one thing it enqueues is its recovery step (sales attribution): once at start-up
  * and once each time it regains the database after losing it, the current six-hour slot's POS reconcile for enabled shops
- * not read in more than six hours; a one-off on an event, never a timer, and it never stops the loop. A small HTTP server
- * answers health checks on $PORT, on 127.0.0.1 only unless WORKER_HEALTH_HOST says otherwise.
+ * not read in more than six hours (or never); a one-off on an event, never a timer, and it never stops the loop. A small
+ * HTTP server answers health checks on $PORT, on 127.0.0.1 only unless WORKER_HEALTH_HOST says otherwise.
  * Every 30 s it records a heartbeat so the dashboard can show whether this machine is online.
  */
 const e = env();
@@ -32,7 +32,7 @@ async function loop() {
       }
       const r = await workerStep(e.WORKER_ID, e.WORKER_CONCURRENCY, reapIfDue, Date.now());
       lastLoopAt = Date.now();
-      void recovery.onLoopOk(new Date()); // never rejects; does nothing unless the database was lost
+      void recovery.onLoopOk(new Date()).catch(() => 0); // does nothing unless the database was lost; the catch is a last guard
       if (r.ran === 0) await new Promise((res) => setTimeout(res, 2_000));
     } catch (err) {
       recovery.onLoopError(err);
@@ -70,5 +70,5 @@ for (const sig of ["SIGTERM", "SIGINT"] as const) {
   });
 }
 
-void recovery.onStart(new Date()); // never rejects, and the loop does not wait for it
+void recovery.onStart(new Date()).catch(() => 0); // the loop does not wait for it; the catch is a last guard
 void loop();

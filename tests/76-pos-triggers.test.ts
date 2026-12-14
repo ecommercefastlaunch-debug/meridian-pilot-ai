@@ -2,6 +2,8 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { db, freshDemo, sys, tick } from "./helpers";
 import { SHOP_A, SHOP_B, enableAttribution, seedPosConnection, without0019 } from "./pos-helpers";
 import type { DemoIds } from "@/demo/seed";
+import type { Tx } from "@/lib/db";
+import { log } from "@/lib/log";
 import { enqueuePosWork, recoverPosWork } from "@/pos/schedule";
 
 /**
@@ -24,6 +26,16 @@ vi.mock("@/pos/schedule", async (orig) => {
       return real.enqueuePosWork(...args);
     },
   };
+});
+
+/**
+ * `tick` opens its own transaction through `withSystem`; inside `without0019` that would wait forever for the locks the
+ * rollback holds. With `onTx.tx` set, `withSystem` runs on that transaction instead, so a whole tick runs inside it.
+ */
+const onTx = vi.hoisted(() => ({ tx: null as unknown }));
+vi.mock("@/lib/db", async (orig) => {
+  const real = await orig<typeof import("@/lib/db")>();
+  return { ...real, withSystem: <T,>(fn: (tx: Tx) => Promise<T>) => (onTx.tx ? fn(onTx.tx as Tx) : real.withSystem(fn)) };
 });
 
 const H = 3_600_000;
@@ -92,7 +104,19 @@ describe("Task 7: tick queues the current slot's POS work", () => {
     await enableAttribution(brand, ids.users.owner);
     await seedPosConnection(brand, { shopId: SHOP_A });
     fault.on = true;
-    const r = await tick(NOW);
+    const warn = vi.spyOn(log, "warn");
+    let r: Awaited<ReturnType<typeof tick>>;
+    try {
+      r = await tick(NOW);
+      // one warning, by the error's class only: no message text, no table name
+      const lines = warn.mock.calls.filter(([m]) => m.includes("sales attribution"));
+      expect(lines).toHaveLength(1);
+      expect(lines[0][1]).toEqual({ error: "42P01" });
+      expect(JSON.stringify(lines)).not.toContain("no_such_table");
+      expect(JSON.stringify(lines)).not.toContain("does not exist");
+    } finally {
+      warn.mockRestore();
+    }
     expect(fault.calls).toBe(1); // the POS block ran, and failed
     expect(r.enqueued).toBeGreaterThan(0);
     expect(await posJobs()).toEqual([]);
@@ -111,9 +135,34 @@ describe("Task 7: tick queues the current slot's POS work", () => {
   });
 
   it("Review Focus 1: without 0019 tick enqueues what it does today", async () => {
+    await enableAttribution(brand, ids.users.owner);
+    await seedPosConnection(brand, { shopId: SHOP_A });
+    // kind and key only: inside one transaction now() is the transaction's start, so run_after is compared elsewhere
+    const allJobs = (q: Tx | ReturnType<typeof db>) => q<{ kind: string; idempotency_key: string }[]>`
+      select kind, idempotency_key from jobs order by idempotency_key`;
+    // today's tick with 0019 installed: the cycle's own jobs, plus this brand's POS work
+    await db()`delete from jobs`;
+    await tick(NOW);
+    const installed = await allJobs(db());
+    expect(installed.filter((j) => POS_KINDS.includes(j.kind)).length).toBe(3);
+    const today = installed.filter((j) => !POS_KINDS.includes(j.kind));
+    expect(today.map((j) => j.kind)).toContain("retention");
+
+    let without: Array<{ kind: string; idempotency_key: string }> = [];
     await without0019(async (tx) => {
       expect(await enqueuePosWork(tx, NOW)).toBe(0);
+      await tx`delete from jobs`;
+      onTx.tx = tx;
+      try {
+        await tick(NOW); // the whole tick, inside the rolled-back schema
+      } finally {
+        onTx.tx = null;
+      }
+      without = [...(await allJobs(tx))];
     });
+    // exactly the cycle's own jobs, and no POS job
+    expect(without).toEqual([...today]);
+    expect(without.filter((j) => POS_KINDS.includes(j.kind))).toEqual([]);
   });
 
   it("Review Focus 1: without 0019 recovery enqueues nothing", async () => {

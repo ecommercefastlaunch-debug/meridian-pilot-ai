@@ -56,11 +56,19 @@ export async function workerStep(workerId: string, limit: number, reapIfDue: (no
   return { reaped, ...r };
 }
 
-const CONNECTION_CODES = new Set(["ECONNREFUSED", "ECONNRESET", "ETIMEDOUT", "CONNECTION_ENDED", "CONNECTION_CLOSED", "CONNECTION_DESTROYED", "57P01"]);
+const CONNECTION_CODES = new Set([
+  // Node sockets and DNS: the Mac losing Wi-Fi, waking from sleep, or the database host going away
+  "ECONNREFUSED", "ECONNRESET", "ECONNABORTED", "EPIPE", "ETIMEDOUT", "ENOTFOUND", "ENETUNREACH", "EHOSTUNREACH",
+  // postgres.js
+  "CONNECT_TIMEOUT", "CONNECTION_ENDED", "CONNECTION_CLOSED", "CONNECTION_DESTROYED",
+  // Postgres: administrator shutdown, crash shutdown, cannot connect now
+  "57P01", "57P02", "57P03",
+]);
 
 /**
- * Whether an error means the worker lost the database (the network codes Node and postgres.js use, an administrator
- * shutdown `57P01`, or any SQLSTATE of class 08, connection exception), as opposed to a failed statement or a bug.
+ * Whether an error means the worker lost the database (the socket, DNS and postgres.js connection codes, a Postgres
+ * shutdown or restart `57P01`–`57P03`, or any SQLSTATE of class 08, connection exception), as opposed to a failed
+ * statement or a bug.
  */
 export function isDbConnectionError(err: unknown): boolean {
   const code = err && typeof err === "object" ? (err as { code?: unknown }).code : undefined;
@@ -79,12 +87,15 @@ function errorClass(err: unknown): string {
 /**
  * The worker's recovery step (sales attribution plan, Task 7, R1/R7): once at start, and once each time the worker regains
  * the database after losing it, it runs `recover` (by default `recoverPosWork`: the current slot's `pos_reconcile` for
- * enabled shops not read in more than six hours, and nothing else). It is a one-off on an event, never a timer.
+ * enabled shops not read in more than six hours or never read, and nothing else). It is a one-off on an event, never a timer.
  *
  * It never crashes or stalls the worker: `onStart` and `onLoopOk` never throw or reject; any failure (migration 0019 missing,
  * the database down, anything else) is logged by its class only and resolves 0. A failed start counts as a loss, so the
  * first good pass after it tries once more; a later attempt that fails because the database is gone again also tries at
- * the next good pass. `onLoopError` remembers a loss only for a lost database (`isDbConnectionError`).
+ * the next good pass. `onLoopError` remembers a loss only for a lost database (`isDbConnectionError`). A blip while the
+ * loop sleeps between passes reconnects silently (the pool opens a new connection) and does not trigger recovery; the
+ * next tick covers it. Single-flight: while one recovery runs, another call joins it (same promise) instead of starting
+ * a second.
  */
 export function createRecovery(recover: (tx: Db, now: Date) => Promise<number> = recoverPosWork): {
   onStart(now: Date): Promise<number>;
@@ -92,7 +103,8 @@ export function createRecovery(recover: (tx: Db, now: Date) => Promise<number> =
   onLoopOk(now: Date): Promise<number>;
 } {
   let lost = false;
-  const attempt = async (now: Date, retryOn: (err: unknown) => boolean): Promise<number> => {
+  let running: Promise<number> | null = null;
+  const run = async (now: Date, retryOn: (err: unknown) => boolean): Promise<number> => {
     try {
       return await withSystem((tx) => recover(tx, now));
     } catch (err) {
@@ -100,6 +112,14 @@ export function createRecovery(recover: (tx: Db, now: Date) => Promise<number> =
       log.warn("worker: recovery skipped", { error: errorClass(err) });
       return 0;
     }
+  };
+  const attempt = (now: Date, retryOn: (err: unknown) => boolean): Promise<number> => {
+    if (running) return running;
+    const p = run(now, retryOn).finally(() => {
+      if (running === p) running = null;
+    });
+    running = p;
+    return p;
   };
   return {
     onStart: (now) => attempt(now, () => true),

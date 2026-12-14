@@ -1,4 +1,5 @@
 import { withSystem } from "@/lib/db";
+import { log } from "@/lib/log";
 import { laneForAccount, laneForConnection } from "@/meta/lanes";
 import { savepoint } from "@/cycle/records";
 import { enqueue, reapExpired } from "./queue";
@@ -72,7 +73,11 @@ export async function tick(now = new Date()): Promise<{ enqueued: number; reaped
     for (const w of watched) await add(tx, { kind: "launch_watch", lane: "internal", brandId: w.brand_id, tenantId: w.tenant_id, priority: 90, payload: {}, idempotencyKey: `launch_watch:${w.brand_id}:${bucket(now, INTERVALS.watchedFolders)}` });
 
     // sales attribution (migration 0019): the current slot's POS work, on its own savepoint so a failure there never aborts this tick
-    enqueued += await savepoint(tx, async (sp) => (await import("@/pos/schedule")).enqueuePosWork(sp, now)).catch(() => 0);
+    enqueued += await savepoint(tx, async (sp) => (await import("@/pos/schedule")).enqueuePosWork(sp, now)).catch((e: unknown) => {
+      const code = (e as { code?: unknown } | null)?.code; // the error's class only, never its message
+      log.warn("tick: sales attribution work skipped", { error: typeof code === "string" ? code : ((e as object | null)?.constructor?.name ?? "unknown") });
+      return 0;
+    });
 
     await add(tx, { kind: "retention", lane: "internal", priority: 200, idempotencyKey: `retention:${bucket(now, INTERVALS.retention)}` });
     return { enqueued, reaped };
