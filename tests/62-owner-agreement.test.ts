@@ -16,7 +16,7 @@ import { decisionEvidence } from "@/cycle/evidence";
 import { runDailyLearning } from "@/cycle/learning";
 import { currentPlans, publishPlans } from "@/cycle/plans";
 import { runCutoff } from "@/cycle/cutoff";
-import { ownerNumbers } from "@/cycle/numbers";
+import { ownerNumbers, roasShown } from "@/cycle/numbers";
 import { OBSERVED_LABEL } from "@/cycle/records";
 import { publishMorningSummary } from "@/cycle/summary";
 import { handleRpc } from "@/mcp/server";
@@ -222,6 +222,29 @@ describe("one verdict, one set of figures, on every surface", () => {
     expect(c.writes).toEqual([]);
     const [reserved] = await db()<{ n: number }[]>`select count(*)::int as n from budget_reservations r join proposals p on p.id = r.proposal_id where p.brand_id = ${brand} and p.target_meta_id = ${SCALE} and p.proposed_by = 'agent:cycle'`;
     expect(reserved.n).toBe(0);
+  });
+});
+
+describe("ROAS means the same everywhere (I-3)", () => {
+  it("with the demo brand on its own preset (it counts registrations), Home's ROAS equals the chat's and the morning summary's", async () => {
+    expect(presetWas).toBe("paid_training");
+    await db()`update brands set outcome_preset = ${presetWas} where id = ${brand}`;
+    try {
+      const now = at(D, "08:00");
+      await setNow(now);
+      const y = { from: "2026-12-11", to: "2026-12-11" }; // yesterday: PHP 1,200 for 3 purchases (PHP 600 each)
+      const home = (await withBrandScope([brand], (tx) => homeBlocks(tx, brand, [acct], now, y))).blocks[0].numbers!;
+      expect(home.event).toBe("registration");
+      expect(home.roas).toBe(1.5);
+      const req = await chatRequest("How did yesterday go?", { account: acct, range: { since: y.from, until: y.to, label: "Dec 11" } });
+      const fact = (req.facts as { owner_numbers: Array<Record<string, unknown>> }).owner_numbers.find((f) => f.period === "selected dates")!;
+      const s = await sys((tx) => publishMorningSummary(tx, brand, now));
+      const line = s.yesterday.find((x) => x.accountId === acct)!;
+      expect(line.date).toBe(y.from);
+      expect([roasShown(home.roas!), fact.roas, line.roas]).toEqual([1.5, 1.5, 1.5]);
+    } finally {
+      await db()`update brands set outcome_preset = 'ecommerce' where id = ${brand}`;
+    }
   });
 });
 

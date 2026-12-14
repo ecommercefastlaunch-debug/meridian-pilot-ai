@@ -78,7 +78,6 @@ export const needsCostEntries = (offer: string) => `${needsCosts(offer)}: enter 
 export function needsSpend(days: string[]): string {
   return `Needs complete ad spend for ${dayList(days)}`;
 }
-/** The accounts of one currency keep their days in different time zones, so orders cannot be cut to the same days. */
 /** The labels of the counted event and its cost (M4): "Purchases" only for purchases; another event is named. */
 export function countLabels(event: string): { count: string; cost: string; none: string } {
   const e = event.toLowerCase();
@@ -89,6 +88,7 @@ export function countLabels(event: string): { count: string; cost: string; none:
   return { count: `Results (${words})`, cost: `Cost per result (${words})`, none: "No results yet" };
 }
 
+/** The accounts of one currency keep their days in different time zones, so orders cannot be cut to the same days. */
 export const NEEDS_ONE_TZ = "Needs accounts in one time zone";
 /**
  * I3: the orders carry no ad account, so with ad spend in a second currency in the same days nobody can tell which spend earned
@@ -108,6 +108,8 @@ export const partialLine = (covered: number, total: number) => `Complete for ${c
 export const matchedLine = (m: number, t: number) => `${m} of ${t} orders matched to an ad`;
 export const MULTI_OFFER = "Not shown for accounts with more than one offer";
 export const untiedLine = (n: number) => `${n} purchases are not tied to an offer, so they are left out`;
+/** Beside the estimate when the counted event is not the goal event: what the estimate (and ROAS) is computed from (I-3). */
+export const estFromLine = (n: number, goalEvent: string) => `(from ${n} ${countLabels(goalEvent).count.toLowerCase()})`;
 /** No insights for the window (chosen here). */
 export const NO_DATA = "No figures from Meta for these dates yet";
 export const LAST_CHANGE_US = "Ads Pilot";
@@ -137,8 +139,13 @@ export interface OwnerNumbers {
   days: number; noData: string | null;
   /** Days of the window whose figures are final by the coverage rule, of all its days; `partial` says so when fewer. */
   coveredDays: number; totalDays: number; partial: string | null;
-  spendMinor: bigint | null; purchases: number | null; valueMinor: bigint | null; cppMinor: bigint | null; roas: number | null;
-  est: EstProfit; untiedPurchases: number; offers: number;
+  spendMinor: bigint | null; purchases: number | null;
+  /** The value and ROAS always come from the goal event (purchases), whatever `event` counts, so ROAS means the same everywhere (I-3). */
+  valueMinor: bigint | null; cppMinor: bigint | null; roas: number | null;
+  est: EstProfit;
+  /** "(from N purchases)" when the counted event is not the goal event (the estimate is computed from the goal event); else null. */
+  estFrom: string | null;
+  untiedPurchases: number; offers: number;
   lastChange: LastChange | null; roomLeftMinor: bigint | null;
   /** Why the room left is not given (null when it is). */
   roomLeftReason: string | null;
@@ -399,11 +406,11 @@ export async function ownerNumbers(tx: Db, brandId: string, adAccountId: string,
   return {
     accountId: adAccountId, currency, window, event, days: t.days, noData: has ? null : NO_DATA,
     coveredDays, totalDays, partial: coveredDays < totalDays ? partialLine(coveredDays, totalDays) : null,
-    spendMinor: has ? t.spendMinor : null, purchases: has ? t.purchases : null, valueMinor: has ? t.valueMinor : null,
+    spendMinor: has ? t.spendMinor : null, purchases: has ? t.purchases : null, valueMinor: has ? g.valueMinor : null,
     cppMinor: has && t.purchases > 0 ? t.spendMinor / BigInt(t.purchases) : null,
-    // the exact ratio; screens and the summary round it when they print it
-    roas: has && t.spendMinor > 0n ? Number(t.valueMinor) / Number(t.spendMinor) : null,
-    est, untiedPurchases: untied, offers: m.offers.length,
+    // the exact ratio, of the goal event's value (I-3); screens and the summary round it when they print it
+    roas: has && g.spendMinor > 0n ? Number(g.valueMinor) / Number(g.spendMinor) : null,
+    est, estFrom: has && g !== t ? estFromLine(g.purchases, s.goalEvent) : null, untiedPurchases: untied, offers: m.offers.length,
     lastChange: currency ? await lastChange(tx, brandId, adAccountId, currency, now) : null,
     roomLeftMinor: room.minor, roomLeftReason: room.reason,
     tonight: tn.planId ? { deltaMinor: tn.deltaMinor, actions: tn.actions, vetoUntil: tn.vetoUntil, heldMinor: tn.heldMinor } : null,

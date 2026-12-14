@@ -17,7 +17,7 @@ import { ACCOUNT_TOTAL, HOME_BUTTON, LAST_CHANGE_LABEL, ROOM_LEFT_LABEL, homeBlo
 import { autopilotTop, heldToday, loadCycle, metaPicture } from "@/ui/autopilot-data";
 import { lastFullReviewPublish } from "@/cycle/clock";
 import { countLabels } from "@/cycle/numbers";
-import { outcomeEvent } from "@/ui/kpis";
+import { buildKpis, outcomeEvent } from "@/ui/kpis";
 import { brandMetrics } from "@/domain/measurement";
 import { DOES_NOT_RUN, HELD_TODAY, HOLD_GROUP, REVIEW_PLAN, UNPUBLISHED, chip, countdown, planState, tonightStrip, verdictLine } from "@/ui/cycle/labels";
 import { thumbImgAttrs } from "@/ui/thumb-img";
@@ -521,6 +521,38 @@ describe("Home", () => {
       expect(blocks[0].numbers).toMatchObject({ event: "lead", purchases: headCount, spendMinor: PHP(1200), cppMinor: PHP(100) });
       expect(countLabels(blocks[0].numbers!.event)).toEqual({ count: "Leads", cost: "Cost per lead", none: "No leads yet" });
       expect(countLabels("purchase").count).toBe("Purchases");
+    } finally {
+      await db()`update brands set outcome_preset = 'ecommerce' where id = ${brand}`;
+    }
+  });
+
+  it("I-3 / m-10: a brand counting registrations shows the purchase ROAS, says the estimate is from purchases, and names the count as its headline does", async () => {
+    await db()`update brands set outcome_preset = 'paid_training' where id = ${brand}`;
+    try {
+      // 12 registrations and 3 purchases (PHP 600 each) for PHP 1,200: the purchase ROAS is 1.5
+      for (const [d, regs, buys] of [["2026-12-07", 5, 1], ["2026-12-08", 7, 2]] as const) {
+        await db()`insert into insights_daily (brand_id, ad_account_meta_id, level, object_meta_id, date, currency, spend_minor, impressions, link_clicks, actions, action_values, fetched_at)
+          values (${brand}, ${acct}, 'account', ${acct}, ${d}::date, 'PHP', ${PHP(600)}, 1000, 20, ${db().json({ complete_registration: regs, purchase: buys })}, ${db().json({ purchase: buys * 60_000 })}, ${at("2026-12-10", "07:00")})`;
+      }
+      const now = at("2026-12-10", "09:00");
+      await setNow(now);
+      const w = { from: "2026-12-03", to: "2026-12-09" };
+      const { blocks } = await sys((tx) => homeBlocks(tx, brand, [acct], now, w));
+      const n = blocks[0].numbers!;
+      expect(n).toMatchObject({ event: "registration", purchases: 12, spendMinor: PHP(1200), valueMinor: PHP(1800), roas: 1.5 });
+      // the same ROAS as the purchase reader's (the chat's and the morning summary's)
+      expect(n.roas).toBe((await sys((tx) => ownerNumbers(tx, brand, acct, w, now))).roas);
+      expect(n.estFrom).toBe("(from 3 purchases)");
+      // one label source: the block and the headline numbers under it name the count and its cost with the same words
+      const labels = countLabels(n.event);
+      expect(labels).toEqual({ count: "Registrations", cost: "Cost per registration", none: "No registrations yet" });
+      const head = await sys((tx) => brandMetrics(tx, brand, w.from, w.to, { level: "account", objectIds: [acct], primaryEvent: outcomeEvent("paid_training") }));
+      const kpis = buildKpis("paid_training", head, head, [], { crmScopedToBrand: false, currencies: ["PHP"], syncCovered: true, priorCovered: true })[0].kpis;
+      expect(kpis.map((k) => k.label).slice(1, 3)).toEqual([labels.count, labels.cost]);
+      // a brand counting purchases: the count is the goal event, so the estimate needs no such words
+      await db()`update brands set outcome_preset = 'ecommerce' where id = ${brand}`;
+      const sales = (await sys((tx) => homeBlocks(tx, brand, [acct], now, w))).blocks[0].numbers!;
+      expect(sales).toMatchObject({ event: "purchase", purchases: 3, roas: 1.5, estFrom: null });
     } finally {
       await db()`update brands set outcome_preset = 'ecommerce' where id = ${brand}`;
     }

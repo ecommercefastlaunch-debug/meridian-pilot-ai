@@ -1,4 +1,5 @@
 import { derive, emptyTotals, type BrandMetrics, type Preset, type Totals } from "@/domain/measurement";
+import { countLabels } from "@/cycle/numbers";
 
 export type KpiFormat = "money" | "count" | "ratio";
 export type KpiState = "ok" | "no_data" | "not_tracked" | "unknown";
@@ -37,8 +38,11 @@ export function outcomeEvent(preset: Preset): string {
   return goalFor(preset) === "sales" ? "purchase" : leadEvent(preset).event;
 }
 
+/** The lead event of a preset; its count and cost are named by `countLabels`, the one label source Home's blocks use too (m-10). */
 export function leadEvent(preset: Preset) {
-  return preset === "paid_training" ? { event: "registration", label: "Leads", costLabel: "Cost per lead", note: "Registrations (Meta)" } : { event: "lead", label: "Leads", costLabel: "Cost per lead", note: "Raw leads (Meta)" };
+  const event = preset === "paid_training" ? "registration" : "lead";
+  const l = countLabels(event);
+  return { event, label: l.count, costLabel: l.cost, note: event === "registration" ? "Registrations (Meta)" : "Raw leads (Meta)" };
 }
 
 function qualifiedEvent(preset: Preset) {
