@@ -837,14 +837,20 @@ summary; the full list, with each Graph contract and what goes wrong if the assu
    it once before **Instagram posts** is ticked for a real account. If wrong, Meta refuses the launch.
 6. The Instagram media owner field (`owner{id}` on the single media read at 10 PM) and the form of its id. If
    the form differs, Instagram posts are refused at 10 PM as another account's.
-7. The account activity log (`act_x/activities`), before the owner switches it on: its parameters, its paging
-   and look-back (Meta's default window is one week), its rate limit and the permission it needs; the shape of
+7. The account activity log (`act_x/activities`), before the owner switches it on. First: that it lists newest
+   first (a page oldest first switches the log off for the account, "Meta returned the log in an order Ads Pilot
+   does not expect.") and that each entry's time reads (while an entry with a time Ads Pilot could not read is
+   stored, the week before its read is checked by snapshots, "Some entries had a time Ads Pilot could not
+   read"). Then: its parameters, its paging and look-back (Meta's default window is one week; if shorter, days
+   could read as covered that were never listed), its rate limit and the permission it needs; the shape of
    `extra_data` and the unit of budget values in it (if not minor units, Ads Pilot's own budget changes read as
-   outside edits and hold, the safe side); the run-status words for paused and resumed; whether one change is
-   logged as two entries; whether creating an object also logs budget, status or schedule entries; whether
-   Meta's own systems write entries that would read as outside edits; how late an entry appears after a write
-   and the format of its time; that it lists newest first (a read stops early on that assumption); and what
-   `application_id` means. Each wrong assumption makes Ads Pilot hold more, never spend more.
+   outside edits and hold); the run-status words for paused and resumed; whether one change is logged as two
+   entries; whether creating an object also logs budget, status or schedule entries; whether Meta's own systems
+   write entries that would read as outside edits; how late an entry appears after a write; and what
+   `application_id` means. Most wrong assumptions make Ads Pilot fall back to snapshots or hold more. Two can do
+   worse while the switch is on: a false outside edit puts the 7-day hold on Ads Pilot's own ad set, which also
+   stops its own loss pause and its undo of an increase on that ad set; and a change Meta shows only after the
+   review ran cannot hold that review. That is why the switch is off until the live check.
 8. That every older Meta listing returns a cursor on a page that has more. Each now fails loudly with a paging
    fault if it pages another way, instead of silently stopping at its first page.
 9. Whether Instagram picture addresses load in the owner's browser with no referrer, and how long one lasts. If

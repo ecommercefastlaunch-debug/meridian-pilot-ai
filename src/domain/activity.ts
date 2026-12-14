@@ -133,6 +133,10 @@ export const LOG_READ_NOT_USED = "Activity log: read, not used yet (switch it on
 export const logReadFailed = (on: Date) => `Activity log: on, but the last read failed on ${shortDate(manilaDate(on))}; increases wait until it is read`;
 /** Coverage: the dates only a read cut short by the page budget left unread (I-2): checked by snapshots, never waited on. */
 export const REASON_TOO_LONG = "That part of the log was too long to read";
+/** Not available (C4 guard a): a page came back oldest first, so the read cannot tell where it has been. */
+export const REASON_ORDER = "Meta returned the log in an order Ads Pilot does not expect.";
+/** Coverage only (C4 guard b): a stored entry's time did not parse, so it may belong to any day of the week before its read. */
+export const REASON_UNPARSED = "Some entries had a time Ads Pilot could not read";
 /** Connections, while such a stretch exists in the last week (Manila dates, ascending). */
 export const logTooLong = (dates: string[]) => `Activity log: on, but part of it was too long to read (${dates.map(shortDate).join(", ")}); those days are checked by snapshots`;
 
@@ -204,12 +208,16 @@ function ownAppId(): string | null {
  */
 function refusalOf(err: unknown, onCursor: boolean): string | null {
   if (err instanceof PagingFault) return REASON_PAGING;
+  if (err instanceof OrderFault) return REASON_ORDER;
   if (!(err instanceof MetaApiError)) return null;
   if (err.errorClass === "permission") return REASON_PERMISSION;
   // an invalid request or an unsupported edge: on a later page it is the (UNVERIFIED) cursor parameter that was refused
   if (err.errorClass === "invalid" || err.errorClass === "not_found") return onCursor ? REASON_PAGING : REASON_UNSUPPORTED;
   return null;
 }
+
+/** A page came back oldest first (C4 guard a): the read stops, nothing is marked covered, and the log is not used. */
+class OrderFault extends Error {}
 
 /** The spans of `gaps` that lie outside [from, to]. */
 function without(gaps: Gap[], from: Date, to: Date): Gap[] {
@@ -558,9 +566,9 @@ async function recordRead(tx: Db, brandId: string, adAccountId: string, now: Dat
  * Reads the account's activity log (newest first, back to where the last good read ended less a day's overlap, at most
  * PAGES_PER_READ pages), stores each new entry once with its match, and moves the account's coverage. Never throws and never
  * writes to Meta: a failed, throttled or part-way read stores what it got and leaves a gap; a read cut short by the page
- * budget leaves a gap for the unread remainder only; a refusal (permission, unsupported, a refused cursor) or a paging fault
- * (a next page without a cursor, a cursor that repeats) switches the log off for the account with a plain reason (never
- * Meta's text). `now` stamps the state; it is the caller's application clock.
+ * budget leaves a gap for the unread remainder only; a refusal (permission, unsupported, a refused cursor), a paging fault
+ * (a next page without a cursor, a cursor that repeats) or a page oldest first (C4 guard a) switches the log off for the
+ * account with a plain reason (never Meta's text). `now` stamps the state; it is the caller's application clock.
  */
 export async function syncActivity(brandId: string, adAccountId: string, now: Date, factory: AdapterFactory = defaultFactory): Promise<ActivitySyncResult> {
   const result: ActivitySyncResult = { read: 0, stored: 0, unmanaged: 0, unknown: 0, state: "on", complete: false };
@@ -598,6 +606,9 @@ export async function syncActivity(brandId: string, adAccountId: string, now: Da
       onCursor = cursor !== null;
       const page = await adapter.listAccountActivity(adAccountId, cursor);
       got.push(...page.items);
+      // the log is read newest first (UNVERIFIED): a page whose first entry is older than its last is in the other order
+      const times = page.items.map((e) => Date.parse(e.eventTime)).filter((t) => !Number.isNaN(t));
+      if (times.length > 1 && times[0] < times[times.length - 1]) throw new OrderFault();
       for (const e of page.items) {
         const t = Date.parse(e.eventTime);
         if (!Number.isNaN(t) && (oldest === null || t < oldest)) oldest = t;
@@ -654,7 +665,8 @@ function manilaDates(from: Date, to: Date): string[] {
  * ("Not switched on yet") or switched it on after `from`, when the log is off for the account, was never read, or its first
  * read could not reach back to `from`. Incomplete, with the Manila dates, when a failed read's gap overlaps the period or the
  * last good read is before `to`. Not available ("That part of the log was too long to read") when the only dates left are
- * covered by a gap the page budget left (I-2). Otherwise complete.
+ * covered by a gap the page budget left (I-2), or while an entry whose time did not parse may belong to the period (C4
+ * guard b: "Some entries had a time Ads Pilot could not read"). Otherwise complete.
  */
 export async function coverage(tx: Db, brandId: string, adAccountId: string, from: Date, to: Date): Promise<Coverage> {
   const use = await activityUse(tx, brandId);
@@ -669,6 +681,11 @@ export async function coverage(tx: Db, brandId: string, adAccountId: string, fro
   if (!j) return { state: "not_available", reason: REASON_NOT_READ };
   if (j.started_at.getTime() > from.getTime()) return { state: "not_available", reason: reasonBeforeJournal(j.started_at) };
   if (!s.covered_from || s.covered_from.getTime() > from.getTime()) return { state: "not_available", reason: REASON_BEFORE_FIRST_READ };
+  // C4 guard b: an entry whose time did not parse is dated at its read; its real time is in the week before that read
+  const [odd] = await tx<{ n: number }[]>`
+    select 1 as n from meta_activity where brand_id = ${brandId} and ad_account_meta_id = ${adAccountId} and time_unparsed
+      and event_at >= ${from} and event_at <= ${new Date(to.getTime() + DEFAULT_WINDOW_MS)} limit 1`;
+  if (odd) return { state: "not_available", reason: REASON_UNPARSED };
   const { failed: dates, budget } = gapDates(s.gaps ?? [], from, to);
   const until = s.covered_until?.getTime() ?? null;
   if (until === null || until < to.getTime()) for (const d of manilaDates(new Date(Math.max(until ?? from.getTime(), from.getTime())), to)) dates.add(d);

@@ -22,7 +22,7 @@ import { submitPlan } from "@/cycle/plans";
 import { coverageGap, manualHold, outsideEditReason, SETTLE_MS } from "@/cycle/outside-edits";
 import { OUTSIDE_EDIT_ACTION, OUTSIDE_EDIT_BODY } from "@/domain/objects";
 import {
-  connectionsLine, coverage, LOG_READ_NOT_USED, PAGES_PER_READ, REASON_NOT_SWITCHED_ON, REASON_TOO_LONG, reasonBeforeSwitch, SNAPSHOTS_ONLY, unmatchedChanges, USE_ACTIVITY_LOG_HELP, USE_ACTIVITY_LOG_LABEL,
+  connectionsLine, coverage, LOG_READ_NOT_USED, PAGES_PER_READ, REASON_NOT_SWITCHED_ON, REASON_ORDER, REASON_TOO_LONG, REASON_UNPARSED, reasonBeforeSwitch, SNAPSHOTS_ONLY, unmatchedChanges, USE_ACTIVITY_LOG_HELP, USE_ACTIVITY_LOG_LABEL,
 } from "@/domain/activity";
 import { waitingGap } from "@/cycle/increases";
 import { campaignLines } from "@/ui/campaign-decisions";
@@ -428,6 +428,45 @@ describe("the owner's switch: acting on the activity log is off until the owner 
     expect(await sys((tx) => unmatchedChanges(tx, brand, acct, at("2026-12-01", "00:00")))).toEqual([]);
     expect(await overrideUntil(SCALE)).toBeNull();
     expect((await increaseRow()).status).toBe("unresolved");
+  });
+
+  it("while an entry whose time did not parse is stored, coverage of the days it may belong to is not available (C4 guard b)", async () => {
+    await refresh(at("2026-12-07", "00:00")); // a good read
+    const odd: AdapterFactory = async (id, p) => new Proxy(await adapterForConnection(id, p), {
+      get(t, prop, r) {
+        if (prop !== "listAccountActivity") return Reflect.get(t, prop, r);
+        return async () => ({ items: [{ eventTime: "yesterday-ish", eventType: "update_ad_set_budget", objectId: SCALE, objectType: null, applicationId: "other_app", extraData: null }], nextCursor: null });
+      },
+    }) as MetaAdapter;
+    await setNow(at("2026-12-07", "18:00"));
+    await syncActivity(brand, acct, at("2026-12-07", "18:00"), odd);
+    // the entry's real time is somewhere in the week before the read: every period that week touches is not available
+    expect(await sys((tx) => coverage(tx, brand, acct, EFFECTIVE, at("2026-12-07", "18:00")))).toEqual({ state: "not_available", reason: REASON_UNPARSED });
+    expect(REASON_UNPARSED).toBe("Some entries had a time Ads Pilot could not read");
+    // a period entirely after that read is not touched by it
+    await refresh(at("2026-12-08", "00:00"));
+    expect(await sys((tx) => coverage(tx, brand, acct, at("2026-12-07", "19:00"), at("2026-12-08", "00:00")))).toEqual({ state: "complete" });
+  });
+
+  it("a log Meta returns oldest first is not used: not available with its reason, and no day is marked covered from it (C4 guard a)", async () => {
+    for (let i = 0; i < 3; i++) await logEntry(acct, { eventType: "update_ad_set_name", objectId: SCALE, at: new Date(at("2026-12-07", "10:00").getTime() + i * 3_600_000) });
+    const reversed: AdapterFactory = async (id, p) => {
+      const inner = await adapterForConnection(id, p);
+      return new Proxy(inner, {
+        get(t, prop, r) {
+          if (prop !== "listAccountActivity") return Reflect.get(t, prop, r);
+          return async (a: string, c: string | null) => { const page = await inner.listAccountActivity(a, c); return { ...page, items: [...page.items].reverse() }; };
+        },
+      }) as MetaAdapter;
+    };
+    await setNow(at("2026-12-07", "18:00"));
+    const r = await syncActivity(brand, acct, at("2026-12-07", "18:00"), reversed);
+    expect(r).toMatchObject({ state: "not_available", complete: false });
+    const [st] = await db()<{ capability: string; reason: string | null; covered_until: Date | null }[]>`select capability, reason, covered_until from meta_activity_state where brand_id = ${brand} and ad_account_meta_id = ${acct}`;
+    expect(st).toEqual({ capability: "not_available", reason: REASON_ORDER, covered_until: null });
+    expect(REASON_ORDER).toBe("Meta returned the log in an order Ads Pilot does not expect.");
+    expect(await sys((tx) => coverage(tx, brand, acct, EFFECTIVE, at("2026-12-07", "18:00")))).toEqual({ state: "not_available", reason: REASON_ORDER });
+    expect(await sys((tx) => connectionsLine(tx, brand, acct))).toBe(`Activity log: off. ${REASON_ORDER} Edits are checked by snapshots only.`);
   });
 
   it("an entry on a campaign that is no longer managed is marked dealt with, so no review waits on it (F5)", async () => {
