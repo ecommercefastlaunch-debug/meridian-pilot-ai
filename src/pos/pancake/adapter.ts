@@ -63,7 +63,9 @@ export class PancakeAdapter implements PosAdapter {
     try {
       body = await this.#client.get(endpoint, {}, orderId);
     } catch (err) {
-      if (err instanceof PosApiError && err.status === 404) return null;
+      // only the provider's own not-found answer is "no such order": kind 'other' means the body parsed as JSON and carried
+      // no code that means more (auth, ip, locked, rate); an unparsed 404 is bad_json
+      if (err instanceof PosApiError && err.kind === "other" && err.status === 404) return null;
       throw err;
     }
     if (!isObject(body) || !isObject(body.data)) throw new PosApiError({ status: 200, endpoint: `GET ${endpoint}`, kind: "bad_json" });

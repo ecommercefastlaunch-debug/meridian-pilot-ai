@@ -107,13 +107,15 @@ const CURRENCIES = new Map<string, { currency: string; mul: bigint; div: bigint 
 
 /**
  * One provider amount in the order's currency code, as Ads Pilot minor units. Accepts an integer JSON number or a string of
- * digits; `PHP` x100, `PHP100` as is, `VND` as is, `VND100` /100 only when exact. Any other or missing code: unknown_currency.
+ * digits, never negative; `PHP` x100, `PHP100` as is, `VND` as is, `VND100` /100 only when exact. Any other or missing code:
+ * unknown_currency.
  */
 export function normalizeMoney(amount: unknown, currencyRaw: unknown): { minor: Minor; currency: string } | { state: "unknown_currency" | "bad_amount" } {
   const unit = typeof currencyRaw === "string" ? CURRENCIES.get(currencyRaw) : undefined;
   if (!unit) return { state: "unknown_currency" };
   let n: bigint;
-  if (typeof amount === "number" && Number.isSafeInteger(amount)) n = BigInt(amount);
+  // no provider sign convention is verified: a negative amount is refused, never read as a deduction
+  if (typeof amount === "number" && Number.isSafeInteger(amount) && amount >= 0) n = BigInt(amount);
   else if (typeof amount === "string" && /^\d+$/.test(amount)) n = BigInt(amount);
   else return { state: "bad_amount" };
   if (n % unit.div !== 0n) return { state: "bad_amount" };
@@ -164,6 +166,15 @@ function readLink(v: unknown): { host: string | null; fbclid: boolean; utm: Part
   }
 }
 
+/** The raw text of an amount field for the diagnostic: a number or a numeral only, else a type label (provider text never rides along). */
+function rawAmount(v: unknown): string | null {
+  if (v === undefined || v === null) return null;
+  if (typeof v === "number") return Number.isFinite(v) ? String(v) : "[number]";
+  if (typeof v === "string") return /^-?\d+(\.\d+)?$/.test(v) ? v : "[text]";
+  if (typeof v === "object") return "[object]";
+  return `[${typeof v}]`;
+}
+
 type Money = { ok: true; amounts: NormalizedOrder["amounts"]; refunds: NormalizedOrder["refunds"]; currency: string } | { ok: false; state: "unknown_currency" | "bad_amount" };
 
 function readMoney(raw: RawOrder, ctx: NormalizeCtx, unparsed: () => void): Money {
@@ -201,6 +212,8 @@ function readMoney(raw: RawOrder, ctx: NormalizeCtx, unparsed: () => void): Mone
   const discount = v(F.discount);
   // merchandise is never guessed: the after-discount price, else price minus discount (absent discount: 0), else null
   const merchandise = v(F.merchandise) ?? (price === null ? null : ((price - (discount ?? 0n)) as Minor));
+  // a discount larger than the price is not a sale we can value
+  if (merchandise !== null && merchandise < 0n) return { ok: false, state: "bad_amount" };
   const shippingCharged = v(F.shipping);
   const total = merchandise === null ? null : ((merchandise + (shippingCharged ?? 0n)) as Minor);
   return {
@@ -270,7 +283,7 @@ export function normalizeOrder(raw: RawOrder, ctx: NormalizeCtx): NormalizedOrde
   const rawAmounts: Record<string, string | null> = {};
   for (const f of AMOUNT_FIELDS) {
     const v = raw[f];
-    rawAmounts[f] = typeof v === "string" || typeof v === "number" ? String(v) : v === undefined || v === null ? null : JSON.stringify(v);
+    rawAmounts[f] = rawAmount(v);
   }
 
   const link = readLink(raw[F.link]);

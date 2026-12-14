@@ -1,4 +1,5 @@
 import { env } from "@/lib/env";
+import { log } from "@/lib/log";
 import { PosApiError, type PosErrorKind, type PosHooks } from "@/pos/types";
 import { parseLossless } from "./normalize";
 
@@ -24,6 +25,8 @@ const TIMEOUT_MS = 20_000;
 /** At least this long between two calls of one client: under five reads a second. */
 const MIN_GAP_MS = 200;
 const MIN_RETRY_AFTER_MS = 1_000;
+/** A provider value must not freeze a lane for days. */
+const MAX_RETRY_AFTER_MS = 15 * 60 * 1000;
 const SEGMENT = /^[0-9A-Za-z_-]{1,64}$/;
 
 function errorCodeOf(body: unknown): number | null {
@@ -57,7 +60,7 @@ function retryAfterMs(header: string | null): number {
       if (!Number.isNaN(at)) ms = at - Date.now();
     }
   }
-  return Math.max(MIN_RETRY_AFTER_MS, ms);
+  return Math.min(MAX_RETRY_AFTER_MS, Math.max(MIN_RETRY_AFTER_MS, ms));
 }
 
 function thrownKind(err: unknown): PosErrorKind {
@@ -99,11 +102,16 @@ export class PancakeClient {
     return turn;
   }
 
+  /** The hook never changes the call's outcome: its own failure is logged by class only and the read goes on. */
   async #after(endpoint: string, status: number): Promise<void> {
-    await this.#hooks?.afterCall?.(endpoint, status);
+    try {
+      await this.#hooks?.afterCall?.(endpoint, status);
+    } catch (err) {
+      log.warn("pos afterCall hook failed", { errorClass: err instanceof Error ? err.name : typeof err, endpoint });
+    }
   }
 
-  /** One read. Returns the parsed body (ids kept exactly by parseLossless); throws PosApiError on every failure, 404 included (kind 'other'). */
+  /** One read. Returns the parsed body (ids kept exactly by parseLossless); throws PosApiError on every failure, 404 included (kind 'other' when the body is the provider's JSON, else 'bad_json'). */
   async get(endpoint: PancakeEndpoint, params: Record<string, string> = {}, orderId?: string): Promise<unknown> {
     const label = `GET ${endpoint}`;
     // a path segment is a plain id: never empty, never "." or "..", never anything a URL would reinterpret
@@ -145,8 +153,9 @@ export class PancakeClient {
     const code = errorCodeOf(body);
     const successFalse = typeof body === "object" && body !== null && (body as Record<string, unknown>).success === false;
     const kind = classify(status, code, successFalse);
+    // a body that is not the provider's JSON (a gateway page, a changed path) is bad_json unless its status already says more
+    if (!parsed && (kind === null || kind === "other")) throw new PosApiError({ status, endpoint: label, kind: "bad_json" });
     if (kind) throw new PosApiError({ status, errorCode: code, endpoint: label, kind, retryAfterMs: kind === "rate" ? retryAfterMs(res.headers.get("retry-after")) : null });
-    if (!parsed) throw new PosApiError({ status, endpoint: label, kind: "bad_json" });
     return body;
   }
 }

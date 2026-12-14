@@ -308,6 +308,54 @@ describe("sales attribution: the provider contract", () => {
     });
     expect(redact("?client_secret=zzz&page=1")).toBe("?client_secret=[redacted]&page=1");
   });
+
+  it("fix 1: a 404 is 'no such order' only when it is the provider's own not-found answer", async () => {
+    const adapter = (respond: () => Response) => new PancakeAdapter({ shopId: SHOP_A, apiKey: PLANTED_KEY, sleep: noSleep, fetchImpl: fakeFetch(respond).fetchImpl });
+    await expect(adapter(() => json({ success: false, error_code: 105 }, 404)).getOrder("5")).rejects.toMatchObject({ kind: "auth", status: 404 });
+    await expect(adapter(() => new Response("<html>gateway</html>", { status: 404 })).getOrder("5")).rejects.toMatchObject({ kind: "bad_json", status: 404 });
+    expect(await adapter(() => json({ success: false, message: "Order not found" }, 404)).getOrder("5")).toBeNull();
+    // a 4xx the client cannot parse is bad_json, never a plain 'other'
+    expect((await failure(() => new Response("<html>", { status: 400 }))).kind).toBe("bad_json");
+    // a detail or shop body that is not the documented shape stops
+    await expect(adapter(() => json({ data: "x", success: true })).getOrder("5")).rejects.toMatchObject({ kind: "bad_json" });
+    await expect(adapter(() => json({ success: true })).shopInfo()).rejects.toMatchObject({ kind: "bad_json" });
+    await expect(adapter(() => json({ shop: { name: "No id" }, success: true })).shopInfo()).rejects.toMatchObject({ kind: "bad_json" });
+  });
+
+  it("fix 3: a negative amount or a negative merchandise value is bad_amount until a sign convention is verified", () => {
+    expect(normalizeMoney(-1299, "PHP")).toEqual({ state: "bad_amount" });
+    expect(normalizeMoney("-1299", "PHP")).toEqual({ state: "bad_amount" });
+    for (const raw of [order({ id: "1", total_price: -1200 }), order({ id: "2", total_price: "-1200" }), order({ id: "3", total_price: 100, total_discount: 200 }), order({ id: "4", total_price: 1000, refunds: [{ id: 1, amount: -5 }] })]) {
+      const n = norm(raw);
+      expect(n.moneyState).toBe("bad_amount");
+      expect(Object.values(n.amounts).every((v) => v === null)).toBe(true);
+      expect(n.refunds).toEqual([]);
+    }
+    expect(norm(order({ id: "5", total_price: 100, total_discount: 100 })).amounts.merchandise).toBe(0n);
+  });
+
+  it("fix 4: a failing afterCall hook never changes the classified error or the result", async () => {
+    const hooks = { afterCall: async () => { throw new Error(`hook down ${PLANTED_KEY}`); } };
+    const rate = new PancakeClient({ shopId: SHOP_A, apiKey: PLANTED_KEY, sleep: noSleep, hooks, fetchImpl: fakeFetch(() => json({ success: false }, 429, { "Retry-After": "3" })).fetchImpl });
+    await expect(rate.get("/shops/{shop}/orders")).rejects.toMatchObject({ kind: "rate", retryAfterMs: 3000 });
+    const ok = new PancakeClient({ shopId: SHOP_A, apiKey: PLANTED_KEY, sleep: noSleep, hooks, fetchImpl: fakeFetch(() => json({ data: [], success: true })).fetchImpl });
+    expect(await ok.get("/shops/{shop}/orders")).toEqual({ data: [], success: true });
+    const timeout = new PancakeClient({ shopId: SHOP_A, apiKey: PLANTED_KEY, sleep: noSleep, hooks, fetchImpl: fakeFetch(() => { throw new DOMException("x", "TimeoutError"); }).fetchImpl });
+    await expect(timeout.get("/shops/{shop}/orders")).rejects.toMatchObject({ kind: "timeout" });
+  });
+
+  it("fix 5: rawAmounts keeps numbers only, never provider text", () => {
+    const n = norm(order({ id: "1", total_price: "MARKER_TEXT 12", shipping_fee: { note: "MARKER_OBJ" }, cod: [1], partner_fee: "-12.5", prepaid: true, total_discount: 30 }));
+    expect(n.rawAmounts).toMatchObject({ total_price: "[text]", shipping_fee: "[object]", cod: "[object]", partner_fee: "-12.5", prepaid: "[boolean]", total_discount: "30", money_to_collect: null });
+    expect(JSON.stringify(n.rawAmounts)).not.toContain("MARKER_");
+    expect(norm(order({ id: "2", total_price: "1.2.3" })).rawAmounts.total_price).toBe("[text]");
+    expect(norm(order({ id: "3", total_price: "--1" })).rawAmounts.total_price).toBe("[text]");
+  });
+
+  it("fix 6: Retry-After is capped at 15 minutes", async () => {
+    expect((await failure(() => json({ success: false }, 429, { "Retry-After": "86400" }))).retryAfterMs).toBe(15 * 60 * 1000);
+    expect((await failure(() => json({ success: false }, 429, { "Retry-After": new Date(Date.now() + 86_400_000).toUTCString() }))).retryAfterMs).toBe(15 * 60 * 1000);
+  });
 });
 
 describe("sales attribution: the simulated shop", () => {
@@ -399,5 +447,33 @@ describe("sales attribution: the simulated shop", () => {
     // ids survive the shop's storage exactly
     await sys((tx) => SimShop.put(tx, connectionId, order({ id: BIG_ID, ad_id: "120210000000000011" })));
     expect((await sys((tx) => new SimPosAdapter(tx, connectionId).getOrder(BIG_ID)))?.id).toBe(BIG_ID);
+  });
+
+  it("fix 2: a fault added after a rolled-back read is a new fault, never one already spent", async () => {
+    await sys((tx) => SimShop.clearFaults(tx, connectionId));
+    const all = { basis: "updated_at" as const, from: new Date("2026-12-01T00:00:00Z"), to: new Date("2026-12-09T00:00:00Z"), page: 1, pageSize: 2 };
+    await expect(
+      sys(async (tx) => {
+        await SimShop.fault(tx, connectionId, { type: "rate_limit", times: 1 });
+        await new SimPosAdapter(tx, connectionId).listOrders(all);
+      }),
+    ).rejects.toMatchObject({ kind: "rate" });
+    await expect(
+      sys(async (tx) => {
+        await SimShop.fault(tx, connectionId, { type: "rate_limit", times: 1 });
+        await new SimPosAdapter(tx, connectionId).listOrders(all);
+      }),
+    ).rejects.toMatchObject({ kind: "rate" });
+    // spent once, then gone
+    expect((await sys((tx) => new SimPosAdapter(tx, connectionId).listOrders(all))).orders).toHaveLength(2);
+  });
+
+  it("fix 4: a failing afterCall hook never changes the simulated shop's error or result", async () => {
+    const hooks = { afterCall: async () => { throw new Error("hook down"); } };
+    const all = { basis: "updated_at" as const, from: new Date("2026-12-01T00:00:00Z"), to: new Date("2026-12-09T00:00:00Z"), page: 1, pageSize: 2 };
+    await sys((tx) => SimShop.fault(tx, connectionId, { type: "rate_limit", times: 1, retryAfterS: 86_400 }));
+    await expect(sys((tx) => new SimPosAdapter(tx, connectionId, hooks).listOrders(all))).rejects.toMatchObject({ kind: "rate", retryAfterMs: 15 * 60 * 1000 });
+    expect((await sys((tx) => new SimPosAdapter(tx, connectionId, hooks).listOrders(all))).orders).toHaveLength(2);
+    expect(await sys((tx) => new SimPosAdapter(tx, connectionId, hooks).getOrder("1"))).toMatchObject({ id: "1" });
   });
 });

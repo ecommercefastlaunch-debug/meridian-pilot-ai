@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { withSystem, type Db } from "@/lib/db";
+import { log } from "@/lib/log";
 import { PosApiError, type PosAdapter, type PosHooks, type PosListPage, type PosListQuery, type PosShopInfo, type RawOrder } from "@/pos/types";
 import { parseLossless, parsePosTime } from "@/pos/pancake/normalize";
 
@@ -25,7 +26,8 @@ const ENDPOINT: Record<Call, string> = {
   detail: "GET /shops/{shop}/orders/{order}",
 };
 type StoredOrder = { json: string; listOmits: string[]; seq: number };
-type StoredFault = SimFault & { seq: number };
+/** `uid` is the fault's identity (usage rows point at it); `seq` only orders faults and may repeat after a rollback. */
+type StoredFault = SimFault & { seq: number; uid: string };
 
 async function nextSeq(db: Db, connectionId: string, kind: string): Promise<number> {
   const [r] = await db<{ n: number }[]>`select coalesce(max((data->>'seq')::int), 0) + 1 as n from pos_sim_state where connection_id = ${connectionId} and kind = ${kind}`;
@@ -60,7 +62,8 @@ export const SimShop = {
   },
   async fault(db: Db, connectionId: string, f: SimFault): Promise<void> {
     const seq = await nextSeq(db, connectionId, "fault");
-    if (!(await putState(db, connectionId, "fault", String(seq), { ...f, seq }))) throw new Error(NO_CONNECTION);
+    const uid = randomUUID();
+    if (!(await putState(db, connectionId, "fault", uid, { ...f, seq, uid }))) throw new Error(NO_CONNECTION);
   },
   async clearFaults(db: Db, connectionId: string): Promise<void> {
     await db`delete from pos_sim_state where connection_id = ${connectionId} and kind in ('fault', 'fault_used')`;
@@ -74,20 +77,25 @@ export class SimPosAdapter implements PosAdapter {
     private readonly hooks?: PosHooks,
   ) {}
 
+  /** As in the live client, the hook never changes the call's outcome: its failure is logged by class only. */
   private async after(call: Call, status: number): Promise<void> {
-    await this.hooks?.afterCall?.(ENDPOINT[call], status);
+    try {
+      await this.hooks?.afterCall?.(ENDPOINT[call], status);
+    } catch (err) {
+      log.warn("pos afterCall hook failed", { errorClass: err instanceof Error ? err.name : typeof err, endpoint: ENDPOINT[call] });
+    }
   }
 
   /** The faults still armed, oldest first: a counted fault is spent once it has fired `times` times. */
   private async faults(): Promise<StoredFault[]> {
     const rows = await this.db<{ data: StoredFault; used: number }[]>`
-      select f.data, (select count(*) from pos_sim_state u where u.connection_id = f.connection_id and u.kind = 'fault_used' and u.data->>'seq' = f.key)::int as used
+      select f.data, (select count(*) from pos_sim_state u where u.connection_id = f.connection_id and u.kind = 'fault_used' and u.data->>'fault' = f.key)::int as used
       from pos_sim_state f where f.connection_id = ${this.connectionId} and f.kind = 'fault'`;
     return rows
       .filter((r) => !("times" in r.data) || Number(r.used) < r.data.times)
       .filter((r) => r.data.type !== "page_shift" || Number(r.used) === 0)
       .map((r) => r.data)
-      .sort((a, b) => a.seq - b.seq);
+      .sort((a, b) => a.seq - b.seq || a.uid.localeCompare(b.uid));
   }
 
   /**
@@ -103,7 +111,7 @@ export class SimPosAdapter implements PosAdapter {
   private async spend(f: StoredFault): Promise<void> {
     await this.inShop(async (db) => {
       const rows = await db`insert into pos_sim_state (brand_id, connection_id, kind, key, data)
-        select brand_id, id, 'fault_used', ${`${f.seq}:${randomUUID()}`}, ${db.json({ seq: String(f.seq) } as never)} from pos_connections where id = ${this.connectionId}
+        select brand_id, id, 'fault_used', ${randomUUID()}, ${db.json({ fault: f.uid } as never)} from pos_connections where id = ${this.connectionId}
         returning key`;
       return rows.length > 0;
     });
@@ -115,7 +123,7 @@ export class SimPosAdapter implements PosAdapter {
       let err: PosApiError | null = null;
       const endpoint = ENDPOINT[call];
       if (f.type === "forbidden") err = new PosApiError({ status: 403, errorCode: f.code, endpoint, kind: f.code === 105 ? "auth" : "ip" });
-      else if (f.type === "rate_limit") err = new PosApiError({ status: 429, endpoint, kind: "rate", retryAfterMs: Math.max(1000, (f.retryAfterS ?? 1) * 1000) });
+      else if (f.type === "rate_limit") err = new PosApiError({ status: 429, endpoint, kind: "rate", retryAfterMs: Math.min(15 * 60 * 1000, Math.max(1000, (f.retryAfterS ?? 1) * 1000)) });
       else if (f.type === "server_error" && (f.atPage === undefined || (call === "list" && f.atPage === page))) err = new PosApiError({ status: 500, endpoint, kind: "server" });
       else if (f.type === "locked") err = new PosApiError({ status: 403, errorCode: 109, endpoint, kind: "locked" });
       if (err) {
@@ -144,7 +152,8 @@ export class SimPosAdapter implements PosAdapter {
     const faults = await this.faults();
     for (const f of faults)
       if (f.type === "page_shift" && f.atPage === q.page) {
-        // the order arrives while the caller is paging: it is in the shop from this read on
+        // the order arrives while the caller is paging: it is in the shop from this read on. The caller must not hold
+        // (have written, uncommitted) the same order row: the upsert on the shop's own connection would wait for it.
         await this.spend(f);
         await this.inShop(async (db) => (await putOrder(db, this.connectionId, f.insert, [])) > 0);
       }
