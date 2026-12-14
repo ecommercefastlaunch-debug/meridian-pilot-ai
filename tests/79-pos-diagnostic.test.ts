@@ -451,16 +451,24 @@ describe("sales attribution: the 30-order diagnostic", () => {
       await put(cid, order({ id: "9408000000000001", display_id: "09171234567", shop_id: "900408", link: LINK }));
       await put(cid, order({ id: "9408000000000002", display_id: "+639171234567", shop_id: "900408", link: LINK }));
       await put(cid, order({ id: "9408000000000003", display_id: "96003", shop_id: "900408", order_currency: "MARKER_NOTE", link: LINK }));
+      // T10-R2: long plain order numbers are order numbers; only the Philippine mobile forms are phone-shaped
+      await put(cid, order({ id: "9408000000000004", display_id: "639171234567", shop_id: "900408", link: LINK }));
+      await put(cid, order({ id: "9408000000000005", display_id: "1234567890", shop_id: "900408", link: LINK }));
+      await put(cid, order({ id: "9408000000000006", display_id: "123456789012", shop_id: "900408", link: LINK }));
       const r = await runDiagnose(cid, NOW);
       const report = (await runRow(r.runId)).report;
       const text = JSON.stringify(report);
       expect(text).not.toContain("9171234567");
       expect(text).not.toContain("MARKER_");
-      expect(report.money.currencies).toEqual({ PHP: 2, "(unknown)": 1 });
+      expect(report.money.currencies).toEqual({ PHP: 5, "(unknown)": 1 });
+      expect(report.classes.missing_id.orders).toEqual(expect.arrayContaining(["1234567890", "123456789012"]));
+      expect(report.classes.missing_id.orders.filter((o) => o === "(no order number)")).toHaveLength(3);
       expect(report.money.unknownCurrency).toBe(1);
       // a typed order number shaped like a phone number is not kept either
-      const m = await runDiagnose(cid, NOW, { kind: "manual", refs: ["0917 123 4567", "96003"] });
-      expect(JSON.stringify((await runRow(m.runId)).report)).not.toMatch(/0917|4567/);
+      const m = await runDiagnose(cid, NOW, { kind: "manual", refs: ["0917 123 4567", "0917-123-4567", "09171234567", "96003", "1234567890"] });
+      const typed = (await runRow(m.runId)).report;
+      expect(JSON.stringify(typed)).not.toMatch(/0917|639171/);
+      expect(typed.sampleSize).toBe(2);
     });
 
     it("a provider failure in the middle of the sample writes nothing", async () => {

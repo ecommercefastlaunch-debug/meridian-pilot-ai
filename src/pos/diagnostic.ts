@@ -111,11 +111,14 @@ const CURRENCY = /^(?:[A-Z]{3}|PHP100|VND100)$/;
 const NO_REF = "(no order number)";
 const MANILA_TIME = new Intl.DateTimeFormat("en-US", { timeZone: "Asia/Manila", month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
 
+/** A Philippine mobile number written as plain digits: 09 + 9 digits, 639 + 9 digits, or +639 + 9 digits. */
+const PH_MOBILE = /^(?:09|\+?639)\d{9}$/;
 /**
- * An order number fit to keep: order-number characters only, and nothing the untrusted-text cleaner would remove (so a number
- * shaped like a phone number, such as 09171234567 or +639171234567, is never stored).
+ * An order number fit to keep (ruling T10-R2): order-number characters only, never a Philippine mobile form, and, unless it
+ * is plain digits, nothing the untrusted-text cleaner would remove (a number with phone-style separators, such as
+ * 0917-123-4567). Plain digit strings of any other shape (1234567890, 123456789012) are order numbers and are kept.
  */
-const refOk = (s: string) => REF.test(s) && untrustedText(s, 64) === s;
+const refOk = (s: string) => REF.test(s) && !PH_MOBILE.test(s) && (/^[0-9]+$/.test(s) || untrustedText(s, 64) === s);
 const refText = (v: unknown): string | null => {
   const s = typeof v === "string" ? v : typeof v === "number" && Number.isSafeInteger(v) ? String(v) : null;
   return s !== null && refOk(s) ? s : null;
