@@ -315,6 +315,7 @@ async function syncReturnValue(
   only?: string,
 ): Promise<string[]> {
   const moved: string[] = [];
+  current = [...new Set(current)];
   const isReturn = ret.order_kind === "return" && ret.stage !== "canceled" && ret.stage !== "removed" && current.length === 1;
   if (only === undefined) {
     const gone = stored.filter((x) => !current.includes(x));
@@ -335,7 +336,7 @@ async function syncReturnValue(
     const key = `ret:${ret.order_external_id}`;
     const before = await tx<{ amount_minor: bigint }[]>`select amount_minor from pos_order_adjustments where order_id = ${orig.id} and event_key = ${key}`;
     let changed = false;
-    const readable = ret.money_state === "ok" && ret.merchandise_minor !== null && ret.currency !== null && ret.currency === orig.currency;
+    const readable = ret.money_state === "ok" && ret.merchandise_minor !== null && ret.merchandise_minor > 0n && ret.currency !== null && ret.currency === orig.currency;
     if (isReturn && current.includes(ext) && readable) {
       const amount = -ret.merchandise_minor!;
       if (!before.length || before[0].amount_minor !== amount) {
@@ -454,12 +455,9 @@ export async function applyOrderSnapshot(
 
   // collected: COD (or a deposit) once 16 is reached; prepaid once delivered or collected; never for a return, exchange or
   // replacement. 16 with an unknown payment kind or unreadable money is "collected, amount pending": no amount, never zero.
-  // The row's collected amount is always what one clean read of this snapshot gives. A recorded collection row is kept
-  // (one per order, dated by the stage its own key names) unless the order stops being a sale: then it is removed, so no
-  // reader can count it.
-  if (kind !== "sale") await tx`delete from pos_order_adjustments where order_id = ${orderId} and kind = 'collection'`;
-  const existingCollection = kind !== "sale" ? undefined : (await tx<{ id: string; event_key: string; amount_minor: bigint; basis: string }[]>`
-    select id, event_key, amount_minor, basis from pos_order_adjustments where order_id = ${orderId} and kind = 'collection'`)[0];
+  // What stays once seen is the evidence that the order reached collection (its status event and stage time), never the
+  // money: the collected amount and the `collection` adjustment are always exactly what one clean read of this snapshot
+  // gives. Unknown again: the adjustment is removed; known again: it is written again, one row, under the same key.
   const deliveredOrCollected = [times.delivered, times.collected].filter((t) => t !== undefined).sort((x, y) => x.at.getTime() - y.at.getTime())[0];
   const collectEvent = kind !== "sale" ? undefined
     : m.paymentKind === "cod" || m.paymentKind === "mixed" ? times.collected
@@ -467,21 +465,14 @@ export async function applyOrderSnapshot(
     : undefined;
   const pending = kind === "sale" && !collectEvent && times.collected !== undefined && m.paymentKind === "unknown";
   const collectedMinor = collectEvent && m.moneyState === "ok" ? a.merchandise : null;
-  const recordedCode = existingCollection ? Number(existingCollection.event_key.split(":")[1]) : null;
-  const dating = collectEvent ?? (recordedCode !== null && Number.isSafeInteger(recordedCode) ? times[stageOf(recordedCode)] : undefined);
-  const colKey = dating ? `col:${dating.code}:${dating.basis === "provider" ? dating.at.toISOString() : "obs"}` : null;
-  if (!existingCollection) {
-    if (collectEvent && collectedMinor !== null && m.currency !== null)
-      await tx`insert into pos_order_adjustments (order_id, brand_id, kind, amount_minor, currency, occurred_at, basis, event_key)
-        values (${orderId}, ${brand.brandId}, 'collection', ${collectedMinor}, ${m.currency}, ${collectEvent.at}, ${collectEvent.basis}, ${colKey!})
-        on conflict (order_id, event_key) do nothing`;
-  } else {
-    // one collection per order: a corrected amount, or the provider's own time replacing the observed one
-    if (collectedMinor !== null && m.currency !== null && existingCollection.amount_minor !== collectedMinor)
-      await tx`update pos_order_adjustments set amount_minor = ${collectedMinor}, currency = ${m.currency} where id = ${existingCollection.id}`;
-    if (dating && colKey && existingCollection.basis === "observed" && dating.basis === "provider")
-      await tx`update pos_order_adjustments set event_key = ${colKey}, occurred_at = ${dating.at}, basis = 'provider' where id = ${existingCollection.id}`;
-  }
+  if (collectEvent && collectedMinor !== null && collectedMinor !== 0n && m.currency !== null) {
+    const key = `col:${collectEvent.code}:${collectEvent.basis === "provider" ? collectEvent.at.toISOString() : "obs"}`;
+    await tx`delete from pos_order_adjustments where order_id = ${orderId} and kind = 'collection' and event_key <> ${key}`;
+    await tx`insert into pos_order_adjustments (order_id, brand_id, kind, amount_minor, currency, occurred_at, basis, event_key)
+      values (${orderId}, ${brand.brandId}, 'collection', ${collectedMinor}, ${m.currency}, ${collectEvent.at}, ${collectEvent.basis}, ${key})
+      on conflict (order_id, event_key) do update set kind = 'collection', amount_minor = excluded.amount_minor, currency = excluded.currency,
+        occurred_at = excluded.occurred_at, basis = excluded.basis`;
+  } else await tx`delete from pos_order_adjustments where order_id = ${orderId} and kind = 'collection'`;
 
   // refunds, each once by its provider id: `refund` when it takes what is kept to zero, else `partial_refund`. A refund
   // lowers retained value by at most what is still kept (collected merchandise less earlier refunds and returns); the rest
@@ -493,16 +484,20 @@ export async function applyOrderSnapshot(
     let running = baseValue === null ? null : retainedMinor(baseValue, adj.map((x) => ({ kind: x.kind, amountMinor: x.amount_minor })));
     for (const r of m.refunds) {
       const key = `rf:${r.id}`;
-      if (keys.has(key)) continue;
+      if (keys.has(key) || keys.has(`${key}:excess`)) continue;
       const part = running === null || r.amount <= running ? r.amount : running;
       const excess = r.amount - part;
       const after = running === null ? null : running - part;
       const refundKind = after === null || after <= 0n ? "refund" : "partial_refund";
       const at = r.at ?? now;
       const basis = r.at ? "provider" : "observed";
-      await tx`insert into pos_order_adjustments (order_id, brand_id, kind, amount_minor, currency, occurred_at, basis, event_key)
-        values (${orderId}, ${brand.brandId}, ${refundKind}, ${-part}, ${m.currency}, ${at}, ${basis}, ${key})
-        on conflict (order_id, event_key) do nothing`;
+      // no zero-amount row: a refund that finds nothing left to lower is all excess
+      if (part > 0n)
+        await tx`insert into pos_order_adjustments (order_id, brand_id, kind, amount_minor, currency, occurred_at, basis, event_key)
+          values (${orderId}, ${brand.brandId}, ${refundKind}, ${-part}, ${m.currency}, ${at}, ${basis}, ${key})
+          on conflict (order_id, event_key) do nothing`;
+      // rows keyed `rf:<id>:excess` are refund cash paid beyond what was still kept (typically the shipping refunded with
+      // the order); they are not a courier or shipping cost, and never in retained value
       if (excess > 0n)
         await tx`insert into pos_order_adjustments (order_id, brand_id, kind, amount_minor, currency, occurred_at, basis, event_key)
           values (${orderId}, ${brand.brandId}, 'shipping_deduction', ${-excess}, ${m.currency}, ${at}, ${basis}, ${`${key}:excess`})
@@ -516,7 +511,8 @@ export async function applyOrderSnapshot(
   // (dated when first seen; a newer read with another fee corrects the amount, so the newest snapshot's fee stands)
   if (a.courierFee !== null && m.currency !== null) {
     const [fee] = await tx<{ id: string; amount_minor: bigint }[]>`select id, amount_minor from pos_order_adjustments where order_id = ${orderId} and event_key = 'fee:partner'`;
-    if (fee && fee.amount_minor !== -a.courierFee)
+    if (fee && a.courierFee === 0n) await tx`delete from pos_order_adjustments where id = ${fee.id}`;
+    else if (fee && fee.amount_minor !== -a.courierFee)
       await tx`update pos_order_adjustments set amount_minor = ${-a.courierFee}, currency = ${m.currency} where id = ${fee.id}`;
     else if (!fee && a.courierFee > 0n)
       await tx`insert into pos_order_adjustments (order_id, brand_id, kind, amount_minor, currency, occurred_at, basis, event_key)
@@ -538,7 +534,7 @@ export async function applyOrderSnapshot(
   // this order as a return: its value on the order it points to (the stored links stand in when the snapshot carries none)
   const stored = (await tx<{ related_external_id: string }[]>`
     select related_external_id from pos_order_links where order_id = ${orderId} and kind = 'return_of'`).map((l) => l.related_external_id);
-  const current = carried(F.related) ? n.relatedExternalIds : stored;
+  const current = carried(F.related) ? [...new Set(n.relatedExternalIds)] : stored;
   const self = (await readRow(tx, conn.id, n.externalId))!;
   const originalsMoved = current.length + stored.length > 0 ? await syncReturnValue(tx, conn, self, current, stored, now) : [];
   // this order as an original: returns that arrived before it. Only this order's own link is settled here, under the lock

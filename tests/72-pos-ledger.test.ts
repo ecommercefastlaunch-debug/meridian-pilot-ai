@@ -264,22 +264,43 @@ describe("sales attribution: the order ledger", () => {
     expect(await eventKeys("510")).toEqual(["obs:16:2026-12-05T03:00:00.000Z", "st:2:2026-12-03T03:00:00.000Z"]);
   });
 
-  it("a recorded collection is never taken back by a later read, and stays one row", async () => {
+  it("what stays of a collection is the evidence that it happened; its money always equals one clean read of the latest snapshot", async () => {
+    const h16 = [{ status: 16, updated_at: "2026-12-03T03:00:00" }];
+    const cols = (r: Row) => [r.payment_kind, r.money_state, r.collected_minor, r.retained_minor, r.collection_basis, r.stage, r.collected_at, r.collected_at_basis, r.refunded_minor];
+    /** The order's row and its adjustments (kinds, keys, amounts) against the same snapshot applied once to a fresh order. */
+    const asClean = async (id: string, cleanId: string, snap: Record<string, unknown>, t: Date) => {
+      await apply(ctxA, order({ ...snap, id: cleanId }), t);
+      const [o] = await orderRow(id);
+      const [c] = await orderRow(cleanId);
+      expect(cols(o)).toEqual(cols(c));
+      expect(await adjustmentKeys(id)).toEqual(await adjustmentKeys(cleanId));
+      expect(await eventKeys(id)).toEqual(await eventKeys(cleanId));
+      return o;
+    };
     const base = { id: "513", cod: 1200, total_price: 1200, status: 16 };
     await apply(ctxA, order({ ...base, updated_at: "2026-12-03T03:00:00" }), D(3));
+    expect((await adjustmentKeys("513")).map((x) => x.event_key)).toEqual(["col:16:obs"]);
     // a later read shows a prepaid amount the shop's contract has not verified: the payment kind becomes unknown
-    await apply(ctxA, order({ ...base, prepaid: 100, updated_at: "2026-12-04T03:00:00", status_history: [{ status: 16, updated_at: "2026-12-03T03:00:00" }] }), D(4));
-    const [o] = await orderRow("513");
-    // the row reads as one clean read of the latest snapshot would: 16 with an unknown payment kind is "collected, amount pending"
-    expect([o.payment_kind, o.collected_minor, o.retained_minor, o.collection_basis]).toEqual(["unknown", null, null, "status"]);
-    await apply(ctxA, order({ ...base, id: "515", prepaid: 100, updated_at: "2026-12-04T03:00:00", status_history: [{ status: 16, updated_at: "2026-12-03T03:00:00" }] }), D(4));
-    const [clean] = await orderRow("515");
-    const cols = (r: Row) => [r.payment_kind, r.collected_minor, r.retained_minor, r.collection_basis, r.stage, r.collected_at, r.refunded_minor];
-    expect(cols(o)).toEqual(cols(clean));
-    // the provider's own time replaces the observed one: still one collection, one status event for 16
-    expect(await adjustmentKeys("513")).toEqual([{ event_key: "col:16:2026-12-03T03:00:00.000Z", kind: "collection", amount_minor: 120000n }]);
+    const unknownKind = { ...base, prepaid: 100, updated_at: "2026-12-04T03:00:00", status_history: h16 };
+    await apply(ctxA, order(unknownKind), D(4));
+    let o = await asClean("513", "515", unknownKind, D(4));
+    // "collected, amount pending": the 16 event and its time stay, no collection money does
+    expect([o.payment_kind, o.collected_minor, o.retained_minor, o.collection_basis, o.collected_at, o.collected_at_basis])
+      .toEqual(["unknown", null, null, "status", new Date("2026-12-03T03:00:00Z"), "provider"]);
+    expect(await adjustmentKeys("513")).toEqual([]);
     expect(await eventKeys("513")).toEqual(["st:16:2026-12-03T03:00:00.000Z"]);
-    expect([o.collected_at, o.collected_at_basis]).toEqual([new Date("2026-12-03T03:00:00Z"), "provider"]);
+    // the money is known again (the prepaid amount reads 0: an omitted field would keep the stored 100): the collection is
+    // written again, one row, the same key a clean read gives
+    const knownAgain = { ...base, prepaid: 0, updated_at: "2026-12-05T03:00:00", status_history: h16 };
+    await apply(ctxA, order(knownAgain), D(5));
+    o = await asClean("513", "518", knownAgain, D(5));
+    expect(await adjustmentKeys("513")).toEqual([{ event_key: "col:16:2026-12-03T03:00:00.000Z", kind: "collection", amount_minor: 120000n }]);
+    // money that becomes unreadable at 16 removes the collection money the same way
+    await apply(ctxA, order({ id: "519", cod: 1200, total_price: 1200, status: 16, updated_at: "2026-12-03T03:00:00", status_history: h16 }), D(3));
+    const unreadable = { id: "519", cod: 1200, total_price: "12.5", status: 16, updated_at: "2026-12-04T03:00:00", status_history: h16 };
+    await apply(ctxA, order(unreadable), D(4));
+    o = await asClean("519", "523", unreadable, D(4));
+    expect([o.money_state, o.collected_minor, o.collection_basis, await adjustmentKeys("519")]).toEqual(["bad_amount", null, "status", []]);
   });
 
   it("an amount that cannot be read is pending, never zero", async () => {
@@ -420,6 +441,32 @@ describe("sales attribution: the order ledger", () => {
     await apply(ctxA, order({ id: "709", total_price: 400, order_returned_ids: ["609"], status: 0 }), D(6));
     [o] = await orderRow("609");
     expect([o.retained_minor, isKept(keptInput(o))]).toEqual([80000n, true]);
+  });
+
+  it("a related id named twice is one link, and the return still lowers its original once", async () => {
+    await apply(ctxA, order({ id: "611", cod: 1200, total_price: 1200, status: 16, status_history: [{ status: 16, updated_at: "2026-12-04T03:00:00" }] }), D(4));
+    await apply(ctxA, order({ id: "711", total_price: 400, order_returned_ids: ["611", "611"], status: 0 }), D(6));
+    const [o] = await orderRow("611");
+    expect([o.retained_minor, isKept(keptInput(o))]).toEqual([80000n, true]);
+    expect(await db()`select count(*)::int as n from pos_order_links l join pos_orders r on r.id = l.order_id where r.connection_id = ${ctxA.id} and r.order_external_id = '711'`).toEqual([{ n: 1 }]);
+  });
+
+  it("no adjustment row ever has a zero amount", async () => {
+    const base = { id: "533", shop_id: SHOP_PREPAID, total_price: 1299, prepaid: 1299, status: 3, status_history: [{ status: 3, updated_at: "2026-12-03T03:00:00" }] };
+    await apply(ctxPre, order({ ...base, updated_at: "2026-12-04T03:00:00", refunds: [{ id: "r1", amount: 1299 }] }), D(4));
+    // a second refund once nothing is kept: all of it is refund cash beyond what was kept, and no zero refund row
+    await apply(ctxPre, order({ ...base, updated_at: "2026-12-05T03:00:00", refunds: [{ id: "r1", amount: 1299 }, { id: "r2", amount: 100 }] }), D(5));
+    await apply(ctxPre, order({ ...base, updated_at: "2026-12-06T03:00:00", refunds: [{ id: "r1", amount: 1299 }, { id: "r2", amount: 100 }] }), D(6));
+    expect((await adjustmentKeys("533", ctxPre)).map((a) => [a.event_key, a.kind, a.amount_minor])).toEqual([
+      ["col:3:2026-12-03T03:00:00.000Z", "collection", 129900n], ["rf:r1", "refund", -129900n], ["rf:r2:excess", "shipping_deduction", -10000n],
+    ]);
+    const [o] = await orderRow("533", ctxPre);
+    expect([o.retained_minor, o.refunded_minor]).toEqual([0n, 139900n]);
+    // a courier fee that drops to zero leaves no row
+    await apply(ctxA, order({ id: "534", cod: 1200, total_price: 1200, partner_fee: 85, status: 2, updated_at: "2026-12-03T03:00:00" }), D(3));
+    await apply(ctxA, order({ id: "534", cod: 1200, total_price: 1200, partner_fee: 0, status: 2, updated_at: "2026-12-04T03:00:00" }), D(4));
+    expect([(await orderRow("534"))[0].courier_fee_minor, await adjustmentKeys("534")]).toEqual([0n, []]);
+    expect(await db()`select count(*)::int as n from pos_order_adjustments where amount_minor = 0`).toEqual([{ n: 0 }]);
   });
 
   it("a newer hint during a read keeps the order dirty", async () => {
