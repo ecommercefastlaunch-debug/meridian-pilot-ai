@@ -23,6 +23,7 @@ import { fillCovers, rescanRemembered } from "@/launch/batch";
 import { executeFolderBatch } from "@/launch/publish";
 import { importFile, scanBatch, type FoundFile } from "@/launch/sources";
 import { enqueue, NonRetryableError, type JobRow } from "../queue";
+import { POS_HANDLERS } from "@/pos/jobs";
 
 export type Handler = (job: JobRow, factory?: AdapterFactory) => Promise<unknown>;
 
@@ -151,6 +152,7 @@ export const HANDLERS: Record<string, Handler> = {
   rules_evaluate: retired,
   media_buyer_review: retired,
   routine_run: retired,
+  ...POS_HANDLERS,
 };
 
 async function driveSettled<T>(fn: () => Promise<T>): Promise<T> {

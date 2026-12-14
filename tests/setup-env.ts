@@ -14,9 +14,11 @@ process.env.CRM_WEBHOOK_SECRET = "test-crm-secret";
 process.env.CUSTOMER_HASH_SALT = "test-salt";
 process.env.TOKEN_ENCRYPTION_KEYS = `1:${Buffer.alloc(32, 7).toString("base64")}`;
 process.env.META_LIVE_ADAPTER = "forbidden";
+process.env.POS_LIVE_ADAPTER = "forbidden";
 
-// Nothing in the suite may reach Meta: block its hosts at the global fetch.
+// Nothing in the suite may reach Meta, Pancake POS or Webcake: block their hosts at the global fetch.
 const META_HOST = /(^|\.)(facebook\.com|fbcdn\.net|instagram\.com)$/;
+const POS_HOST = /(^|\.)(pages\.fm|pancake\.[a-z]{2,}(\.[a-z]{2})?|webcake\.[a-z]{2,}(\.[a-z]{2})?)$/;
 const realFetch = globalThis.fetch;
 globalThis.fetch = ((input: RequestInfo | URL, init?: RequestInit) => {
   const raw = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
@@ -27,5 +29,6 @@ globalThis.fetch = ((input: RequestInfo | URL, init?: RequestInit) => {
     // relative or malformed URL: not a Meta host
   }
   if (META_HOST.test(host)) return Promise.reject(new Error(`Outbound Meta traffic is blocked in tests: ${host}`));
+  if (POS_HOST.test(host)) return Promise.reject(new Error(`Outbound POS traffic is blocked in tests: ${host}`));
   return realFetch(input, init);
 }) as typeof fetch;
