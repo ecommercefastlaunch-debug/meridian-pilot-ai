@@ -43,7 +43,7 @@ create table if not exists pos_connections (
   status text not null default 'pending' check (status in ('pending', 'checking', 'active', 'needs_attention', 'paused', 'disconnected')),
   -- our own short code, never the provider's text
   status_code text check (status_code in ('key_refused', 'ip_not_allowed', 'permission_missing', 'locked', 'ids_not_as_documented', 'contract_violation', 'unreachable')),
-  shop_currency_raw text check (length(shop_currency_raw) <= 16),
+  shop_currency_raw text,
   backfill_cutoff_at timestamptz,
   watermark_at timestamptz,
   last_hint_at timestamptz,
@@ -93,7 +93,8 @@ create table if not exists pos_routes (
   state text not null check (state in ('disabled', 'provisional', 'verified')),
   ad_fields text[] not null default '{}',
   config_version int not null default 1,
-  verified_by uuid references users(id) on delete set null,
+  -- who verified it: 'user:<id>' or 'system:<component>' (the diagnostic verifies routes itself)
+  verified_by text,
   verified_at timestamptz,
   superseded_at timestamptz,
   created_at timestamptz not null default now()
@@ -105,9 +106,9 @@ create table if not exists pos_orders (
   id uuid primary key default gen_random_uuid(),
   brand_id uuid not null references brands(id) on delete cascade,
   connection_id uuid not null references pos_connections(id) on delete cascade,
-  order_external_id text not null check (length(order_external_id) <= 64),
-  display_ref text check (length(display_ref) <= 64),
-  system_ref text check (length(system_ref) <= 64),
+  order_external_id text not null,
+  display_ref text,
+  system_ref text,
   order_kind text not null default 'unknown' check (order_kind in ('sale', 'return', 'exchange', 'replacement', 'unknown')),
   status_code int,
   stage text not null default 'unknown' check (stage in ('placed', 'confirmed', 'shipped', 'delivered', 'collected', 'returning', 'partial_return', 'returned', 'canceled', 'removed', 'unknown')),
@@ -129,7 +130,7 @@ create table if not exists pos_orders (
   returned_at timestamptz,
   returned_at_basis text check (returned_at_basis in ('provider', 'observed')),
   currency text check (length(currency) <= 8),
-  currency_raw text check (length(currency_raw) <= 16),
+  currency_raw text,
   money_state text not null default 'ok' check (money_state in ('ok', 'unknown_currency', 'bad_amount', 'unconfirmed')),
   merchandise_minor bigint,
   discount_minor bigint,
@@ -148,18 +149,18 @@ create table if not exists pos_orders (
   normalizer_version int,
   -- evidence, as received (the first value; every value seen is in pos_order_evidence)
   route_key text not null default 'unknown' check (route_key in ('form', 'chat', 'manual', 'marketplace', 'unknown')),
-  ev_ad_id text check (length(ev_ad_id) <= 200),
-  ev_utm_source text check (length(ev_utm_source) <= 200),
-  ev_utm_medium text check (length(ev_utm_medium) <= 200),
-  ev_utm_campaign text check (length(ev_utm_campaign) <= 200),
-  ev_utm_term text check (length(ev_utm_term) <= 200),
-  ev_utm_content text check (length(ev_utm_content) <= 200),
-  ev_post_id text check (length(ev_post_id) <= 200),
-  ev_page_id text check (length(ev_page_id) <= 200),
+  ev_ad_id text,
+  ev_utm_source text,
+  ev_utm_medium text,
+  ev_utm_campaign text,
+  ev_utm_term text,
+  ev_utm_content text,
+  ev_post_id text,
+  ev_page_id text,
   ev_has_conversation boolean not null default false,
   ev_has_fbclid boolean not null default false,
-  ev_link_host text check (length(ev_link_host) <= 253),
-  ev_source_label text check (length(ev_source_label) <= 200),
+  ev_link_host text,
+  ev_source_label text,
   ev_tags text[] check (cardinality(ev_tags) <= 50),
   payload_sha256 text,
   fields_seen text[],
@@ -206,7 +207,7 @@ create table if not exists pos_order_links (
   order_id uuid not null references pos_orders(id) on delete cascade,
   brand_id uuid not null references brands(id) on delete cascade,
   related_order_id uuid references pos_orders(id) on delete cascade,
-  related_external_id text not null check (length(related_external_id) <= 64),
+  related_external_id text not null,
   kind text not null check (kind in ('return_of', 'exchange_of', 'replacement_of')),
   unique (order_id, kind, related_external_id)
 );
@@ -217,8 +218,8 @@ create table if not exists pos_order_evidence (
   id uuid primary key default gen_random_uuid(),
   order_id uuid not null references pos_orders(id) on delete cascade,
   brand_id uuid not null references brands(id) on delete cascade,
-  field text not null check (length(field) <= 40),
-  value text not null check (length(value) <= 200),
+  field text not null,
+  value text not null,
   source text not null check (source in ('list', 'detail')),
   seen_at timestamptz not null default now(),
   unique (order_id, field, value)
@@ -258,7 +259,7 @@ create table if not exists pos_order_xref (
   order_id uuid not null references pos_orders(id) on delete cascade,
   brand_id uuid not null references brands(id) on delete cascade,
   source text not null check (source in ('crm', 'webcake', 'meta')),
-  external_id text not null check (length(external_id) <= 200),
+  external_id text not null,
   unique (brand_id, source, external_id)
 );
 
@@ -286,7 +287,7 @@ create table if not exists pos_sync_intervals (
 -- The dirty set: a row is dirty while applied_seq < requested_seq.
 create table if not exists pos_order_refresh (
   connection_id uuid not null references pos_connections(id) on delete cascade,
-  order_external_id text not null check (length(order_external_id) <= 64),
+  order_external_id text not null,
   brand_id uuid not null references brands(id) on delete cascade,
   requested_seq bigint not null default 0,
   applied_seq bigint not null default 0,

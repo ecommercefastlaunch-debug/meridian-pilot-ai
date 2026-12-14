@@ -5,10 +5,14 @@
 -- To stop the feature without losing orders, switch the brand off instead.
 -- Order: roll back newest first: this file first, then 0017_down.sql (0018 belongs to another branch).
 begin;
+-- See every brand's rows: under forced row-level security a role without BYPASSRLS would otherwise count no order at all.
+select set_config('app.system', 'on', true);
 do $$
 declare held boolean := false;
 begin
   if to_regclass('public.pos_orders') is not null then
+    -- no order can be committed between this check and the drops below
+    execute 'lock table pos_orders in access exclusive mode';
     execute 'select exists (select 1 from pos_orders)' into held;
     if held then
       raise exception 'Imported orders exist; this rollback would delete them. Keep migration 0019.';

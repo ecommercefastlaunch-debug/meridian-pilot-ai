@@ -24,7 +24,8 @@ globalThis.fetch = ((input: RequestInfo | URL, init?: RequestInit) => {
   const raw = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
   let host = "";
   try {
-    host = new URL(raw).hostname.toLowerCase();
+    // a trailing dot ("pos.pages.fm.") names the same host: drop it before matching
+    host = new URL(raw).hostname.toLowerCase().replace(/\.$/, "");
   } catch {
     // relative or malformed URL: not a Meta host
   }
