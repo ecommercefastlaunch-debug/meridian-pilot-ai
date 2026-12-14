@@ -1031,7 +1031,8 @@ export function toCreativeInfo(accountId: string, c: Record<string, unknown>): C
     thumbnailUrl: (c.thumbnail_url as string | undefined) ?? null,
     media,
     isMultiAsset: media.length > 1,
-    urlTags: c.url_tags === undefined ? undefined : typeof c.url_tags === "string" ? c.url_tags : null,
+    // url_tags is always requested and Graph leaves an empty field out of its answer: no field means no tags (T4-R2)
+    urlTags: typeof c.url_tags === "string" ? c.url_tags : null,
   };
 }
 

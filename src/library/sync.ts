@@ -227,7 +227,7 @@ export async function storeCreatives(tx: Db, brandId: string, account: string, i
         object_story_id = excluded.object_story_id, effective_object_story_id = excluded.effective_object_story_id, meta_video_id = excluded.meta_video_id,
         image_hash = excluded.image_hash, thumbnail_url = coalesce(excluded.thumbnail_url, library_creatives.thumbnail_url), is_multi_asset = excluded.is_multi_asset,
         child_keys = excluded.child_keys, status = excluded.status, last_synced_at = now()`;
-    // '' = read and empty ("Not tracked"); null = Meta returned no such field ("Cannot be checked here")
+    // '' = read, no tags ("Not tracked"); NULL = not read (a row not re-read since 0019: "Cannot be checked here")
     if (keepTags) await tx`update library_creatives set url_tags = ${c.urlTags === undefined ? null : (c.urlTags ?? "")} where ad_account_meta_id = ${account} and creative_meta_id = ${c.metaId}`;
     // ads already stored for this creative follow it to its (possibly new) row
     await tx`update library_ads set asset_id = ${assetId} where ad_account_meta_id = ${account} and creative_meta_id = ${c.metaId} and asset_id <> ${assetId}`;

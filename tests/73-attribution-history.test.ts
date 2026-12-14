@@ -4,10 +4,11 @@ import { countingFactory, handEdit, setNow } from "./cycle-helpers";
 import { ADSET_A, ADSET_B, AD_A, AD_B, CAMPAIGN_1, enableAttribution, seedAd, without0019 } from "./pos-helpers";
 import type { DemoIds } from "@/demo/seed";
 import type { CreativeInfo } from "@/meta/types";
-import { stableStringify } from "@/lib/crypto";
+import { hashObject, stableStringify } from "@/lib/crypto";
 import { syncStructure } from "@/domain/sync";
 import { startLibrarySync, storeCreatives } from "@/library/sync";
-import { audienceAt, audienceOf, creativeAt, knownAd, snapshotHistory } from "@/attribution/history";
+import { AUDIENCE_NORMALISER_VERSION, audienceAt, audienceOf, creativeAt, knownAd, recordAudience, snapshotHistory } from "@/attribution/history";
+import { toCreativeInfo } from "@/meta/graph-adapter";
 import { auditTags, runTagAudit, TAG_LABEL, type TagState } from "@/attribution/tag-audit";
 import { HANDLERS } from "@/jobs/handlers";
 import type { JobRow } from "@/jobs/queue";
@@ -33,10 +34,10 @@ vi.mock("@/attribution/history", async (importOriginal) => {
 });
 
 const ACCT = "act_demo_ph";
-const OTHER_ACCT = "act_900000000000001", RACE_ACCT = "act_900000000000002";
-const CR_1 = "120210000000000901", CR_2 = "120210000000000902", CR_VIDEO = "120210000000000903", CR_TAGGED_NAME = "Tagged creative (test)";
+const OTHER_ACCT = "act_900000000000001", RACE_ACCT = "act_900000000000002", CHANGE_ACCT = "act_900000000000003";
+const CR_1 = "120210000000000901", CR_2 = "120210000000000902", CR_3 = "120210000000000907", CR_VIDEO = "120210000000000903", CR_TAGGED_NAME = "Tagged creative (test)";
 const AD_LEGACY = "demo_ad_legacy";
-const AD_POST = "120210000000000044", AD_VIDEO = "120210000000000055", AD_RACE = "120210000000000066";
+const AD_POST = "120210000000000044", AD_VIDEO = "120210000000000055", AD_RACE = "120210000000000066", AD_CHANGE = "120210000000000077";
 const ADSET_RACE = "120210000000000103", ADSET_INT = "120210000000000111", ADSET_BROAD = "120210000000000112";
 const LIB_KINDS = ["library_sync", "library_history", "library_thumbs", "media_download"];
 const D = (iso: string) => new Date(iso);
@@ -110,6 +111,55 @@ describe("sales attribution: creative and audience history", () => {
     expect(open).toBe(1);
   });
 
+  it("a change is dated from Meta's own updated time when it falls inside the open row (T4-R4)", async () => {
+    const b = ids.brands.client;
+    await seedAd(b, CHANGE_ACCT, { ad: AD_CHANGE, adset: "120210000000000104", campaign: "120210000000000003", name: "Change (test)", creative: CR_1 });
+    const edit = (creative: string, updated: string) =>
+      db()`update meta_objects set creative_meta_id = ${creative}, meta_updated_time = ${D(updated)} where ad_account_meta_id = ${CHANGE_ACCT} and meta_id = ${AD_CHANGE}`;
+    const rows = () => db()<{ creative_meta_id: string; valid_from: Date; valid_to: Date | null; valid_from_basis: string }[]>`
+      select creative_meta_id, valid_from, valid_to, valid_from_basis from attr_ad_creative_history where ad_account_meta_id = ${CHANGE_ACCT} and ad_meta_id = ${AD_CHANGE} order by valid_from`;
+    await edit(CR_1, "2026-11-01T00:00:00Z");
+    expect(await sys((tx) => snapshotHistory(tx, b, D("2026-12-10T00:00:00Z")))).toEqual({ opened: 1, closed: 0 });
+
+    // changed in Ads Manager at 19:00; the snapshot sees it 5 hours later: an order at 22:00 is the NEW creative's
+    await edit(CR_2, "2026-12-10T19:00:00Z");
+    expect(await sys((tx) => snapshotHistory(tx, b, D("2026-12-11T00:00:00Z")))).toEqual({ opened: 1, closed: 1 });
+    expect(await sys((tx) => creativeAt(tx, b, CHANGE_ACCT, AD_CHANGE, D("2026-12-10T22:00:00Z")))).toMatchObject({ creativeMetaId: CR_2, basis: "unchanged_since" });
+    expect(await sys((tx) => creativeAt(tx, b, CHANGE_ACCT, AD_CHANGE, D("2026-12-10T18:00:00Z")))).toMatchObject({ creativeMetaId: CR_1 });
+
+    // an updated time later than now: dated from now
+    await edit(CR_3, "2026-12-13T00:00:00Z");
+    expect(await sys((tx) => snapshotHistory(tx, b, D("2026-12-12T00:00:00Z")))).toEqual({ opened: 1, closed: 1 });
+    // an updated time before the open row starts: dated from now
+    await edit(CR_1, "2026-12-11T12:00:00Z");
+    expect(await sys((tx) => snapshotHistory(tx, b, D("2026-12-14T00:00:00Z")))).toEqual({ opened: 1, closed: 1 });
+    expect((await rows()).map((r) => [r.creative_meta_id, r.valid_from.toISOString(), r.valid_to?.toISOString() ?? null, r.valid_from_basis])).toEqual([
+      [CR_1, "2026-11-01T00:00:00.000Z", "2026-12-10T19:00:00.000Z", "unchanged_since"],
+      [CR_2, "2026-12-10T19:00:00.000Z", "2026-12-12T00:00:00.000Z", "unchanged_since"],
+      [CR_3, "2026-12-12T00:00:00.000Z", "2026-12-14T00:00:00.000Z", "first_seen"],
+      [CR_1, "2026-12-14T00:00:00.000Z", null, "first_seen"],
+    ]);
+
+    // the same rule for an ad set's audience
+    const adset = "120210000000000105";
+    const t = (age: number) => ({ geo_locations: { countries: ["PH"] }, age_min: age, age_max: 55 });
+    const rec = (age: number, updated: string, now: string) => sys((tx) => recordAudience(tx, b, CHANGE_ACCT, adset, t(age), D(updated), D(now)));
+    await rec(21, "2026-11-01T00:00:00Z", "2026-12-10T00:00:00Z");
+    await rec(30, "2026-12-10T19:00:00Z", "2026-12-11T00:00:00Z");
+    expect(await sys((tx) => audienceAt(tx, b, CHANGE_ACCT, adset, D("2026-12-10T22:00:00Z")))).toEqual({ audienceKey: audienceOf(t(30)).key, audienceKind: "broad" });
+    expect(await sys((tx) => audienceAt(tx, b, CHANGE_ACCT, adset, D("2026-12-10T18:00:00Z")))).toEqual({ audienceKey: audienceOf(t(21)).key, audienceKind: "broad" });
+    await rec(35, "2026-12-13T00:00:00Z", "2026-12-12T00:00:00Z"); // later than now
+    await rec(40, "2026-12-11T12:00:00Z", "2026-12-14T00:00:00Z"); // before the open row starts
+    const aud = await db()<{ valid_from: Date; valid_to: Date | null }[]>`
+      select valid_from, valid_to from attr_adset_audience_history where ad_account_meta_id = ${CHANGE_ACCT} and adset_meta_id = ${adset} order by valid_from`;
+    expect(aud.map((r) => [r.valid_from.toISOString(), r.valid_to?.toISOString() ?? null])).toEqual([
+      ["2026-11-01T00:00:00.000Z", "2026-12-10T19:00:00.000Z"],
+      ["2026-12-10T19:00:00.000Z", "2026-12-12T00:00:00.000Z"],
+      ["2026-12-12T00:00:00.000Z", "2026-12-14T00:00:00.000Z"],
+      ["2026-12-14T00:00:00.000Z", null],
+    ]);
+  });
+
   it("two snapshot runs at once leave one open row", async () => {
     await seedAd(brand, RACE_ACCT, { ad: AD_RACE, adset: ADSET_RACE, campaign: "120210000000000002", name: "Race (test)", creative: CR_2 });
     const now = D("2026-12-04T00:00:00Z");
@@ -171,17 +221,34 @@ describe("sales attribution: creative and audience history", () => {
     expect(audienceOf({ ...geo, age_min: 30 }).key).not.toBe(audienceOf(geo).key);
   });
 
+  it("the audience key carries the normaliser's version", () => {
+    const geo = { geo_locations: { countries: ["PH"] }, age_min: 21, age_max: 55 };
+    const a = audienceOf(geo);
+    expect(audienceOf({ ...geo }).key).toBe(a.key);
+    expect(a.summary.v).toBe(AUDIENCE_NORMALISER_VERSION);
+    expect(a.key).toBe(hashObject(a.summary));
+    const { v: _v, ...unversioned } = a.summary;
+    expect(a.key).not.toBe(hashObject(unversioned));
+    expect(audienceOf(null).key).toBe(hashObject({ v: AUDIENCE_NORMALISER_VERSION, unknown: true }));
+  });
+
   it("a failing audience hook never fails the sync", async () => {
+    const stored = async () => (await db()<{ meta_updated_time: Date | null; last_synced_at: Date }[]>`select meta_updated_time, last_synced_at from meta_objects where meta_id = ${ADSET_INT}`)[0];
+    const before = await stored();
     await handEdit(ACCT, ADSET_INT, D("2026-12-06T00:00:00Z"), { targeting: { geo_locations: { countries: ["PH"] }, age_min: 30, age_max: 55 } });
+    const [{ updated }] = await db()<{ updated: string }[]>`select data->>'updated_time' as updated from demo_meta_state where meta_id = ${ADSET_INT} and kind = 'adset'`;
     hook.fail = true;
     try {
       await expect(syncStructure(brand, ACCT)).resolves.toMatchObject({ objects: expect.any(Number) });
     } finally {
       hook.fail = false;
     }
-    // the sync's own work stands; the audience history simply did not move
-    const [o] = await db()<{ meta_updated_time: Date | null }[]>`select meta_updated_time from meta_objects where meta_id = ${ADSET_INT}`;
-    expect(o.meta_updated_time).not.toBeNull();
+    // the page's own applySnapshot stands (the Dec 6 edit's updated time, synced on Dec 6); the audience history simply did not move
+    const after = await stored();
+    expect(after.meta_updated_time).toEqual(new Date(updated));
+    expect(after.meta_updated_time).not.toEqual(before.meta_updated_time);
+    expect(after.last_synced_at.getTime()).toBeGreaterThanOrEqual(D("2026-12-06T00:00:00Z").getTime());
+    expect(after.last_synced_at.getTime()).toBeGreaterThan(before.last_synced_at.getTime());
     expect((await audienceRows(ADSET_INT)).map((r) => r.audience_kind)).toEqual(["interest"]);
   });
 });
@@ -277,6 +344,13 @@ describe("sales attribution: tag audit (read only)", () => {
     expect(await HANDLERS.attr_tag_audit(job("attr_tag_audit", brand))).toMatchObject({ missing: expect.any(Number), unverifiable: expect.any(Number) });
     const [{ n: jobsAfter }] = await db()<{ n: number }[]>`select count(*)::int as n from jobs`;
     expect(jobsAfter).toBe(jobsBefore);
+  });
+
+  it("a Graph creative read without url_tags is \"Not tracked\" (T4-R2)", () => {
+    // url_tags is always requested; Graph leaves an empty field out of its answer
+    expect(toCreativeInfo("act_1", { id: "120210000000000906", name: "No tags" }).urlTags).toBeNull();
+    expect(toCreativeInfo("act_1", { id: "120210000000000906", name: "Tagged", url_tags: "utm_content={{ad.id}}" }).urlTags).toBe("utm_content={{ad.id}}");
+    expect(auditTags({ urlTags: toCreativeInfo("act_1", { id: "1", link_url: "https://shop.example/p" }).urlTags, linkUrl: "https://shop.example/p", adId: AD_A, otherAdIds: new Set() }).state).toBe("missing");
   });
 
   it("the library sync stores url_tags", async () => {

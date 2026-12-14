@@ -58,6 +58,12 @@ function placesOf(geo: Record<string, unknown>): Record<string, unknown> {
 
 const num = (v: unknown): number | undefined => (typeof v === "number" ? v : typeof v === "string" && v.trim() !== "" && !Number.isNaN(Number(v)) ? Number(v) : undefined);
 
+/**
+ * The version of `audienceOf`'s normalisation. It is part of every summary and so of every key: a later change to the
+ * normaliser bumps it, and a key made by another version is never mistaken for an audience change of the same version.
+ */
+export const AUDIENCE_NORMALISER_VERSION = 1;
+
 /** Meta names the lookalikes it makes "Lookalike (PH, 1%) - <source>"; the name is read here only to tell the kind, never kept. */
 const LOOKALIKE_NAME = /^lookalike\b/i;
 
@@ -69,7 +75,10 @@ const LOOKALIKE_NAME = /^lookalike\b/i;
  * else `custom` (whether a custom audience is retargeting is not in the targeting, so `retargeting` is never guessed here).
  */
 export function audienceOf(targeting: Record<string, unknown> | null): { key: string; kind: AudienceKind; summary: Record<string, unknown> } {
-  if (!targeting || typeof targeting !== "object" || Array.isArray(targeting)) return { key: hashObject(null), kind: "unknown", summary: {} };
+  if (!targeting || typeof targeting !== "object" || Array.isArray(targeting)) {
+    const summary = { v: AUDIENCE_NORMALISER_VERSION, unknown: true };
+    return { key: hashObject(summary), kind: "unknown", summary };
+  }
   const t = targeting;
   const geo = (t.geo_locations ?? {}) as Record<string, unknown>;
   const flex = Array.isArray(t.flexible_spec) ? t.flexible_spec.map(groupOf).filter((g): g is Record<string, string[]> => !!g) : [];
@@ -81,6 +90,7 @@ export function audienceOf(targeting: Record<string, unknown> | null): { key: st
   const customList = Array.isArray(t.custom_audiences) ? (t.custom_audiences as unknown[]) : [];
   const excludedGeo = placesOf((t.excluded_geo_locations ?? {}) as Record<string, unknown>);
   const summary: Record<string, unknown> = {
+    v: AUDIENCE_NORMALISER_VERSION,
     ...placesOf(geo),
     locationTypes: idsOf(geo.location_types),
     excludedPlaces: Object.keys(excludedGeo).length ? excludedGeo : undefined,
@@ -106,14 +116,26 @@ export function audienceOf(targeting: Record<string, unknown> | null): { key: st
   return { key: hashObject(summary), kind, summary };
 }
 
+type Start = { from: Date; basis: "unchanged_since" | "first_seen" };
+
 /** Where a first history row starts: Meta's own updated time when it is known (nothing changed since), else now. */
-function firstFrom(updatedTime: Date | null, now: Date): { from: Date; basis: "unchanged_since" | "first_seen" } {
+function firstFrom(updatedTime: Date | null, now: Date): Start {
   return updatedTime && updatedTime.getTime() <= now.getTime() ? { from: updatedTime, basis: "unchanged_since" } : { from: now, basis: "first_seen" };
 }
 
 /**
- * Records an ad set's audience as the structure sync read it. Unchanged: nothing. Changed: the open row is closed at `now` and
- * a new one opens from `now`. First seen: one row from Meta's `updated_time`. No targeting read: nothing (no evidence either way).
+ * When a change took effect (controller ruling T4-R4): at Meta's own updated time when it falls inside the open row
+ * (`openFrom < updatedTime <= now`), so orders between the real change and the snapshot (or a switched-off stretch) are
+ * credited to the new creative or audience; otherwise at `now`. The old row closes at the same instant.
+ */
+function changeAt(updatedTime: Date | null, openFrom: Date, now: Date): Start {
+  if (updatedTime && updatedTime.getTime() > openFrom.getTime() && updatedTime.getTime() <= now.getTime()) return { from: updatedTime, basis: "unchanged_since" };
+  return { from: now.getTime() < openFrom.getTime() ? openFrom : now, basis: "first_seen" };
+}
+
+/**
+ * Records an ad set's audience as the structure sync read it. Unchanged: nothing. Changed: the open row is closed and a new one
+ * opens at the ad set's `updated_time` when it falls inside the open row, else at `now` (`changeAt`). First seen: one row from Meta's `updated_time`. No targeting read: nothing (no evidence either way).
  */
 export async function recordAudience(tx: Db, brandId: string, account: string, adsetMetaId: string, targeting: Record<string, unknown> | null, updatedTime: Date | null, now: Date): Promise<void> {
   if (!targeting) return;
@@ -122,11 +144,10 @@ export async function recordAudience(tx: Db, brandId: string, account: string, a
     select id, audience_key, valid_from from attr_adset_audience_history
     where brand_id = ${brandId} and ad_account_meta_id = ${account} and adset_meta_id = ${adsetMetaId} and valid_to is null`;
   if (open?.audience_key === a.key) return;
-  let start = firstFrom(updatedTime, now);
+  const start = open ? changeAt(updatedTime, open.valid_from, now) : firstFrom(updatedTime, now);
   if (open) {
-    const closed = await tx`update attr_adset_audience_history set valid_to = greatest(${now}::timestamptz, valid_from) where id = ${open.id} and valid_to is null returning id`;
+    const closed = await tx`update attr_adset_audience_history set valid_to = ${start.from} where id = ${open.id} and valid_to is null returning id`;
     if (!closed.length) return; // another run moved it first
-    start = { from: now.getTime() < open.valid_from.getTime() ? open.valid_from : now, basis: "first_seen" };
   }
   await tx`insert into attr_adset_audience_history (brand_id, ad_account_meta_id, adset_meta_id, audience_key, audience_kind, summary, valid_from, valid_from_basis)
     values (${brandId}, ${account}, ${adsetMetaId}, ${a.key}, ${a.kind}, ${tx.json(a.summary as never)}, ${start.from}, ${start.basis})
@@ -137,7 +158,8 @@ export async function recordAudience(tx: Db, brandId: string, account: string, a
 
 /**
  * Compares each ad in the mirror with its open creative history row: none yet opens one (from Meta's `updated_time`, basis
- * `unchanged_since`, when known); a different creative closes the old row at `now` and opens a new one from `now`. An ad whose
+ * `unchanged_since`, when known); a different creative closes the old row and opens a new one at the ad's `meta_updated_time` when
+ * it falls inside the open row, else at `now` (`changeAt`, T4-R4). An ad whose
  * creative the mirror does not know yet is left alone. Database only; two runs at once leave one open row.
  */
 export async function snapshotHistory(tx: Db, brandId: string, now: Date): Promise<{ opened: number; closed: number }> {
@@ -165,12 +187,11 @@ export async function snapshotHistory(tx: Db, brandId: string, now: Date): Promi
           where id = ${a.open_id} and valid_to is null and creative_meta_id = ${a.creative}`;
       continue;
     }
-    let start = firstFrom(a.updated, now);
+    const start = a.open_id && a.open_from ? changeAt(a.updated, a.open_from, now) : firstFrom(a.updated, now);
     if (a.open_id) {
-      const done = await tx`update attr_ad_creative_history set valid_to = greatest(${now}::timestamptz, valid_from) where id = ${a.open_id} and valid_to is null returning id`;
+      const done = await tx`update attr_ad_creative_history set valid_to = ${start.from} where id = ${a.open_id} and valid_to is null returning id`;
       if (!done.length) continue; // another run moved it first
       closed += 1;
-      start = { from: a.open_from && now.getTime() < a.open_from.getTime() ? a.open_from : now, basis: "first_seen" };
     }
     const ins = await tx`insert into attr_ad_creative_history (brand_id, ad_account_meta_id, ad_meta_id, creative_meta_id, asset_id, object_story_id, valid_from, valid_from_basis)
       values (${brandId}, ${a.account}, ${a.ad}, ${a.creative}, ${assetId}, ${a.object_story_id}, ${start.from}, ${start.basis})

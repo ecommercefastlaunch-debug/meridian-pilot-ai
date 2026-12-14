@@ -92,7 +92,7 @@ export async function runTagAudit(tx: Db, brandId: string, now: Date): Promise<R
   const counts = Object.fromEntries(TAG_STATES.map((s) => [s, 0])) as Record<TagState, number>;
   for (const a of ads) {
     // (auditTags never reads an ad's own id as another ad's, so the brand's whole set can be passed)
-    // a null column is "never read" (or Meta returned no such field); '' is "read and empty"
+    // a NULL column is "not re-read since 0019"; '' is "read, no tags"
     const r = auditTags({ urlTags: a.has_creative && a.url_tags !== null ? a.url_tags : undefined, linkUrl: a.link_url, adId: a.ad, otherAdIds: allIds });
     counts[r.state] += 1;
     await tx`insert into attr_tag_audit (brand_id, ad_account_meta_id, ad_meta_id, creative_meta_id, uses_existing_post, tag_state, has_ad_macro, has_adset_macro, has_campaign_macro, checked_at)

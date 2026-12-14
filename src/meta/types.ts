@@ -213,7 +213,10 @@ export interface CreativeInfo {
   media: MediaKey[];
   /** More than one image or video: Meta does not split its results per asset. */
   isMultiAsset: boolean;
-  /** The creative's url_tags (read only, for the tag audit): null when read and empty, undefined when Meta returned no such field. */
+  /**
+   * The creative's url_tags (read only, for the tag audit). null: read, no tags ("Not tracked"; Graph omits an empty field, so a
+   * read without the field is null too). undefined: not read by this path.
+   */
   urlTags?: string | null;
 }
 
