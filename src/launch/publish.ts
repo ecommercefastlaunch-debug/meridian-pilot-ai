@@ -238,12 +238,7 @@ export async function executeFolderBatch(batchId: string, version: number, facto
       // ads first, then the ad set and campaign we created. Meta holds delivery until the start time.
       for (const [, r] of okAds) await adapter.setStatus("ad", r.adId!, "ACTIVE");
       if (!t.existing_adset_meta_id) for (const id of Object.values(res.adsets)) await adapter.setStatus("adset", id, "ACTIVE");
-      if (res.createdCampaign) {
-        await adapter.setStatus("campaign", res.campaignId, "ACTIVE");
-        // stored as our own write, so the next structure sync does not take it for an outside edit (I-1); a failed read-back
-        // stores nothing and changes nothing about the launch
-        await storeOwn(adapter, batch.brand_id, p.id, "campaign", res.campaignId);
-      }
+      if (res.createdCampaign) await adapter.setStatus("campaign", res.campaignId, "ACTIVE");
       for (const id of Object.values(res.adsets)) {
         const adset = await adapter.getObject("adset", id);
         if (!t.existing_adset_meta_id) {
@@ -264,6 +259,9 @@ export async function executeFolderBatch(batchId: string, version: number, facto
         const said = `Read-back after switching on did not match: ${problems.join(", ")}.`;
         return await pausedBackFail(batch, p, items, said, stillOn, launchId);
       }
+      // the campaign is stored as our own write, so the next structure sync does not take it for an outside edit (I-1). It is
+      // read only after the read-backs that decide the outcome (M-1): a failed read-back stores nothing and changes nothing
+      if (res.createdCampaign) await storeOwn(adapter, batch.brand_id, p.id, "campaign", res.campaignId);
       activated = true;
     }
     return await withSystem(async (tx) => {
@@ -378,16 +376,18 @@ async function itemTo(tx: Db, itemId: string, brandId: string, to: string, reaso
  */
 async function pauseBack(adapter: MetaAdapter, res: SharedResult, existingAdset: string | null, brandId: string, proposalId: string): Promise<string[]> {
   const failed: string[] = [];
+  const paused: Array<{ level: "ad" | "adset" | "campaign"; id: string }> = [];
   for (const o of switchable(res, existingAdset)) {
     try {
       await adapter.setStatus(o.level, o.id, "PAUSED");
+      paused.push(o);
     } catch {
       failed.push(label(o));
-      continue;
     }
-    // the paused state is stored as our own write (I-1)
-    await storeOwn(adapter, brandId, proposalId, o.level, o.id);
   }
+  // the paused state is stored as our own write (I-1), only after every pause was sent (M-1): a read never uses the call a
+  // pause needed
+  for (const o of paused) await storeOwn(adapter, brandId, proposalId, o.level, o.id);
   return failed;
 }
 

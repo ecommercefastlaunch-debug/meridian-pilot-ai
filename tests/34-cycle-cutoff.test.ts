@@ -1282,6 +1282,83 @@ describe("fix wave (R31)", () => {
     await noOutsideEdit(objects);
   });
 
+  /** The launch's batch, proposal, money and test after the run. */
+  const launchState = async (idempotencyKey: string) => (await db()<{ state: string; batch: string; proposal: string; reservation: string }[]>`
+    select t.state, b.status as batch, p.status as proposal, (select status from budget_reservations where proposal_id = p.id) as reservation
+    from discovery_tests t join schedule_batches b on b.id = t.batch_id join proposals p on p.id = b.proposal_id
+    where t.brand_id = ${brand} and t.idempotency_key = ${idempotencyKey}`)[0];
+  const stored = async (metaId: string) => (await db()<{ status: string }[]>`select status from meta_objects where meta_id = ${metaId}`)[0]?.status;
+  const onMeta = async (metaId: string) => (await db()<{ status: string }[]>`select data->>'status' as status from demo_meta_state where meta_id = ${metaId}`)[0].status;
+  /** Meta's hourly call budget runs out at the first call `exhaustsAt` picks: that call and every one after it are refused. */
+  const budgetRunsOut = (exhaustsAt: (prop: string, args: unknown[]) => boolean, also?: (prop: string, args: unknown[]) => void) => {
+    let out = false;
+    const seen: string[] = [];
+    const h = hookFactory((prop, args) => {
+      also?.(prop, args);
+      if (!out && exhaustsAt(prop, args)) out = true;
+      if (out) {
+        seen.push(`${prop}:${String(args[0])}:${String(args[1])}:${String(args[2] ?? "")}`);
+        throw new LaneDeferred(`meta:${acct}`, Date.now() + 3_600_000, "hourly call budget for this Meta connection used");
+      }
+    });
+    return { ...h, refused: seen };
+  };
+
+  it("U2 (M-1): the campaign's read-back never costs a launch its outcome; with the budget gone at that read only its stored state is missing", async () => {
+    const launch = await launchMove();
+    await published([moveOf("pause", TEST), launch]);
+    let switched = false;
+    const h = budgetRunsOut((prop, args) => switched && prop === "getObject" && args[0] === "campaign", (prop, args) => {
+      if (prop === "setStatus" && args[0] === "campaign" && args[2] === "ACTIVE") switched = true;
+    });
+    await cutoff(TEN, h.factory);
+    const a = byMove(await actionsNow(), launch);
+    // the outcome is the one before the campaign read-back existed: the launch succeeds, its money is committed
+    expect(a.execStatus).toBe("executed");
+    expect(a.receipt).toMatchObject({ campaign: expect.any(String), adset: expect.any(String), ad: expect.any(String) });
+    expect(await launchState(a.idempotencyKey!)).toEqual({ state: "scheduled", batch: "scheduled", proposal: "executed", reservation: "committed" });
+    // the campaign read-back was the only refused call of the launch, so its ad set and ad read-backs ran first
+    expect(h.refused[0]).toMatch(/^getObject:campaign:/);
+    const r = a.receipt as { campaign: string; adset: string; ad: string };
+    expect(await onMeta(r.campaign)).toBe("ACTIVE");
+    expect(await stored(r.adset)).toBe("ACTIVE");
+    expect(await stored(r.ad)).toBe("ACTIVE");
+    // only the campaign's stored state is missing: it is still the paused state stored when it was created
+    expect(await stored(r.campaign)).toBe("PAUSED");
+  });
+
+  it("U2 (M-1): a pause-back sends every pause before any read-back; with the budget gone at the first read everything is still paused back", async () => {
+    const launch = await launchMove();
+    await published([moveOf("pause", TEST), launch]);
+    const switchedOn: string[] = [];
+    let pausing = false;
+    // the ad's read-back after the switch-on is refused, so everything switched on is paused back; the budget runs out at
+    // the first read after a pause
+    const h = budgetRunsOut((prop) => pausing && prop === "getObject", (prop, args) => {
+      if (prop === "setStatus" && args[2] === "ACTIVE") switchedOn.push(String(args[1]));
+      if (prop === "setStatus" && args[2] === "PAUSED" && switchedOn.length) pausing = true;
+      if (switchedOn.length && !pausing && prop === "getObject" && args[0] === "ad") throw new MetaApiError("invalid", "Meta refused to read the ad");
+    });
+    await cutoff(TEN, h.factory);
+    const a = byMove(await actionsNow(), launch);
+    const objects = [...new Set(switchedOn)];
+    expect(objects.length).toBe(3); // the ad, its ad set and the campaign
+    // every pause was sent and took: the outcome is a full pause-back, as before the read-backs existed
+    for (const o of objects) expect(await onMeta(o)).toBe("PAUSED");
+    expect(h.writes.filter((w) => objects.some((o) => w === `setStatus:${o}`)).length).toBe(6); // three on, three off
+    expect(h.refused.every((c) => c.startsWith("getObject:"))).toBe(true);
+    expect(a.execStatus).toBe("failed");
+    const st = await launchState(a.idempotencyKey!);
+    expect(st.reservation).toBe("released");
+    expect(st.state).toBe("failed");
+    // only the stored paused state is missing: each object's read-back after the pauses was refused, so the ad set keeps the
+    // ACTIVE state its switch-on read-back stored
+    expect(h.refused.length).toBe(3);
+    for (const o of objects) expect(h.refused.some((c) => c.includes(`:${o}:`))).toBe(true);
+    const adset = (await db()<{ meta_id: string }[]>`select meta_id from meta_objects where meta_id = any(${objects}) and level = 'adset'`)[0].meta_id;
+    expect(await stored(adset)).toBe("ACTIVE");
+  });
+
   it("C1: a wait before anything reached Meta is still only deferred", async () => {
     const launch = await launchMove();
     await published([moveOf("pause", TEST), launch]);
