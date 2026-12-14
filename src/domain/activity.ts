@@ -139,6 +139,8 @@ export const REASON_ORDER = "Meta returned the log in an order Ads Pilot does no
 export const REASON_UNPARSED = "Some entries had a time Ads Pilot could not read";
 /** Connections, while such a stretch exists in the last week (Manila dates, ascending). */
 export const logTooLong = (dates: string[]) => `Activity log: on, but part of it was too long to read (${dates.map(shortDate).join(", ")}); those days are checked by snapshots`;
+/** Connections (M-4), while an entry read in the last week whose time did not parse moves days to snapshots (Manila dates, ascending). */
+export const logUnparsed = (dates: string[]) => `Activity log: on, but some entries had a time Ads Pilot could not read (${dates.map(shortDate).join(", ")}); those days are checked by snapshots`;
 
 /** Whether the daily cycle acts on the log for this brand (the owner's switch), and since when. */
 export async function activityUse(tx: Db, brandId: string): Promise<{ on: true; since: Date } | { on: false; since: null }> {
@@ -739,6 +741,21 @@ async function tooLongDates(tx: Db, brandId: string, adAccountId: string, now: D
   return [...gapDates(s?.gaps ?? [], new Date(now.getTime() - DEFAULT_WINDOW_MS), now).budget].sort();
 }
 
+/**
+ * The Manila dates that stored entries whose time did not parse, read in the last week (to `now`), move to snapshots
+ * (Connections, M-4). Such an entry is dated at its read R and makes every period from R minus a week to R "not
+ * available" (coverage), so each such week is named whole.
+ */
+async function unparsedDates(tx: Db, brandId: string, adAccountId: string, now: Date): Promise<string[]> {
+  const since = now.getTime() - DEFAULT_WINDOW_MS;
+  const rows = await tx<{ event_at: Date }[]>`
+    select distinct event_at from meta_activity where brand_id = ${brandId} and ad_account_meta_id = ${adAccountId} and time_unparsed
+      and event_at >= ${new Date(since)} and event_at <= ${now}`;
+  const out = new Set<string>();
+  for (const r of rows) for (const d of manilaDates(new Date(r.event_at.getTime() - DEFAULT_WINDOW_MS), r.event_at)) out.add(d);
+  return [...out].sort();
+}
+
 /** When the account's log was last read with no error, and when a read was last tried (Connections, F3). */
 export async function activityReads(tx: Db, brandId: string, adAccountId: string): Promise<{ lastAttemptAt: Date | null; lastGoodAt: Date | null }> {
   const [s] = await tx<{ last_attempt_at: Date | null; last_good_at: Date | null }[]>`
@@ -749,21 +766,26 @@ export async function activityReads(tx: Db, brandId: string, adAccountId: string
 /**
  * The one plain line Connections shows for an account's log: off with its reason, not read yet, read but not used (the
  * owner's switch is off), on but its last read failed (increases wait), on but part of it was too long to read (those dates
- * are checked by snapshots), or on. `used`: the brand's switch.
+ * are checked by snapshots), on but some entries had a time it could not read (those dates are checked by snapshots), or
+ * on. `used`: the brand's switch.
  */
 export function activityLine(st: { capability: "on" | "not_available"; reason: string | null; coveredUntil: Date | null }, used: boolean,
-  reads: { lastAttemptAt: Date | null; lastGoodAt: Date | null } = { lastAttemptAt: null, lastGoodAt: null }, tooLong: string[] = []): string {
+  reads: { lastAttemptAt: Date | null; lastGoodAt: Date | null } = { lastAttemptAt: null, lastGoodAt: null }, tooLong: string[] = [], unparsed: string[] = []): string {
   if (st.capability === "not_available") return logOff(st.reason ?? REASON_UNSUPPORTED);
   if (st.coveredUntil === null) return LOG_NOT_READ;
   if (!used) return LOG_READ_NOT_USED;
   if (reads.lastAttemptAt && reads.lastGoodAt && reads.lastAttemptAt.getTime() > reads.lastGoodAt.getTime()) return logReadFailed(reads.lastAttemptAt);
   if (tooLong.length) return logTooLong(tooLong);
+  if (unparsed.length) return logUnparsed(unparsed);
   return LOG_ON;
 }
 
-/** Connections' line for one brand's ad account: its log state, the brand's switch, its last reads and what was too long to read. */
+/**
+ * Connections' line for one brand's ad account: its log state, the brand's switch, its last reads, what was too long to read
+ * and the days entries with an unreadable time move to snapshots.
+ */
 export async function connectionsLine(tx: Db, brandId: string, adAccountId: string): Promise<string> {
   const now = await clockOf(tx);
   return activityLine(await activityState(tx, brandId, adAccountId), (await activityUse(tx, brandId)).on, await activityReads(tx, brandId, adAccountId),
-    await tooLongDates(tx, brandId, adAccountId, now));
+    await tooLongDates(tx, brandId, adAccountId, now), await unparsedDates(tx, brandId, adAccountId, now));
 }

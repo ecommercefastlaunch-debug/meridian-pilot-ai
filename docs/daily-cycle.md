@@ -613,7 +613,9 @@ How an increase's review checked for outside edits depends on the account's log 
     are checked by snapshots, with the reason "That part of the log was too long to read", and Connections says
     "Activity log: on, but part of it was too long to read (Dec 6, Dec 7); those days are checked by snapshots";
   - an entry's time could not be read: the week before that read is checked by snapshots, with the reason "Some
-    entries had a time Ads Pilot could not read";
+    entries had a time Ads Pilot could not read", and for a week after that read Connections says "Activity log: on,
+    but some entries had a time Ads Pilot could not read (Dec 2, Dec 3, Dec 4, Dec 5, Dec 6, Dec 7, Dec 8, Dec 9);
+    those days are checked by snapshots";
   - the log was never read, or the days are before the journal started or before the switch-on (the reason is
     given with the review's coverage; Connections says "Activity log: not read yet" for an account never read,
     otherwise "Activity log: on").

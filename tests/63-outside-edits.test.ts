@@ -448,6 +448,29 @@ describe("the owner's switch: acting on the activity log is off until the owner 
     expect(await sys((tx) => coverage(tx, brand, acct, at("2026-12-07", "19:00"), at("2026-12-08", "00:00")))).toEqual({ state: "complete" });
   });
 
+  it("U3 (M-4): while entries with an unreadable time move days to snapshots, Connections says so with those days", async () => {
+    await refresh(at("2026-12-07", "00:00")); // a good read
+    expect(await sys((tx) => connectionsLine(tx, brand, acct))).toBe("Activity log: on");
+    const odd: AdapterFactory = async (id, p) => new Proxy(await adapterForConnection(id, p), {
+      get(t, prop, r) {
+        if (prop !== "listAccountActivity") return Reflect.get(t, prop, r);
+        return async () => ({ items: [{ eventTime: "yesterday-ish", eventType: "update_ad_set_budget", objectId: SCALE, objectType: null, applicationId: "other_app", extraData: null }], nextCursor: null });
+      },
+    }) as MetaAdapter;
+    await setNow(at("2026-12-07", "18:00"));
+    await syncActivity(brand, acct, at("2026-12-07", "18:00"), odd);
+    expect(await sys((tx) => coverage(tx, brand, acct, EFFECTIVE, at("2026-12-07", "18:00")))).toEqual({ state: "not_available", reason: REASON_UNPARSED });
+    // the entry is dated at its read (Dec 7, 6 PM); the week before it is checked by snapshots
+    const line = "Activity log: on, but some entries had a time Ads Pilot could not read (Nov 30, Dec 1, Dec 2, Dec 3, Dec 4, Dec 5, Dec 6, Dec 7); those days are checked by snapshots";
+    expect(await sys((tx) => connectionsLine(tx, brand, acct))).toBe(line);
+    // a good read later the same week does not take it away: the entry still moves those days to snapshots
+    await refresh(at("2026-12-08", "00:00"));
+    expect(await sys((tx) => connectionsLine(tx, brand, acct))).toBe(line);
+    // a week after its read it no longer touches the last week: the line goes back to "on"
+    await setNow(at("2026-12-14", "19:00"));
+    expect(await sys((tx) => connectionsLine(tx, brand, acct))).toBe("Activity log: on");
+  });
+
   it("a log Meta returns oldest first is not used: not available with its reason, and no day is marked covered from it (C4 guard a)", async () => {
     for (let i = 0; i < 3; i++) await logEntry(acct, { eventType: "update_ad_set_name", objectId: SCALE, at: new Date(at("2026-12-07", "10:00").getTime() + i * 3_600_000) });
     const reversed: AdapterFactory = async (id, p) => {
