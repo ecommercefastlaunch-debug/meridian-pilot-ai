@@ -573,6 +573,7 @@ export class DemoAdapter implements MetaAdapter {
         story_id: spec.objectStoryId ?? null, link: post?.link ?? post?.cta_link ?? spec.linkUrl, headline: post ? (post.headline ?? null) : spec.headline, message: post ? (post.message ?? null) : spec.primaryText, cta: post?.cta ?? post?.cta_type ?? spec.ctaType,
         object_type: spec.objectStoryId ? "SHARE" : spec.videoId ? "VIDEO" : "SHARE",
         ig_media_id: spec.sourceInstagramMediaId ?? null,
+        url_tags: spec.urlTags ?? null,
         // the exact payload, as sent (null for what was not sent)
         sent: {
           objectStoryId: spec.objectStoryId ?? null, sourceInstagramMediaId: spec.sourceInstagramMediaId ?? null, instagramUserId: spec.instagramUserId ?? null, pageId: spec.pageId,
@@ -1288,5 +1289,6 @@ function demoCreativeInfo(adAccountId: string, c: Record<string, unknown> & { id
     thumbnailUrl: `fixture://thumb/${c.cover_hash ?? c.video_id ?? c.image_hash ?? c.id}`,
     media,
     isMultiAsset: media.length > 1,
+    urlTags: (c.url_tags as string | null | undefined) ?? null,
   };
 }

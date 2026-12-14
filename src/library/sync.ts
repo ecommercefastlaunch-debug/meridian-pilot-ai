@@ -198,6 +198,8 @@ export async function syncLocalAssets(tx: Db, brandId: string): Promise<{ added:
 // ------------------------------------------------------------------------------- storing each source
 
 export async function storeCreatives(tx: Db, brandId: string, account: string, items: CreativeInfo[]) {
+  // sales attribution (0019) keeps each creative's url_tags for its read-only tag audit; without 0019 nothing changes here
+  const keepTags = items.length > 0 && (await (await import("@/attribution/settings")).attributionInstalled(tx));
   for (const c of items) {
     let assetId: string;
     if (c.isMultiAsset) {
@@ -225,6 +227,8 @@ export async function storeCreatives(tx: Db, brandId: string, account: string, i
         object_story_id = excluded.object_story_id, effective_object_story_id = excluded.effective_object_story_id, meta_video_id = excluded.meta_video_id,
         image_hash = excluded.image_hash, thumbnail_url = coalesce(excluded.thumbnail_url, library_creatives.thumbnail_url), is_multi_asset = excluded.is_multi_asset,
         child_keys = excluded.child_keys, status = excluded.status, last_synced_at = now()`;
+    // '' = read and empty ("Not tracked"); null = Meta returned no such field ("Cannot be checked here")
+    if (keepTags) await tx`update library_creatives set url_tags = ${c.urlTags === undefined ? null : (c.urlTags ?? "")} where ad_account_meta_id = ${account} and creative_meta_id = ${c.metaId}`;
     // ads already stored for this creative follow it to its (possibly new) row
     await tx`update library_ads set asset_id = ${assetId} where ad_account_meta_id = ${account} and creative_meta_id = ${c.metaId} and asset_id <> ${assetId}`;
   }

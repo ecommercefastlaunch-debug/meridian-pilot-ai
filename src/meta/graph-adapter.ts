@@ -984,6 +984,7 @@ const CREATIVE_FIELDS = [
   "object_story_id", "effective_object_story_id", "source_instagram_media_id", "instagram_user_id",
   "object_story_spec{link_data{message,name,description,link,image_hash,call_to_action,child_attachments{image_hash,video_id,link,name}},video_data{video_id,image_hash,message,title,call_to_action}}",
   "asset_feed_spec{images{hash},videos{video_id},bodies{text},titles{text},link_urls{website_url},call_to_action_types}",
+  "url_tags",
 ].join(",");
 
 const num = (v: unknown) => (v === undefined || v === null ? null : Number(v));
@@ -1030,6 +1031,7 @@ export function toCreativeInfo(accountId: string, c: Record<string, unknown>): C
     thumbnailUrl: (c.thumbnail_url as string | undefined) ?? null,
     media,
     isMultiAsset: media.length > 1,
+    urlTags: c.url_tags === undefined ? undefined : typeof c.url_tags === "string" ? c.url_tags : null,
   };
 }
 

@@ -182,6 +182,16 @@ export async function syncStructure(brandId: string, adAccountId: string, factor
             objects += 1;
             if (r.external) external += 1;
           }
+          // sales attribution (0019): the ad sets' audiences, dated. Off, not installed or failing: the sync is exactly as before
+          if (level === "adset") {
+            const { attributionOn } = await import("@/attribution/settings");
+            const { recordAudience } = await import("@/attribution/history");
+            const { savepoint } = await import("@/cycle/records");
+            if (await attributionOn(tx, brandId))
+              await savepoint(tx, async (sp) => {
+                for (const s of page.items) await recordAudience(sp, brandId, adAccountId, s.metaId, s.targeting ?? null, s.updatedTime ?? null, now);
+              }).catch((e) => log.warn("syncStructure: audience history not recorded", { brandId, error: e instanceof Error ? e.message.slice(0, 200) : "unknown" }));
+          }
         });
         cursor = page.nextCursor;
       } while (cursor);
