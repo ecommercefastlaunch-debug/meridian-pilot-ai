@@ -2,12 +2,13 @@
  * Structured logger that redacts secrets. Never log tokens, signed URLs or raw lead details.
  * Redaction is by key name and by value pattern, applied recursively.
  */
-const SECRET_KEYS = /(token|secret|password|authorization|cookie|signature|appsecret_proof|code_verifier|access_key|email|phone|full_name|first_name|last_name|field_data)/i;
+const SECRET_KEYS = /(token|secret|password|authorization|cookie|signature|appsecret_proof|code_verifier|access_key|api_key|apikey|key_ciphertext|hook_secret|email|phone|full_name|first_name|last_name|field_data)/i;
 const SECRET_VALUE_PATTERNS: RegExp[] = [
   /EAA[A-Za-z0-9]{20,}/g, // Meta access tokens
   /ya29\.[A-Za-z0-9_-]{20,}/g, // Google access tokens
   /1\/\/0[A-Za-z0-9_-]{20,}/g, // Google refresh tokens
-  /([?&](access_token|X-Amz-Signature|X-Amz-Credential|signature|sig|token|key)=)[^&\s"]+/gi, // signed URLs
+  // signed URLs and keys in a query string (api_key, shop_key, client_secret ...): group 1 is the prefix ending in "="
+  /([?&][\w.-]*(?:access_token|X-Amz-Signature|X-Amz-Credential|signature|sig|token|key|secret)[\w.-]*=)[^&\s"]+/gi,
   /AIza[A-Za-z0-9_-]{30,}/g, // Google API keys
   /sk-ant-[A-Za-z0-9_-]{10,}/g,
   /sk-[A-Za-z0-9]{20,}/g,
