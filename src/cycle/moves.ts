@@ -1,6 +1,6 @@
 import { BASELINE_DAYS, performance, pooledChecks, type AssessWindow, type FailedCheck, type IncreaseAssessment, type Thresholds, type Window } from "@/autopilot/economics";
 import type { TestEvidence, Verdict } from "@/autopilot/discovery";
-import { editsLabel, type EditsChecked, type IncreaseStatus } from "./increases";
+import { editsLabel, waitingGap, type EditsChecked, type IncreaseStatus } from "./increases";
 import { manualHold, OVERRIDE_DAYS } from "./outside-edits";
 import { formatMoney } from "@/lib/money";
 import { bpOf, cashCeilingReason, overdelivered, testWindowDays } from "@/domain/budget";
@@ -90,6 +90,8 @@ export interface ScalingRecord {
   assessment: IncreaseAssessment | null;
   /** How the review checked for edits outside Ads Pilot (D11); null or absent when it does not say. */
   editsChecked?: EditsChecked | null;
+  /** Unresolved and due: the dates the activity log could not be checked for, which the review waits on; null or absent otherwise. */
+  waitingFor?: string[] | null;
 }
 
 /** An ad set funded from the scaling envelope (a promoted test, or a managed ad set being scaled). */
@@ -699,7 +701,11 @@ export function allowedMoves(i: MovesInput): { moves: AllowedMove[]; holds: Hold
       continue;
     }
     // one unresolved increase per budget owner: nothing moves this budget until its review (it outlasts the cooldown)
-    if (rec?.status === "unresolved") { lineHold("evidence", measuring(l.name, rec.reviewDueAt, rec.timezone), lm); continue; }
+    if (rec?.status === "unresolved") {
+      // due, but waiting because edits outside Ads Pilot could not be checked: say so, never a review date already past
+      lineHold("evidence", rec.waitingFor?.length ? waitingGap(rec.waitingFor) : measuring(l.name, rec.reviewDueAt, rec.timezone), lm);
+      continue;
+    }
     if (inCooldown(l) && l.lastChangeAt) {
       // waiting only if it can be raised once the cooldown ends: never raised, or its last increase passed
       if (rec === null ? l.neverRaised : rec.status === "passed") deferredForCapacity++;

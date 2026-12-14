@@ -8,7 +8,7 @@ import { assessIncrease, BASELINE_DAYS, CurrencyError, currentEconomics, economi
 import { getSettings } from "@/autopilot/settings";
 import { ACTIVITY_CHECKED, coverage as activityCoverage, SNAPSHOTS_ONLY } from "@/domain/activity";
 import type { PlanActionRow } from "./plans";
-import { coverageGap, outsideEditReason, pendingOutsideEdits } from "./outside-edits";
+import { coverageGap, dayLabelShort, measurementEnd, outsideEditReason, pendingOutsideEdits, SETTLE_MS } from "./outside-edits";
 
 /**
  * The increase record (decision 5): one typed row per confirmed budget increase, so it can be reviewed and, when it lost
@@ -431,6 +431,29 @@ export async function adoptLegacyIncreases(tx: Db, brandId: string, now: Date): 
 
 // ------------------------------------------------------------------------------------------ the review
 
+/** The hold and Campaigns line of an increase whose review is due and waits on coverage of the activity log. */
+export const waitingGap = (days: string[]): string => `Waiting: edits outside Ads Pilot could not be checked for ${days.map(dayLabelShort).join(", ")}`;
+
+/**
+ * The dates the activity log could not be checked for, for an unresolved increase whose review is due at `now`: the review
+ * waits on them (and expires at its horizon if they stay unchecked). Null when its review is not due yet or coverage is not
+ * incomplete (complete, or not available: then the review runs on snapshots).
+ */
+export async function waitingOnEdits(tx: Db, r: { brandId: string; adAccountMetaId: string; effectiveAt: Date; accountTimezone: string; reviewTo: string; reviewDueAt: Date }, now: Date): Promise<string[] | null> {
+  if (now < r.reviewDueAt) return null;
+  const ac = await activityCoverage(tx, r.brandId, r.adAccountMetaId, r.effectiveAt, measurementEnd(r.accountTimezone, r.reviewTo));
+  return ac.state === "incomplete" ? ac.missingDates : null;
+}
+
+/** One warning per record when it expires because edits outside Ads Pilot could not be checked. */
+async function uncheckedAlert(tx: Db, r: IncreaseRecord, reason: string): Promise<void> {
+  await raiseAlert(tx, {
+    brandId: r.brandId, severity: "warning", kind: "cycle_increase_unchecked", title: "An increase could not be reviewed: edits outside Ads Pilot could not be checked",
+    body: `${reason}. The increase is not measured, and Ads Pilot will not raise this budget again automatically.`,
+    dedupeKey: `cycle_increase_unchecked:${r.id}`, adAccountMetaId: r.adAccountMetaId, targetMetaId: r.budgetOwnerMetaId, link: "/autopilot", evidence: { recordId: r.id },
+  });
+}
+
 /** Checks that only say "not enough evidence yet": the record waits for them, until its horizon. */
 const WAITING: FailedCheck[] = ["immature", "coverage", "window", "no_spend_delta", "min_evidence"];
 
@@ -466,20 +489,27 @@ export async function reviewIncreases(tx: Db, brandId: string, now: Date): Promi
     // edits outside Ads Pilot over the increase and its review days (D11): complete -> judged, checked by the activity log;
     // incomplete (a failed, throttled or partial read, a gap, or an unmatched edit not yet acted on) -> waits, then expires
     // naming the dates; not available (refused, never read, or before the journal of our own writes) -> snapshots only
-    const reviewEnd = localMidnight(r.accountTimezone, addDaysLocal(r.reviewTo, 1));
+    const reviewEnd = measurementEnd(r.accountTimezone, r.reviewTo);
     const ac = await activityCoverage(tx, brandId, r.adAccountMetaId, r.effectiveAt, reviewEnd);
     let edits: EditsChecked = "snapshots";
     if (ac.state !== "not_available") {
-      const pending = ac.state === "complete" ? await pendingOutsideEdits(tx, brandId, r.adAccountMetaId, r.budgetOwnerMetaId, r.effectiveAt, now) : [];
+      // only entries inside the measurement window are waited for (an edit after the review days holds nothing of it)
+      const pending = ac.state === "complete" ? await pendingOutsideEdits(tx, brandId, r.adAccountMetaId, r.budgetOwnerMetaId, r.effectiveAt, reviewEnd, now) : [];
       if (ac.state === "incomplete" || pending.length) {
         if (now < r.horizonEndsAt) continue;
-        // an outside edit was read but has not acted yet when the horizon ends: it is held for that edit (it was read), never
-        // expired as if the edits could not be checked
         if (ac.state === "complete" && pending.length) {
-          await settle(r, "held", outsideEditReason(pending[0].kind, localDate(r.accountTimezone, pending[0].at)), null, "activity");
+          // an outside edit was read but has not acted yet when the horizon ends: held for that edit (it was read), never expired
+          // as if the edits could not be checked; while every such entry is younger than 30 minutes (a provisional match) the
+          // record waits one more refresh
+          const settled = pending.find((p) => p.at.getTime() <= now.getTime() - SETTLE_MS);
+          if (!settled) continue;
+          await settle(r, "held", outsideEditReason(settled.kind, localDate(r.accountTimezone, settled.at)), null, "activity");
           continue;
         }
-        await settle(r, "expired", coverageGap(ac.state === "incomplete" ? ac.missingDates : []), null);
+        const reason = coverageGap(ac.state === "incomplete" ? ac.missingDates : []);
+        const before = out.length;
+        await settle(r, "expired", reason, null);
+        if (out.length > before) await uncheckedAlert(tx, r, reason);
         continue;
       }
       edits = "activity";

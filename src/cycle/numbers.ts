@@ -9,6 +9,7 @@ import { amount, perDay, shortDate, when } from "./format";
 import { SETTLE_MS } from "./outside-edits";
 import { manilaDate } from "./clock";
 import { daysOf, localMidnight, uncoveredDays } from "./increases";
+import { activityUse } from "@/domain/activity";
 import { localDate, addDaysLocal } from "@/domain/slots";
 import { roomLeftWhy, tonight as tonightOf } from "./records";
 
@@ -297,12 +298,14 @@ async function lastChange(tx: Db, brandId: string, accountId: string, currency: 
   // never a person's name, none is stored
   // an unmatched entry younger than SETTLE_MS is provisional (it may still be matched to a write of ours): not shown as "you" yet
   const settled = new Date(now.getTime() - SETTLE_MS);
-  const acts = await tx<{ event_at: Date; kind: string; event_type: string; match_state: string; new_value: string | null; daily: boolean; lifetime: boolean }[]>`
+  // only when the owner switched the log on, and only entries from that moment on (off: as before, snapshots only)
+  const use = await activityUse(tx, brandId);
+  const acts = !use.on ? [] : await tx<{ event_at: Date; kind: string; event_type: string; match_state: string; new_value: string | null; daily: boolean; lifetime: boolean }[]>`
     select distinct on (a.match_state) a.event_at, a.kind, a.event_type, a.match_state, a.new_value,
       o.daily_budget_minor is not null as daily, o.lifetime_budget_minor is not null as lifetime from meta_activity a
     join meta_objects o on o.brand_id = a.brand_id and o.ad_account_meta_id = a.ad_account_meta_id and o.meta_id = a.object_meta_id
     where a.brand_id = ${brandId} and a.ad_account_meta_id = ${accountId} and a.match_state in ('ours', 'unmatched') and a.kind in ('budget', 'status', 'schedule')
-      and o.management = 'managed' and a.event_at <= ${now} and (a.match_state = 'ours' or a.event_at <= ${settled})
+      and o.management = 'managed' and a.event_at <= ${now} and a.event_at >= ${use.since} and not a.time_unparsed and (a.match_state = 'ours' or a.event_at <= ${settled})
     order by a.match_state, a.event_at desc, a.id desc`;
   const fromLog = (state: string): LastChange | null => {
     const e = acts.find((x) => x.match_state === state);

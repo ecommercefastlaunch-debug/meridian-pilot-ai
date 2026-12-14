@@ -7,6 +7,7 @@ import { MetaApiError, PagingFault } from "@/meta/errors";
 import { normalisedValue as normaliseJournalValue } from "@/meta/journal";
 import type { AccountActivity } from "@/meta/types";
 import { manilaDate } from "@/cycle/clock";
+import { shortDate } from "@/cycle/format";
 import { accountContext } from "./guards";
 import type { AdapterFactory } from "./executor";
 
@@ -15,7 +16,9 @@ import type { AdapterFactory } from "./executor";
  * (or not) to one row of the journal of Ads Pilot's own writes (src/meta/journal.ts: every write call any adapter makes is
  * recorded just before it is sent): whose change it was is decided by that journal, never by Meta's application id alone. Entries on campaigns Ads Pilot does not manage are counted
  * and ignored. Who made an edit is never read or stored, and neither is any name or free text from `extra_data`.
- * Nothing here writes to Meta, and nothing in the daily cycle acts on it yet: this is a library.
+ * Nothing here writes to Meta. The daily cycle acts on the stored entries (src/cycle/outside-edits.ts) only for a brand whose
+ * owner switched "Use Meta's activity log" on in Limits, and only on entries from that moment on; while it is off the log is
+ * still read and stored (so it can be checked against real entries) and every review is checked by snapshots.
  */
 
 const defaultFactory: AdapterFactory = (id, p) => adapterForConnection(id, p);
@@ -116,6 +119,26 @@ export const REASON_BEFORE_FIRST_READ = "Ads Pilot started reading it after this
 /** Coverage only: the period starts before Ads Pilot recorded its own changes for the account. */
 export const reasonBeforeJournal = (start: Date) => `Ads Pilot started recording its own changes on ${manilaDate(start)}; edits before that cannot be told apart.`;
 
+/** The owner's switch in Limits (per brand, off by default), word for word. */
+export const USE_ACTIVITY_LOG_LABEL = "Use Meta's activity log to notice changes made outside Ads Pilot";
+export const USE_ACTIVITY_LOG_HELP = "Off: changes are noticed by comparing snapshots, as before. Switch on only after the live check in the docs.";
+/** Coverage only: the owner has not switched the log on for this brand. */
+export const REASON_NOT_SWITCHED_ON = "Not switched on yet";
+/** Coverage only: the period starts before the owner switched the log on. */
+export const reasonBeforeSwitch = (since: Date) => `Ads Pilot started using it on ${shortDate(manilaDate(since))}; edits before that are checked by snapshots.`;
+/** Connections, for an account whose log is read while the owner's switch is off. */
+export const LOG_READ_NOT_USED = "Activity log: read, not used yet (switch it on in Limits)";
+/** Connections, when the switch is on and the last read failed after the last good one. */
+export const logReadFailed = (on: Date) => `Activity log: on, but the last read failed on ${shortDate(manilaDate(on))}; increases wait until it is read`;
+
+/** Whether the daily cycle acts on the log for this brand (the owner's switch), and since when. */
+export async function activityUse(tx: Db, brandId: string): Promise<{ on: true; since: Date } | { on: false; since: null }> {
+  const [r] = await tx<{ on: boolean; since: Date | null }[]>`
+    select use_activity_log as on, use_activity_log_since as since from autopilot_settings where brand_id = ${brandId}`;
+  // on without a switch-on time (never written by the app) counts as off: nothing may act from an unknown moment
+  return r?.on && r.since ? { on: true, since: new Date(r.since) } : { on: false, since: null };
+}
+
 export type Coverage =
   | { state: "complete" }
   | { state: "incomplete"; missingDates: string[] } // Manila dates, ascending
@@ -137,8 +160,19 @@ export interface ActivitySyncResult {
 
 /** Meta's docs: the log returns one week's data by default. A longer time between good reads leaves a gap. */
 const DEFAULT_WINDOW_MS = 7 * 86_400_000;
-/** At most this many pages per read (25 to 100 entries each): a listing that never ends is a fault of the read. */
-const MAX_PAGES = 200;
+/**
+ * At most this many pages per read, that is per refresh (25 to 100 entries each, so 250 to 1,000 entries, four refreshes a
+ * day). The account's hourly call budget (about 200 calls) is shared with the structure and insights syncs: ten calls leave
+ * them all of it they need, and a refresh never waits on a long log. A read cut short by this budget is not a fault: the
+ * dates it did not reach are incomplete (the unread remainder only), and the next refresh reads again from the newest entry.
+ */
+export const PAGES_PER_READ = 10;
+/**
+ * Each read goes back to where the last good one ended (or the oldest gap in Meta's window), less this overlap for entries
+ * Meta logs late, and stops there: the log is read newest first, so what lies further back was read already. The same 24
+ * hours are matched again on every read.
+ */
+const READ_OVERLAP_MS = 24 * 3_600_000;
 
 interface Gap { from: string; to: string }
 interface StateRow {
@@ -156,9 +190,14 @@ function ownAppId(): string | null {
   return env().META_APP_ID ?? (env().APP_ENV === "demo" ? "demo_app" : null);
 }
 
-/** What a failed read means: Meta refused the log (switched off with a plain reason) or the read is merely incomplete. */
+/**
+ * What a failed read means: Meta refused the log, or Ads Pilot cannot page through it (switched off with a plain reason:
+ * snapshots, labelled), or the read is merely incomplete (a transient failure or a throttle: it waits for the next read).
+ * A paging fault (a next page without a cursor, or a cursor that repeats) is the same structural fact as a refused cursor.
+ */
 function refusalOf(err: unknown, onCursor: boolean): string | null {
-  if (!(err instanceof MetaApiError) || err instanceof PagingFault) return null;
+  if (err instanceof PagingFault) return REASON_PAGING;
+  if (!(err instanceof MetaApiError)) return null;
   if (err.errorClass === "permission") return REASON_PERMISSION;
   // an invalid request or an unsupported edge: on a later page it is the (UNVERIFIED) cursor parameter that was refused
   if (err.errorClass === "invalid" || err.errorClass === "not_found") return onCursor ? REASON_PAGING : REASON_UNSUPPORTED;
@@ -255,6 +294,8 @@ interface Candidate {
   reported: Reported;
   oldValue: string | null;
   newValue: string | null;
+  /** Meta's event time did not parse: dated at the read, stored, never acted on. */
+  unparsed: boolean;
   state: MatchState;
   journal: string | null;
   before: { state: string; journal: string | null } | null; // what an entry stored earlier said
@@ -343,30 +384,32 @@ async function storeEntries(tx: Db, brandId: string, adAccountId: string, entrie
   const appMatch = (a: string | null) => (a === null || appId === null ? null : a === appId);
   const readNow = new Map<string, AccountActivity>();
   entries.forEach((e, i) => readNow.set(keys[i], e));
-  const make = (key: string, rowId: string | null, eventType: string, applicationId: string | null, at: Date, objectId: string, extraData: string | null, before: Candidate["before"]): Candidate => {
+  const make = (key: string, rowId: string | null, eventType: string, applicationId: string | null, at: Date, objectId: string, extraData: string | null, before: Candidate["before"], unparsed = false): Candidate => {
     const kind = kindOf(eventType);
     const { oldValue, newValue } = parseExtra(extraData);
     return {
       key, rowId, eventType, applicationId, at, kind, objectId, level: levelOf(objectId, eventType), parent: mirror.get(objectId)?.parent_meta_id ?? null,
-      reported: reportedOf(kind, newValue), oldValue: normalisedValue(kind, oldValue), newValue: normalisedValue(kind, newValue),
+      reported: reportedOf(kind, newValue), oldValue: normalisedValue(kind, oldValue), newValue: normalisedValue(kind, newValue), unparsed,
       state: at < start ? "before_journal" : "unmatched", journal: null, before,
     };
   };
 
   const cands: Candidate[] = [];
-  const newUnknown: Array<{ key: string; e: AccountActivity; at: Date }> = [];
+  const newUnknown: Array<{ key: string; e: AccountActivity; at: Date; unparsed: boolean }> = [];
   const seen = new Set<string>();
   for (const [i, e] of entries.entries()) {
     const key = keys[i];
     if (known.has(key) || seen.has(key)) continue;
     seen.add(key);
     const t = Date.parse(e.eventTime);
-    const at = Number.isNaN(t) ? now : new Date(t);
+    // a time that does not parse is dated at the read and marked: stored, never acted on (its real time is unknown)
+    const unparsed = Number.isNaN(t);
+    const at = unparsed ? now : new Date(t);
     if (!e.objectId) { unmanaged += 1; continue; } // on no object: counted, never stored
     const obj = mirror.get(e.objectId);
-    if (!obj) { newUnknown.push({ key, e, at }); continue; }
+    if (!obj) { newUnknown.push({ key, e, at, unparsed }); continue; }
     if (obj.management !== "managed") { unmanaged += 1; continue; } // counted and ignored: never stored, never acted on
-    cands.push(make(key, null, e.eventType, e.applicationId, at, e.objectId, e.extraData, null));
+    cands.push(make(key, null, e.eventType, e.applicationId, at, e.objectId, e.extraData, null, unparsed));
   }
   // entries stored earlier on objects the mirror did not know: deleted once unmanaged, matched once managed, kept otherwise
   const gone: string[] = [];
@@ -407,6 +450,16 @@ async function storeEntries(tx: Db, brandId: string, adAccountId: string, entrie
         and not exists (select 1 from meta_activity a where a.matched_journal_id = j.id and not (a.id = any(${rematched})))
       order by j.id`;
     assign(matchable, rows);
+    // creating an object may also log budget, status and schedule entries on it (UNVERIFIED): a change entry on an object within
+    // the window of that object's own journaled creation is ours, whatever entry the creation itself was paired with
+    const still = matchable.filter((c) => c.state === "unmatched" && isChange(c.kind));
+    if (still.length) {
+      const created = await tx<{ object_meta_id: string; sent_at: Date }[]>`
+        select object_meta_id, sent_at from meta_write_journal
+        where brand_id = ${brandId} and ad_account_meta_id = ${adAccountId} and kind = 'created' and outcome in ('accepted', 'unknown')
+          and object_meta_id = any(${[...new Set(still.map((c) => c.objectId))]})`;
+      for (const c of still) if (created.some((r) => r.object_meta_id === c.objectId && distance(c.at, r.sent_at) !== null)) c.state = "ours";
+    }
   }
 
   let stored = 0;
@@ -421,18 +474,19 @@ async function storeEntries(tx: Db, brandId: string, adAccountId: string, entrie
     }
     const inserted = await tx`
       insert into meta_activity (brand_id, ad_account_meta_id, entry_key, event_at, event_type, kind, object_meta_id, object_level, application_match, old_value, new_value,
-        reported_uncomparable, match_state, matched_journal_id, first_seen_at)
+        reported_uncomparable, match_state, matched_journal_id, first_seen_at, time_unparsed)
       values (${brandId}, ${adAccountId}, ${c.key}, ${c.at}, ${c.eventType.slice(0, 80)}, ${c.kind}, ${c.objectId}, ${c.level}, ${appMatch(c.applicationId)}, ${c.oldValue}, ${c.newValue},
-        ${c.reported.state === "uncomparable"}, ${c.state}, ${c.journal}, ${now})
+        ${c.reported.state === "uncomparable"}, ${c.state}, ${c.journal}, ${now}, ${c.unparsed})
       on conflict (brand_id, ad_account_meta_id, entry_key) do nothing returning id`;
     stored += inserted.length;
   }
   for (const u of newUnknown) {
     // an object the mirror does not know yet: kept with no values, looked at again on the next read
     const inserted = await tx`
-      insert into meta_activity (brand_id, ad_account_meta_id, entry_key, event_at, event_type, kind, object_meta_id, object_level, application_match, match_state, first_seen_at)
+      insert into meta_activity (brand_id, ad_account_meta_id, entry_key, event_at, event_type, kind, object_meta_id, object_level, application_match, match_state, first_seen_at,
+        time_unparsed)
       values (${brandId}, ${adAccountId}, ${u.key}, ${u.at}, ${u.e.eventType.slice(0, 80)}, ${kindOf(u.e.eventType)}, ${u.e.objectId}, ${levelFromEventType(u.e.eventType)},
-        ${appMatch(u.e.applicationId)}, 'unknown_object', ${now})
+        ${appMatch(u.e.applicationId)}, 'unknown_object', ${now}, ${u.unparsed})
       on conflict (brand_id, ad_account_meta_id, entry_key) do nothing returning id`;
     stored += inserted.length;
     unknown += inserted.length;
@@ -440,8 +494,14 @@ async function storeEntries(tx: Db, brandId: string, adAccountId: string, entrie
   return { stored, unmanaged, unknown };
 }
 
+/**
+ * A read's outcome. ok: every page it needed was read, back to `from` (Meta's whole default window when null); `cut`: the
+ * page budget ended it before it got back to where the last good read ended, so [last covered, from] is still unread.
+ */
+type ReadOutcome = { ok: true; from: Date | null; cut: boolean } | { ok: false; refusal: string | null };
+
 /** Moves the account's coverage after a read: forward to `now` on a good read; a gap (and maybe "not available") otherwise. */
-async function recordRead(tx: Db, brandId: string, adAccountId: string, now: Date, outcome: { ok: true } | { ok: false; refusal: string | null }): Promise<StateRow["capability"]> {
+async function recordRead(tx: Db, brandId: string, adAccountId: string, now: Date, outcome: ReadOutcome): Promise<StateRow["capability"]> {
   const [prev] = await tx<StateRow[]>`
     select capability, reason, covered_from, covered_until, gaps, last_attempt_at, last_good_at from meta_activity_state
     where brand_id = ${brandId} and ad_account_meta_id = ${adAccountId} for update`;
@@ -457,8 +517,13 @@ async function recordRead(tx: Db, brandId: string, adAccountId: string, now: Dat
     const windowStart = new Date(now.getTime() - DEFAULT_WINDOW_MS);
     const since = prev ? (prev.covered_until ?? prev.covered_from) : null;
     if (since && since.getTime() < windowStart.getTime()) gaps.push({ from: since.toISOString(), to: windowStart.toISOString() });
-    // a complete read covers Meta's whole default window: gaps inside it (a partial or failed read) are filled
-    gaps = without(gaps, windowStart, now);
+    // what this read reached back to: Meta's whole default window, or (stopped where the last good read ended, or cut short by
+    // the page budget) the oldest entry it read. Gaps inside that span (a partial or failed read) are filled.
+    const reached = outcome.from && outcome.from.getTime() > windowStart.getTime() ? outcome.from : windowStart;
+    gaps = without(gaps, reached, now);
+    // cut short by the page budget: the unread remainder, between what was covered before and what this read reached, is a gap
+    const start = since && since.getTime() > windowStart.getTime() ? since : windowStart;
+    if (outcome.cut && start.getTime() < reached.getTime()) gaps.push({ from: start.toISOString(), to: reached.toISOString() });
     capability = "on";
     reason = null;
     coveredUntil = now;
@@ -479,10 +544,12 @@ async function recordRead(tx: Db, brandId: string, adAccountId: string, now: Dat
 }
 
 /**
- * Reads the account's activity log (Meta's default window, every page), stores each new entry once with its match, and
- * moves the account's coverage. Never throws and never writes to Meta: a failed, throttled or part-way read stores what it
- * got and leaves a gap; a refusal (permission, unsupported, or a refused cursor) switches the log off for the account with a
- * plain reason (never Meta's text). `now` stamps the state; it is the caller's application clock.
+ * Reads the account's activity log (newest first, back to where the last good read ended less a day's overlap, at most
+ * PAGES_PER_READ pages), stores each new entry once with its match, and moves the account's coverage. Never throws and never
+ * writes to Meta: a failed, throttled or part-way read stores what it got and leaves a gap; a read cut short by the page
+ * budget leaves a gap for the unread remainder only; a refusal (permission, unsupported, a refused cursor) or a paging fault
+ * (a next page without a cursor, a cursor that repeats) switches the log off for the account with a plain reason (never
+ * Meta's text). `now` stamps the state; it is the caller's application clock.
  */
 export async function syncActivity(brandId: string, adAccountId: string, now: Date, factory: AdapterFactory = defaultFactory): Promise<ActivitySyncResult> {
   const result: ActivitySyncResult = { read: 0, stored: 0, unmanaged: 0, unknown: 0, state: "on", complete: false };
@@ -498,32 +565,53 @@ export async function syncActivity(brandId: string, adAccountId: string, now: Da
   const got: AccountActivity[] = [];
   let failure: unknown = null;
   let onCursor = false;
+  let reached: Date | null = null;
+  let cut = false;
   try {
+    // where the last good read ended (or the oldest gap inside Meta's window, so a later read fills it), less the overlap
+    const st = await withSystem((tx) => tx<StateRow[]>`
+      select capability, reason, covered_from, covered_until, gaps, last_attempt_at, last_good_at from meta_activity_state
+      where brand_id = ${brandId} and ad_account_meta_id = ${adAccountId}`);
+    const windowStart = now.getTime() - DEFAULT_WINDOW_MS;
+    let stopAt: number | null = null;
+    if (st[0]?.covered_until) {
+      const marks = [st[0].covered_until.getTime(), ...(st[0].gaps ?? []).filter((g) => Date.parse(g.to) > windowStart).map((g) => Date.parse(g.from))];
+      const back = Math.min(...marks) - READ_OVERLAP_MS;
+      stopAt = back > windowStart ? back : null;
+    }
     const adapter = await factory(connectionId, "read");
     let cursor: string | null = null;
     const cursors = new Set<string>();
+    let oldest: number | null = null;
     for (let i = 0; ; i++) {
-      if (i >= MAX_PAGES) throw new PagingFault();
       onCursor = cursor !== null;
       const page = await adapter.listAccountActivity(adAccountId, cursor);
       got.push(...page.items);
+      for (const e of page.items) {
+        const t = Date.parse(e.eventTime);
+        if (!Number.isNaN(t) && (oldest === null || t < oldest)) oldest = t;
+      }
       if (!page.nextCursor) break;
       if (cursors.has(page.nextCursor)) throw new PagingFault(); // a cursor that repeats never reaches the end
       cursors.add(page.nextCursor);
+      // newest first: once the read is back where the last good read ended, what lies further back was read already
+      if (stopAt !== null && oldest !== null && oldest <= stopAt) { reached = new Date(oldest); break; }
+      // the page budget: the rest is left for the next refresh, never a fault
+      if (i + 1 >= PAGES_PER_READ) { cut = true; reached = new Date(oldest ?? now.getTime()); break; }
       cursor = page.nextCursor;
     }
   } catch (err) {
     failure = err;
   }
   result.read = got.length;
-  const outcome = failure === null ? ({ ok: true } as const) : ({ ok: false, refusal: refusalOf(failure, onCursor) } as const);
+  const outcome: ReadOutcome = failure === null ? { ok: true, from: reached, cut } : { ok: false, refusal: refusalOf(failure, onCursor) };
   try {
     const out = await withSystem(async (tx) => {
       const s = await storeEntries(tx, brandId, adAccountId, got, now);
       const capability = await recordRead(tx, brandId, adAccountId, now, outcome);
       return { ...s, capability };
     });
-    return { ...result, stored: out.stored, unmanaged: out.unmanaged, unknown: out.unknown, state: out.capability, complete: outcome.ok };
+    return { ...result, stored: out.stored, unmanaged: out.unmanaged, unknown: out.unknown, state: out.capability, complete: outcome.ok && !outcome.cut };
   } catch (err) {
     // storing failed: nothing of this read counts; record only the gap (the read is incomplete)
     log.warn("activity: storing the read failed", { error: err instanceof Error ? err.message.slice(0, 200) : "unknown" });
@@ -551,11 +639,15 @@ function manilaDates(from: Date, to: Date): string[] {
 }
 
 /**
- * Whether the log covers `from` to `to` for the account. Not available when the log is off for it, was never read, or its
- * first read could not reach back to `from`. Incomplete, with the Manila dates, when a gap overlaps the period or the last
- * good read is before `to`. Otherwise complete.
+ * Whether the log covers `from` to `to` for the account. Not available when the owner has not switched it on for the brand
+ * ("Not switched on yet") or switched it on after `from`, when the log is off for the account, was never read, or its first
+ * read could not reach back to `from`. Incomplete, with the Manila dates, when a gap overlaps the period or the last good read
+ * is before `to`. Otherwise complete.
  */
 export async function coverage(tx: Db, brandId: string, adAccountId: string, from: Date, to: Date): Promise<Coverage> {
+  const use = await activityUse(tx, brandId);
+  if (!use.on) return { state: "not_available", reason: REASON_NOT_SWITCHED_ON };
+  if (use.since.getTime() > from.getTime()) return { state: "not_available", reason: reasonBeforeSwitch(use.since) };
   const [s] = await tx<StateRow[]>`
     select capability, reason, covered_from, covered_until, gaps, last_attempt_at, last_good_at from meta_activity_state
     where brand_id = ${brandId} and ad_account_meta_id = ${adAccountId}`;
@@ -590,7 +682,7 @@ export interface UnmatchedChange {
 export async function unmatchedChanges(tx: Db, brandId: string, adAccountId: string, since: Date): Promise<UnmatchedChange[]> {
   const rows = await tx<{ id: string; event_at: Date; kind: UnmatchedChange["kind"]; object_meta_id: string; object_level: UnmatchedChange["level"]; old_value: string | null; new_value: string | null }[]>`
     select id, event_at, kind, object_meta_id, object_level, old_value, new_value from meta_activity
-    where brand_id = ${brandId} and ad_account_meta_id = ${adAccountId} and match_state = 'unmatched'
+    where brand_id = ${brandId} and ad_account_meta_id = ${adAccountId} and match_state = 'unmatched' and not time_unparsed
       and kind in ('budget', 'status', 'schedule') and object_level in ('campaign', 'adset', 'ad') and object_meta_id is not null and event_at >= ${since}
     order by event_at, id`;
   return rows.map((r) => ({ id: r.id, at: r.event_at, kind: r.kind, objectId: r.object_meta_id, level: r.object_level, oldValue: r.old_value, newValue: r.new_value }));
@@ -603,8 +695,27 @@ export async function activityState(tx: Db, brandId: string, adAccountId: string
   return s ? { capability: s.capability, reason: s.reason, coveredUntil: s.covered_until } : { capability: "on", reason: null, coveredUntil: null };
 }
 
-/** The one plain line Connections shows for an account's log: off with its reason, not read yet, or on. */
-export function activityLine(st: { capability: "on" | "not_available"; reason: string | null; coveredUntil: Date | null }): string {
+/** When the account's log was last read with no error, and when a read was last tried (Connections, F3). */
+export async function activityReads(tx: Db, brandId: string, adAccountId: string): Promise<{ lastAttemptAt: Date | null; lastGoodAt: Date | null }> {
+  const [s] = await tx<{ last_attempt_at: Date | null; last_good_at: Date | null }[]>`
+    select last_attempt_at, last_good_at from meta_activity_state where brand_id = ${brandId} and ad_account_meta_id = ${adAccountId}`;
+  return { lastAttemptAt: s?.last_attempt_at ?? null, lastGoodAt: s?.last_good_at ?? null };
+}
+
+/**
+ * The one plain line Connections shows for an account's log: off with its reason, not read yet, read but not used (the
+ * owner's switch is off), on but its last read failed (increases wait), or on. `used`: the brand's switch.
+ */
+export function activityLine(st: { capability: "on" | "not_available"; reason: string | null; coveredUntil: Date | null }, used: boolean,
+  reads: { lastAttemptAt: Date | null; lastGoodAt: Date | null } = { lastAttemptAt: null, lastGoodAt: null }): string {
   if (st.capability === "not_available") return logOff(st.reason ?? REASON_UNSUPPORTED);
-  return st.coveredUntil === null ? LOG_NOT_READ : LOG_ON;
+  if (st.coveredUntil === null) return LOG_NOT_READ;
+  if (!used) return LOG_READ_NOT_USED;
+  if (reads.lastAttemptAt && reads.lastGoodAt && reads.lastAttemptAt.getTime() > reads.lastGoodAt.getTime()) return logReadFailed(reads.lastAttemptAt);
+  return LOG_ON;
+}
+
+/** Connections' line for one brand's ad account: its log state, the brand's switch and its last reads. */
+export async function connectionsLine(tx: Db, brandId: string, adAccountId: string): Promise<string> {
+  return activityLine(await activityState(tx, brandId, adAccountId), (await activityUse(tx, brandId)).on, await activityReads(tx, brandId, adAccountId));
 }

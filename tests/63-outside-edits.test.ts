@@ -14,14 +14,21 @@ import { syncStructure } from "@/domain/sync";
 import { optInManagement } from "@/domain/workflow";
 import { enqueue } from "@/jobs/queue";
 import { makeDemoVideo, uploadDemoVideo } from "@/demo/seed";
-import { journalStart, logEntry } from "./activity-helpers";
+import { journalStart, logEntry, useActivityLog } from "./activity-helpers";
 import type { DemoIds } from "@/demo/seed";
 import { refreshData } from "@/cycle/refresh";
 import { reviewIncreases } from "@/cycle/increases";
 import { submitPlan } from "@/cycle/plans";
 import { coverageGap, manualHold, outsideEditReason, SETTLE_MS } from "@/cycle/outside-edits";
 import { OUTSIDE_EDIT_ACTION, OUTSIDE_EDIT_BODY } from "@/domain/objects";
-import { SNAPSHOTS_ONLY } from "@/domain/activity";
+import {
+  connectionsLine, coverage, LOG_READ_NOT_USED, PAGES_PER_READ, REASON_NOT_SWITCHED_ON, reasonBeforeSwitch, SNAPSHOTS_ONLY, unmatchedChanges, USE_ACTIVITY_LOG_HELP, USE_ACTIVITY_LOG_LABEL,
+} from "@/domain/activity";
+import { waitingGap } from "@/cycle/increases";
+import { campaignLines } from "@/ui/campaign-decisions";
+import { adapterForConnection } from "@/meta";
+import type { AdapterFactory } from "@/domain/executor";
+import type { MetaAdapter } from "@/meta/types";
 import { LAST_CHANGE_YOU, ownerNumbers } from "@/cycle/numbers";
 
 /**
@@ -35,6 +42,8 @@ const SCALE = "a3_scale";
 const SCALE_C = "a3_scale_c";
 const NAME = "Outside edits winner";
 const EFFECTIVE = at("2026-12-06", "10:00");
+/** The end of the increase's measurement window: 00:00 after its last review day (Dec 9). */
+const WINDOW_END = at("2026-12-10", "00:00");
 const DAY_MS = 86_400_000;
 
 let brand: string;
@@ -95,6 +104,8 @@ beforeEach(async () => {
   await demoAdset(brand, acct, owner, { adset: SCALE, campaign: SCALE_C, name: NAME, budget: PHP(1200) }); // clears every override
   // the journal of our own writes has been recording since well before the increase (before deploy is its own case)
   await journalStart(brand, acct, at("2026-12-01", "00:00"));
+  // the owner switched the log on before the increase (off, and switched on later, are their own cases)
+  await useActivityLog(brand, at("2026-12-01", "00:00"));
 });
 
 describe("an unmatched change holds the increase it touches", () => {
@@ -213,17 +224,18 @@ describe("a campaign budget (CBO): an edit inside the campaign touches the campa
   });
 
   it("while the entry is younger than 30 minutes the campaign's review waits for it", async () => {
-    await handEdit(acct, CBO_A, at("2026-12-11", "23:50"), { status: "PAUSED" });
-    await handEdit(acct, CBO_A, at("2026-12-11", "23:52"), { status: "ACTIVE" });
-    await refresh(at("2026-12-12", "00:00"));
+    // inside the increase's measurement window (Dec 6 10:00 to the end of its last review day, Dec 9): F4 waits on those only
+    await handEdit(acct, CBO_A, at("2026-12-09", "23:50"), { status: "PAUSED" });
+    await handEdit(acct, CBO_A, at("2026-12-09", "23:52"), { status: "ACTIVE" });
+    await refresh(at("2026-12-10", "00:00"));
     expect((await entries(CBO_A)).every((e) => e.match_state === "unmatched" && e.applied_at === null)).toBe(true);
     // the review of the campaign's increase sees the ad set's entries as pending (it waits for them to act)
-    const pending = await sys((tx) => pendingOutsideEdits(tx, brand, acct, CBO_C, EFFECTIVE, at("2026-12-12", "00:00")));
+    const pending = await sys((tx) => pendingOutsideEdits(tx, brand, acct, CBO_C, EFFECTIVE, WINDOW_END, at("2026-12-10", "00:00")));
     expect(pending.map((p) => p.kind)).toEqual(["status", "status"]);
     expect((await increaseRow(cboRecord)).status).toBe("unresolved");
     expect(await overrideUntil(CBO_C)).toBeNull();
     // an ad set's own review does not wait for a sibling's entry
-    expect(await sys((tx) => pendingOutsideEdits(tx, brand, acct, CBO_B, EFFECTIVE, at("2026-12-12", "00:00")))).toEqual([]);
+    expect(await sys((tx) => pendingOutsideEdits(tx, brand, acct, CBO_B, EFFECTIVE, WINDOW_END, at("2026-12-10", "00:00")))).toEqual([]);
   });
 
   it("an edit on an ad set of a different campaign holds nothing of the campaign's increase", async () => {
@@ -241,7 +253,7 @@ describe("a campaign budget (CBO): an edit inside the campaign touches the campa
       values (${other.id}, ${acct}, 'other-brand-63', ${at("2026-12-07", "13:00")}, 'update_ad_set_run_status', 'status', ${CBO_A}, 'adset', 'unmatched', ${at("2026-12-07", "13:05")})`;
     try {
       expect(await sys((tx) => applyOutsideEdits(tx, brand, acct, at("2026-12-07", "18:00")))).toEqual({ held: 0, overrides: 0 });
-      expect(await sys((tx) => pendingOutsideEdits(tx, brand, acct, CBO_C, EFFECTIVE, at("2026-12-07", "18:00")))).toEqual([]);
+      expect(await sys((tx) => pendingOutsideEdits(tx, brand, acct, CBO_C, EFFECTIVE, WINDOW_END, at("2026-12-07", "18:00")))).toEqual([]);
       expect((await increaseRow(cboRecord)).status).toBe("unresolved");
     } finally {
       await db()`delete from meta_activity where entry_key = 'other-brand-63'`;
@@ -277,38 +289,67 @@ describe("Last change on Home", () => {
 });
 
 describe("a review that reaches its horizon with an edit read but not acted on", () => {
-  it("is held for that edit (it was read), never expired as unchecked", async () => {
-    const [h] = await db()<{ horizon_ends_at: Date }[]>`select horizon_ends_at from increase_records where id = ${recordId}`;
-    // the log read over the increase and its review days (complete coverage), without a review in between
-    for (const when of [at("2026-12-08", "00:00"), at("2026-12-10", "06:00")]) { await setNow(when); await syncActivity(brand, acct, when); }
-    // raised and set back by hand minutes before the horizon, and read: the entries are younger than 30 minutes, so not acted on
-    await handEdit(acct, SCALE, new Date(h.horizon_ends_at.getTime() - 6 * 60_000), { daily_budget: "130000" });
-    await handEdit(acct, SCALE, new Date(h.horizon_ends_at.getTime() - 5 * 60_000), { daily_budget: "120000" });
-    await setNow(h.horizon_ends_at);
-    await syncActivity(brand, acct, h.horizon_ends_at);
-    expect((await entries(SCALE)).map((e) => [e.match_state, e.applied_at])).toEqual([["unmatched", null], ["unmatched", null]]);
-    await sys((tx) => reviewIncreases(tx, brand, h.horizon_ends_at));
-    const rec = await increaseRow();
-    expect(rec.status).toBe("held");
-    expect(rec.status_reason).toMatch(/^Its budget was changed outside Ads Pilot on .+, so this increase is not measured$/);
-    expect(rec.status_reason).not.toMatch(/could not be checked/);
-    expect(rec.edits_checked).toBe("activity");
+  // F7 (P3-R20), by ruling: at its horizon a record waits one more refresh while every pending entry on it is younger than 30
+  // minutes; it is held for the edit once one is settled. (This replaces the case that pinned a hold on entries 5 and 6 minutes
+  // old.) Since F4 only entries inside the measurement window are pending, and the window ends days before a real horizon, so
+  // the record's schedule is moved here to end at its horizon (restored after) to reach the branch at all.
+  it("waits one more refresh while the entries are provisional, then is held for that edit (it was read), never expired as unchecked", async () => {
+    const [orig] = await db()<{ review_due_at: Date; horizon_ends_at: Date }[]>`select review_due_at, horizon_ends_at from increase_records where id = ${recordId}`;
+    await db()`update increase_records set review_due_at = ${WINDOW_END}, horizon_ends_at = ${WINDOW_END} where id = ${recordId}`;
+    try {
+      // the log read over the increase and its review days (complete coverage), without a review in between
+      for (const when of [at("2026-12-08", "00:00")]) { await setNow(when); await syncActivity(brand, acct, when); }
+      // raised and set back by hand minutes before the window (and the horizon) ends, and read: younger than 30 minutes
+      await handEdit(acct, SCALE, at("2026-12-09", "23:50"), { daily_budget: "130000" });
+      await handEdit(acct, SCALE, at("2026-12-09", "23:52"), { daily_budget: "120000" });
+      await setNow(WINDOW_END);
+      await syncActivity(brand, acct, WINDOW_END);
+      expect((await entries(SCALE)).map((e) => [e.match_state, e.applied_at])).toEqual([["unmatched", null], ["unmatched", null]]);
+      expect(await sys((tx) => reviewIncreases(tx, brand, WINDOW_END))).toEqual([]);
+      expect(await increaseRow()).toMatchObject({ status: "unresolved", status_reason: null });
+      // the next refresh, the entries settled: held for the edit, with the activity label
+      const later = new Date(WINDOW_END.getTime() + SETTLE_MS + 60_000);
+      await setNow(later);
+      await sys((tx) => reviewIncreases(tx, brand, later));
+      const rec = await increaseRow();
+      expect(rec.status).toBe("held");
+      expect(rec.status_reason).toBe("Its budget was changed outside Ads Pilot on Dec 9, so this increase is not measured");
+      expect(rec.edits_checked).toBe("activity");
+    } finally {
+      await db()`update increase_records set review_due_at = ${orig.review_due_at}, horizon_ends_at = ${orig.horizon_ends_at} where id = ${recordId}`;
+    }
   });
 });
 
 describe("what may place a hold (ruling 1)", () => {
-  it("an entry younger than 30 minutes waits for a later refresh; the review waits for it too", async () => {
+  // changed by ruling F4: an edit after the review days (Dec 11; the window ends with Dec 9) no longer holds the clean
+  // measurement; it still waits 30 minutes before it acts, and then sets the 7-day override only
+  it("an entry younger than 30 minutes waits for a later refresh; an edit after the review days never holds the measurement", async () => {
     await handEdit(acct, SCALE, at("2026-12-11", "23:50"), { daily_budget: "130000" });
     await handEdit(acct, SCALE, at("2026-12-11", "23:52"), { daily_budget: "120000" });
-    // the review is due at 00:00 on Dec 12: the entries are 8 and 10 minutes old, so they have not acted yet and the review waits
+    // the review is due at 00:00 on Dec 12: the entries are 8 and 10 minutes old, so they have not acted yet; they lie after the
+    // review days, so the review does not wait for them and judges its figures
     await refresh(at("2026-12-12", "00:00"));
     expect((await entries(SCALE)).every((e) => e.match_state === "unmatched" && e.applied_at === null)).toBe(true);
-    expect(await increaseRow()).toMatchObject({ status: "unresolved", assessment: null });
     expect(await overrideUntil(SCALE)).toBeNull();
     expect(SETTLE_MS).toBe(30 * 60_000);
-    // older than 30 minutes at the next refresh: the hold, never a verdict
+    const judged = await increaseRow();
+    expect(judged).toMatchObject({ status: "held", edits_checked: "activity", assessment: expect.objectContaining({ verdict: "hold", extraPurchases: 2 }) });
+    // older than 30 minutes at the next refresh: the 7-day override, and the measurement stays as judged
     await refresh(at("2026-12-12", "06:00"));
-    expect(await increaseRow()).toMatchObject({ status: "held", status_reason: "Its budget was changed outside Ads Pilot on Dec 11, so this increase is not measured", assessment: null });
+    expect(near(await overrideUntil(SCALE), new Date(at("2026-12-11", "23:52").getTime() + 7 * DAY_MS))).toBe(true);
+    expect(await increaseRow()).toEqual(judged);
+  });
+
+  it("an edit after the review days sets the override but does not hold a measurement still waiting for its review (F4)", async () => {
+    await handEdit(acct, SCALE, at("2026-12-10", "13:00"), { status: "PAUSED" });
+    await handEdit(acct, SCALE, at("2026-12-10", "13:05"), { status: "ACTIVE" });
+    await refresh(at("2026-12-10", "18:00"));
+    expect((await entries(SCALE)).map((e) => e.applied_at !== null)).toEqual([true, true]);
+    expect(near(await overrideUntil(SCALE), new Date(at("2026-12-10", "13:05").getTime() + 7 * DAY_MS))).toBe(true);
+    expect(await increaseRow()).toMatchObject({ status: "unresolved", status_reason: null });
+    // the review waits only on entries inside its window: none
+    expect(await sys((tx) => pendingOutsideEdits(tx, brand, acct, SCALE, EFFECTIVE, WINDOW_END, at("2026-12-10", "18:00")))).toEqual([]);
   });
 
   it("an entry from before the journal's start never holds, and the review runs on snapshots", async () => {
@@ -322,6 +363,144 @@ describe("what may place a hold (ruling 1)", () => {
     // the increase took effect before the journal started: judged on snapshots, exactly as before, and labelled
     await refresh(at("2026-12-12", "00:00"));
     expect(await increaseRow()).toMatchObject({ status: "held", edits_checked: "snapshots", assessment: expect.objectContaining({ verdict: "hold" }) });
+  });
+});
+
+describe("the owner's switch: acting on the activity log is off until the owner turns it on (F1)", () => {
+  it("off: the log is read and stored, an unmatched entry holds nothing and sets no override, and the review runs on snapshots, labelled", async () => {
+    await useActivityLog(brand, null);
+    expect(USE_ACTIVITY_LOG_LABEL).toBe("Use Meta's activity log to notice changes made outside Ads Pilot");
+    expect(USE_ACTIVITY_LOG_HELP).toBe("Off: changes are noticed by comparing snapshots, as before. Switch on only after the live check in the docs.");
+    await handEdit(acct, SCALE, at("2026-12-07", "13:00"), { daily_budget: "150000" });
+    await handEdit(acct, SCALE, at("2026-12-07", "14:00"), { daily_budget: "120000" });
+    await refresh(at("2026-12-07", "18:00"));
+    // read and stored (for the live check), matched, never acted on
+    expect((await entries(SCALE)).map((e) => [e.kind, e.match_state, e.applied_at])).toEqual([["budget", "unmatched", null], ["budget", "unmatched", null]]);
+    expect(await overrideUntil(SCALE)).toBeNull();
+    expect(await openAlert(`manual:${SCALE}`)).toBeNull();
+    expect((await increaseRow()).status).toBe("unresolved");
+    expect(await sys((tx) => coverage(tx, brand, acct, EFFECTIVE, WINDOW_END))).toEqual({ state: "not_available", reason: REASON_NOT_SWITCHED_ON });
+    expect(REASON_NOT_SWITCHED_ON).toBe("Not switched on yet");
+    expect(await sys((tx) => pendingOutsideEdits(tx, brand, acct, SCALE, EFFECTIVE, WINDOW_END, at("2026-12-07", "18:00")))).toEqual([]);
+    expect(await sys((tx) => connectionsLine(tx, brand, acct))).toBe(LOG_READ_NOT_USED);
+    expect(LOG_READ_NOT_USED).toBe("Activity log: read, not used yet (switch it on in Limits)");
+    // Home's last change does not come from the log while it is off (nothing changed on a snapshot either)
+    const n = await sys((tx) => ownerNumbers(tx, brand, acct, { from: "2026-12-01", to: "2026-12-06" }, at("2026-12-07", "18:00")));
+    expect(n.lastChange?.by).not.toBe(LAST_CHANGE_YOU);
+    // the review: judged on its figures exactly as before Part 3, labelled as checked by snapshots
+    await refresh(at("2026-12-12", "00:00"));
+    expect(await increaseRow()).toMatchObject({ status: "held", edits_checked: "snapshots", assessment: expect.objectContaining({ verdict: "hold", extraPurchases: 2 }) });
+    expect((await entries(SCALE)).every((e) => e.applied_at === null)).toBe(true);
+  });
+
+  it("switched on: an entry from before the switch-on never holds, and a review that began before it runs on snapshots", async () => {
+    await useActivityLog(brand, at("2026-12-07", "15:00")); // switched on after the edit was made
+    await handEdit(acct, SCALE, at("2026-12-07", "13:00"), { daily_budget: "150000" });
+    await handEdit(acct, SCALE, at("2026-12-07", "13:10"), { daily_budget: "120000" });
+    await refresh(at("2026-12-07", "18:00"));
+    expect((await entries(SCALE)).map((e) => [e.match_state, e.applied_at])).toEqual([["unmatched", null], ["unmatched", null]]);
+    expect(await overrideUntil(SCALE)).toBeNull();
+    expect(await openAlert(`manual:${SCALE}`)).toBeNull();
+    expect(await sys((tx) => coverage(tx, brand, acct, EFFECTIVE, WINDOW_END))).toEqual({ state: "not_available", reason: reasonBeforeSwitch(at("2026-12-07", "15:00")) });
+    expect(reasonBeforeSwitch(at("2026-12-07", "15:00"))).toBe("Ads Pilot started using it on Dec 7; edits before that are checked by snapshots.");
+    await refresh(at("2026-12-12", "00:00"));
+    expect(await increaseRow()).toMatchObject({ status: "held", edits_checked: "snapshots", assessment: expect.objectContaining({ verdict: "hold" }) });
+    // an edit after the switch-on acts as before
+    await handEdit(acct, SCALE, at("2026-12-12", "09:00"), { status: "PAUSED" });
+    await handEdit(acct, SCALE, at("2026-12-12", "09:05"), { status: "ACTIVE" });
+    await refresh(at("2026-12-12", "12:00"));
+    expect(near(await overrideUntil(SCALE), new Date(at("2026-12-12", "09:05").getTime() + 7 * DAY_MS))).toBe(true);
+  });
+
+  it("an entry whose time did not parse is stored but never acted on (guard b)", async () => {
+    const odd: AdapterFactory = async (id, p) => new Proxy(await adapterForConnection(id, p), {
+      get(t, prop, r) {
+        if (prop !== "listAccountActivity") return Reflect.get(t, prop, r);
+        return async () => ({ items: [{ eventTime: "yesterday-ish", eventType: "update_ad_set_budget", objectId: SCALE, objectType: null, applicationId: "other_app", extraData: JSON.stringify({ old_value: 120000, new_value: 150000 }) }], nextCursor: null });
+      },
+    }) as MetaAdapter;
+    await setNow(at("2026-12-07", "18:00"));
+    await syncActivity(brand, acct, at("2026-12-07", "18:00"), odd);
+    const [row] = await db()<{ match_state: string; time_unparsed: boolean }[]>`select match_state, time_unparsed from meta_activity where brand_id = ${brand} and object_meta_id = ${SCALE}`;
+    expect(row).toEqual({ match_state: "unmatched", time_unparsed: true });
+    // dated at the read; two hours later it would be "settled", and still nothing acts on it
+    expect(await sys((tx) => applyOutsideEdits(tx, brand, acct, at("2026-12-07", "20:00")))).toEqual({ held: 0, overrides: 0 });
+    expect(await sys((tx) => unmatchedChanges(tx, brand, acct, at("2026-12-01", "00:00")))).toEqual([]);
+    expect(await overrideUntil(SCALE)).toBeNull();
+    expect((await increaseRow()).status).toBe("unresolved");
+  });
+
+  it("an entry on a campaign that is no longer managed is marked dealt with, so no review waits on it (F5)", async () => {
+    await handEdit(acct, SCALE, at("2026-12-07", "13:00"), { status: "PAUSED" });
+    await handEdit(acct, SCALE, at("2026-12-07", "13:05"), { status: "ACTIVE" });
+    await setNow(at("2026-12-07", "13:10"));
+    await syncActivity(brand, acct, at("2026-12-07", "13:10")); // read while the campaign was managed: stored, too young to act
+    await db()`update meta_objects set management = 'monitor_only' where brand_id = ${brand} and meta_id = ${SCALE_C}`;
+    try {
+      expect(await sys((tx) => applyOutsideEdits(tx, brand, acct, at("2026-12-07", "18:00")))).toEqual({ held: 0, overrides: 0 });
+      expect((await entries(SCALE)).map((e) => e.applied_at !== null)).toEqual([true, true]);
+      expect(await sys((tx) => pendingOutsideEdits(tx, brand, acct, SCALE, EFFECTIVE, WINDOW_END, at("2026-12-07", "18:00")))).toEqual([]);
+      expect((await increaseRow()).status).toBe("unresolved");
+    } finally {
+      await db()`update meta_objects set management = 'managed' where brand_id = ${brand} and meta_id = ${SCALE_C}`;
+    }
+  });
+
+  it("a long log is read at most a few pages per refresh, after insights, and what it did not reach is incomplete, never a fault (F6)", async () => {
+    // 30 pages of the twin's 25 entries over Dec 6 to Dec 7 (renames: counted, never acted on)
+    for (let i = 0; i < 750; i++) await logEntry(acct, { eventType: "update_ad_set_name", objectId: SCALE, at: new Date(at("2026-12-06", "12:00").getTime() + i * 2 * 60_000) });
+    const m = countingFactory();
+    await setNow(at("2026-12-07", "18:00"));
+    await db()`delete from cycle_runs where brand_id = ${brand}`;
+    const r = await refreshData(brand, at("2026-12-07", "18:00"), { caller: "test", factory: m.factory });
+    expect(r.accounts.find((a) => a.id === acct)).toEqual({ id: acct, status: "done" });
+    const activityReads = m.reads.filter((x) => x.startsWith("listAccountActivity:"));
+    expect(activityReads.length).toBe(PAGES_PER_READ);
+    expect(PAGES_PER_READ).toBe(10);
+    // insights first: the log never defers them
+    expect(m.reads.findIndex((x) => x.startsWith("listAccountActivity:"))).toBeGreaterThan(m.reads.findIndex((x) => /insights/i.test(x)));
+    const [ins] = await db()<{ last_success_at: Date | null }[]>`select last_success_at from sync_state where brand_id = ${brand} and ad_account_meta_id = ${acct} and kind = 'insights'`;
+    expect(ins.last_success_at).toBeTruthy();
+    const [st] = await db()<{ capability: string; reason: string | null }[]>`select capability, reason from meta_activity_state where brand_id = ${brand} and ad_account_meta_id = ${acct}`;
+    expect(st).toEqual({ capability: "on", reason: null });
+    // the 250 newest entries reach back to about 4:40 AM on Dec 7: the unread remainder (from the start of the week) is incomplete,
+    // what was read is complete
+    expect(await sys((tx) => coverage(tx, brand, acct, at("2026-12-07", "12:00"), at("2026-12-07", "18:00")))).toEqual({ state: "complete" });
+    expect(await sys((tx) => coverage(tx, brand, acct, EFFECTIVE, at("2026-12-07", "18:00")))).toEqual({ state: "incomplete", missingDates: ["2026-12-06", "2026-12-07"] });
+  });
+});
+
+describe("while a review waits on incomplete coverage the owner is told (F3)", () => {
+  it("Connections says the last read failed; the noon hold and the Campaigns line name the dates; one alert when it expires", async () => {
+    await refresh(at("2026-12-08", "00:00")); // the last good read
+    await DemoAdapter.injectFault(db(), "activity_partial", { type: "activity_partial", afterPages: 0, times: 99 });
+    await refresh(at("2026-12-08", "18:00"));
+    await refresh(at("2026-12-09", "18:00"));
+    expect(await sys((tx) => connectionsLine(tx, brand, acct))).toBe("Activity log: on, but the last read failed on Dec 9; increases wait until it is read");
+    // due at 00:00 on Dec 12: the noon hold says why it waits, never "review due Dec 12"
+    await refresh(at("2026-12-12", "00:00"));
+    expect((await increaseRow()).status).toBe("unresolved");
+    await stampSync(brand, acct, at("2026-12-12", "11:30"));
+    await setNow(at("2026-12-12", "12:00"));
+    await sys((tx) => submitPlan(tx, brand, { account: acct, summary: "F3 waiting", actions: [] }, at("2026-12-12", "12:00"), "test"));
+    const [hold] = await records(brand, `cycle-hold:${acct}:2026-12-12:${SCALE}`);
+    const gap = "Waiting: edits outside Ads Pilot could not be checked for Dec 8, Dec 9";
+    expect(waitingGap(["2026-12-08", "2026-12-09"])).toBe(gap);
+    expect(hold).toMatchObject({ status: "held", status_reason: gap });
+    const line = (await sys((tx) => campaignLines(tx, brand, [acct], at("2026-12-12", "12:00")))).get(SCALE_C);
+    expect(line?.text).toContain(gap);
+    expect(line?.text).not.toMatch(/Still measuring/);
+    // before the review is due it is simply still measuring
+    const early = (await sys((tx) => campaignLines(tx, brand, [acct], at("2026-12-11", "12:00")))).get(SCALE_C);
+    expect(early?.text).toContain("Still measuring");
+    // at the horizon: expired, with one warning alert for this record
+    const [h] = await db()<{ horizon_ends_at: Date }[]>`select horizon_ends_at from increase_records where id = ${recordId}`;
+    await sys((tx) => reviewIncreases(tx, brand, h.horizon_ends_at));
+    await sys((tx) => reviewIncreases(tx, brand, new Date(h.horizon_ends_at.getTime() + DAY_MS)));
+    expect((await increaseRow()).status).toBe("expired");
+    const alerts = await db()<{ severity: string; title: string; body: string }[]>`select severity, title, body from alerts where brand_id = ${brand} and dedupe_key = ${`cycle_increase_unchecked:${recordId}`}`;
+    expect(alerts).toEqual([{ severity: "warning", title: "An increase could not be reviewed: edits outside Ads Pilot could not be checked",
+      body: "Edits outside Ads Pilot could not be checked for Dec 8, Dec 9. The increase is not measured, and Ads Pilot will not raise this budget again automatically." }]);
   });
 });
 
@@ -554,9 +733,12 @@ describe("never a hold on our own write (ruling 4)", () => {
     const made = [done.campaign_meta_id, done.adset_meta_id, done.ad_meta_id];
     await syncStructure(SH, ASH);
     await sys((tx) => optInManagement(tx, SH, done.campaign_meta_id, { id: ids.users.owner, role: "owner" }));
-    // only the objects this test made: the structure sync above marks a first sight of them, which is not what is checked here
-    await db()`update meta_objects set manual_override_until = null where brand_id = ${SH} and meta_id = any(${made})`;
+    // F8: the snapshot path never takes what the scheduler just created and switched on for a manual edit (nothing is cleared
+    // here): a second structure sync of the opted-in objects finds them as the scheduler's own write left them
+    await syncStructure(SH, ASH);
+    expect(await db()`select meta_id from meta_objects where brand_id = ${SH} and meta_id = any(${made}) and manual_override_until is not null`).toEqual([]);
     await journalStart(SH, ASH, at("2026-12-01", "00:00"));
+    await useActivityLog(SH, at("2026-12-01", "00:00"));
     await setNow(at(NEXT, "07:00"));
     await syncActivity(SH, ASH, at(NEXT, "07:00"));
     expect(await sys((tx) => applyOutsideEdits(tx, SH, ASH, at(NEXT, "07:00")))).toEqual({ held: 0, overrides: 0 });

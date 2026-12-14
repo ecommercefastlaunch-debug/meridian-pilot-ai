@@ -1,5 +1,5 @@
 -- Rollback of 0017: removes the account activity log (entries and per-account state), the journal of Ads Pilot's own writes
--- (and its start per account) and the review's edits label. History is preserved: if any entry has already held something,
+-- (and its start per account), the review's edits label and the owner's switch for acting on the log. History is preserved: if any entry has already held something,
 -- or any increase record says how its edits were checked, the rollback stops and changes nothing (keep migration 0017). Otherwise the stored entries are only a copy of Meta's
 -- own log and are removed with their tables.
 -- Order: roll back newest first: this file first, then 0016_down.sql.
@@ -21,6 +21,8 @@ begin
   end if;
 end $$;
 alter table increase_records drop column if exists edits_checked;
+alter table autopilot_settings drop column if exists use_activity_log;
+alter table autopilot_settings drop column if exists use_activity_log_since;
 drop index if exists meta_objects_meta_id;
 drop table if exists meta_activity_state;
 drop table if exists meta_activity;

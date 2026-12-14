@@ -60,6 +60,8 @@ export async function saveAutopilotSettingsAction(fd: FormData) {
       testMaxSpendMinor: money(fd, "testMaxSpend", currency, "Most one test may spend"), testMaxDays: int(fd, "testMaxDays", "Days per test", MIN_TEST_DAYS, 30),
       minPurchases: int(fd, "minPurchases", "Purchases needed to scale", 1, 50), conversionLagHours: int(fd, "lagHours", "Hours to wait for late purchases", 0, 168),
       scaleStepPct: int(fd, "scaleStep", "Increase per step", 5, 50), scaleCooldownHours: int(fd, "cooldown", "Hours between increases", 24, 168),
+      // the owner's switch for acting on Meta's activity log: unticked (or absent) is off
+      useActivityLog: field(fd, "useActivityLog") === "on",
       allowReverse: field(fd, "allowReverse") === "on", // stop_at is no longer set here: the authorization's last day ends the 10 PM run
     };
     await withSystem((tx) => wrap(() => saveSettings(tx, brandId, patch, `user:${u.id}`)));

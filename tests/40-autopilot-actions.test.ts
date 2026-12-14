@@ -166,6 +166,36 @@ describe("Autopilot page actions refuse on the server", () => {
     expect((await db()<{ d: number }[]>`select test_max_days as d from autopilot_settings where brand_id = ${brand}`)[0].d).toBe(6);
   });
 
+  it("only the owner can switch on acting on Meta's activity log; it starts off, saving stamps the switch-on time, unticking turns it off (F1)", async () => {
+    const sw = async () => (await db()<{ on: boolean; since: Date | null }[]>`select use_activity_log as on, use_activity_log_since as since from autopilot_settings where brand_id = ${brand}`)[0];
+    // every brand starts off, existing rows included: the column defaults to false and nothing fills it in
+    const [col] = await db()<{ column_default: string; is_nullable: string }[]>`select column_default, is_nullable from information_schema.columns
+      where table_name = 'autopilot_settings' and column_name = 'use_activity_log'`;
+    expect(col).toEqual({ column_default: "false", is_nullable: "NO" });
+    expect(await sw()).toEqual({ on: false, since: null });
+    const form = { currency: "PHP", markets: "PH", accountIds: "act_demo_ph", creativeSources: "drive", testMaxSpend: "1500", testMaxDays: "6", minPurchases: "4", lagHours: "48", scaleStep: "15", cooldown: "72" };
+    for (const who of [users.operator, users.approver, users.viewer]) {
+      await signInAs(who);
+      const r = await post(settingsActions.saveAutopilotSettingsAction, { ...form, useActivityLog: "on" });
+      expect(r.error).toBeTruthy();
+      expect(await sw()).toEqual({ on: false, since: null });
+    }
+    await signInAs(users.owner);
+    await setNow(at("2027-01-05", "09:00"));
+    expect((await post(settingsActions.saveAutopilotSettingsAction, { ...form, useActivityLog: "on" })).error).toBeNull();
+    const on = await sw();
+    expect(on.on).toBe(true);
+    expect(Math.abs(on.since!.getTime() - at("2027-01-05", "09:00").getTime())).toBeLessThan(5_000); // the application clock
+    // saving again with it still ticked keeps the switch-on time
+    await setNow(at("2027-01-06", "09:00"));
+    expect((await post(settingsActions.saveAutopilotSettingsAction, { ...form, useActivityLog: "on" })).error).toBeNull();
+    expect(await sw()).toEqual(on);
+    // unticked (absent from the form) is off, and the time is cleared
+    expect((await post(settingsActions.saveAutopilotSettingsAction, form)).error).toBeNull();
+    expect(await sw()).toEqual({ on: false, since: null });
+    await resetSimClock(db());
+  });
+
   it("an owner of one brand in a multi-brand tenant cannot change the global media-buyer guidance", async () => {
     await sys((tx) => seedSkillFromRepo(tx));
     const ref = "references/reporting.md";

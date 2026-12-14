@@ -32,3 +32,9 @@ export async function journalRow(brand: string, acct: string, o: { objectId: str
     values (${brand}, ${acct}, ${method}, ${o.objectId}, 'adset', ${o.kind}, ${o.value}, ${o.sentAt}, ${o.outcome ?? "accepted"}) returning id`;
   return r.id;
 }
+
+/** The owner's switch "Use Meta's activity log" on for the brand since `since` (off by default; the real path is saveSettings). */
+export async function useActivityLog(brand: string, since: Date | null): Promise<void> {
+  await db()`insert into autopilot_settings (brand_id, use_activity_log, use_activity_log_since) values (${brand}, ${since !== null}, ${since})
+    on conflict (brand_id) do update set use_activity_log = excluded.use_activity_log, use_activity_log_since = excluded.use_activity_log_since`;
+}

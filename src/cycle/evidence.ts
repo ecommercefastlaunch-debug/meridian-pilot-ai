@@ -19,7 +19,7 @@ import { exploreSlots, organicSummary, type OrganicStanding } from "@/autopilot/
 import { neutralAssetName, ownAssetName } from "@/library/names";
 import { BROAD, nextAudience, secondAudienceAllowed, taken, type AudienceOption } from "./audiences";
 import { EVENT_ACTION_TYPE } from "@/domain/measurement";
-import { baselineWindow, latestIncrease, readBudgetMinor } from "./increases";
+import { baselineWindow, latestIncrease, readBudgetMinor, waitingOnEdits } from "./increases";
 import { landingHost } from "@/reuse/instagram";
 
 /**
@@ -337,7 +337,9 @@ async function collect(tx: Db, brandId: string, adAccountId: string, now: Date) 
     const unrecorded = raise !== null && (last === null || (raise.id !== last.proposalId && raise.executedAt > last.effectiveAt));
     const record: ScalingLine["record"] = last && !unrecorded
       ? { id: last.id, status: last.status, previousBudgetMinor: last.previousBudgetMinor, newBudgetMinor: last.newBudgetMinor, effectiveAt: last.effectiveAt, reviewDueAt: last.reviewDueAt,
-        timezone: last.accountTimezone, statusReason: last.statusReason, assessment: last.assessment, editsChecked: last.editsChecked }
+        timezone: last.accountTimezone, statusReason: last.statusReason, assessment: last.assessment, editsChecked: last.editsChecked,
+        // its review is due but waits because edits outside Ads Pilot could not be checked for these dates
+        ...(last.status === "unresolved" ? { waitingFor: await waitingOnEdits(tx, last, now) } : {}) }
       : null;
     scaling.push({
       adsetMetaId: id, campaignMetaId: campaign ?? "", name, dailyBudgetMinor: BigInt(o.daily_budget_minor), neverRaised: raise === null && last === null, record,

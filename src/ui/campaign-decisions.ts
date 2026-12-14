@@ -5,7 +5,7 @@ import type { Role } from "@/server/auth";
 import { adsManagerUrl } from "@/ui/format";
 import { audienceName } from "@/cycle/audiences";
 import { OBSERVED_LABEL } from "@/cycle/records";
-import { editsLabel, type EditsChecked } from "@/cycle/increases";
+import { editsLabel, waitingGap, waitingOnEdits, type EditsChecked } from "@/cycle/increases";
 import { localDate } from "@/domain/slots";
 import { amount, clock, perDay, shortDate } from "@/ui/cycle/labels";
 import { manilaDate } from "@/cycle/clock";
@@ -94,6 +94,7 @@ interface IncreaseRow {
   campaign: string; owner: string; owner_level: string; owner_name: string | null; current: bigint | null; previous_budget_minor: bigint; new_budget_minor: bigint; currency: string;
   effective_at: Date; account_timezone: string; status: string; status_reason: string | null; assessment: Record<string, unknown> | null; offer_id: string | null;
   economics_version: number | null; audience_ref: string | null; edits_checked: EditsChecked | null; resolved_at: Date | null;
+  ad_account_meta_id: string; review_to: string; review_due_at: Date;
 }
 
 /** Memoized reads shared by every line of one call: a limit per (offer, version), an audience name per ref. */
@@ -130,10 +131,11 @@ function lookups(tx: Db, brandId: string) {
 }
 
 /** The verdict words and whether the stored figures may be shown (never for an expired review or an increase held unmeasured). */
-function verdictOf(r: IncreaseRow): { words: string; figures: boolean } {
+function verdictOf(r: IncreaseRow, waiting: string[] | null = null): { words: string; figures: boolean } {
   const v = r.assessment?.verdict;
   switch (r.status) {
-    case "unresolved": return { words: MEASURING, figures: false };
+    // due but waiting on edits outside Ads Pilot that could not be checked: the dates, never "still measuring" past its date
+    case "unresolved": return { words: waiting?.length ? waitingGap(waiting) : MEASURING, figures: false };
     case "expired": return { words: notMeasured(r.status_reason), figures: false };
     case "reversed": return {
       words: reversedText(BigInt(r.previous_budget_minor), r.currency, r.resolved_at ? localDate(r.account_timezone, new Date(r.resolved_at)) : null), figures: !!r.assessment,
@@ -150,7 +152,6 @@ function verdictOf(r: IncreaseRow): { words: string; figures: boolean } {
  * says it is not managed. Only an owner sees the cost per purchase limit.
  */
 export async function campaignLines(tx: Db, brandId: string, accountIds: string[], now: Date, o: { viewer?: Viewer; campaignMetaId?: string } = {}): Promise<Map<string, CampaignLine>> {
-  void now; // the line is what the records say; nothing here depends on the hour
   const out = new Map<string, CampaignLine>();
   if (!accountIds.length) return out;
   const only = o.campaignMetaId ?? null;
@@ -163,7 +164,7 @@ export async function campaignLines(tx: Db, brandId: string, accountIds: string[
   const increases = await tx<IncreaseRow[]>`
     select distinct on (o.campaign_meta_id) o.campaign_meta_id as campaign, r.budget_owner_meta_id as owner, o.level as owner_level, o.name as owner_name, o.daily_budget_minor as current,
       r.previous_budget_minor, r.new_budget_minor, r.currency, r.effective_at, r.account_timezone, r.status, r.status_reason, r.assessment, r.offer_id, r.economics_version, r.audience_ref,
-      r.edits_checked, r.resolved_at
+      r.edits_checked, r.resolved_at, r.ad_account_meta_id, to_char(r.review_to, 'YYYY-MM-DD') as review_to, r.review_due_at
     from increase_records r join meta_objects o on o.brand_id = r.brand_id and o.meta_id = r.budget_owner_meta_id and o.ad_account_meta_id = r.ad_account_meta_id
     where r.brand_id = ${brandId} and r.ad_account_meta_id = any(${accountIds}) and o.level in ('campaign', 'adset') and o.campaign_meta_id is not null
       and (${only}::text is null or o.campaign_meta_id = ${only})
@@ -180,7 +181,11 @@ export async function campaignLines(tx: Db, brandId: string, accountIds: string[
       out.set(c.meta_id, { text: `${budget}${NO_INCREASE}`, managed: true, evidenceHref });
       continue;
     }
-    const v = verdictOf(r);
+    // the hour matters only for an unresolved increase whose review is due and waits on unchecked dates
+    const waiting = r.status === "unresolved" ? await waitingOnEdits(tx, {
+      brandId, adAccountMetaId: r.ad_account_meta_id, effectiveAt: new Date(r.effective_at), accountTimezone: r.account_timezone, reviewTo: r.review_to, reviewDueAt: new Date(r.review_due_at),
+    }, now) : null;
+    const v = verdictOf(r, waiting);
     const a = v.figures ? r.assessment ?? {} : {};
     const limit = v.figures && owner ? await look.limit(r) : null;
     out.set(c.meta_id, {

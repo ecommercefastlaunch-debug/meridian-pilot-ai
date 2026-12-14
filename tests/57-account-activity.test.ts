@@ -3,7 +3,7 @@ import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { db, DemoAdapter, drain, sys } from "./helpers";
 import { at, countingFactory, cycleBrand, demoAdset, setNow, stampSync } from "./cycle-helpers";
-import { journal, journalRow, journalStart, logEntry } from "./activity-helpers";
+import { journal, journalRow, journalStart, logEntry, useActivityLog } from "./activity-helpers";
 import { makePausedLaunch } from "./flows";
 import { enqueue } from "@/jobs/queue";
 import { makeDemoVideo, uploadDemoVideo } from "@/demo/seed";
@@ -75,6 +75,7 @@ beforeEach(async () => {
   await setNow(at(D, "09:00"));
   await demoAdset(brand, acct, owner, { adset: SCALE, campaign: SCALE_C, name: "Scale (DEMO)", budget: 100_000n });
   await journalStart(brand, acct, at("2026-11-01", "00:00")); // the journal has been recording well before these cases
+  await useActivityLog(brand, at("2026-11-01", "00:00")); // the owner switched the log on well before these cases (off is its own case)
 });
 afterEach(async () => {
   journalSeam.beforeInsert = null;
@@ -195,7 +196,9 @@ describe("matching entries to the journal of our own writes", () => {
     ]);
   });
 
-  it("our own creations are ours; a person's budget edit 5 minutes after a launch is not", async () => {
+  // F1 guard (a), by ruling: a change entry within the window of the object's own journaled creation is ours (creating an ad
+  // set with a budget may log a budget entry too); a person's edit after that window is not
+  it("our own creations are ours, with change entries inside the creation's window; a person's budget edit 15 minutes after a launch is not", async () => {
     const w = await writer();
     await setNow(at(D, "10:00"));
     const c = await w.createCampaign(acct, { name: "T57 launch", objective: "OUTCOME_SALES", specialAdCategories: [], dailyBudgetMinor: null, clientRef: "t57-c" });
@@ -203,11 +206,13 @@ describe("matching entries to the journal of our own writes", () => {
     await syncStructure(brand, acct);
     await sys((tx) => optInManagement(tx, brand, c.id, owner));
     await setNow(at(D, "10:05"));
-    await DemoAdapter.humanEdit(db(), s2.id, { daily_budget: "45000" });
+    await DemoAdapter.humanEdit(db(), s2.id, { daily_budget: "45000" }); // inside the creation's 10-minute window: read as ours
+    await setNow(at(D, "10:15"));
+    await DemoAdapter.humanEdit(db(), s2.id, { daily_budget: "50000" }); // after it: someone else's
     await setNow(at(D, "12:00"));
     await syncActivity(brand, acct, at(D, "12:00"));
     expect(await matches(c.id)).toEqual([["created", "ours", "createCampaign"]]);
-    expect(await matches(s2.id)).toEqual([["created", "ours", "createAdSet"], ["budget", "unmatched", null]]);
+    expect(await matches(s2.id)).toEqual([["created", "ours", "createAdSet"], ["budget", "ours", null], ["budget", "unmatched", null]]);
     expect(await journaled(s2.id)).toEqual([["createAdSet", "created", null, "accepted"]]);
   });
 
@@ -317,7 +322,9 @@ describe("coverage", () => {
     expect(LOG_ON).toBe("Activity log: on");
   });
 
-  it("a refused cursor is not available; a page without a cursor is incomplete; neither is an empty log", async () => {
+  // F2, by ruling: a paging fault (a next page without a cursor, a cursor that repeats) is "not available" with the paging
+  // reason, exactly like a refused cursor; it is never "incomplete"
+  it("a refused cursor and a paging fault are not available with the paging reason; neither is an empty log", async () => {
     const fake = (second: () => Promise<Page<AccountActivity>>): AdapterFactory => async (id, p) => {
       const inner = await adapterForConnection(id, p);
       return new Proxy(inner, {
@@ -331,14 +338,22 @@ describe("coverage", () => {
     };
     await setNow(at(D, "18:00"));
     const fault = await syncActivity(brand, acct, at(D, "18:00"), fake(async () => { throw new PagingFault(); }));
-    expect(fault).toMatchObject({ state: "on", stored: 1, complete: false });
-    expect(await sys((tx) => coverage(tx, brand, acct, at(D, "12:00"), at(D, "18:00")))).toEqual({ state: "incomplete", missingDates: ["2026-12-12"] });
+    expect(fault).toMatchObject({ state: "not_available", stored: 1, complete: false });
+    expect((await sys((tx) => activityState(tx, brand, acct))).reason).toBe(REASON_PAGING);
+    expect(await sys((tx) => coverage(tx, brand, acct, at(D, "12:00"), at(D, "18:00")))).toEqual({ state: "not_available", reason: REASON_PAGING });
+    // a cursor that repeats is the same fault
+    await DemoAdapter.clearFaults(db());
+    await setNow(at(D, "18:05"));
+    expect(await syncActivity(brand, acct, at(D, "18:05"))).toMatchObject({ state: "on", complete: true });
+    const repeat = await syncActivity(brand, acct, at(D, "18:06"), fake(async () => ({ items: [], nextCursor: "c2" })));
+    expect(repeat).toMatchObject({ state: "not_available", complete: false });
+    expect((await sys((tx) => activityState(tx, brand, acct))).reason).toBe(REASON_PAGING);
     const refused = await syncActivity(brand, acct, at(D, "18:10"), fake(async () => { throw new MetaApiError("invalid", "(#100) Unknown parameter after"); }));
     expect(refused).toMatchObject({ state: "not_available", stored: 0, complete: false });
     expect((await sys((tx) => activityState(tx, brand, acct))).reason).toBe(REASON_PAGING);
     expect(REASON_PAGING).not.toBe(REASON_UNSUPPORTED);
     expect(await sys((tx) => coverage(tx, brand, acct, at(D, "12:00"), at(D, "18:10")))).toEqual({ state: "not_available", reason: REASON_PAGING });
-    expect(activityLine(await sys((tx) => activityState(tx, brand, acct)))).toBe("Activity log: off. Meta serves it, but did not let Ads Pilot page through it for this account. Edits are checked by snapshots only.");
+    expect(activityLine(await sys((tx) => activityState(tx, brand, acct)), true)).toBe("Activity log: off. Meta serves it, but did not let Ads Pilot page through it for this account. Edits are checked by snapshots only.");
     // the same refusal on the first page (no cursor) is the edge itself: not offered for this account
     const first: AdapterFactory = async (id, p) => new Proxy(await adapterForConnection(id, p), {
       get(t, prop, r) {
@@ -363,15 +378,15 @@ describe("coverage", () => {
   it("an account never read is not available, never complete, and Connections says it was not read yet", async () => {
     expect(await sys((tx) => coverage(tx, brand, acct, at(D, "12:00"), at(D, "18:00")))).toMatchObject({ state: "not_available" });
     expect(await sys((tx) => activityState(tx, brand, acct))).toEqual({ capability: "on", reason: null, coveredUntil: null });
-    expect(activityLine(await sys((tx) => activityState(tx, brand, acct)))).toBe(LOG_NOT_READ);
+    expect(activityLine(await sys((tx) => activityState(tx, brand, acct)), true)).toBe(LOG_NOT_READ);
     expect(LOG_NOT_READ).toBe("Activity log: not read yet");
     // a failed first read is still "not read yet"; the first good read turns it on
     await setNow(at(D, "18:00"));
     expect(await syncActivity(brand, acct, at(D, "18:00"), failing)).toMatchObject({ complete: false });
-    expect(activityLine(await sys((tx) => activityState(tx, brand, acct)))).toBe(LOG_NOT_READ);
+    expect(activityLine(await sys((tx) => activityState(tx, brand, acct)), true)).toBe(LOG_NOT_READ);
     await setNow(at(D, "18:10"));
     await syncActivity(brand, acct, at(D, "18:10"));
-    expect(activityLine(await sys((tx) => activityState(tx, brand, acct)))).toBe(LOG_ON);
+    expect(activityLine(await sys((tx) => activityState(tx, brand, acct)), true)).toBe(LOG_ON);
   });
 
   it("a first good read long after a failed first read leaves the dates between never read (finding 1)", async () => {
@@ -505,6 +520,11 @@ describe("the app's own writes, through the real write paths", () => {
     await sys((tx) => decideAndQueue(tx, fresh.id, { id: ids.users.approver, role: "approver" }, "approve", fresh.input_hash));
     await drain(undefined, 10, ["activate_launch"]);
     expect((await db()<{ status: string }[]>`select status from proposals where id = ${fresh.id}`)[0].status).toBe("executed");
+    // F8: the snapshot path never takes the launch's own switch-on for a manual edit
+    await syncStructure(brand, acct);
+    const madeIds = (await db()<{ meta_id: string }[]>`select meta_id from launch_steps where launch_id = ${launch.launchId} and meta_id is not null`).map((r) => r.meta_id);
+    expect(madeIds.length).toBeGreaterThan(2);
+    expect(await db()`select meta_id from meta_objects where brand_id = ${brand} and meta_id = any(${madeIds}) and manual_override_until is not null`).toEqual([]);
     await setNow(at(D, "12:00"));
     await syncActivity(brand, acct, at(D, "12:00"));
     expect(await matches(camp.meta_id)).toEqual([["created", "ours", "createCampaign"], ["status", "ours", "setStatus"]]);

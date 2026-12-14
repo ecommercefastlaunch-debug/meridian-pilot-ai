@@ -91,6 +91,15 @@ create table if not exists meta_journal_start (
 -- How an increase's review checked for edits made outside Ads Pilot (written by the daily cycle).
 alter table increase_records add column if not exists edits_checked text check (edits_checked in ('activity', 'snapshots'));
 
+-- The owner's switch, per brand: whether the daily cycle acts on the log (holds, overrides, coverage). Off by default for every
+-- brand, existing rows included (no backfill turns it on): while off the log is still read and stored, nothing acts on it,
+-- and every review is checked by snapshots. `use_activity_log_since`: when it was last switched on (application clock);
+-- entries older than this never place a hold.
+alter table autopilot_settings add column if not exists use_activity_log boolean not null default false;
+alter table autopilot_settings add column if not exists use_activity_log_since timestamptz;
+-- An entry whose time Meta reported in a form that did not parse: stored (dated at the read) and never acted on.
+alter table meta_activity add column if not exists time_unparsed boolean not null default false;
+
 do $$
 declare t text;
 begin
