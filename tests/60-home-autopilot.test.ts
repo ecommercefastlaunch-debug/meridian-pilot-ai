@@ -11,7 +11,7 @@ import { recordDecision } from "@/autopilot/decisions";
 import { decisionEvidence } from "@/cycle/evidence";
 import { NO_PLAN, readDaySheet, recordNoPlanDay, tonight, OBSERVED_LABEL } from "@/cycle/records";
 import { editAction, publishPlans, reviewAction } from "@/cycle/plans";
-import { NEEDS_ORDERS, VERIFIED_LABEL, estLabel, ownerNumbers, verifiedProfit } from "@/cycle/numbers";
+import { NEEDS_ORDERS, VERIFIED_LABEL, estFromLine, estLabel, ownerNumbers, verifiedProfit } from "@/cycle/numbers";
 import { CYCLE_TOOLS } from "@/mcp/cycle-tools";
 import { ACCOUNT_TOTAL, HOME_BUTTON, LAST_CHANGE_LABEL, ROOM_LEFT_LABEL, homeBlocks, homeButton, lastChangeText, verifiedTitle } from "@/ui/home-data";
 import { autopilotTop, heldToday, loadCycle, metaPicture } from "@/ui/autopilot-data";
@@ -537,6 +537,14 @@ describe("Home", () => {
     expect(homeTableLabels("leadgen")).toEqual({ count: "Leads", cost: "Cost per lead", sortCount: "leads", sortCost: "cost per lead", perDay: "Leads per day" });
     // a purchase brand is unchanged
     expect(homeTableLabels("ecommerce")).toEqual({ count: "Purchases", cost: "Cost per purchase", sortCount: "purchases", sortCost: "cost per purchase", perDay: "Purchases per day" });
+  });
+
+  it("U5 (M-5): the estimate's source reads \"(from 1 purchase)\" for one and \"(from N purchases)\" otherwise", () => {
+    expect(estFromLine(1, "purchase")).toBe("(from 1 purchase)");
+    expect(estFromLine(3, "purchase")).toBe("(from 3 purchases)");
+    expect(estFromLine(0, "purchase")).toBe("(from 0 purchases)");
+    expect(estFromLine(1, "lead")).toBe("(from 1 lead)");
+    expect(estFromLine(2, "lead")).toBe("(from 2 leads)");
   });
 
   it("I-3 / m-10: a brand counting registrations shows the purchase ROAS, says the estimate is from purchases, and names the count as its headline does", async () => {
