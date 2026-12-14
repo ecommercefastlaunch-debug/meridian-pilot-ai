@@ -1,8 +1,9 @@
-import { withSystem } from "@/lib/db";
+import { withSystem, type Db } from "@/lib/db";
 import { log } from "@/lib/log";
 import type { AdapterFactory } from "@/domain/executor";
 import { runJob } from "@/jobs/handlers";
 import { claim, complete, fail, reapExpired, type JobRow } from "@/jobs/queue";
+import { recoverPosWork } from "@/pos/schedule";
 
 /**
  * Claim and run up to `limit` jobs. Each job runs on its own; a throttled lane only delays jobs
@@ -53,6 +54,64 @@ export async function workerStep(workerId: string, limit: number, reapIfDue: (no
   const reaped = await reapIfDue(nowMs);
   const r = await runOnce(workerId, limit, factory);
   return { reaped, ...r };
+}
+
+const CONNECTION_CODES = new Set(["ECONNREFUSED", "ECONNRESET", "ETIMEDOUT", "CONNECTION_ENDED", "CONNECTION_CLOSED", "CONNECTION_DESTROYED", "57P01"]);
+
+/**
+ * Whether an error means the worker lost the database (the network codes Node and postgres.js use, an administrator
+ * shutdown `57P01`, or any SQLSTATE of class 08, connection exception), as opposed to a failed statement or a bug.
+ */
+export function isDbConnectionError(err: unknown): boolean {
+  const code = err && typeof err === "object" ? (err as { code?: unknown }).code : undefined;
+  if (typeof code !== "string") return false;
+  return CONNECTION_CODES.has(code) || /^08[0-9A-Z]{3}$/.test(code);
+}
+
+/** An error's class for a log line: a short code when it has one, else its constructor's name. Never its message. */
+function errorClass(err: unknown): string {
+  const code = err && typeof err === "object" ? (err as { code?: unknown }).code : undefined;
+  if (typeof code === "string" && /^[A-Za-z0-9_]{1,40}$/.test(code)) return code;
+  const name = err && typeof err === "object" ? (err as object).constructor?.name : undefined;
+  return typeof name === "string" && name ? name : typeof err;
+}
+
+/**
+ * The worker's recovery step (sales attribution plan, Task 7, R1/R7): once at start, and once each time the worker regains
+ * the database after losing it, it runs `recover` (by default `recoverPosWork`: the current slot's `pos_reconcile` for
+ * enabled shops not read in more than six hours, and nothing else). It is a one-off on an event, never a timer.
+ *
+ * It never crashes or stalls the worker: `onStart` and `onLoopOk` never throw or reject; any failure (migration 0019 missing,
+ * the database down, anything else) is logged by its class only and resolves 0. A failed start counts as a loss, so the
+ * first good pass after it tries once more; a later attempt that fails because the database is gone again also tries at
+ * the next good pass. `onLoopError` remembers a loss only for a lost database (`isDbConnectionError`).
+ */
+export function createRecovery(recover: (tx: Db, now: Date) => Promise<number> = recoverPosWork): {
+  onStart(now: Date): Promise<number>;
+  onLoopError(err: unknown): void;
+  onLoopOk(now: Date): Promise<number>;
+} {
+  let lost = false;
+  const attempt = async (now: Date, retryOn: (err: unknown) => boolean): Promise<number> => {
+    try {
+      return await withSystem((tx) => recover(tx, now));
+    } catch (err) {
+      if (retryOn(err)) lost = true;
+      log.warn("worker: recovery skipped", { error: errorClass(err) });
+      return 0;
+    }
+  };
+  return {
+    onStart: (now) => attempt(now, () => true),
+    onLoopError: (err) => {
+      if (isDbConnectionError(err)) lost = true;
+    },
+    onLoopOk: async (now) => {
+      if (!lost) return 0;
+      lost = false;
+      return attempt(now, isDbConnectionError);
+    },
+  };
 }
 
 /** Run until the queue has nothing due (tests and the demo script). */

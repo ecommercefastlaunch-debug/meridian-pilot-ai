@@ -1,13 +1,20 @@
-import { beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { db, freshDemo, sys } from "./helpers";
+import { SHOP_A, SHOP_B, enableAttribution, seedPosConnection } from "./pos-helpers";
 import type { DemoIds } from "@/demo/seed";
+import type { Db } from "@/lib/db";
+import { log } from "@/lib/log";
 import { enqueue } from "@/jobs/queue";
-import { createReaper, workerStep, REAP_EVERY_MS } from "@/worker/run";
+import { reconcileSlot } from "@/pos/keys";
+import { recoverPosWork } from "@/pos/schedule";
+import { createReaper, createRecovery, isDbConnectionError, workerStep, REAP_EVERY_MS } from "@/worker/run";
 
 /**
  * U1: the worker itself reclaims jobs whose lease expired (a worker restarted mid-job leaves them `running`).
  * Reads are requeued and run again; writes become `blocked` for reconciliation and are never re-sent.
- * The worker enqueues nothing new: this is not a scheduler.
+ * The reaper enqueues nothing new: this is not a scheduler. The only thing the worker ever queues is its recovery step (once
+ * at start, once each time it regains the database): the current slot's `pos_reconcile` for enabled shops not read in
+ * more than six hours (sales attribution plan, Task 7, R1/R7).
  */
 let ids: DemoIds;
 
@@ -82,5 +89,119 @@ describe("U1: the worker reclaims expired leases", () => {
     expect(await reapIfDue(t0 + REAP_EVERY_MS)).toBe(1); // a minute later
     expect(await job("later-read")).toMatchObject({ status: "queued", error_class: "lease_expired" });
     expect(REAP_EVERY_MS).toBe(60_000);
+  });
+});
+
+describe("Task 7: worker recovery queues only the current slot's pos_reconcile", () => {
+  const H = 3_600_000;
+  let enabled7h: string;
+
+  beforeAll(async () => {
+    // after the reaper tests: these shops stay for the rest of the file; each test starts with no jobs
+    const brand = ids.brands.masterclass;
+    await enableAttribution(brand, ids.users.owner);
+    const now = Date.now();
+    enabled7h = (await seedPosConnection(brand, { shopId: SHOP_A, watermarkAt: new Date(now - 7 * H) })).id;
+    await seedPosConnection(brand, { shopId: SHOP_B, watermarkAt: new Date(now - 2 * H) });
+    await seedPosConnection(ids.brands.shop, { shopId: "900103", accounts: [], watermarkAt: new Date(now - 7 * H) }); // switch off
+    await seedPosConnection(brand, { shopId: "900104", status: "needs_attention", watermarkAt: new Date(now - 7 * H) });
+  });
+
+  const counting = () => {
+    const calls = { n: 0 };
+    const recover = async (tx: Db, now: Date) => {
+      calls.n += 1;
+      return recoverPosWork(tx, now);
+    };
+    return { calls, recover };
+  };
+  const jobs = () => db()<{ kind: string; idempotency_key: string; future: boolean }[]>`select kind, idempotency_key, run_after > now() as future from jobs order by idempotency_key`;
+
+  it("recovery enqueues only pos_reconcile, for enabled connections whose watermark is more than six hours old", async () => {
+    const now = new Date();
+    expect(await sys((tx) => recoverPosWork(tx, now))).toBe(1);
+    expect(await jobs()).toEqual([{ kind: "pos_reconcile", idempotency_key: `pos_reconcile:${enabled7h}:${reconcileSlot(now).toISOString()}`, future: false }]);
+    // a second pass in the same slot adds nothing
+    expect(await sys((tx) => recoverPosWork(tx, now))).toBe(0);
+    expect(await jobCount()).toBe(1);
+  });
+
+  it("once at start, once per database reconnect", async () => {
+    const now = new Date();
+    const { calls, recover } = counting();
+    const r = createRecovery(recover);
+    expect(await r.onStart(now)).toBe(1);
+    expect(calls.n).toBe(1);
+    expect(await jobCount()).toBe(1);
+    expect(await r.onLoopOk(now)).toBe(0); // nothing was lost
+    r.onLoopError(new Error("boom")); // not a lost database
+    expect(await r.onLoopOk(now)).toBe(0);
+    expect(calls.n).toBe(1);
+    r.onLoopError(Object.assign(new Error("x"), { code: "ECONNREFUSED" }));
+    expect(await r.onLoopOk(now)).toBe(0); // recovers; the slot key already exists
+    expect(calls.n).toBe(2);
+    expect(await jobCount()).toBe(1);
+    expect(await r.onLoopOk(now)).toBe(0); // not again
+    expect(calls.n).toBe(2);
+    expect((await jobs()).map((j) => j.kind)).toEqual(["pos_reconcile"]);
+
+    // the default recovery is recoverPosWork itself
+    await db()`delete from jobs`;
+    expect(await createRecovery().onStart(now)).toBe(1);
+    expect((await jobs()).map((j) => j.kind)).toEqual(["pos_reconcile"]);
+  });
+
+  it("a failing recovery never stops the worker", async () => {
+    const warn = vi.spyOn(log, "warn");
+    try {
+      const calls = { n: 0 };
+      const r = createRecovery(async () => {
+        calls.n += 1;
+        throw new Error('relation "pos_connections" does not exist');
+      });
+      const now = new Date();
+      await expect(r.onStart(now)).resolves.toBe(0);
+      // the worker's loop still runs a queued job
+      await sys((tx) => enqueue(tx, { ...read, brandId: ids.brands.masterclass, payload: { brandId: ids.brands.masterclass, adAccountId: "act_demo_ph" }, idempotencyKey: "after-failed-recovery" }));
+      const step = await workerStep("w-test", 4, createReaper(), Date.now());
+      expect(step.results).toEqual([expect.objectContaining({ kind: "sync_structure", outcome: "succeeded" })]);
+      const lines = warn.mock.calls.filter(([m]) => m.includes("recovery skipped"));
+      expect(lines).toHaveLength(1);
+      expect(JSON.stringify(lines)).not.toContain("does not exist");
+      expect(lines[0][1]).toEqual({ error: "Error" });
+      // a failed start counts as a loss: the next good pass tries once more, and still resolves 0
+      await expect(r.onLoopOk(new Date())).resolves.toBe(0);
+      expect(calls.n).toBe(2);
+      await expect(r.onLoopOk(new Date())).resolves.toBe(0);
+      expect(calls.n).toBe(2);
+      expect(await jobCount()).toBe(1);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it("a recovery that fails because the database is gone tries again at the next good pass", async () => {
+    const calls = { n: 0 };
+    const r = createRecovery(async () => {
+      calls.n += 1;
+      if (calls.n === 1) throw Object.assign(new Error("connect ECONNREFUSED 127.0.0.1:5432"), { code: "ECONNREFUSED" });
+      return 0;
+    });
+    r.onLoopError(Object.assign(new Error("x"), { code: "CONNECTION_CLOSED" }));
+    await expect(r.onLoopOk(new Date())).resolves.toBe(0);
+    await expect(r.onLoopOk(new Date())).resolves.toBe(0);
+    expect(calls.n).toBe(2);
+    await expect(r.onLoopOk(new Date())).resolves.toBe(0);
+    expect(calls.n).toBe(2);
+  });
+
+  it("isDbConnectionError knows the connection codes and SQLSTATE class 08, and nothing else", () => {
+    const e = (code: unknown) => Object.assign(new Error("m"), { code });
+    for (const code of ["ECONNREFUSED", "ECONNRESET", "ETIMEDOUT", "CONNECTION_ENDED", "CONNECTION_CLOSED", "CONNECTION_DESTROYED", "57P01", "08000", "08006", "08001"]) {
+      expect(isDbConnectionError(e(code))).toBe(true);
+    }
+    for (const v of [e("42P01"), e("23505"), e(8006), new Error("ECONNREFUSED"), null, undefined, "ECONNREFUSED", { code: "0800" }]) {
+      expect(isDbConnectionError(v)).toBe(false);
+    }
   });
 });

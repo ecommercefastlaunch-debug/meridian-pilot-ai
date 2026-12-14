@@ -1,11 +1,13 @@
 import { withSystem } from "@/lib/db";
 import { laneForAccount, laneForConnection } from "@/meta/lanes";
+import { savepoint } from "@/cycle/records";
 import { enqueue, reapExpired } from "./queue";
 
 /**
  * No longer called by a Vercel cron or by the worker: the daily cycle's refresh calls it (a later
  * task wires that). It only enqueues housekeeping and read-only work (connection checks, Drive
- * imports, library refresh, folder watch, retention). Nothing here makes an AI decision, syncs Meta
+ * imports, library refresh, folder watch, retention and, for brands with sales attribution on, the current six-hour slot's
+ * POS reconcile, snapshot and tag audit). Nothing here makes an AI decision, syncs Meta
  * data on a timer or changes ads. Idempotency keys use time buckets, so a tick that runs twice
  * enqueues each piece of work once per interval.
  */
@@ -68,6 +70,9 @@ export async function tick(now = new Date()): Promise<{ enqueued: number; reaped
     // remembered launch folders: rescanned hourly; new files only ever become drafts awaiting review
     const watched = await tx<{ brand_id: string; tenant_id: string }[]>`select distinct s.brand_id, b.tenant_id from launch_sources s join brands b on b.id = s.brand_id where s.remember and s.status <> 'stopped'`;
     for (const w of watched) await add(tx, { kind: "launch_watch", lane: "internal", brandId: w.brand_id, tenantId: w.tenant_id, priority: 90, payload: {}, idempotencyKey: `launch_watch:${w.brand_id}:${bucket(now, INTERVALS.watchedFolders)}` });
+
+    // sales attribution (migration 0019): the current slot's POS work, on its own savepoint so a failure there never aborts this tick
+    enqueued += await savepoint(tx, async (sp) => (await import("@/pos/schedule")).enqueuePosWork(sp, now)).catch(() => 0);
 
     await add(tx, { kind: "retention", lane: "internal", priority: 200, idempotencyKey: `retention:${bucket(now, INTERVALS.retention)}` });
     return { enqueued, reaped };
