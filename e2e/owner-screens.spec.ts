@@ -258,6 +258,11 @@ test("veto: Disapprove drops the strip's amount and count, the action does not r
   const raise = card(page, /Raise the daily budget/);
   for (const b of ["Approve", "Disapprove"]) await reachable(raise.getByRole("button", { name: b, exact: true }), VIEWS[1]);
   await screens(page, s, VIEWS[1]);
+  // F22: on the laptop too, both controls are inside the screen before the click
+  await view(page, VIEWS[0]);
+  await page.goto(`/b/${s.brandId}/autopilot`);
+  for (const b of ["Approve", "Disapprove"]) await reachable(raise.getByRole("button", { name: b, exact: true }), VIEWS[0]);
+  await view(page, VIEWS[1]);
   await page.goto(`/b/${s.brandId}/autopilot`);
   await raise.getByRole("button", { name: "Disapprove", exact: true }).click();
   await expect(raise.getByText("Disapproved", { exact: true })).toBeVisible();
@@ -322,4 +327,14 @@ test("unknown-receipt: the unconfirmed change reads so, and once the read-back s
   // sent once: one proposal for the change, now executed; the 10 PM run does not send it again
   const [p] = await db<{ n: number }[]>`select count(*)::int as n from proposals where target_meta_id = ${String(s.seeded.target)} and action = 'change_budget' and idempotency_key like 'case-unknown:%'`;
   expect(p.n).toBe(1);
+  // F19: and this can fail. Count every budget write on the target the simulated Meta was sent (the journal records each one as
+  // it leaves) and every budget proposal on it, run that night's 10 PM step again after the settle, and nothing new is written
+  const writes = async () => (await db<{ n: number }[]>`select count(*)::int as n from meta_write_journal where object_meta_id = ${String(s.seeded.target)} and kind = 'budget'`)[0].n;
+  const proposals = async () => (await db<{ n: number }[]>`select count(*)::int as n from proposals where target_meta_id = ${String(s.seeded.target)} and action = 'change_budget'`)[0].n;
+  const [w0, p0] = [await writes(), await proposals()];
+  const again = stepOf("unknown-receipt", "cutoff", s.cycleDate);
+  const actions = (again.cutoff as { plans: Array<{ actions: Array<{ kind: string; exec_status: string }> }> }).plans.flatMap((x) => x.actions);
+  expect(actions.find((a) => a.kind === "budget_increase")?.exec_status).toBe("executed");
+  expect(await writes(), "no budget write sent again").toBe(w0);
+  expect(await proposals(), "no new budget proposal").toBe(p0);
 });

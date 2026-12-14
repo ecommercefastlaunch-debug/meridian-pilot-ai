@@ -77,12 +77,16 @@ async function chatRequest(text: string, context: Record<string, unknown>) {
 }
 
 let holdKey: string;
+let presetWas: string | null;
 let decisionId: string;
 
 beforeAll(async () => {
   process.env.CHAT_PROVIDER = "api";
   resetEnvCache();
   ({ brand, acct, ids, owner } = await cycleBrand());
+  // Home counts the brand's own outcome event (F12): this file's figures are purchases, so the brand sells online
+  [{ preset: presetWas }] = await db()<{ preset: string | null }[]>`select outcome_preset as preset from brands where id = ${brand}`;
+  await db()`update brands set outcome_preset = 'ecommerce' where id = ${brand}`;
   await measurableStep(brand, owner);
   await db()`update cycle_settings set enabled_at = ${at("2026-12-01", "09:00")} where brand_id = ${brand}`;
   await sys((tx) => saveSettings(tx, brand, { conversionLagHours: 72 }, `user:${owner.id}`));
@@ -116,7 +120,8 @@ beforeAll(async () => {
   holdKey = `cycle-hold:${acct}:${D}:${SCALE}`;
 }, 240_000);
 
-afterAll(() => {
+afterAll(async () => {
+  await db()`update brands set outcome_preset = ${presetWas} where id = ${brand}`;
   process.env.CHAT_PROVIDER = "api";
   resetEnvCache();
 });
@@ -143,16 +148,21 @@ describe("one verdict, one set of figures, on every surface", () => {
     // the reader for the review days: PHP 4,000 and 12 purchases
     const n = await sys((tx) => ownerNumbers(tx, brand, acct, W, now));
     expect(n).toMatchObject({ spendMinor: PHP(4000), purchases: 12, cppMinor: PHP(333.33) });
-    // Home: the same reader's figures for the same window
+    // Home: the same reader's figures for the same window (F20: Home shows figures, never a verdict, so it is checked for the
+    // figures only; the docs say so)
     const home = await withBrandScope([brand], (tx) => homeBlocks(tx, brand, [acct], now, W));
     expect(home.blocks[0].numbers).toMatchObject({ spendMinor: PHP(4000), purchases: 12 });
+    expect(json(home)).not.toMatch(/Hold|Increase allowed|No further increase/);
 
     // Autopilot: "Held today" shows the stored reason word for word; the strip counts the held amount
     const held = await withBrandScope([brand], (tx) => heldToday(tx, brand, acct, D));
     const item = held.find((h) => h.subject === NAME)!;
     expect(item).toMatchObject({ category: "economics", reason });
+    // F20: the stored verdict words themselves, word for word, and the held spend equals the hold's amount (the only hold today)
+    expect(item.reason).toBe(rec.status_reason);
+    expect(item.amountMinor).toBeGreaterThan(0n);
     const top = await withBrandScope([brand], (tx) => autopilotTop(tx, brand, now, true));
-    expect(top.lines[0].tonight!.heldMinor).toBeGreaterThanOrEqual(item.amountMinor ?? 0n);
+    expect(top.lines[0].tonight!.heldMinor).toBe(item.amountMinor);
 
     // the chat: the same figures as Home for the window, the hold's stored reason, and the card the page's own words
     const req = await chatRequest("Why was the winner held?", { account: acct, range: { since: W.from, until: W.to, label: "Dec 7 to Dec 9" } });
@@ -163,6 +173,14 @@ describe("one verdict, one set of figures, on every surface", () => {
     const card = await withBrandScope([brand], (tx) => heldCard(tx, brand, now));
     expect(json(card)).toContain(`${NAME} (`);
     expect(json(card)).toContain(reason.slice(0, 80));
+    // F20: the chat's card carries the stored verdict words whole
+    expect(card.groups.flatMap((g) => g.items).some((t) => t.endsWith(`: ${reason}`))).toBe(true);
+    // a non-owner sees no limit: the held card is the owner's, and Campaigns leave the limit out
+    expect(await withBrandScope([brand], (tx) => buildCards(tx, brand, "held", { account: acct } as never, "approver", now))).toBeNull();
+    const member = { role: "approver" as const, userId: null };
+    const memberLine = (await sys((tx) => campaignLines(tx, brand, [acct], now, { viewer: member }))).get(SCALE_C)!;
+    expect(memberLine.text).not.toMatch(/limit PHP 400/);
+    expect(json(await sys((tx) => campaignEvidence(tx, brand, SCALE_C, { viewer: member })))).not.toMatch(/limit PHP 400|Cost per purchase limit/);
 
     // Campaigns: the line under the campaign and the evidence, in Autopilot's verdict words
     const viewer = { role: "owner" as const, userId: owner.id };
@@ -234,7 +252,19 @@ describe("privacy", () => {
     const sealed = encryptSecret(metaToken);
     await db()`update meta_connections set token_ciphertext = ${sealed.ciphertext}, token_key_version = ${sealed.keyVersion}
       where id = (select connection_id from meta_assets where kind = 'ad_account' and meta_id = ${acct})`;
-    const forbidden = [metaToken, sealed.ciphertext, "scontent", "cdninstagram", "fbcdn", "instagram.com/p/", "X-Amz-Signature", "_nc_sid", CAPTION_LINK, "shop.example.test", ...bearers];
+    // F20: the app's own signed forms too (src/media/storage.ts: the local storage link and its signature, and S3's presigned
+    // parameters)
+    const forbidden = [metaToken, sealed.ciphertext, "scontent", "cdninstagram", "fbcdn", "instagram.com/p/", "X-Amz-Signature", "X-Amz-Credential", "X-Amz-Security-Token",
+      "/api/storage/local", "sig=", "_nc_sid", CAPTION_LINK, "shop.example.test", ...bearers];
+    // F20: the tools that need ids get real seeded ones, so their real replies are searched (not their validation errors)
+    const [video] = await db()<{ id: string }[]>`select id from videos where brand_id = ${brand} order by created_at limit 1`;
+    // one schedule batch of the brand, as the owner's reuse request leaves it (the smallest row list_brand_runs reads)
+    const [batch] = await db()<{ id: string }[]>`insert into schedule_batches (brand_id, kind, source, requested_by, idempotency_key, name, status, purpose)
+      values (${brand}, 'reuse', 'dashboard', ${`user:${owner.id}`}, ${`a7-privacy:${randomBytes(6).toString("hex")}`}, 'Privacy batch', 'scheduled', 'reuse_post') returning id`;
+    const [{ name: brandName }] = await db()<{ name: string }[]>`select name from brands where id = ${brand}`;
+    expect(video, "a seeded video of the brand").toBeTruthy();
+    expect(batch, "a seeded schedule batch of the brand").toBeTruthy();
+    const args = { account: acct, brand_id: brand, brand: brandName, video_id: video.id, batch_id: batch.id };
 
     const logs: string[] = [];
     const spies = (["log", "info", "warn", "error", "debug"] as const).map((k) => vi.spyOn(console, k).mockImplementation((...a: unknown[]) => { logs.push(a.map((x) => (typeof x === "string" ? x : json(x))).join(" ")); }));
@@ -246,7 +276,18 @@ describe("privacy", () => {
       await stampSync(brand, acct, at("2026-12-14", "11:30"));
       const list = (await handleRpc({ jsonrpc: "2.0", id: 1, method: "tools/list" }, duet)) as { result: { tools: Array<{ name: string }> } };
       expect(list.result.tools.length).toBeGreaterThan(8);
-      for (const t of list.result.tools) replies.push(json(await call(t.name, { account: acct, brand_id: brand })));
+      for (const t of list.result.tools) {
+        const r = await call(t.name, args);
+        // a read tool answers for real (never a validation error); the tools that change things may refuse for their own reasons
+        if (["inspect_video", "get_delivery_status", "list_brand_runs", "cycle_status"].includes(t.name)) expect(r.result?.isError, `${t.name}: ${r.result?.content[0]?.text}`).toBeFalsy();
+        replies.push(json(r));
+      }
+      // the noon evidence answers only inside the noon window (8:30 PM is past it): asked again at 12:30 PM, its real reply
+      await setNow(at("2026-12-14", "12:30"));
+      const noon = await call("get_decision_evidence", args);
+      expect(noon.result?.isError, `get_decision_evidence: ${noon.result?.content[0]?.text}`).toBeFalsy();
+      replies.push(json(noon));
+      await setNow(at("2026-12-14", "20:30"));
       const ev = await sys((tx) => decisionEvidence(tx, brand, acct, at("2026-12-14", "20:30")));
       replies.push(json(ev));
       // the chat: its request to the model (facts and untrusted names) and the two cards

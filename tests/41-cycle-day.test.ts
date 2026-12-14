@@ -764,20 +764,32 @@ describe("several Manila days", () => {
   // discovery test, a test state or an increase record: everything below exists because Duet's routines made it. It changes
   // the owner's limits (step, lag, per-change cap) and keeps them, so it stays the file's last case. The reversal branch is
   // not driven here: tests/47 "a reversal that runs restores the last verified amount…" pins it.
-  it("a published Facebook post goes from launch to delivery, judgment, promotion, a measured hold and a final stop, with no seeded row and no operator input", async () => {
+  it("a published Facebook post wins its test slot, then goes from launch to delivery, judgment, promotion, a measured hold and a final stop, with no seeded test row and no operator input", async () => {
     // the owner's published Page post is the creative: Posts switched on in the owner's settings, the Page read by the library
-    // refresh through its own jobs (simulated Meta), and every other creative set aside for this case only (fixture data), so
-    // the one launch the rules offer on day 1 is that post
+    // refresh through its own jobs (simulated Meta). Through the connector (as Duet calls it): every routine of every day
+    // (refresh, summary, noon evidence and plan, publish, cutoff, learning). Through the library's own jobs and functions, not
+    // the connector: the Page read (startLibrarySync and its queued jobs) and the candidate refresh.
     await setNow(at(PREV, "23:30"));
     await DemoAdapter.seedOrganicFixture(db());
     await sys((tx) => saveSettings(tx, brand, { creativeSources: ["drive", "posts"] }, `user:${owner.id}`));
     await sys((tx) => startLibrarySync(tx, brand, { reason: "manual" }));
     await drain(undefined, 200, ORGANIC_KINDS);
     await sys((tx) => refreshCandidates(tx, brand));
-    const POST = "demo_page_rd_pub_1";
+    const POST = "demo_page_rd_pub_3"; // the fixture's newest published video (posted a day ago)
     const postKey = `post:${POST}:${ids.offers.masterclass}`;
-    expect((await db()`select status from discovery_candidates where brand_id = ${brand} and key = ${postKey}`)[0]?.status).toBe("eligible");
-    await db()`update discovery_candidates set status = 'excluded', blocked_reason = 'Set aside for this case' where brand_id = ${brand} and status = 'eligible' and key <> ${postKey}`;
+    // F21: the post competes with the other published posts on its own standing: no organic numbers yet, so it goes by the
+    // exploration route at the base rank of a reused post. The candidates on the ranked route (the file's prepared Drive
+    // creatives at 90, and a dark post, which has no organic numbers to explore with) take the ranked slot by design and belong
+    // to other cases: only they are set aside for this one (fixture data). The other published posts on the exploration route
+    // stay in, and the post wins the exploration slot against them because the route takes the newest published post first
+    // (exploreOrder): the fixture publishes it a day ago, the others 8 and 12 days ago
+    const [cand] = await db()<{ status: string; rank: number; organic: { standing?: { route?: string } } | null }[]>`
+      select status, rank::float as rank, organic from discovery_candidates where brand_id = ${brand} and key = ${postKey}`;
+    expect(cand).toMatchObject({ status: "eligible", rank: 55 });
+    expect(cand.organic?.standing?.route).toBe("explore");
+    expect((await db()<{ n: number }[]>`select count(*)::int as n from discovery_candidates where brand_id = ${brand} and source = 'post' and status = 'eligible' and key <> ${postKey}`)[0].n).toBeGreaterThan(0);
+    await db()`update discovery_candidates set status = 'excluded', blocked_reason = 'Set aside for this case' where brand_id = ${brand} and status = 'eligible'
+      and coalesce(organic->'standing'->>'route', 'ranked') <> 'explore'`;
     const m = countMeta();
     responses.length = 0;
     const before = new Set((await db()<{ id: string }[]>`select id from discovery_tests where brand_id = ${brand}`).map((r) => r.id));
