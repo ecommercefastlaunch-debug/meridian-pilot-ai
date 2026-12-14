@@ -4,6 +4,7 @@ import { AD_A, SHOP_A, SHOP_B, enableAttribution, seedPosConnection, seedSpend }
 import type { DemoIds } from "@/demo/seed";
 import { stableStringify } from "@/lib/crypto";
 import { SimPosAdapter, SimShop, type SimFault } from "@/pos/sim";
+import { enqueue } from "@/jobs/queue";
 import { dirtyBatch, markDirty } from "@/pos/ledger";
 import { enqueueDrain, enqueueReconcile, posLane } from "@/pos/keys";
 import { POS_STATUS_TEXT, loadConnection } from "@/pos/connect";
@@ -642,7 +643,10 @@ describe("sales attribution: backfill, reconcile and drain", () => {
     });
     const t = new Date();
     await sys((tx) => enqueueDrain(tx, ref(id), t));
-    await sys((tx) => enqueueDrain(tx, ref(id), at(t.getTime() - 60_000)));
+    // enqueueDrain keeps one queued drain per shop (T8-R5), so the second job is put in directly (as a continuation would be)
+    expect(await sys((tx) => enqueueDrain(tx, ref(id), at(t.getTime() - 60_000)))).toBe(false);
+    await sys((tx) => enqueue(tx, { kind: "pos_drain", lane: posLane(id), brandId: brand, tenantId: ids.tenantId, payload: { connectionId: id },
+      idempotencyKey: `pos_drain:${id}:${new Date(Math.floor((t.getTime() - 60_000) / 60_000) * 60_000).toISOString()}`, priority: 40 }));
     await drain(undefined, 1, ["pos_drain"]);
     const jobs = await jobsLike(`pos_drain:${id}:%`);
     expect(jobs.map((j) => j.status)).toEqual(["succeeded", "succeeded"]);
@@ -824,5 +828,38 @@ describe("sales attribution: recovery equals one clean sync", () => {
     expect(await runDrain(id, NOW)).toMatchObject({ read: 20, more: false });
     expect(await state(id)).toBe(before);
     expect(await ledgerRematches()).toBe(rematches);
+  });
+
+  it("a detail 404 for an order the ledger never held forgets its refresh request, and keeps one hinted again during the read", async () => {
+    await fresh();
+    const { id } = await shop({ watermarkAt: NOW, contract: PROVEN });
+    const refresh = () => db()<{ order_external_id: string; requested_seq: bigint; applied_seq: bigint }[]>`
+      select order_external_id, requested_seq, applied_seq from pos_order_refresh where connection_id = ${id} order by order_external_id`;
+    await put(id, rev(simple("8401", at(NOW.getTime() - 3 * H))));
+    // a made-up id (a leaked webhook secret) and a real order, both hinted
+    await sys((tx) => markDirty(tx, { id, brandId: brand }, "8499", "hint", NOW));
+    await sys((tx) => markDirty(tx, { id, brandId: brand }, "8401", "hint", NOW));
+    expect(await runDrain(id, NOW)).toEqual({ read: 2, more: false });
+    expect(await orderIds(id)).toEqual(["8401"]);
+    // the unknown id leaves nothing behind; the held order keeps its (applied) row
+    expect(await refresh()).toEqual([{ order_external_id: "8401", requested_seq: 1n, applied_seq: 1n }]);
+    // a held order that the shop now answers 404 for is removed, and keeps its row
+    await fault(id, { type: "detail_404", orderId: "8401" });
+    await sys((tx) => markDirty(tx, { id, brandId: brand }, "8401", "hint", NOW));
+    expect(await runDrain(id, NOW)).toEqual({ read: 1, more: false });
+    expect(await refresh()).toEqual([{ order_external_id: "8401", requested_seq: 2n, applied_seq: 2n }]);
+    // an unknown id hinted again while its read is in flight stays dirty and is read again
+    const real = SimPosAdapter.prototype.getOrder;
+    let rehint = 1;
+    vi.spyOn(SimPosAdapter.prototype, "getOrder").mockImplementation(async function (this: SimPosAdapter, orderId: string) {
+      const raw = await real.call(this, orderId);
+      if (orderId === "8498" && rehint-- > 0) await sys((tx) => markDirty(tx, { id, brandId: brand }, orderId, "hint", NOW));
+      return raw;
+    });
+    await sys((tx) => markDirty(tx, { id, brandId: brand }, "8498", "hint", NOW));
+    expect(await runDrain(id, NOW, { limit: 1 })).toEqual({ read: 1, more: true });
+    expect((await refresh()).find((r) => r.order_external_id === "8498")).toEqual({ order_external_id: "8498", requested_seq: 2n, applied_seq: 0n });
+    expect(await runDrain(id, NOW)).toEqual({ read: 1, more: false });
+    expect((await refresh()).map((r) => r.order_external_id)).toEqual(["8401"]);
   });
 });

@@ -295,6 +295,8 @@ create table if not exists pos_order_refresh (
   reason text not null check (reason in ('hint', 'partial', 'ambiguous', 'unresolved', 'late_refund')),
   primary key (connection_id, order_external_id)
 );
+-- only the orders waiting for a read (the drain's batch, the webhook's backlog check), never the applied history
+create index if not exists pos_order_refresh_dirty on pos_order_refresh (connection_id, requested_at) where applied_seq < requested_seq;
 
 -- The 30-order report (counts, and per order only: display reference, route, stage, classes).
 create table if not exists pos_diagnostic_runs (

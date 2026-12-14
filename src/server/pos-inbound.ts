@@ -76,8 +76,11 @@ function sanitized(err: unknown): Error {
 }
 
 /**
- * The receiver on a caller's transaction (the route uses `handlePosWebhook`). Throws `InboundError("Not found", 404)` for every
- * refusal and `InboundError("Payload too large", 413)` for a body over the cap.
+ * The receiver on a caller's transaction. Throws `InboundError("Not found", 404)` for every refusal and
+ * `InboundError("Payload too large", 413)` for a body over the cap.
+ *
+ * Exported for tests only (the without-0019 test passes its own transaction). Every other caller uses `handlePosWebhook`:
+ * its error cleaning keeps a driver error, which can quote a value from the delivery, out of the logs.
  */
 export async function receivePosHint(tx: Db, hookId: string, raw: string, secretHeader: string | null, now: Date = new Date()): Promise<PosHintResult> {
   if (Buffer.byteLength(raw, "utf8") > POS_HOOK_MAX_BYTES) throw new InboundError("Payload too large", 413);
@@ -86,6 +89,8 @@ export async function receivePosHint(tx: Db, hookId: string, raw: string, secret
 
   let row: HookRow | undefined;
   if (await attributionInstalled(tx)) {
+    // `coalesce(s.enabled, false)` is the switch exactly as `attributionOn` (src/attribution/settings.ts) reads it: no row is
+    // off. Change both together.
     [row] = await tx<HookRow[]>`
       select c.id, c.brand_id, b.tenant_id, c.status, c.shop_external_id, c.hook_secret_sha256, coalesce(s.enabled, false) as enabled, b.status as brand_status
       from pos_connections c join brands b on b.id = c.brand_id left join attribution_settings s on s.brand_id = c.brand_id

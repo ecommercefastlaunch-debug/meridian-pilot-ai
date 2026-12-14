@@ -45,9 +45,22 @@ export async function enqueueReconcile(tx: Db, c: ConnRef, now: Date, why: "slot
   return put(tx, c, "pos_reconcile", key, 60);
 }
 
-/** Queues a drain of the connection's dirty orders, one per minute at most: `pos_drain:<id>:<minute ISO>`. */
+/**
+ * Queues a drain of the connection's dirty orders, at most one waiting per shop. Nothing is added while a drain of the shop is
+ * queued (it will read what is dirty when it runs) or running with a live lease (it reads orders hinted during its run). Else
+ * the key is `pos_drain:<id>:<minute ISO>`; when that minute's key belongs to a drain that already finished (or died), the
+ * next free `…:r<n>`, so an order hinted after a finished drain in the same minute is not left for the next slot (T8-R5).
+ * Callers on one shop queue behind each other (a transaction lock), so two hints at once add one drain.
+ */
 export async function enqueueDrain(tx: Db, c: ConnRef, now: Date): Promise<boolean> {
-  return put(tx, c, "pos_drain", `pos_drain:${c.id}:${bucket(now, 60_000)}`, 40);
+  const base = `pos_drain:${c.id}:${bucket(now, 60_000)}`;
+  await tx`select pg_advisory_xact_lock(hashtextextended(${`pos_drain:${c.id}`}, 0))`;
+  const [busy] = await tx`select 1 from jobs where brand_id = ${c.brandId} and status in ('queued', 'running') and kind = 'pos_drain'
+    and lane = ${posLane(c.id)} and (status = 'queued' or locked_until > now()) limit 1`;
+  if (busy) return false;
+  // a minute holds few finished drains of one shop; each try is one insert on the unique key
+  for (let n = 0; n < 100; n++) if (await put(tx, c, "pos_drain", n === 0 ? base : `${base}:r${n}`, 40)) return true;
+  return false;
 }
 
 /** Queues a check, a diagnostic or a backfill under the full idempotency key the caller names. */

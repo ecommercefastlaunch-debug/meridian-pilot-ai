@@ -4,7 +4,8 @@ import { AD_A, SHOP_A, SHOP_B, enableAttribution, seedPosConnection, without0019
 import type { DemoIds } from "@/demo/seed";
 import { stableStringify } from "@/lib/crypto";
 import { SimShop } from "@/pos/sim";
-import { markDirty } from "@/pos/ledger";
+import { dirtyBatch, markDirty } from "@/pos/ledger";
+import type { Tx } from "@/lib/db";
 import { enqueueDrain } from "@/pos/keys";
 import { setAttributionEnabled } from "@/attribution/settings";
 import { handleCrmImport, InboundError, signCrmPayload } from "@/server/inbound";
@@ -397,5 +398,78 @@ describe("sales attribution: the Pancake webhook receiver", () => {
       await sys((tx) => tx`drop trigger if exists pos77_refuse on pos_order_refresh`);
       await sys((tx) => tx`drop function if exists pos77_refuse()`);
     }
+  });
+
+  it("the dirty-order index serves the hint backlog check and the drain's batch, not the applied history", async () => {
+    const [ix] = await db()<{ indexdef: string }[]>`select indexdef from pg_indexes where tablename = 'pos_order_refresh' and indexname = 'pos_order_refresh_dirty'`;
+    expect(ix?.indexdef).toMatch(/\(connection_id, requested_at\) WHERE \(applied_seq < requested_seq\)/);
+    // a long applied history and three orders waiting
+    await sys((tx) => tx`insert into pos_order_refresh (connection_id, order_external_id, brand_id, requested_seq, applied_seq, reason)
+      select ${c.id}, 'a' || g, ${brand}, 1, 1, 'hint' from generate_series(1, 20000) g`);
+    for (const o of ["w1", "w2", "w3"]) await sys((tx) => markDirty(tx, { id: c.id, brandId: brand }, o, "hint", NOW));
+    await db()`analyze pos_order_refresh`;
+    const plan = async (q: (tx: Tx) => Promise<Record<string, string>[]>) => sys(async (tx) => {
+      await tx`set local enable_seqscan = off`;
+      return (await q(tx)).map((r) => r["QUERY PLAN"]).join("\n");
+    });
+    // the same statements as receivePosHint's backlog check and the ledger's dirtyBatch
+    const backlog = await plan((tx) => tx`explain select count(*)::int as n from (select 1 from pos_order_refresh
+      where connection_id = ${c.id} and applied_seq < requested_seq limit ${POS_HINT_BACKLOG_MAX}) x`);
+    const batch = await plan((tx) => tx`explain select order_external_id, requested_seq from pos_order_refresh
+      where connection_id = ${c.id} and applied_seq < requested_seq order by requested_at, order_external_id limit ${50}`);
+    expect(backlog).toContain("pos_order_refresh_dirty");
+    expect(batch).toContain("pos_order_refresh_dirty");
+    expect((await sys((tx) => dirtyBatch(tx, c.id, 10))).map((b) => b.orderExternalId)).toEqual(["w1", "w2", "w3"]);
+  });
+
+  it("T8-R5 a hint after a drain finished in the same minute queues a new drain that reads the order", async () => {
+    const T0 = new Date("2026-12-10T02:00:10Z"), T1 = new Date("2026-12-10T02:00:40Z"), T2 = new Date("2026-12-10T02:00:50Z");
+    await sys((tx) => SimShop.put(tx, c.id, refunded("9101")));
+    expect((await handlePosWebhook(c.hookId, JSON.stringify({ id: "9101", shop_id: SHOP_A }), c.hookSecret, T0)).outcome).toBe("queued");
+    await drain(undefined, 50, ["pos_drain"]);
+    expect(await db()`select status from jobs where kind = 'pos_drain'`).toEqual([{ status: "succeeded" }]);
+    // the order changes again in the same minute
+    await sys((tx) => SimShop.put(tx, c.id, refunded("9102")));
+    expect((await handlePosWebhook(c.hookId, JSON.stringify({ id: "9102", shop_id: SHOP_A }), c.hookSecret, T1)).outcome).toBe("queued");
+    const queued = await db()<{ idempotency_key: string; run_after: Date }[]>`select idempotency_key, run_after from jobs where kind = 'pos_drain' and status = 'queued'`;
+    expect(queued).toHaveLength(1);
+    expect(queued[0].idempotency_key).not.toBe(`pos_drain:${c.id}:2026-12-10T02:00:00.000Z`);
+    // while it waits, more hints add no drain: one queued drain per shop
+    expect((await handlePosWebhook(c.hookId, JSON.stringify({ id: "9103", shop_id: SHOP_A }), c.hookSecret, T2)).outcome).toBe("queued");
+    expect((await db()<{ n: number }[]>`select count(*)::int as n from jobs where kind = 'pos_drain' and status = 'queued'`)[0].n).toBe(1);
+    await drain(undefined, 50, ["pos_drain"]);
+    expect((await db()<{ id: string }[]>`select order_external_id as id from pos_orders where connection_id = ${c.id} order by 1`).map((r) => r.id)).toEqual(["9101", "9102"]);
+    expect(await sys((tx) => dirtyBatch(tx, c.id, 10))).toEqual([]);
+    // a drain that is running (its lease alive) reads what is hinted during its run: no second one is queued
+    await sys((tx) => tx`update jobs set status = 'running', locked_until = now() + interval '5 minutes', started_at = now()
+      where id = (select id from jobs where kind = 'pos_drain' order by created_at desc limit 1)`);
+    expect((await handlePosWebhook(c.hookId, JSON.stringify({ id: "9104", shop_id: SHOP_A }), c.hookSecret, T2)).outcome).toBe("queued");
+    expect((await db()<{ n: number }[]>`select count(*)::int as n from jobs where kind = 'pos_drain' and status = 'queued'`)[0].n).toBe(0);
+    // one whose worker died (lease expired) holds nothing back
+    await sys((tx) => tx`update jobs set locked_until = now() - interval '1 minute' where kind = 'pos_drain' and status = 'running'`);
+    expect((await handlePosWebhook(c.hookId, JSON.stringify({ id: "9105", shop_id: SHOP_A }), c.hookSecret, T2)).outcome).toBe("queued");
+    expect((await db()<{ n: number }[]>`select count(*)::int as n from jobs where kind = 'pos_drain' and status = 'queued'`)[0].n).toBe(1);
+    await sys((tx) => tx`update jobs set status = 'succeeded' where kind = 'pos_drain' and status = 'running'`);
+  });
+
+  it("T8-R2 a draft brand's hint is accepted", async () => {
+    await sys((tx) => tx`update brands set status = 'draft' where id = ${brand}`);
+    expect(await handlePosWebhook(c.hookId, JSON.stringify({ id: "9201", shop_id: SHOP_A }), c.hookSecret, NOW)).toEqual({ status: 200, outcome: "queued" });
+    expect((await refreshRows()).map((r) => r.order_external_id)).toEqual(["9201"]);
+    expect((await jobs()).map((j) => j.kind)).toEqual(["pos_drain", "pos_reconcile"]);
+  });
+
+  it("T8-R3 a pending or needs-attention shop records the hint, marks the order and queues nothing", async () => {
+    for (const [status, order] of [["pending", "9301"], ["needs_attention", "9302"]] as const) {
+      await sys((tx) => tx`update pos_connections set status = ${status} where id = ${c.id}`);
+      expect(await handlePosWebhook(c.hookId, JSON.stringify({ id: order, shop_id: SHOP_A }), c.hookSecret, NOW)).toEqual({ status: 200, outcome: "queued" });
+      expect(await handlePosWebhook(c.hookId, JSON.stringify({ shop_id: SHOP_A }), c.hookSecret, NOW)).toEqual({ status: 200, outcome: "no_order_id" });
+    }
+    expect(await refreshRows()).toEqual([
+      { order_external_id: "9301", requested_seq: 1n, applied_seq: 0n }, { order_external_id: "9302", requested_seq: 1n, applied_seq: 0n },
+    ]);
+    expect((await deliveries()).length).toBe(2);
+    expect(await jobs()).toEqual([]);
+    expect(await connRow()).toMatchObject({ hints_without_id: 2, last_hint_at: NOW });
   });
 });

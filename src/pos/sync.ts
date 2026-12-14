@@ -517,7 +517,13 @@ export async function runDrain(connectionId: string, now: Date, o: { limit?: num
       const ctx = r.ctx;
       await withSystem(async (tx) => {
         if (raw) await applyOrderSnapshot(tx, ctx, raw, "detail", now);
-        else await markRemoved(tx, ctx, b.orderExternalId, now);
+        else if ((await markRemoved(tx, ctx, b.orderExternalId, now)).orderId === null) {
+          // the shop has no such order and the ledger never held it (a made-up id from a leaked webhook secret, or a test
+          // order deleted before its first read): forget the request, unless it was hinted again during this read
+          await tx`delete from pos_order_refresh where connection_id = ${connectionId} and order_external_id = ${b.orderExternalId}
+            and requested_seq <= ${b.requestedSeq}::bigint`;
+          return;
+        }
         await markApplied(tx, connectionId, b.orderExternalId, b.requestedSeq);
       });
     }
