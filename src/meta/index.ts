@@ -7,7 +7,7 @@ import { GraphAdapter } from "./graph-adapter";
 import type { GraphClientHooks } from "./graph-client";
 import { checkBudget, recordCall } from "./guard";
 import { checkPost, journaled, type WriteScope } from "./journal";
-import { checkLane, laneForAccount, laneForConnection, recordUsage, type PriorityClass } from "./lanes";
+import { checkLane, laneForAccount, laneForConnection, recordUsage, suspendLane, type PriorityClass } from "./lanes";
 import type { MetaAdapter } from "./types";
 
 export interface ConnectionRow {
@@ -44,9 +44,9 @@ export async function adapterForConnection(connectionId: string, priority: Prior
   const lane = laneHooks(c.id, priority, db);
   const hooks: GraphClientHooks = {
     ...lane,
-    beforeRequest: async (method, path) => {
+    beforeRequest: async (method, path, ctx) => {
       checkPost(scope, method, path);
-      await lane.beforeRequest?.(method, path);
+      await lane.beforeRequest?.(method, path, ctx);
       sent += 1;
     },
   };
@@ -60,26 +60,40 @@ function laneFromPath(connectionId: string, path: string): string {
   return m ? laneForAccount(m[0]) : laneForConnection(connectionId);
 }
 
+/** Wait this long after a throttled call when Meta gave no recovery estimate. */
+export const THROTTLE_FALLBACK_MS = 5 * 60_000;
+
+/**
+ * The lane, budget and call-log hooks of one adapter. Each call is filed under its own lane: the ad account the caller
+ * named (an asynchronous report is polled and paged by a report id, with no account in the URL), else the account in the
+ * path, else the connection. Nothing about a call is kept between `beforeRequest` and `afterResponse`: the outcome carries
+ * the method, path and account, so calls running at the same time never file under each other's lane.
+ *
+ * A throttled call suspends its lane here, for Meta's own recovery estimate, whoever made it: the worker's queue did this
+ * already when a job failed, but the refresh that Duet calls directly and the cutoff's own read do not go through the queue.
+ */
 export function laneHooks(connectionId: string, priority: PriorityClass, db: Db): GraphClientHooks {
-  let lastLane = laneForConnection(connectionId);
-  let lastMethod: "GET" | "POST" = "GET";
-  let lastPath = "";
+  const laneOf = (path: string, account?: string) => (account ? laneForAccount(account) : laneFromPath(connectionId, path));
   return {
-    beforeRequest: async (method, path) => {
-      lastLane = laneFromPath(connectionId, path);
-      lastMethod = method === "POST" ? "POST" : "GET";
-      lastPath = path;
-      await checkLane(db, lastLane, priority);
-      await checkBudget(db, lastLane, connectionId, priority);
+    beforeRequest: async (_method, path, ctx) => {
+      const lane = laneOf(path, ctx?.account);
+      await checkLane(db, lane, priority);
+      await checkBudget(db, lane, connectionId, priority);
     },
     afterResponse: async (usage, requestId, outcome) => {
-      await recordUsage(db, lastLane, usage, requestId);
+      const lane = laneOf(outcome?.path ?? "", outcome?.account);
+      const throttled = outcome ? outcome.errorClass === "throttled" || outcome.httpStatus === 429 : usage.maxPct !== null && usage.maxPct >= 100;
+      await recordUsage(db, lane, usage, requestId);
       // every call is counted, including refused and failed ones: Meta counts those too
       await recordCall(db, {
-        lane: lastLane, connectionId, method: outcome?.method ?? lastMethod, path: outcome?.path ?? lastPath,
-        httpStatus: outcome ? outcome.httpStatus : usage.maxPct !== null && usage.maxPct >= 100 ? 429 : 200,
-        errorCode: outcome?.errorCode ?? null, errorClass: outcome?.errorClass ?? (usage.maxPct !== null && usage.maxPct >= 100 ? "throttled" : null),
+        lane, connectionId, method: outcome?.method ?? "GET", path: outcome?.path ?? "",
+        httpStatus: outcome ? outcome.httpStatus : throttled ? 429 : 200,
+        errorCode: outcome?.errorCode ?? null, errorClass: outcome?.errorClass ?? (throttled ? "throttled" : null),
       });
+      if (throttled) {
+        const wait = outcome?.retryAfterMs ?? usage.regainAfterMs ?? THROTTLE_FALLBACK_MS;
+        await suspendLane(db, lane, Date.now() + wait, "Meta throttled this lane; waiting for its recovery estimate", outcome?.errorCode);
+      }
     },
   };
 }

@@ -4,9 +4,17 @@ import { classifyGraphError, MetaApiError } from "./errors";
 import { parseUsageHeaders, type UsageSnapshot } from "./usage";
 import { GRAPH_API_VERSION } from "./version";
 
+/**
+ * What a request belongs to when its URL does not say: an asynchronous report is polled and paged by its report id alone,
+ * so the ad account it was submitted for travels with each of those calls. Passed per call, never kept on the client.
+ */
+export interface RequestContext {
+  account?: string;
+}
+
 export interface GraphClientHooks {
   /** Called before every request; throws LaneDeferred when the lane must wait. */
-  beforeRequest?: (method: string, path: string) => Promise<void>;
+  beforeRequest?: (method: string, path: string, ctx?: RequestContext) => Promise<void>;
   /** Called after every call with parsed usage headers, Meta's request id and the outcome (for the call log). */
   afterResponse?: (usage: UsageSnapshot, requestId: string | null, outcome?: CallOutcome) => Promise<void>;
 }
@@ -18,6 +26,10 @@ export interface CallOutcome {
   httpStatus: number | null;
   errorCode?: number;
   errorClass?: string;
+  /** The ad account the call was made for, when the caller said so (see RequestContext). */
+  account?: string;
+  /** How long Meta says to wait (usage headers or Retry-After), on a throttled call. */
+  retryAfterMs?: number;
 }
 
 export interface GraphClientOptions {
@@ -79,19 +91,19 @@ export class GraphClient {
     return hosts;
   }
 
-  async get<T>(path: string, params: Record<string, string | number | undefined> = {}): Promise<T> {
+  async get<T>(path: string, params: Record<string, string | number | undefined> = {}, ctx?: RequestContext): Promise<T> {
     const u = new URL(this.url(path));
     for (const [k, v] of Object.entries(params)) if (v !== undefined) u.searchParams.set(k, String(v));
     const key = u.toString();
     const existing = inflight.get(key);
     if (existing) return existing as Promise<T>;
-    const p = this.request<T>("GET", u, undefined).finally(() => inflight.delete(key));
+    const p = this.request<T>("GET", u, undefined, ctx).finally(() => inflight.delete(key));
     inflight.set(key, p);
     return p;
   }
 
-  async post<T>(path: string, body: Record<string, unknown>): Promise<T> {
-    return this.request<T>("POST", new URL(this.url(path)), body);
+  async post<T>(path: string, body: Record<string, unknown>, ctx?: RequestContext): Promise<T> {
+    return this.request<T>("POST", new URL(this.url(path)), body, ctx);
   }
 
   /** Batch up to 50 compatible GETs in one HTTP request (Graph batch API). */
@@ -109,8 +121,9 @@ export class GraphClient {
     });
   }
 
-  private async request<T>(method: "GET" | "POST", u: URL, body: Record<string, unknown> | undefined): Promise<T> {
-    await this.opts.hooks?.beforeRequest?.(method, u.pathname);
+  private async request<T>(method: "GET" | "POST", u: URL, body: Record<string, unknown> | undefined, ctx?: RequestContext): Promise<T> {
+    const account = ctx?.account;
+    await this.opts.hooks?.beforeRequest?.(method, u.pathname, ctx);
     const form = new URLSearchParams();
     if (method === "GET") {
       u.searchParams.set("access_token", this.opts.accessToken);
@@ -136,7 +149,7 @@ export class GraphClient {
     } catch (err) {
       // The request may or may not have reached Meta. Reads are safe to retry; writes are ambiguous.
       const cls = method === "POST" ? "ambiguous" : "transient";
-      await this.opts.hooks?.afterResponse?.({ maxPct: null, regainAfterMs: null, accessTier: null, byHeader: {} }, null, { method, path: u.pathname, httpStatus: null, errorClass: cls });
+      await this.opts.hooks?.afterResponse?.({ maxPct: null, regainAfterMs: null, accessTier: null, byHeader: {} }, null, { method, path: u.pathname, httpStatus: null, errorClass: cls, account });
       throw new MetaApiError(cls, `Network failure or timeout on ${method} ${u.pathname}: ${(err as Error).name}`);
     } finally {
       clearTimeout(timeout);
@@ -148,14 +161,14 @@ export class GraphClient {
     if (!res.ok || (json && typeof json === "object" && "error" in (json as object))) {
       const retryAfterMs = usage.regainAfterMs ?? (res.headers.get("retry-after") ? Number(res.headers.get("retry-after")) * 1000 : undefined);
       const err = classifyGraphError(res.status, json as never, retryAfterMs ?? undefined);
-      await this.opts.hooks?.afterResponse?.(usage, requestId, { method, path: u.pathname, httpStatus: res.status, errorCode: err.info.code, errorClass: err.errorClass });
+      await this.opts.hooks?.afterResponse?.(usage, requestId, { method, path: u.pathname, httpStatus: res.status, errorCode: err.info.code, errorClass: err.errorClass, account, retryAfterMs: retryAfterMs ?? undefined });
       if (method === "POST" && res.status >= 500 && err.errorClass === "transient") {
         // 5xx on a write: Meta may have applied it. Treat as ambiguous.
         throw new MetaApiError("ambiguous", err.message, err.info);
       }
       throw err;
     }
-    await this.opts.hooks?.afterResponse?.(usage, requestId, { method, path: u.pathname, httpStatus: res.status });
+    await this.opts.hooks?.afterResponse?.(usage, requestId, { method, path: u.pathname, httpStatus: res.status, account });
     return json as T;
   }
 }

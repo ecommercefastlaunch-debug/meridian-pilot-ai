@@ -10,7 +10,9 @@ import { audit } from "@/domain/audit";
 import { accountContext } from "@/domain/guards";
 import { applySnapshot } from "@/domain/objects";
 import { accountLocalDate, type AdapterFactory } from "@/domain/executor";
-import { markAttempt, markError, markSuccess, storeInsightRow } from "@/domain/sync";
+import { markAttempt, markError, markSuccess } from "@/domain/sync";
+import { fetchDaily } from "@/domain/insights-fetch";
+import { assertGrantActive, GrantGone } from "@/domain/coverage";
 import { startOrganicSync } from "@/library/organic";
 
 /**
@@ -435,27 +437,31 @@ export async function librarySyncPage(p: SyncPayload, factory: AdapterFactory = 
       switch (p.source) {
         case "creatives": {
           const r = await adapter.listCreatives(key, p.cursor);
-          await withSystem((tx) => storeCreatives(tx, p.brandId, key, r.items));
+          await withSystem(async (tx) => { await assertGrantActive(tx, p.brandId, key); await storeCreatives(tx, p.brandId, key, r.items); });
           return { n: r.items.length, next: r.nextCursor, note: r.note, read: r.read ?? r.items.length, total: r.total ?? null };
         }
         case "ads": {
           const r = await adapter.listAdsHistory(key, p.cursor);
-          await withSystem((tx) => storeAds(tx, p.brandId, key, r.items, r.parents));
+          await withSystem(async (tx) => { await assertGrantActive(tx, p.brandId, key); await storeAds(tx, p.brandId, key, r.items, r.parents); });
           return { n: r.items.length, next: r.nextCursor, note: r.note, read: r.read ?? r.items.length, total: r.total ?? null };
         }
         case "images": {
           const r = await adapter.listAdImages(key, p.cursor);
-          await withSystem((tx) => storeImages(tx, p.brandId, key, r.items));
+          await withSystem(async (tx) => { await assertGrantActive(tx, p.brandId, key); await storeImages(tx, p.brandId, key, r.items); });
           return { n: r.items.length, next: r.nextCursor, note: r.note, read: r.read ?? r.items.length, total: r.total ?? null };
         }
         case "videos": {
           const r = await adapter.listAdVideos(key, p.cursor);
-          await withSystem((tx) => storeVideos(tx, p.brandId, key, r.items));
+          await withSystem(async (tx) => { await assertGrantActive(tx, p.brandId, key); await storeVideos(tx, p.brandId, key, r.items); });
           return { n: r.items.length, next: r.nextCursor, note: r.note, read: r.read ?? r.items.length, total: r.total ?? null };
         }
         case "posts": {
           const r = await adapter.listPagePosts(key, p.cursor);
-          await withSystem((tx) => storePosts(tx, p.brandId, r.items));
+          await withSystem(async (tx) => {
+            // a page of posts that arrives after the connection was disconnected or revoked is not stored
+            if (!(await tx`select 1 from meta_connections where id = ${connectionId} and status = 'active' for share`).length) throw new GrantGone();
+            await storePosts(tx, p.brandId, r.items);
+          });
           return { n: r.items.length, next: r.nextCursor, note: r.note, read: r.read ?? r.items.length, total: r.total ?? null };
         }
       }
@@ -550,22 +556,22 @@ export async function libraryHistoryChunk(brandId: string, adAccountId: string, 
   const from = addDays(info.have, -HISTORY_WINDOW_DAYS) < info.floor ? info.floor : addDays(info.have, -HISTORY_WINDOW_DAYS);
   await markAttempt(brandId, adAccountId, "library_history");
   let rows = 0;
+  let held = false;
   try {
     const adapter = await factory(ctx.connectionId, "read");
-    const data = await adapter.getInsightsDaily(adAccountId, "ad", from, to);
-    await withSystem(async (tx) => {
-      const fetchedAt = await appNow(tx);
-      for (const r of data) {
-        if (r.currency && r.currency !== ctx.currency) throw new MetaApiError("invalid", `Insights currency ${r.currency} differs from account currency ${ctx.currency}`);
-        await storeInsightRow(tx, brandId, adAccountId, ctx.currency!, r, fetchedAt);
-        rows += 1;
-      }
-      await finalizeAccount(tx, brandId, adAccountId, null);
-    });
+    // only the days of this window that the shared coverage record lacks are asked of Meta: days the dashboard import
+    // (or an earlier pass) already stored at ad level are reused, and a day with no activity is not asked twice
+    const r = await fetchDaily({ brandId, adAccountId, currency: ctx.currency, adapter, level: "ad", from, to });
+    rows = r.rows;
+    held = r.held.length > 0;
+    await withSystem((tx) => finalizeAccount(tx, brandId, adAccountId, null));
   } catch (err) {
     await markError(brandId, adAccountId, "library_history", err);
     throw err;
   }
+  // another import is reading some of these days: its result is used. The window is looked at again shortly, and the
+  // history position only moves once every day of the window is complete.
+  if (held) throw new LaneDeferred(laneForAccount(adAccountId), Date.now() + 60_000, "another import is reading the same days");
   const complete = from <= info.floor;
   await withSystem(async (tx) => {
     await setCoverage(tx, brandId, adAccountId, "library_history", { run, historySince: from, floor: info.floor, complete });

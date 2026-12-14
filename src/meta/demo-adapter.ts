@@ -26,6 +26,8 @@ import type {
   TokenInfo,
   VideoUploadInput,
   WindowReach,
+  ReachWindow,
+  WindowReachRow,
   CustomAudienceInfo, DeliveryEstimate, InterestResult, LookalikeSpec, PostGone, WebsiteAudienceSpec,
   OrganicFormat, OrganicNumbers, OrganicPlatform, OrganicPost,
 } from "./types";
@@ -277,7 +279,8 @@ export class DemoAdapter implements MetaAdapter {
   }
 
   private async gate(method: "GET" | "POST", path: string, account?: string) {
-    await this.hooks?.beforeRequest?.(method, account && !path.includes(account) ? `${account}/${path}` : path);
+    const full = account && !path.includes(account) ? `${account}/${path}` : path;
+    await this.hooks?.beforeRequest?.(method, full);
     if (await this.takeFault("token_revoked")) {
       // keep the revocation sticky
       await DemoAdapter.injectFault(this.db(), "token_revoked", { type: "token_revoked" });
@@ -285,10 +288,10 @@ export class DemoAdapter implements MetaAdapter {
     }
     const t = await this.takeFault("throttle", (f) => (!f.account || f.account === account) && (!f.path || f.path === path));
     if (t) {
-      await this.hooks?.afterResponse?.({ maxPct: 100, regainAfterMs: t.regainSeconds * 1000, accessTier: "development_access", byHeader: { "x-business-use-case-usage": { demo: [{ call_count: 100, estimated_time_to_regain_access: t.regainSeconds / 60 }] } } }, `demo-${Date.now()}`);
+      await this.hooks?.afterResponse?.({ maxPct: 100, regainAfterMs: t.regainSeconds * 1000, accessTier: "development_access", byHeader: { "x-business-use-case-usage": { demo: [{ call_count: 100, estimated_time_to_regain_access: t.regainSeconds / 60 }] } } }, `demo-${Date.now()}`, { method, path: full, httpStatus: 429, errorCode: 80004, errorClass: "throttled", retryAfterMs: t.regainSeconds * 1000 });
       throw new MetaApiError("throttled", "User request limit reached", { code: 80004, subcode: 2446079, retryAfterMs: t.regainSeconds * 1000 });
     }
-    await this.hooks?.afterResponse?.({ maxPct: 12, regainAfterMs: null, accessTier: "development_access", byHeader: {} }, `demo-${Date.now()}`);
+    await this.hooks?.afterResponse?.({ maxPct: 12, regainAfterMs: null, accessTier: "development_access", byHeader: {} }, `demo-${Date.now()}`, { method, path: full, httpStatus: 200 });
   }
 
   private async writeGate(op: string, account: string, apply: () => Promise<{ id: string }>): Promise<{ id: string }> {
@@ -1031,6 +1034,9 @@ export class DemoAdapter implements MetaAdapter {
    * has to handle, laid out on real dates relative to today. Running it twice changes nothing.
    */
   static async seedLibraryFixture(db: Db, account: "act_demo_ph" | "act_demo_us") {
+    // The fixture rewrites the simulated account's past (ads that "delivered" weeks ago appear at once), which real Meta
+    // history never does. Whatever was recorded as completely downloaded for this account is void, so it is forgotten.
+    await db`delete from insights_coverage where ad_account_meta_id = ${account}`;
     const tz = DEMO_WORLD.accounts.find((a) => a.id === account)!.tz;
     const today = todayIn(tz);
     const ago = (n: number) => addDays(today, -n);
@@ -1103,6 +1109,8 @@ export class DemoAdapter implements MetaAdapter {
   }
   /** Pretend an ad has been delivering since `days` ago. */
   static async backdateDelivery(db: Db, adId: string, days: number, tz = "Asia/Manila") {
+    // the simulated past changes: days recorded as completely downloaded for the ad's account are forgotten
+    await db`delete from insights_coverage where ad_account_meta_id = (select account_meta_id from demo_meta_state where meta_id = ${adId} and kind = 'ad' limit 1)`;
     await db`update demo_meta_state set data = data || jsonb_build_object('activated_on', ${addDays(todayIn(tz), -days)}::text)
       where meta_id = ${adId} and kind = 'ad'`;
   }
@@ -1116,6 +1124,11 @@ export class DemoAdapter implements MetaAdapter {
   // ------------------------------------------------------------------ insights
   async getInsightsDaily(adAccountId: string, level: InsightRow["level"], since: string, until: string): Promise<InsightRow[]> {
     await this.gate("GET", `${adAccountId}/insights`, adAccountId);
+    return this.dailyRows(adAccountId, level, since, until);
+  }
+
+  /** The simulated daily rows, without counting a call. */
+  private async dailyRows(adAccountId: string, level: InsightRow["level"], since: string, until: string): Promise<InsightRow[]> {
     await this.ensureLegacy(adAccountId);
     const acct = DEMO_WORLD.accounts.find((a) => a.id === adAccountId);
     if (!acct) return [];
@@ -1221,6 +1234,22 @@ export class DemoAdapter implements MetaAdapter {
       const reach = BigInt(Math.round(Math.pow(Number(imps), 0.92)));
       return { objectMetaId: id, reach, frequencyMilli: reach > 0n ? (imps * 1000n) / reach : null };
     });
+  }
+
+  async getWindowReachMulti(adAccountId: string, level: InsightRow["level"], windows: ReachWindow[]): Promise<WindowReachRow[]> {
+    // one request, as on Meta: the simulated call is counted once, then each window is worked out from the same days
+    await this.gate("GET", `${adAccountId}/insights`, adAccountId);
+    const out: WindowReachRow[] = [];
+    for (const w of windows) {
+      const rows = await this.dailyRows(adAccountId, level, w.since, w.until);
+      const sums = new Map<string, bigint>();
+      for (const r of rows) sums.set(r.objectMetaId, (sums.get(r.objectMetaId) ?? 0n) + (r.impressions ?? 0n));
+      for (const [id, imps] of sums) {
+        const reach = BigInt(Math.round(Math.pow(Number(imps), 0.92)));
+        out.push({ objectMetaId: id, since: w.since, until: w.until, reach, frequencyMilli: reach > 0n ? (imps * 1000n) / reach : null });
+      }
+    }
+    return out;
   }
 }
 

@@ -7,7 +7,7 @@ import type { MetaAdapter } from "./types";
  */
 export const ADAPTER_METHODS: Record<Exclude<keyof MetaAdapter, "kind">, "read" | "write"> = {
   debugToken: "read", discoverAssets: "read", getAccount: "read", verifyIdentity: "read", verifyDataset: "read",
-  listObjects: "read", getObject: "read", findByClientRef: "read", getInsightsDaily: "read", getWindowReach: "read",
+  listObjects: "read", getObject: "read", findByClientRef: "read", getInsightsDaily: "read", getWindowReach: "read", getWindowReachMulti: "read",
   uploadVideo: "write", getVideoStatus: "read", createCampaign: "write", createAdSet: "write", createCreative: "write", uploadImage: "write",
   getCreative: "read", createAd: "write", setStatus: "write", setDailyBudget: "write", setAdSetSchedule: "write", getPreview: "read",
   listAdsHistory: "read", listCreatives: "read", listAdImages: "read", listAdVideos: "read", listPagePosts: "read", getPost: "read",

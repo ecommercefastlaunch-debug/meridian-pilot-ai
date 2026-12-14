@@ -111,6 +111,31 @@ export interface WindowReach {
   frequencyMilli: bigint | null;
 }
 
+/** One exact reach window (reach is de-duplicated by Meta only within the window asked for). */
+export interface ReachWindow {
+  since: string;
+  until: string;
+}
+export type WindowReachRow = WindowReach & ReachWindow;
+
+/** How a daily Insights read is made and resumed. Every field is optional: with none, a report is submitted and polled. */
+export interface InsightsReadOptions {
+  /** auto (default): one plain GET when `expectedRows` says the result is small, else an asynchronous report. */
+  mode?: "auto" | "sync" | "async";
+  /** Rows the last read of this report returned, scaled to this date range. Unknown means "not small". */
+  expectedRows?: number;
+  /** A report run submitted earlier for exactly this request and not read to the end: it is polled, not submitted again. */
+  pendingRunId?: string | null;
+  /** Called with Meta's report id right after a report is submitted, so an interrupted read can resume it. */
+  onReportStarted?: (reportRunId: string) => Promise<void>;
+  /** Called when a report was read to the end, or when Meta said it failed or no longer has it. */
+  onReportSettled?: (reportRunId: string, outcome: "done" | "failed") => Promise<void>;
+  /** Stop waiting at this time (epoch ms). The run stays pending; the next call with `pendingRunId` resumes it. */
+  deadlineMs?: number;
+  /** How the read went, for choosing next time. */
+  onRead?: (info: { mode: "sync" | "async"; ms: number; rows: number }) => void;
+}
+
 export interface CampaignSpec {
   name: string;
   objective: string; // e.g. OUTCOME_SALES, OUTCOME_LEADS
@@ -444,8 +469,10 @@ export interface MetaAdapter {
   /** Find an object created with this client reference (name tag) to reconcile ambiguous writes. */
   findByClientRef(adAccountId: string, level: ObjectLevel | "video", clientRef: string): Promise<string | null>;
 
-  getInsightsDaily(adAccountId: string, level: InsightRow["level"], since: string, until: string): Promise<InsightRow[]>;
+  getInsightsDaily(adAccountId: string, level: InsightRow["level"], since: string, until: string, opts?: InsightsReadOptions): Promise<InsightRow[]>;
   getWindowReach(adAccountId: string, level: InsightRow["level"], since: string, until: string): Promise<WindowReach[]>;
+  /** Several exact reach windows for one level in one query. Each row says which window it belongs to. */
+  getWindowReachMulti(adAccountId: string, level: InsightRow["level"], windows: ReachWindow[]): Promise<WindowReachRow[]>;
 
   uploadVideo(adAccountId: string, input: VideoUploadInput): Promise<{ videoId: string }>;
   getVideoStatus(videoId: string): Promise<{ status: "processing" | "ready" | "error"; detail?: string }>;

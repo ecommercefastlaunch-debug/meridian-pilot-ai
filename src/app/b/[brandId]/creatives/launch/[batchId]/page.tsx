@@ -89,7 +89,7 @@ export default async function LaunchBatch({ params, searchParams }: { params: Pr
 
   return (
     <>
-      <AutoRefresh active={busy} />
+      <AutoRefresh active={busy} brandId={brandId} />
       <header className="mb-4 flex flex-wrap items-end justify-between gap-3">
         <div className="min-w-0">
           <p className="text-[13px] text-ink-soft">
