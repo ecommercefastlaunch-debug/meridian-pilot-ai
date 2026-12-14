@@ -1,10 +1,10 @@
 import { beforeAll, beforeEach, describe, expect, it } from "vitest";
-import { db, freshDemo, sys } from "./helpers";
+import { db, drain, freshDemo, sys } from "./helpers";
 import type { DemoIds } from "@/demo/seed";
 import { budgetFor, CALL_BUDGETS, checkBudget, ERROR_BRAKE, recordCall, safePath, usageFor } from "@/meta/guard";
 import { LaneDeferred, laneForAccount, laneForConnection, minHeadroom } from "@/meta/lanes";
 import { REFRESH_COOLDOWN_MS, refreshState, requestRefresh } from "@/domain/refresh";
-import { DISCOVERY_COOLDOWN_MS, HISTORY_CHUNK_DAYS, HISTORY_DAYS, historyFrom, historyPlan, startDiscovery } from "@/domain/sync";
+import { DISCOVERY_COOLDOWN_MS, HISTORY_CHUNK_DAYS, HISTORY_DAYS, historyFrom, startDiscovery } from "@/domain/sync";
 import { customRangeProblem, parseRange, presetLabel, QUICK, shortRange, spanDays } from "@/ui/range";
 import { sortCampaigns, type CampaignRow } from "@/ui/campaign-data";
 
@@ -236,33 +236,38 @@ describe("quick ranges and older history", () => {
     expect(presetLabel(90)).toBe("Last 90 days");
   });
 
-  it("fetches older days one 30-day chunk per run until six months are stored", () => {
-    const since = "2026-12-04"; // the usual 7-day refetch
-    expect(historyPlan(today, since, null)).toEqual({ chunk: null, historySince: since }); // first run: recent days only
-    const a = historyPlan(today, since, "2026-11-11");
-    expect(a.chunk).toEqual(["2026-10-12", "2026-11-10"]);
-    expect(spanDays(a.chunk![0], a.chunk![1])).toBe(HISTORY_CHUNK_DAYS);
-    let have = a.historySince;
-    let runs = 1;
-    while (historyPlan(today, since, have).chunk) { have = historyPlan(today, since, have).historySince; runs += 1; }
-    expect(spanDays(have, today)).toBe(HISTORY_DAYS);
-    expect(runs).toBeLessThanOrEqual(6);
-    expect(historyPlan(today, since, have)).toEqual({ chunk: null, historySince: have });
-  });
-
-  it("records how far back an account is downloaded, and reports the least-covered account", async () => {
+  it("reads older days through the low-priority history job, 30 days per job, until six months are complete", async () => {
     const { syncInsights } = await import("@/domain/sync");
+    const { accountLocalDate } = await import("@/domain/executor");
+    const { appNow } = await import("@/lib/clock");
     const brand = ids.brands.masterclass;
-    await db()`delete from sync_state where ad_account_meta_id = ${ACCT} and kind = 'insights'`;
+    await db()`delete from sync_state where ad_account_meta_id = ${ACCT} and kind in ('insights', 'insights_history')`;
+    await db()`delete from insights_coverage where ad_account_meta_id = ${ACCT}`;
+    await db()`delete from jobs where kind = 'insights_history'`;
     await db()`delete from lane_state`;
     await db()`delete from meta_calls`;
     await syncInsights(brand, ACCT);
+    // the first run reads the recent month only, and leaves everything older to one queued history job
     const first = await sys((tx) => historyFrom(tx, brand, [ACCT]));
     expect(first).not.toBeNull();
-    await syncInsights(brand, ACCT);
+    const queued = await db()<{ priority: number }[]>`select priority from jobs where kind = 'insights_history' and status = 'queued'`;
+    expect(queued.map((q) => q.priority)).toEqual([95]);
+    await syncInsights(brand, ACCT); // a second refresh queues no second history job
+    expect((await db()`select 1 from jobs where kind = 'insights_history' and status = 'queued'`).length).toBe(1);
+    await drain(undefined, 1, ["insights_history"]);
     const second = await sys((tx) => historyFrom(tx, brand, [ACCT]));
     expect(second! < first!).toBe(true);
     expect(spanDays(second!, first!) - 1).toBe(HISTORY_CHUNK_DAYS);
+    await db()`delete from meta_calls`;
+    await drain(undefined, 20, ["insights_history"]);
+    const today = accountLocalDate("Asia/Manila", await sys((tx) => appNow(tx)));
+    const last = await sys((tx) => historyFrom(tx, brand, [ACCT]));
+    expect(spanDays(last!, today)).toBe(HISTORY_DAYS);
+    expect((await db()`select 1 from jobs where kind = 'insights_history' and status in ('queued', 'running')`).length).toBe(0);
+    // complete history is never read again: another refresh queues nothing and the job has nothing to ask Meta for
+    await db()`delete from meta_calls`;
+    await syncInsights(brand, ACCT);
+    expect((await db()`select 1 from jobs where kind = 'insights_history' and status = 'queued'`).length).toBe(0);
     expect(await sys((tx) => historyFrom(tx, brand, [ACCT, "act_never_synced"]))).toBeNull();
   });
 });

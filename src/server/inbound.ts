@@ -3,7 +3,7 @@ import { sha256Hex } from "@/lib/crypto";
 import { withSystem } from "@/lib/db";
 import { env, requireEnv } from "@/lib/env";
 import { CrmBatchSchema, importCrmEvents } from "@/domain/crm";
-import { enqueue } from "@/jobs/queue";
+import { enqueueCoalesced } from "@/jobs/queue";
 import { laneForAccount } from "@/meta/lanes";
 
 /**
@@ -42,8 +42,30 @@ interface WebhookBody {
 }
 
 /**
- * Webhooks are hints, never the source of truth: each accepted change only schedules a structure
- * read for the affected account. Duplicates (Meta retries for up to 36 hours) are dropped by key.
+ * The ad account fields this app acts on. Meta's ad account webhooks report ad objects that are being processed or have
+ * issues; they are not a stream of spend, purchases or every edit, so spend and results still come from scheduled reads.
+ */
+export const WEBHOOK_FIELDS = new Set(["in_process_ad_objects", "with_issues_ad_objects"]);
+const WEBHOOK_LEVELS: Record<string, "campaign" | "adset" | "ad"> = { CAMPAIGN: "campaign", AD_SET: "adset", ADSET: "adset", AD: "ad" };
+
+/** The object an event names, when it names one this app mirrors. The payload is untrusted: ids are digits only. */
+function eventObject(value: unknown): { level: "campaign" | "adset" | "ad"; id: string } | "creative" | null {
+  if (!value || typeof value !== "object") return null;
+  const v = value as { id?: unknown; level?: unknown };
+  const level = typeof v.level === "string" ? v.level.toUpperCase() : "";
+  if (level === "CREATIVE") return "creative";
+  const id = typeof v.id === "string" || typeof v.id === "number" ? String(v.id) : "";
+  if (!WEBHOOK_LEVELS[level] || !/^\d{1,32}$/.test(id)) return null;
+  return { level: WEBHOOK_LEVELS[level], id };
+}
+
+/**
+ * Webhooks are hints, never the source of truth: an accepted event only queues a read, and what is stored comes from
+ * that read. An event that names a campaign, ad set or ad queues a read of that one object; one that names nothing
+ * usable queues one structure read of the account. Bursts about the same object collapse into one waiting job, and an
+ * event that arrives while its job is running queues one more (src/jobs/queue.ts). Duplicates (Meta retries for up to 36
+ * hours) are dropped by key. Work is stored in the same transaction as the delivery record, before the reply to Meta.
+ * No event writes to Meta, approves anything or stamps an account's data as fresh.
  */
 export async function handleMetaWebhook(raw: string, signature: string | null): Promise<{ accepted: number; duplicates: number; ignored: number }> {
   verifyMetaSignature(raw, signature);
@@ -63,20 +85,34 @@ export async function handleMetaWebhook(raw: string, signature: string | null): 
           duplicates++;
           continue;
         }
-        if (body.object !== "ad_account") {
-          ignored++; // organic page features are off by default; nothing to schedule
+        if (body.object !== "ad_account" || !WEBHOOK_FIELDS.has(ch.field)) {
+          ignored++; // not a field this app subscribes to or acts on; nothing to schedule
           continue;
         }
-        const act = e.id.startsWith("act_") ? e.id : `act_${e.id}`;
-        const grants = await tx<{ brand_id: string; tenant_id: string }[]>`select ag.brand_id, b.tenant_id from asset_grants ag join brands b on b.id = ag.brand_id
-          where ag.kind = 'ad_account' and ag.meta_id = ${act}`;
-        if (!grants.length) {
-          ignored++;
+        const act = String(e.id).startsWith("act_") ? String(e.id) : `act_${e.id}`;
+        // only an account a brand may read right now: mapped, the brand active and its Meta connection active
+        const grants = /^act_\w{1,40}$/.test(act) ? await tx<{ brand_id: string; tenant_id: string }[]>`
+          select ag.brand_id, b.tenant_id from asset_grants ag join brands b on b.id = ag.brand_id
+          join meta_assets ma on ma.id = ag.asset_id join meta_connections mc on mc.id = ma.connection_id
+          where ag.kind = 'ad_account' and ag.meta_id = ${act} and b.status = 'active' and mc.status = 'active'` : [];
+        const obj = eventObject(ch.value);
+        if (!grants.length || obj === "creative") {
+          ignored++; // creatives are not part of the structure mirror; the library's own refresh reads them
           continue;
         }
-        const minute = Math.floor(Date.now() / 60_000);
-        for (const g of grants)
-          await enqueue(tx, { kind: "sync_structure", lane: laneForAccount(act), brandId: g.brand_id, tenantId: g.tenant_id, priority: 25, payload: { brandId: g.brand_id, adAccountId: act }, idempotencyKey: `webhook-structure:${act}:${minute}` });
+        const lane = laneForAccount(act);
+        for (const g of grants) {
+          const base = { lane, brandId: g.brand_id, tenantId: g.tenant_id, priority: 25 };
+          const structureScope = `webhook:${g.brand_id}:${act}:structure`;
+          const [scan] = await tx`select 1 from jobs where status = 'queued' and kind = 'sync_structure' and payload->>'scope' = ${structureScope} limit 1`;
+          if (obj && !scan) {
+            await enqueueCoalesced(tx, `webhook:${g.brand_id}:${act}:${obj.level}:${obj.id}`, { ...base, kind: "sync_object",
+              payload: { brandId: g.brand_id, adAccountId: act, level: obj.level, metaId: obj.id }, idempotencyKey: `webhook-object:${act}:${obj.id}:${key.slice(0, 24)}` });
+          } else if (!scan) {
+            // no usable object id: one bounded read of this account's structure
+            await enqueueCoalesced(tx, structureScope, { ...base, kind: "sync_structure", payload: { brandId: g.brand_id, adAccountId: act }, idempotencyKey: `webhook-structure:${act}:${key.slice(0, 24)}` });
+          }
+        }
         await tx`update webhook_deliveries set processed_at = now() where delivery_key = ${key}`;
         accepted++;
       }

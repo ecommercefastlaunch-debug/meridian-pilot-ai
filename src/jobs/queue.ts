@@ -50,6 +50,19 @@ export async function enqueue(db: Db, j: EnqueueInput): Promise<{ id: string; cr
   return { id: existing.id, created: false };
 }
 
+/**
+ * Enqueue work that many events may ask for at once (a burst of webhook deliveries about one object). At most one job per
+ * `scope` waits in the queue: an event that arrives while one is waiting adds nothing, because that job has not read Meta
+ * yet and will see the change. A job that is already running is not counted: it may have read Meta before the change, so
+ * an event that arrives during it queues exactly one follow-up. The scope is stored in the payload.
+ */
+export async function enqueueCoalesced(db: Db, scope: string, j: EnqueueInput): Promise<{ id: string; created: boolean }> {
+  await db`select pg_advisory_xact_lock(hashtext(${`job-scope:${scope}`}))`;
+  const [waiting] = await db<{ id: string }[]>`select id from jobs where status = 'queued' and kind = ${j.kind} and payload->>'scope' = ${scope} limit 1`;
+  if (waiting) return { id: waiting.id, created: false };
+  return enqueue(db, { ...j, payload: { ...(j.payload ?? {}), scope } });
+}
+
 export async function claim(db: Db, workerId: string, limit: number, kinds?: string[]): Promise<JobRow[]> {
   return db<JobRow[]>`
     with due as (

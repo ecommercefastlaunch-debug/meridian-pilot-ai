@@ -4,21 +4,17 @@ import { appNow } from "@/lib/clock";
 import { log } from "@/lib/log";
 import { adapterForConnection } from "@/meta";
 import { MetaApiError } from "@/meta/errors";
-import type { AssetKind, DiscoveredAsset, InsightRow, MetaAdapter, ObjectLevel } from "@/meta/types";
-import { enqueue } from "@/jobs/queue";
-import { LaneDeferred, laneForConnection } from "@/meta/lanes";
+import type { AssetKind, DiscoveredAsset, InsightRow, MetaAdapter, ObjectLevel, ReachWindow, WindowReachRow } from "@/meta/types";
+import { enqueue, enqueueCoalesced } from "@/jobs/queue";
+import { LaneDeferred, laneForAccount, laneForConnection } from "@/meta/lanes";
+import { addDays, assertGrantActive, CLAIM_LEASE_MS, completeSince, dailyReport, LEVELS, missingDates } from "./coverage";
+import { fetchDaily, storeInsightRows } from "./insights-fetch";
 import { audit, raiseAlert, resolveAlert } from "./audit";
 import { accountContext } from "./guards";
 import { applySnapshot } from "./objects";
 import { accountLocalDate, type AdapterFactory } from "./executor";
 
 const defaultFactory: AdapterFactory = (id, p) => adapterForConnection(id, p);
-
-function addDays(date: string, n: number) {
-  const d = new Date(`${date}T00:00:00Z`);
-  d.setUTCDate(d.getUTCDate() + n);
-  return d.toISOString().slice(0, 10);
-}
 
 // ------------------------------------------------------------------------------- connection health
 
@@ -200,98 +196,276 @@ export async function syncStructure(brandId: string, adAccountId: string, factor
   return { objects, external };
 }
 
+/**
+ * Read one campaign, ad set or ad back from Meta and store what Meta says (a verified webhook asked for it). The read is
+ * the truth, not the event: the object must belong to the granted ad account, and a readback older than what is stored
+ * is dropped, so duplicate or out-of-order events end on the latest state. It never writes to Meta and never stamps the
+ * account's structure as fresh: one object cannot certify an account.
+ */
+export async function syncObject(brandId: string, adAccountId: string, level: "campaign" | "adset" | "ad", metaId: string, factory: AdapterFactory = defaultFactory): Promise<{ status: "stored" | "stale" | "skipped" | "scan_queued"; detail?: string }> {
+  const ctx = await withSystem((tx) => accountContext(tx, brandId, adAccountId));
+  if (!ctx || ctx.connectionStatus !== "active") return { status: "skipped", detail: "the ad account is not connected" };
+  const adapter = await factory(ctx.connectionId, "read");
+  let snap;
+  try {
+    snap = await adapter.getObject(level, metaId);
+  } catch (err) {
+    // an object Meta no longer returns: the next full structure read settles it; a partial read never marks anything deleted
+    if (err instanceof MetaApiError && err.errorClass === "not_found") return { status: "skipped", detail: "Meta does not return this object" };
+    throw err;
+  }
+  const norm = (id: string) => (id.startsWith("act_") ? id : `act_${id}`);
+  if (!snap.accountMetaId || norm(snap.accountMetaId) !== norm(adAccountId)) return { status: "skipped", detail: "the object belongs to another ad account" };
+  return withSystem(async (tx) => {
+    await assertGrantActive(tx, brandId, adAccountId);
+    const [prev] = await tx<{ meta_updated_time: Date | null }[]>`select meta_updated_time from meta_objects where meta_id = ${metaId} for update`;
+    if (prev?.meta_updated_time && snap.updatedTime && new Date(snap.updatedTime).getTime() < prev.meta_updated_time.getTime()) return { status: "stale" as const };
+    const parent = snap.parentMetaId ?? null;
+    if (parent && !(await tx`select 1 from meta_objects where meta_id = ${parent}`).length) {
+      // its parent is not mirrored yet (a new campaign or ad set): one structure read of the account brings both
+      await enqueueCoalesced(tx, `webhook:${brandId}:${adAccountId}:structure`, { kind: "sync_structure", lane: laneForAccount(adAccountId), brandId, tenantId: ctx.tenantId, priority: 25,
+        payload: { brandId, adAccountId }, idempotencyKey: `webhook-structure:${adAccountId}:parent:${metaId}:${randomUUID()}` });
+      return { status: "scan_queued" as const };
+    }
+    await applySnapshot(tx, brandId, { ...snap, accountMetaId: adAccountId }, { kind: "sync" }, await appNow(tx));
+    return { status: "stored" as const };
+  });
+}
+
 // ------------------------------------------------------------------------------- insights
 
+/** How far back daily insights are kept downloaded: 3 months plus the 3 months before them, for comparisons. */
+export const HISTORY_DAYS = 180;
+/** Older days fetched per history job and level, so history fills in gently. */
+export const HISTORY_CHUNK_DAYS = 30;
+/** The correction window: today plus this many earlier account-local days are read again at every refresh. */
+export const REFETCH_DAYS = 7;
+/** How long the refresh waits for another import that is already reading the same days, before it yields. */
+const HELD_WAIT_MS = 3_000;
+const HELD_WAITS = 20;
+
+export interface SyncInsightsOptions {
+  refetchDays?: number;
+  backfillDays?: number;
+  /** The bounded read (the cutoff's own refresh): recent daily results only. No reach windows, no older history queued. */
+  skipHistory?: boolean;
+}
+
 /**
- * Pull daily insights for all levels. Recent days are always re-fetched because conversions
- * arrive late (attribution); older days stop changing after 28 days.
+ * Pull the recent daily results for all four levels. Recent days are always read again because conversions arrive late
+ * (results are reported on the day of the impression, so a later purchase changes an earlier day); a day that has left the
+ * correction window is not read again by the refresh.
+ *
+ * The data's freshness ('insights') is stamped as soon as every level's recent days are stored and complete: that is what
+ * decisions need. Exact-window reach has its own freshness record ('insights_window') and never holds it back, and older
+ * history is left to a low-priority job ('insights_history') that reads only the days the shared coverage record lacks.
  */
-export async function syncInsights(brandId: string, adAccountId: string, opts: { refetchDays?: number; backfillDays?: number; skipHistory?: boolean } = {}, factory: AdapterFactory = defaultFactory): Promise<{ rows: number }> {
+export async function syncInsights(brandId: string, adAccountId: string, opts: SyncInsightsOptions = {}, factory: AdapterFactory = defaultFactory): Promise<{ rows: number; reach: "ok" | "failed" | "skipped" }> {
   const ctx = await withSystem((tx) => accountContext(tx, brandId, adAccountId));
   if (!ctx) throw new MetaApiError("permission", "Ad account is not mapped to this brand");
   if (!ctx.currency) throw new MetaApiError("invalid", "Account currency unknown; verify the account first");
+  const currency = ctx.currency;
   await markAttempt(brandId, adAccountId, "insights");
   const adapter = await factory(ctx.connectionId, "read");
-  const today = accountLocalDate(ctx.timezone, await withSystem((tx) => appNow(tx))); // real time outside demo
-  const [state] = await withSystem((tx) => tx<{ last_success_at: Date | null; history_since: string | null; oldest: string | null }[]>`
-    select s.last_success_at, s.cursor->>'historySince' as history_since,
-      (select min(date)::text from insights_daily d where d.brand_id = s.brand_id and d.ad_account_meta_id = s.ad_account_meta_id and d.level = 'account') as oldest
-    from sync_state s where s.brand_id = ${brandId} and s.ad_account_meta_id = ${adAccountId} and s.kind = 'insights'`);
-  const since = addDays(today, -(state?.last_success_at ? (opts.refetchDays ?? 7) : (opts.backfillDays ?? 30)));
-  // Older days are added one chunk per run, so a long range fills in over a few hours without a burst of calls.
-  // skipHistory (the cutoff's bounded sync): recent days only; the chunk waits for the next regular refresh, historySince unchanged
-  const plan = opts.skipHistory ? { chunk: null, historySince: null } : historyPlan(today, since, state?.last_success_at ? (state.history_since ?? state.oldest ?? since) : null);
+  const startedAt = await withSystem((tx) => appNow(tx)); // real time outside demo
+  const startedWall = Date.now();
+  const today = accountLocalDate(ctx.timezone, startedAt);
+  const [state] = await withSystem((tx) => tx<{ last_success_at: Date | null }[]>`
+    select last_success_at from sync_state where brand_id = ${brandId} and ad_account_meta_id = ${adAccountId} and kind = 'insights'`);
+  // first connection: the recent month first; everything older goes through the history job
+  const since = addDays(today, -(state?.last_success_at ? (opts.refetchDays ?? REFETCH_DAYS) : (opts.backfillDays ?? 30)));
   let rows = 0;
   try {
-    for (const [from, to] of [[since, today] as const, ...(plan.chunk ? [plan.chunk] : [])]) for (const level of ["account", "campaign", "adset", "ad"] as const) {
-      const data = await adapter.getInsightsDaily(adAccountId, level, from, to);
-      await withSystem(async (tx) => {
-        const fetchedAt = await appNow(tx);
-        for (const r of data) {
-          if (r.currency && r.currency !== ctx.currency) throw new MetaApiError("invalid", `Insights currency ${r.currency} differs from account currency ${ctx.currency}`);
-          await storeInsightRow(tx, brandId, adAccountId, ctx.currency!, r, fetchedAt);
-          rows += 1;
-        }
-      });
-    }
-    // deduplicated reach for the standard windows, fetched per level (never summed)
-    for (const [wSince, wUntil] of [[addDays(today, -6), today], [addDays(today, -29), today], [addDays(today, -13), addDays(today, -7)]] as const) {
-      for (const level of ["account", "campaign", "ad"] as const) {
-        const reach = await adapter.getWindowReach(adAccountId, level, wSince, wUntil);
-        await withSystem(async (tx) => {
-          const fetchedAt = await appNow(tx);
-          for (const w of reach) {
-            await tx`insert into insights_window (brand_id, ad_account_meta_id, level, object_meta_id, since, until, reach, frequency_milli, fetched_at)
-              values (${brandId}, ${adAccountId}, ${level}, ${w.objectMetaId}, ${wSince}, ${wUntil}, ${w.reach}, ${w.frequencyMilli}, ${fetchedAt})
-              on conflict (ad_account_meta_id, level, object_meta_id, since, until) do update set reach = excluded.reach, frequency_milli = excluded.frequency_milli, fetched_at = excluded.fetched_at`;
-          }
-        });
+    for (const level of LEVELS) {
+      let from = since;
+      let to = today;
+      // A result another import asked of Meta after this refresh started is as fresh as our own: it is used, not asked
+      // again. Anything older is read again, also on a retry: the recent days are what decisions rest on, so a refresh
+      // never trusts an earlier read of them.
+      let reuseSince: Date | null = new Date(startedWall);
+      for (let wait = 0; ; wait++) {
+        const r = await fetchDaily({ brandId, adAccountId, currency, adapter, level, from, to, reopen: true, reuseSince });
+        rows += r.rows;
+        if (!r.held.length) break;
+        // another import is reading some of these days right now: its result serves both. Wait for it, then take only
+        // what it did not finish; a result it asked of Meta while this refresh was running is as fresh as our own.
+        if (wait >= HELD_WAITS) throw new LaneDeferred(laneForAccount(adAccountId), Date.now() + 60_000, "another import is reading the same days");
+        await new Promise((res) => setTimeout(res, HELD_WAIT_MS));
+        from = r.held[0];
+        to = r.held.at(-1)!;
+        reuseSince = new Date(Math.min(reuseSince?.getTime() ?? Infinity, startedWall - CLAIM_LEASE_MS));
       }
     }
     await markSuccess(brandId, adAccountId, "insights");
-    if (!opts.skipHistory) {
-      await withSystem((tx) => tx`update sync_state set cursor = coalesce(cursor, '{}'::jsonb) || ${tx.json({ historySince: plan.historySince })}
-        where brand_id = ${brandId} and ad_account_meta_id = ${adAccountId} and kind = 'insights'`);
-    }
   } catch (err) {
     await markError(brandId, adAccountId, "insights", err);
     throw err;
   }
-  return { rows };
+  await recordHistorySince(brandId, adAccountId, currency);
+  if (opts.skipHistory) return { rows, reach: "skipped" };
+
+  // deduplicated reach for the standard windows, fetched per level (never summed); its own freshness record
+  let reach: "ok" | "failed" = "ok";
+  await markAttempt(brandId, adAccountId, "insights_window");
+  try {
+    await syncWindowReach(brandId, adAccountId, adapter, today);
+    await markSuccess(brandId, adAccountId, "insights_window");
+  } catch (err) {
+    reach = "failed";
+    await markError(brandId, adAccountId, "insights_window", err);
+    log.warn("syncInsights: reach windows not refreshed", { brandId, error: err instanceof Error ? err.message.slice(0, 200) : "unknown" });
+  }
+  await withSystem((tx) => queueHistory(tx, brandId, adAccountId, ctx.tenantId, currency, today)).catch((e) =>
+    log.warn("syncInsights: history import not queued", { brandId, error: e instanceof Error ? e.message.slice(0, 200) : "unknown" }));
+  return { rows, reach };
+}
+
+/** The three exact reach windows the screens read: last 7 days, last 30 days, and the 7 days before the last 7. */
+export function reachWindows(today: string): ReachWindow[] {
+  return [
+    { since: addDays(today, -6), until: today },
+    { since: addDays(today, -29), until: today },
+    { since: addDays(today, -13), until: addDays(today, -7) },
+  ];
+}
+
+/**
+ * Exact-window reach and frequency, one query per level for all three windows. Reach is de-duplicated by Meta only within
+ * the window asked for, so the windows are never built from daily reach. A single window is asked on its own only when
+ * Meta refuses the combined query, or when the combined answer has no row for a window in which the stored daily results
+ * show delivery.
+ */
+async function syncWindowReach(brandId: string, adAccountId: string, adapter: MetaAdapter, today: string) {
+  const windows = reachWindows(today);
+  for (const level of ["account", "campaign", "ad"] as const) {
+    const requestedAt = await withSystem((tx) => appNow(tx));
+    let rows: WindowReachRow[];
+    let alone: ReachWindow[] = [];
+    try {
+      rows = await adapter.getWindowReachMulti(adAccountId, level, windows);
+      const got = new Set(rows.map((r) => `${r.since}|${r.until}`));
+      const absent = windows.filter((w) => !got.has(`${w.since}|${w.until}`));
+      if (absent.length) {
+        alone = await withSystem(async (tx) => {
+          const out: ReachWindow[] = [];
+          for (const w of absent) {
+            const [d] = await tx<{ n: number }[]>`select count(*)::int as n from insights_daily where brand_id = ${brandId} and ad_account_meta_id = ${adAccountId}
+              and level = ${level} and date between ${w.since}::date and ${w.until}::date and coalesce(impressions, 0) > 0`;
+            if (d.n > 0) out.push(w);
+          }
+          return out;
+        });
+      }
+    } catch (err) {
+      // Meta refused the combined query as a request (not a throttle, not a missing permission): one window at a time
+      if (!(err instanceof MetaApiError) || err.errorClass !== "invalid") throw err;
+      rows = [];
+      alone = windows;
+    }
+    for (const w of alone) for (const r of await adapter.getWindowReach(adAccountId, level, w.since, w.until)) rows.push({ ...r, since: w.since, until: w.until });
+    await withSystem(async (tx) => {
+      await assertGrantActive(tx, brandId, adAccountId);
+      for (let at = 0; at < rows.length; at += 400) {
+        const batch = rows.slice(at, at + 400).map((w) => ({
+          brand_id: brandId, ad_account_meta_id: adAccountId, level, object_meta_id: w.objectMetaId, since: w.since, until: w.until,
+          reach: w.reach === null ? null : w.reach.toString(), frequency_milli: w.frequencyMilli === null ? null : w.frequencyMilli.toString(), fetched_at: requestedAt,
+        }));
+        await tx`insert into insights_window ${tx(batch as never, "brand_id", "ad_account_meta_id", "level", "object_meta_id", "since", "until", "reach", "frequency_milli", "fetched_at")}
+          on conflict (ad_account_meta_id, level, object_meta_id, since, until) do update set reach = excluded.reach, frequency_milli = excluded.frequency_milli, fetched_at = excluded.fetched_at`;
+      }
+    });
+  }
 }
 
 /** Upsert one daily insights row (any level). Late attribution means recent days are written again. */
 export async function storeInsightRow(tx: Db, brandId: string, adAccountId: string, currency: string, r: InsightRow, fetchedAt: Date) {
-  await tx`insert into insights_daily (brand_id, ad_account_meta_id, level, object_meta_id, date, currency, spend_minor, impressions, reach, outbound_clicks,
-      link_clicks, clicks, landing_page_views, video_3s_plays, video_thruplays, video_p25, video_p50, video_p75, video_p95, video_p100, actions, action_values, unavailable, fetched_at)
-    values (${brandId}, ${adAccountId}, ${r.level}, ${r.objectMetaId}, ${r.date}, ${currency}, ${r.spendMinor}, ${r.impressions}, ${r.reach}, ${r.outboundClicks},
-      ${r.linkClicks}, ${r.clicks ?? null}, ${r.landingPageViews}, ${r.video3sPlays}, ${r.videoThruplays}, ${r.videoP25}, ${r.videoP50}, ${r.videoP75}, ${r.videoP95}, ${r.videoP100},
-      ${tx.json(r.actions as never)}, ${tx.json(r.actionValuesMinor as never)}, ${r.unavailable}, ${fetchedAt})
-    on conflict (ad_account_meta_id, level, object_meta_id, date, attribution_setting) do update set
-      spend_minor = excluded.spend_minor, impressions = excluded.impressions, reach = excluded.reach, outbound_clicks = excluded.outbound_clicks,
-      link_clicks = excluded.link_clicks, clicks = excluded.clicks, landing_page_views = excluded.landing_page_views, video_3s_plays = excluded.video_3s_plays,
-      video_thruplays = excluded.video_thruplays, video_p25 = excluded.video_p25, video_p50 = excluded.video_p50, video_p75 = excluded.video_p75,
-      video_p95 = excluded.video_p95, video_p100 = excluded.video_p100, actions = excluded.actions, action_values = excluded.action_values,
-      unavailable = excluded.unavailable, fetched_at = excluded.fetched_at`;
+  await storeInsightRows(tx, brandId, adAccountId, currency, [r], fetchedAt);
 }
 
-/** How far back daily insights are kept downloaded: 3 months plus the 3 months before them, for comparisons. */
-export const HISTORY_DAYS = 180;
-/** Older days fetched per insights run (one run an hour), so history fills in gently. */
-export const HISTORY_CHUNK_DAYS = 30;
+/** The oldest day the dashboard keeps downloaded: 180 days back, never past the brand's retention. */
+async function historyGoal(tx: Db, brandId: string, today: string): Promise<string> {
+  const [b] = await tx<{ insights_retention_days: number }[]>`select insights_retention_days from brands where id = ${brandId}`;
+  return addDays(today, -(Math.min(HISTORY_DAYS, b?.insights_retention_days ?? HISTORY_DAYS) - 1));
+}
+
+/** Queue the older-history import when a day inside the dashboard's 180 days is missing and no such job is waiting. */
+async function queueHistory(tx: Db, brandId: string, adAccountId: string, tenantId: string, currency: string, today: string): Promise<boolean> {
+  const goal = await historyGoal(tx, brandId, today);
+  const report = dailyReport(currency);
+  let missing = false;
+  for (const level of LEVELS) {
+    if ((await missingDates(tx, { brandId, adAccountId, level, report }, goal, addDays(today, -(REFETCH_DAYS + 1)))).length) { missing = true; break; }
+  }
+  if (!missing) return false;
+  const [busy] = await tx<{ n: number }[]>`select count(*)::int as n from jobs where kind = 'insights_history' and status in ('queued','running')
+    and brand_id = ${brandId} and payload->>'adAccountId' = ${adAccountId}`;
+  if (busy.n > 0) return false;
+  const run = randomUUID();
+  // priority 95: behind every refresh, structure read, write and critical operation in the same lane
+  await enqueue(tx, { kind: "insights_history", lane: laneForAccount(adAccountId), brandId, tenantId, priority: 95, payload: { brandId, adAccountId, run, step: 0 }, idempotencyKey: `inshist:${brandId}:${adAccountId}:${run}:0` });
+  return true;
+}
 
 /**
- * Which older days this run also fetches. `stored` is the oldest day already downloaded (null on the
- * first run, which only fetches the recent window). Returns the chunk to fetch, if any, and the oldest
- * day that will be stored once this run succeeds.
+ * One batch of older history: for each level, the newest 30 missing days inside the dashboard's 180 days. Only days the
+ * shared coverage record lacks are asked of Meta, so days the Creative Library already stored at ad level are reused, and
+ * a day with no activity is recorded as complete instead of being asked again. Queues itself until nothing is missing.
  */
-export function historyPlan(today: string, since: string, stored: string | null): { chunk: readonly [string, string] | null; historySince: string } {
-  const goal = addDays(today, -(HISTORY_DAYS - 1));
-  const have = stored && stored < since ? stored : since;
-  if (stored === null || have <= goal) return { chunk: null, historySince: have };
-  const to = addDays(have, -1);
-  const from = addDays(have, -HISTORY_CHUNK_DAYS) < goal ? goal : addDays(have, -HISTORY_CHUNK_DAYS);
-  return { chunk: [from, to] as const, historySince: from };
+export async function insightsHistoryChunk(brandId: string, adAccountId: string, run: string, step = 0, factory: AdapterFactory = defaultFactory): Promise<{ rows: number; fetched: number; complete: boolean; skipped?: string }> {
+  const ctx = await withSystem((tx) => accountContext(tx, brandId, adAccountId));
+  if (!ctx || ctx.connectionStatus !== "active" || !ctx.currency) return { rows: 0, fetched: 0, complete: true, skipped: "the ad account is not connected" };
+  const currency = ctx.currency;
+  const { today, goal } = await withSystem(async (tx) => {
+    const t = accountLocalDate(ctx.timezone, await appNow(tx));
+    return { today: t, goal: await historyGoal(tx, brandId, t) };
+  });
+  const to = addDays(today, -(REFETCH_DAYS + 1)); // newer days belong to the refresh
+  await markAttempt(brandId, adAccountId, "insights_history");
+  let rows = 0;
+  let fetched = 0;
+  let held = false;
+  let more = false;
+  try {
+    const adapter = await factory(ctx.connectionId, "read");
+    for (const level of LEVELS) {
+      const r = await fetchDaily({ brandId, adAccountId, currency, adapter, level, from: goal, to, limitDays: HISTORY_CHUNK_DAYS });
+      rows += r.rows;
+      fetched += r.fetched.length;
+      if (r.held.length) held = true;
+      if (r.remaining.length) more = true;
+    }
+  } catch (err) {
+    await markError(brandId, adAccountId, "insights_history", err);
+    throw err;
+  }
+  await recordHistorySince(brandId, adAccountId, currency);
+  // days another import is reading are consumed from its result: look again shortly, without counting an attempt
+  if (held) throw new LaneDeferred(laneForAccount(adAccountId), Date.now() + 60_000, "another import is reading the same days");
+  if (more) {
+    await withSystem((tx) => enqueue(tx, { kind: "insights_history", lane: laneForAccount(adAccountId), brandId, tenantId: ctx.tenantId, priority: 95,
+      payload: { brandId, adAccountId, run, step: step + 1 }, idempotencyKey: `inshist:${brandId}:${adAccountId}:${run}:${step + 1}` }));
+  } else {
+    await markSuccess(brandId, adAccountId, "insights_history");
+  }
+  return { rows, fetched, complete: !more };
+}
+
+/**
+ * Keep "history available since" for the screens: the first day from which every level is complete without a hole, up
+ * to the newest complete day. Unchanged when no level has a complete day yet.
+ */
+async function recordHistorySince(brandId: string, adAccountId: string, currency: string) {
+  await withSystem(async (tx) => {
+    const report = dailyReport(currency);
+    const starts: string[] = [];
+    for (const level of LEVELS) {
+      const since = await completeSince(tx, { brandId, adAccountId, level, report });
+      if (!since) return;
+      starts.push(since);
+    }
+    await tx`update sync_state set cursor = coalesce(cursor, '{}'::jsonb) || ${tx.json({ historySince: starts.sort().at(-1)! })}
+      where brand_id = ${brandId} and ad_account_meta_id = ${adAccountId} and kind = 'insights'`;
+  });
 }
 
 /**

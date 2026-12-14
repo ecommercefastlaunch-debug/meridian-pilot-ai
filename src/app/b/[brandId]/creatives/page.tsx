@@ -317,7 +317,7 @@ export default async function CreativeLibrary({ params, searchParams }: { params
 
   return (
     <>
-      <AutoRefresh active={busy} />
+      <AutoRefresh active={busy} brandId={brandId} />
       <header className="mb-4 flex flex-wrap items-end justify-between gap-3">
         <div>
           <h1 className="text-[28px] font-semibold leading-tight tracking-[-0.01em]">Creatives</h1>

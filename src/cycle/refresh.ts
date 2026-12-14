@@ -5,6 +5,7 @@ import { reconcileTests, refreshCandidates } from "@/autopilot/discovery";
 import { syncNotion } from "@/autopilot/notion-sync";
 import { tick } from "@/jobs/scheduler";
 import { LaneDeferred } from "@/meta/lanes";
+import { MetaApiError } from "@/meta/errors";
 import { log } from "@/lib/log";
 import { adapterForConnection } from "@/meta";
 import type { AdapterFactory } from "@/domain/executor";
@@ -86,7 +87,8 @@ export async function refreshData(brandId: string, now: Date, opts: { caller: Ca
       }
       acct.status = "done";
     } catch (err) {
-      if (err instanceof LaneDeferred) acct.status = "deferred";
+      // Meta's own throttle is a wait, like our own pacing: the lane is already suspended for Meta's recovery estimate
+      if (err instanceof LaneDeferred || (err instanceof MetaApiError && err.errorClass === "throttled")) acct.status = "deferred";
       else { acct.status = "failed"; acct.error = err instanceof Error ? err.message : "Sync failed"; }
     }
     await save("running");

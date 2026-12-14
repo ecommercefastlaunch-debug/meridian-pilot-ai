@@ -9,7 +9,7 @@ import { activateLaunch, createPausedLaunch, prepareLaunch, VideoNotReadyError }
 import { evaluateTrackingHealth, presetDef, type Preset } from "@/domain/measurement";
 import type { Actor } from "@/domain/policy";
 import { applyRetention } from "@/domain/retention";
-import { checkConnection, discoverPage, syncInsights, syncStructure, verifyAccountGrant } from "@/domain/sync";
+import { checkConnection, discoverPage, insightsHistoryChunk, syncInsights, syncObject, syncStructure, verifyAccountGrant } from "@/domain/sync";
 import { requestLaunchActivation } from "@/domain/workflow";
 import { ensureCoverFrames, processVideo } from "@/media/process";
 import { prepareBatch } from "@/agents/pipeline";
@@ -44,6 +44,11 @@ export const HANDLERS: Record<string, Handler> = {
   // a scheduled sync right after a manual refresh would only download the same data again
   sync_structure: async (j, f) => (await freshEnough(j, "structure")) ? { skipped: "synced in the last 10 minutes" } : syncStructure(p(j, "brandId"), p(j, "adAccountId"), f),
   sync_insights: async (j, f) => (await freshEnough(j, "insights")) ? { skipped: "synced in the last 10 minutes" } : syncInsights(p(j, "brandId"), p(j, "adAccountId"), {}, f),
+
+  // one object a verified webhook named: read back from Meta, stored; never a write, never marks the account fresh
+  sync_object: (j, f) => syncObject(p(j, "brandId"), p(j, "adAccountId"), p<"campaign" | "adset" | "ad">(j, "level"), p(j, "metaId"), f),
+  // older dashboard history: one batch of missing days per job, low priority, queues itself until nothing is missing
+  insights_history: (j, f) => insightsHistoryChunk(p(j, "brandId"), p(j, "adAccountId"), p(j, "run"), Number(j.payload.step ?? 0), f),
 
   tracking_health: async (j) =>
     withSystem(async (tx) => {

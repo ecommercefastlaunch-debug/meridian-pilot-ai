@@ -1,6 +1,6 @@
 import { env } from "@/lib/env";
 import { parseDecimalToMinor, toBig } from "@/lib/money";
-import { MetaApiError, nextAfter, PagingFault } from "./errors";
+import { isSizeError, MetaApiError, nextAfter, PagingFault, ReportFailed, ReportStillRunning } from "./errors";
 import { GraphClient, type GraphClientHooks } from "./graph-client";
 import type {
   AccountActivity,
@@ -26,6 +26,7 @@ import type {
   TokenInfo,
   VideoUploadInput,
   WindowReach,
+  InsightsReadOptions, ReachWindow, WindowReachRow,
   CustomAudienceInfo, DeliveryEstimate, InterestResult, LookalikeSpec, PostGone, WebsiteAudienceSpec,
   OrganicFormat, OrganicNumbers, OrganicPlatform, OrganicPost,
 } from "./types";
@@ -64,6 +65,13 @@ const INSIGHT_FIELDS = [
   "date_stop",
 ].join(",");
 
+/** Rows per page of an Insights read. */
+const PAGE_ROWS = 500;
+/** A plain GET is used only when the result is expected to fit in one page. */
+export const SYNC_MAX_ROWS = PAGE_ROWS;
+/** A plain GET that turns out larger is still read to the end, up to this many pages. */
+const SYNC_MAX_PAGES = 10;
+
 /**
  * Real Marketing API adapter. Every write sets status PAUSED at creation; activation is a separate,
  * authorised call made only by the execution service.
@@ -77,6 +85,8 @@ export class GraphAdapter implements MetaAdapter {
     private readonly accessToken: string,
     private readonly hooks?: GraphClientHooks,
     private readonly fetchImpl?: typeof fetch,
+    /** Waiting between report polls; replaced in tests and measurements so no real time passes. */
+    private readonly sleep: (ms: number) => Promise<void> = (ms) => new Promise((r) => setTimeout(r, ms)),
   ) {
     // Tests set META_LIVE_ADAPTER=forbidden; they may only build one by injecting their own fetch.
     if (env().META_LIVE_ADAPTER === "forbidden" && !fetchImpl) throw new Error(LIVE_ADAPTER_FORBIDDEN);
@@ -250,9 +260,14 @@ export class GraphAdapter implements MetaAdapter {
     return null;
   }
 
-  async getInsightsDaily(adAccountId: string, level: InsightRow["level"], since: string, until: string): Promise<InsightRow[]> {
-    // Heavy reports use async insights: POST creates a report run, then poll and page results.
-    const run = await this.client.post<{ report_run_id: string }>(`${adAccountId}/insights`, {
+  /**
+   * Daily results for one level and date range. A small, predictable result is read with one plain GET (no report to
+   * submit, no wait before the first poll); a large one, or one whose size is unknown, goes through an asynchronous report.
+   * Either way the read is complete or it throws: a missing continuation, a repeated cursor and a page cap are faults,
+   * never the end of the data.
+   */
+  async getInsightsDaily(adAccountId: string, level: InsightRow["level"], since: string, until: string, opts: InsightsReadOptions = {}): Promise<InsightRow[]> {
+    const query = {
       level,
       fields: `${INSIGHT_FIELDS},${level === "account" ? "account_id" : `${level}_id`}`,
       time_range: { since, until },
@@ -260,55 +275,123 @@ export class GraphAdapter implements MetaAdapter {
       action_report_time: "impression",
       // Each ad set's own attribution setting; 7d_view / 28d_view windows were removed on 2026-01-12.
       use_unified_attribution_setting: true,
-    });
-    const rows = await this.collectAsync<Record<string, unknown>>(run.report_run_id);
+    };
+    const started = Date.now();
+    const mode = opts.mode ?? "auto";
+    const small = opts.expectedRows !== undefined && opts.expectedRows <= SYNC_MAX_ROWS;
+    // a report already running for this request is never raced by a second request for the same data
+    if (!opts.pendingRunId && (mode === "sync" || (mode === "auto" && small))) {
+      try {
+        const rows = await this.dailySync(adAccountId, query);
+        opts.onRead?.({ mode: "sync", ms: Date.now() - started, rows: rows.length });
+        return rows.map((r) => toInsight(level, r));
+      } catch (err) {
+        // Meta refused the plain GET as too large: it has ended, so the same range is asked once as a report
+        if (!isSizeError(err) || mode === "sync") throw err;
+      }
+    }
+    const rows = await this.dailyAsync(adAccountId, query, opts);
+    opts.onRead?.({ mode: "async", ms: Date.now() - started, rows: rows.length });
     return rows.map((r) => toInsight(level, r));
+  }
+
+  private async dailySync(adAccountId: string, query: Record<string, unknown>): Promise<Record<string, unknown>[]> {
+    const params: Record<string, string | number | undefined> = {};
+    for (const [k, v] of Object.entries(query)) params[k] = typeof v === "object" ? JSON.stringify(v) : String(v);
+    return this.pageAll<Record<string, unknown>>(`${adAccountId}/insights`, { ...params, limit: PAGE_ROWS }, adAccountId, SYNC_MAX_PAGES);
+  }
+
+  private async dailyAsync(adAccountId: string, query: Record<string, unknown>, opts: InsightsReadOptions): Promise<Record<string, unknown>[]> {
+    let runId = opts.pendingRunId ?? null;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const resumed = runId !== null;
+      if (!runId) {
+        // Heavy reports use async insights: POST creates a report run, then poll and page results.
+        const run = await this.client.post<{ report_run_id: string }>(`${adAccountId}/insights`, query);
+        runId = run.report_run_id;
+        await opts.onReportStarted?.(runId);
+      }
+      try {
+        const rows = await this.collectAsync<Record<string, unknown>>(runId, adAccountId, opts.deadlineMs);
+        await opts.onReportSettled?.(runId, "done");
+        return rows;
+      } catch (err) {
+        // Only Meta's own word ends a run: it failed there, or Meta no longer has it. Anything else (a network error, a
+        // throttle, a stopped worker, time running out) leaves it pending, and the next call resumes it.
+        const gone = err instanceof MetaApiError && !(err instanceof ReportStillRunning) && (err instanceof ReportFailed || err.errorClass === "not_found" || err.errorClass === "invalid");
+        if (!gone) throw err;
+        await opts.onReportSettled?.(runId, "failed");
+        // a run from an earlier attempt is replaced by one new report; a report that failed on its first try is not asked twice
+        if (!resumed) throw err;
+        runId = null;
+      }
+    }
+    throw new MetaApiError("transient", "Async insights could not be read");
   }
 
   async getWindowReach(adAccountId: string, level: InsightRow["level"], since: string, until: string): Promise<WindowReach[]> {
     // Reach is deduplicated by Meta only within one query: request the exact window and level, no time_increment.
-    const out: WindowReach[] = [];
-    let after: string | undefined;
-    for (let i = 0; i < 50; i++) {
-      const r = await this.client.get<Paged<Record<string, string>>>(`${adAccountId}/insights`, {
-        level,
-        fields: `reach,frequency,${level === "account" ? "account_id" : `${level}_id`}`,
-        time_range: JSON.stringify({ since, until }),
-        limit: 500,
-        after,
-      });
-      for (const row of r.data) {
-        const id = level === "account" ? `act_${row.account_id}` : row[`${level}_id`];
-        out.push({ objectMetaId: id, reach: toBig(row.reach ?? null), frequencyMilli: row.frequency ? BigInt(Math.round(Number(row.frequency) * 1000)) : null });
-      }
-      const more = nextAfter(r.paging); // a next page without a cursor is a fault, never the end
-      if (more === null) break;
-      after = more;
-    }
-    return out;
+    const rows = await this.pageAll<Record<string, string>>(`${adAccountId}/insights`, {
+      level,
+      fields: `reach,frequency,${level === "account" ? "account_id" : `${level}_id`}`,
+      time_range: JSON.stringify({ since, until }),
+      limit: PAGE_ROWS,
+    }, adAccountId, 50);
+    return rows.map((row) => toWindowReach(level, row));
   }
 
-  private async collectAsync<T>(reportRunId: string): Promise<T[]> {
-    // Poll gently: wait first (reports rarely finish within seconds), then back off to every 20 s.
-    // 45 polls take about 13 minutes, inside the worker's 15-minute job lease.
-    const POLLS = 45;
-    for (let i = 0; i < POLLS; i++) {
-      await new Promise((r) => setTimeout(r, Math.min(20_000, 4_000 + i * 1_000)));
-      const s = await this.client.get<{ async_status: string; async_percent_completion: number }>(reportRunId, { fields: "async_status,async_percent_completion" });
-      if (s.async_status === "Job Completed") break;
-      if (s.async_status === "Job Failed" || s.async_status === "Job Skipped") throw new MetaApiError("transient", `Async insights ${s.async_status}`);
-      if (i === POLLS - 1) throw new MetaApiError("transient", "Async insights did not complete in time");
-    }
+  /**
+   * Several exact windows in one query (`time_ranges`): Meta returns one result set per range, each de-duplicated within
+   * its own range, and every row carries the range it belongs to in date_start / date_stop. A row for a range that was not
+   * asked for is a fault of the read, not data.
+   */
+  async getWindowReachMulti(adAccountId: string, level: InsightRow["level"], windows: ReachWindow[]): Promise<WindowReachRow[]> {
+    if (windows.length === 0) return [];
+    const asked = new Set(windows.map((w) => `${w.since}|${w.until}`));
+    const rows = await this.pageAll<Record<string, string>>(`${adAccountId}/insights`, {
+      level,
+      fields: `reach,frequency,${level === "account" ? "account_id" : `${level}_id`},date_start,date_stop`,
+      time_ranges: JSON.stringify(windows.map((w) => ({ since: w.since, until: w.until }))),
+      limit: PAGE_ROWS,
+    }, adAccountId, 50);
+    return rows.map((row) => {
+      if (!asked.has(`${row.date_start}|${row.date_stop}`)) throw new MetaApiError("invalid", "Meta returned a reach row for a date range that was not asked for");
+      return { ...toWindowReach(level, row), since: row.date_start, until: row.date_stop };
+    });
+  }
+
+  /** Every page of a listing. Running out of pages, or seeing a cursor twice, is a fault: the result would be partial. */
+  private async pageAll<T>(path: string, params: Record<string, string | number | undefined>, account: string, maxPages: number): Promise<T[]> {
     const rows: T[] = [];
+    const seen = new Set<string>();
     let after: string | undefined;
-    for (let i = 0; i < 200; i++) {
-      const r = await this.client.get<Paged<T>>(`${reportRunId}/insights`, { limit: 500, after });
+    for (let i = 0; i < maxPages; i++) {
+      const r = await this.client.get<Paged<T>>(path, { ...params, after }, { account });
       rows.push(...r.data);
       const more = nextAfter(r.paging); // a next page without a cursor is a fault, never the end
-      if (more === null) break;
+      if (more === null) return rows;
+      if (seen.has(more)) throw new MetaApiError("transient", "Meta repeated a paging position; the result is incomplete");
+      seen.add(more);
       after = more;
     }
-    return rows;
+    throw new MetaApiError("transient", `The result has more than ${maxPages} pages; it was not read to the end`);
+  }
+
+  private async collectAsync<T>(reportRunId: string, adAccountId: string, deadlineMs?: number): Promise<T[]> {
+    // Poll gently: wait first (reports rarely finish within seconds), then back off to every 20 s.
+    // 45 polls take about 13 minutes, inside the worker's 15-minute job lease. The ad account travels with every poll and
+    // page: their URLs hold only the report id, and the calls must be counted and paced under the account's own lane.
+    const POLLS = 45;
+    for (let i = 0; i < POLLS; i++) {
+      const wait = Math.min(20_000, 4_000 + i * 1_000);
+      if (deadlineMs !== undefined && Date.now() + wait > deadlineMs) throw new ReportStillRunning();
+      await this.sleep(wait);
+      const s = await this.client.get<{ async_status: string; async_percent_completion: number }>(reportRunId, { fields: "async_status,async_percent_completion" }, { account: adAccountId });
+      if (s.async_status === "Job Completed") break;
+      if (s.async_status === "Job Failed" || s.async_status === "Job Skipped") throw new ReportFailed(s.async_status);
+      if (i === POLLS - 1) throw new ReportStillRunning();
+    }
+    return this.pageAll<T>(`${reportRunId}/insights`, { limit: PAGE_ROWS }, adAccountId, 200);
   }
 
   async uploadVideo(adAccountId: string, input: VideoUploadInput): Promise<{ videoId: string }> {
@@ -1018,6 +1101,11 @@ function actionCount(list: unknown, type?: string): bigint | null {
   if (!Array.isArray(list)) return null;
   const hit = type ? list.find((a) => a.action_type === type) : list[0];
   return hit ? BigInt(Math.round(Number(hit.value))) : 0n;
+}
+
+function toWindowReach(level: InsightRow["level"], row: Record<string, string>): WindowReach {
+  const id = level === "account" ? `act_${row.account_id}` : row[`${level}_id`];
+  return { objectMetaId: id, reach: toBig(row.reach ?? null), frequencyMilli: row.frequency ? BigInt(Math.round(Number(row.frequency) * 1000)) : null };
 }
 
 function toInsight(level: InsightRow["level"], r: Record<string, unknown>): InsightRow {

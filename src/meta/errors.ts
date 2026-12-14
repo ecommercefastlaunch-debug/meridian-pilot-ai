@@ -94,3 +94,28 @@ export function nextAfter(paging: { cursors?: { after?: string }; next?: string 
   if (typeof after !== "string" || after === "") throw new PagingFault();
   return after;
 }
+
+/** The report is still being built at Meta. Not a failure: the run stays pending and is polled again later. */
+export class ReportStillRunning extends MetaApiError {
+  constructor() {
+    super("transient", "Async insights did not complete in time; the report is still running and will be read when it finishes");
+    this.name = "ReportStillRunning";
+  }
+}
+/** Meta ended the report without a result ("Job Failed" or "Job Skipped"). */
+export class ReportFailed extends MetaApiError {
+  constructor(status: string) {
+    super("transient", `Async insights ${status}`);
+    this.name = "ReportFailed";
+  }
+}
+
+/**
+ * Meta refused a read because the result is too large for one request ("Please reduce the amount of data you're asking
+ * for"). The same days are then asked in smaller pieces. Matched on Meta's wording and its data-limit subcode; the exact
+ * codes are UNVERIFIED against live traffic.
+ */
+export function isSizeError(err: unknown): boolean {
+  if (!(err instanceof MetaApiError)) return false;
+  return err.info.subcode === 1487534 || /reduce the amount of data/i.test(err.message);
+}
