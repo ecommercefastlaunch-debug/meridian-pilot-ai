@@ -1,0 +1,57 @@
+import type { Db } from "@/lib/db";
+import { enqueue } from "@/jobs/queue";
+
+/**
+ * Job keys and lanes for the POS jobs (sales attribution plan, Task 5). Every POS job runs in its connection's own lane, so a
+ * rate-limited shop only delays itself, and carries the payload `{ connectionId }`. Nothing here passes `runAfter`: a job is
+ * either due now or not queued at all (R1/R7); the idempotency key decides whether a second trigger adds anything.
+ */
+const HOUR = 3_600_000;
+const MANILA_OFFSET = 8 * HOUR;
+const SLOT = 6 * HOUR;
+
+/** The start of the Manila six-hour slot (00:00, 06:00, 12:00, 18:00 Manila) that contains `now`. Manila has no daylight saving. */
+export function reconcileSlot(now: Date): Date {
+  const t = now.getTime() + MANILA_OFFSET;
+  return new Date(Math.floor(t / SLOT) * SLOT - MANILA_OFFSET);
+}
+
+export const posLane = (connectionId: string) => `pos:${connectionId}`;
+
+export type ConnRef = { id: string; brandId: string; tenantId: string };
+
+const bucket = (now: Date, ms: number) => new Date(Math.floor(now.getTime() / ms) * ms).toISOString();
+
+async function put(tx: Db, c: ConnRef, kind: string, key: string, priority: number): Promise<boolean> {
+  const r = await enqueue(tx, { kind, lane: posLane(c.id), brandId: c.brandId, tenantId: c.tenantId, payload: { connectionId: c.id }, idempotencyKey: key, priority });
+  return r.created;
+}
+
+/**
+ * Queues a reconcile of one connection. Keys: `slot` `pos_reconcile:<id>:<slot ISO>` (tick, webhook, worker recovery);
+ * `manual` `…:manual:<minute ISO>` (Sync now); `hint` `…:hint:<5-minute ISO>` (a webhook without an order id); `check`
+ * `…:check:<ref>` (after a key was replaced; `ref` is the saved key's time). True when a new job was queued.
+ */
+export async function enqueueReconcile(tx: Db, c: ConnRef, now: Date, why: "slot" | "manual" | "check" | "hint", ref?: string): Promise<boolean> {
+  const base = `pos_reconcile:${c.id}`;
+  let key: string;
+  if (why === "slot") key = `${base}:${reconcileSlot(now).toISOString()}`;
+  else if (why === "manual") key = `${base}:manual:${bucket(now, 60_000)}`;
+  else if (why === "hint") key = `${base}:hint:${bucket(now, 5 * 60_000)}`;
+  else {
+    if (!ref) throw new Error("A check reconcile needs the saved key's time");
+    key = `${base}:check:${ref}`;
+  }
+  return put(tx, c, "pos_reconcile", key, 60);
+}
+
+/** Queues a drain of the connection's dirty orders, one per minute at most: `pos_drain:<id>:<minute ISO>`. */
+export async function enqueueDrain(tx: Db, c: ConnRef, now: Date): Promise<boolean> {
+  return put(tx, c, "pos_drain", `pos_drain:${c.id}:${bucket(now, 60_000)}`, 40);
+}
+
+/** Queues a check, a diagnostic or a backfill under the full idempotency key the caller names. */
+export async function enqueuePosJob(tx: Db, c: ConnRef, kind: "pos_check" | "pos_diagnose" | "pos_backfill", key: string): Promise<boolean> {
+  if (!key.startsWith(`${kind}:${c.id}:`)) throw new Error(`A ${kind} key must start with "${kind}:<connection id>:"`);
+  return put(tx, c, kind, key, 60);
+}
