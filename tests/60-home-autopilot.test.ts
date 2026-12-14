@@ -17,7 +17,7 @@ import { ACCOUNT_TOTAL, HOME_BUTTON, LAST_CHANGE_LABEL, ROOM_LEFT_LABEL, homeBlo
 import { autopilotTop, heldToday, loadCycle, metaPicture } from "@/ui/autopilot-data";
 import { lastFullReviewPublish } from "@/cycle/clock";
 import { countLabels } from "@/cycle/numbers";
-import { buildKpis, outcomeEvent } from "@/ui/kpis";
+import { buildKpis, homeTableLabels, outcomeEvent } from "@/ui/kpis";
 import { brandMetrics } from "@/domain/measurement";
 import { DOES_NOT_RUN, HELD_TODAY, HOLD_GROUP, REVIEW_PLAN, UNPUBLISHED, chip, countdown, planState, tonightStrip, verdictLine } from "@/ui/cycle/labels";
 import { thumbImgAttrs } from "@/ui/thumb-img";
@@ -524,6 +524,19 @@ describe("Home", () => {
     } finally {
       await db()`update brands set outcome_preset = 'ecommerce' where id = ${brand}`;
     }
+  });
+
+  it("U4 (M-6): Home's Top campaigns table and trend chart name the counted event as the block and the headline do", () => {
+    // a brand counting registrations: the same label source as the block and the headline
+    const reg = countLabels(outcomeEvent("paid_training"));
+    expect(reg).toMatchObject({ count: "Registrations", cost: "Cost per registration" });
+    expect(homeTableLabels("paid_training")).toEqual({
+      count: "Registrations", cost: "Cost per registration", sortCount: "registrations", sortCost: "cost per registration", perDay: "Registrations per day",
+    });
+    // a brand whose outcome really is leads keeps "Leads"
+    expect(homeTableLabels("leadgen")).toEqual({ count: "Leads", cost: "Cost per lead", sortCount: "leads", sortCost: "cost per lead", perDay: "Leads per day" });
+    // a purchase brand is unchanged
+    expect(homeTableLabels("ecommerce")).toEqual({ count: "Purchases", cost: "Cost per purchase", sortCount: "purchases", sortCost: "cost per purchase", perDay: "Purchases per day" });
   });
 
   it("I-3 / m-10: a brand counting registrations shows the purchase ROAS, says the estimate is from purchases, and names the count as its headline does", async () => {

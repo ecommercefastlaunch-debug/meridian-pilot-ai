@@ -38,6 +38,15 @@ export function outcomeEvent(preset: Preset): string {
   return goalFor(preset) === "sales" ? "purchase" : leadEvent(preset).event;
 }
 
+/**
+ * Home's Top campaigns table and trend chart (M-6): the counted event named from the same label source as the blocks and the
+ * headline, so a brand counting registrations reads "Registrations" everywhere on the page.
+ */
+export function homeTableLabels(preset: Preset): { count: string; cost: string; sortCount: string; sortCost: string; perDay: string } {
+  const l = countLabels(outcomeEvent(preset));
+  return { count: l.count, cost: l.cost, sortCount: l.count.toLowerCase(), sortCost: l.cost.toLowerCase(), perDay: `${l.count} per day` };
+}
+
 /** The lead event of a preset; its count and cost are named by `countLabels`, the one label source Home's blocks use too (m-10). */
 export function leadEvent(preset: Preset) {
   const event = preset === "paid_training" ? "registration" : "lead";
