@@ -13,7 +13,8 @@ import { ThumbImg } from "@/ui/thumb-img";
 import { readScope } from "@/ui/scope";
 import { ago, adsManagerUrl } from "@/ui/format";
 import { formatMoney } from "@/lib/money";
-import { libraryCoverage, libraryDetail, listLibrary, PURCHASE_LABEL, ratio, SORTS, TAB_LABEL, TABS, type LibraryRow, type Sort, type Tab } from "@/library/query";
+import { libraryCoverage, libraryDetail, listLibrary, PURCHASE_LABEL, ratio, SORTS, sourcesNeedingAttention, TAB_LABEL, TABS, type LibraryRow, type Sort, type Tab } from "@/library/query";
+import { ImportSourceStatus } from "@/ui/import-status";
 import { storageInfo } from "@/library/media";
 import { createReuseAction } from "@/app/actions-launch";
 import { postSource } from "@/reuse/post";
@@ -176,7 +177,7 @@ export default async function CreativeLibrary({ params, searchParams }: { params
 
   const busy = coverage.running || data.dl.active > 0;
   const noImportYet = coverage.rows.length === 0;
-  const errors = coverage.rows.filter((r) => r.lastError);
+  const errors = sourcesNeedingAttention(coverage.rows);
   // what the import is reading right now: one line per account or Page still in progress
   const inProgress = coverage.running
     ? coverage.rows.filter((r) => !r.complete && !r.lastError && STEP_NOUN[r.kind]).map((r) => ({
@@ -397,8 +398,7 @@ export default async function CreativeLibrary({ params, searchParams }: { params
                     <td className="py-1.5 pr-3">{SOURCE_KIND_LABEL[r.kind] ?? r.kind}</td>
                     <td className="py-1.5 pr-3">{r.kind === "library_history" ? (r.historySince ? `back to ${r.historySince}${r.floor ? ` (earliest available ${r.floor})` : ""}` : "waiting") : r.total !== null ? progressText(r) : `${r.items.toLocaleString("en-PH")} in ${r.pages} page${r.pages === 1 ? "" : "s"}`}</td>
                     <td className="py-1.5">
-                      {r.lastError ? <span className="text-amber">{r.lastError}</span> : r.complete ? <span className="text-ink-soft">Complete{r.lastSuccessAt ? `, ${ago(r.lastSuccessAt)}` : ""}</span> : <span>Reading…</span>}
-                      {r.note ? <span className="block text-ink-soft">{r.note}</span> : null}
+                      <ImportSourceStatus row={r} />
                     </td>
                   </tr>
                 ))}

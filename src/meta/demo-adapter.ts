@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { sql, type Db, type Tx } from "@/lib/db";
 import { MetaApiError, nextAfter } from "./errors";
+import { ADS_POSTS_NOT_LISTED, nextPagePostsCursor, readPagePostsCursor } from "./page-posts";
 import type { GraphClientHooks } from "./graph-client";
 import type {
   AccountActivity,
@@ -738,12 +739,25 @@ export class DemoAdapter implements MetaAdapter {
   }
 
   async listPagePosts(pageId: string, cursor: string | null): Promise<HistoryPage<PagePost>> {
-    await this.gate("GET", `${pageId}/promotable_posts`);
-    const page = this.pageOf(await this.all(pageId, "post"), cursor);
-    return {
-      ...page,
-      items: page.items.filter((p) => !p.unavailable).map((p) => demoPost(p, pageId)),
-    };
+    // as the live adapter: the published posts (published_posts), then the posts made for ads (ads_posts), one listing
+    const { edge, after } = readPagePostsCursor(cursor);
+    await this.gate("GET", `${pageId}/${edge}`);
+    const posts = await this.all(pageId, "post");
+    if (edge === "published_posts") {
+      const page = this.pageOf(posts.filter((p) => p.is_published !== false), after);
+      return { items: page.items.filter((p) => !p.unavailable).map((p) => demoPost(p, pageId)), nextCursor: nextPagePostsCursor("published_posts", page.nextCursor) };
+    }
+    // Meta lists ads posts only for a connection allowed to manage campaigns: the refusal ends the listing with the plain reason
+    try {
+      await this.needPermission("pages_manage_ads");
+      await this.needPermission("ads_management");
+    } catch (err) {
+      if (err instanceof MetaApiError && err.errorClass === "permission") return { items: [], nextCursor: null, attention: ADS_POSTS_NOT_LISTED };
+      throw err;
+    }
+    // unpublished posts, and a published one Meta also returns there (`ads_post`: used in an ad)
+    const page = this.pageOf(posts.filter((p) => p.is_published === false || p.ads_post === true), after);
+    return { items: page.items.filter((p) => !p.unavailable).map((p) => demoPost(p, pageId)), nextCursor: nextPagePostsCursor("ads_posts", page.nextCursor) };
   }
 
   async getPost(pageId: string, postId: string): Promise<PagePost | PostGone> {
