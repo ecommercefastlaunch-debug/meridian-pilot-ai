@@ -6,6 +6,7 @@ import { adapterForConnection } from "@/meta";
 import { MetaApiError, PagingFault } from "@/meta/errors";
 import { normalisedValue as normaliseJournalValue } from "@/meta/journal";
 import type { AccountActivity } from "@/meta/types";
+import { clockOf } from "@/lib/clock";
 import { manilaDate } from "@/cycle/clock";
 import { shortDate } from "@/cycle/format";
 import { accountContext } from "./guards";
@@ -130,6 +131,10 @@ export const reasonBeforeSwitch = (since: Date) => `Ads Pilot started using it o
 export const LOG_READ_NOT_USED = "Activity log: read, not used yet (switch it on in Limits)";
 /** Connections, when the switch is on and the last read failed after the last good one. */
 export const logReadFailed = (on: Date) => `Activity log: on, but the last read failed on ${shortDate(manilaDate(on))}; increases wait until it is read`;
+/** Coverage: the dates only a read cut short by the page budget left unread (I-2): checked by snapshots, never waited on. */
+export const REASON_TOO_LONG = "That part of the log was too long to read";
+/** Connections, while such a stretch exists in the last week (Manila dates, ascending). */
+export const logTooLong = (dates: string[]) => `Activity log: on, but part of it was too long to read (${dates.map(shortDate).join(", ")}); those days are checked by snapshots`;
 
 /** Whether the daily cycle acts on the log for this brand (the owner's switch), and since when. */
 export async function activityUse(tx: Db, brandId: string): Promise<{ on: true; since: Date } | { on: false; since: null }> {
@@ -164,7 +169,8 @@ const DEFAULT_WINDOW_MS = 7 * 86_400_000;
  * At most this many pages per read, that is per refresh (25 to 100 entries each, so 250 to 1,000 entries, four refreshes a
  * day). The account's hourly call budget (about 200 calls) is shared with the structure and insights syncs: ten calls leave
  * them all of it they need, and a refresh never waits on a long log. A read cut short by this budget is not a fault: the
- * dates it did not reach are incomplete (the unread remainder only), and the next refresh reads again from the newest entry.
+ * unread remainder is a gap marked "budget", and the dates only such a gap covers are "not available" (checked by snapshots,
+ * I-2), since a later read, starting again from the newest entry, can only reach less far.
  */
 export const PAGES_PER_READ = 10;
 /**
@@ -174,7 +180,8 @@ export const PAGES_PER_READ = 10;
  */
 const READ_OVERLAP_MS = 24 * 3_600_000;
 
-interface Gap { from: string; to: string }
+/** A span the log did not cover. `cause: "budget"`: left unread by a read cut short by the page budget (I-2); else a failed read. */
+interface Gap { from: string; to: string; cause?: "budget" }
 interface StateRow {
   capability: "on" | "not_available";
   reason: string | null;
@@ -211,19 +218,19 @@ function without(gaps: Gap[], from: Date, to: Date): Gap[] {
     const a = Date.parse(g.from);
     const b = Date.parse(g.to);
     if (b <= from.getTime() || a >= to.getTime()) { out.push(g); continue; }
-    if (a < from.getTime()) out.push({ from: g.from, to: from.toISOString() });
-    if (b > to.getTime()) out.push({ from: to.toISOString(), to: g.to });
+    if (a < from.getTime()) out.push({ ...g, from: g.from, to: from.toISOString() });
+    if (b > to.getTime()) out.push({ ...g, from: to.toISOString(), to: g.to });
   }
   return out;
 }
 
-/** Spans sorted and joined where they touch or overlap. */
+/** Spans sorted and joined where they touch or overlap (only spans of the same cause are joined). */
 function mergeGaps(gaps: Gap[]): Gap[] {
-  const sorted = gaps.filter((g) => Date.parse(g.to) > Date.parse(g.from)).sort((a, b) => Date.parse(a.from) - Date.parse(b.from));
+  const sorted = gaps.filter((g) => Date.parse(g.to) > Date.parse(g.from)).sort((a, b) => (a.cause ?? "").localeCompare(b.cause ?? "") || Date.parse(a.from) - Date.parse(b.from));
   const out: Gap[] = [];
   for (const g of sorted) {
     const last = out.at(-1);
-    if (last && Date.parse(g.from) <= Date.parse(last.to)) {
+    if (last && last.cause === g.cause && Date.parse(g.from) <= Date.parse(last.to)) {
       if (Date.parse(g.to) > Date.parse(last.to)) last.to = g.to;
     } else out.push({ ...g });
   }
@@ -522,8 +529,12 @@ async function recordRead(tx: Db, brandId: string, adAccountId: string, now: Dat
     const reached = outcome.from && outcome.from.getTime() > windowStart.getTime() ? outcome.from : windowStart;
     gaps = without(gaps, reached, now);
     // cut short by the page budget: the unread remainder, between what was covered before and what this read reached, is a gap
+    // left by the budget (a failed read's gap there is replaced: this read got through, only its budget stopped it)
     const start = since && since.getTime() > windowStart.getTime() ? since : windowStart;
-    if (outcome.cut && start.getTime() < reached.getTime()) gaps.push({ from: start.toISOString(), to: reached.toISOString() });
+    if (outcome.cut && start.getTime() < reached.getTime()) {
+      gaps = without(gaps, start, reached);
+      gaps.push({ from: start.toISOString(), to: reached.toISOString(), cause: "budget" });
+    }
     capability = "on";
     reason = null;
     coveredUntil = now;
@@ -641,8 +652,9 @@ function manilaDates(from: Date, to: Date): string[] {
 /**
  * Whether the log covers `from` to `to` for the account. Not available when the owner has not switched it on for the brand
  * ("Not switched on yet") or switched it on after `from`, when the log is off for the account, was never read, or its first
- * read could not reach back to `from`. Incomplete, with the Manila dates, when a gap overlaps the period or the last good read
- * is before `to`. Otherwise complete.
+ * read could not reach back to `from`. Incomplete, with the Manila dates, when a failed read's gap overlaps the period or the
+ * last good read is before `to`. Not available ("That part of the log was too long to read") when the only dates left are
+ * covered by a gap the page budget left (I-2). Otherwise complete.
  */
 export async function coverage(tx: Db, brandId: string, adAccountId: string, from: Date, to: Date): Promise<Coverage> {
   const use = await activityUse(tx, brandId);
@@ -657,15 +669,24 @@ export async function coverage(tx: Db, brandId: string, adAccountId: string, fro
   if (!j) return { state: "not_available", reason: REASON_NOT_READ };
   if (j.started_at.getTime() > from.getTime()) return { state: "not_available", reason: reasonBeforeJournal(j.started_at) };
   if (!s.covered_from || s.covered_from.getTime() > from.getTime()) return { state: "not_available", reason: REASON_BEFORE_FIRST_READ };
-  const dates = new Set<string>();
-  for (const g of s.gaps ?? []) {
-    const a = Math.max(Date.parse(g.from), from.getTime());
-    const b = Math.min(Date.parse(g.to), to.getTime());
-    if (b > a) for (const d of manilaDates(new Date(a), new Date(b))) dates.add(d);
-  }
+  const { failed: dates, budget } = gapDates(s.gaps ?? [], from, to);
   const until = s.covered_until?.getTime() ?? null;
   if (until === null || until < to.getTime()) for (const d of manilaDates(new Date(Math.max(until ?? from.getTime(), from.getTime())), to)) dates.add(d);
-  return dates.size ? { state: "incomplete", missingDates: [...dates].sort() } : { state: "complete" };
+  if (dates.size) return { state: "incomplete", missingDates: [...dates].sort() };
+  return budget.size ? { state: "not_available", reason: REASON_TOO_LONG } : { state: "complete" };
+}
+
+/** The Manila dates of `from` to `to` that failed reads' gaps touch, and those only a page-budget gap touches. */
+function gapDates(gaps: Gap[], from: Date, to: Date): { failed: Set<string>; budget: Set<string> } {
+  const failed = new Set<string>();
+  const budget = new Set<string>();
+  for (const g of gaps) {
+    const a = Math.max(Date.parse(g.from), from.getTime());
+    const b = Math.min(Date.parse(g.to), to.getTime());
+    if (b > a) for (const d of manilaDates(new Date(a), new Date(b))) (g.cause === "budget" ? budget : failed).add(d);
+  }
+  for (const d of failed) budget.delete(d);
+  return { failed, budget };
 }
 
 export interface UnmatchedChange {
@@ -695,6 +716,12 @@ export async function activityState(tx: Db, brandId: string, adAccountId: string
   return s ? { capability: s.capability, reason: s.reason, coveredUntil: s.covered_until } : { capability: "on", reason: null, coveredUntil: null };
 }
 
+/** The Manila dates of the last week (to `now`) that only a page-budget gap left unread (Connections, I-2). */
+async function tooLongDates(tx: Db, brandId: string, adAccountId: string, now: Date): Promise<string[]> {
+  const [s] = await tx<{ gaps: Gap[] | null }[]>`select gaps from meta_activity_state where brand_id = ${brandId} and ad_account_meta_id = ${adAccountId}`;
+  return [...gapDates(s?.gaps ?? [], new Date(now.getTime() - DEFAULT_WINDOW_MS), now).budget].sort();
+}
+
 /** When the account's log was last read with no error, and when a read was last tried (Connections, F3). */
 export async function activityReads(tx: Db, brandId: string, adAccountId: string): Promise<{ lastAttemptAt: Date | null; lastGoodAt: Date | null }> {
   const [s] = await tx<{ last_attempt_at: Date | null; last_good_at: Date | null }[]>`
@@ -704,18 +731,22 @@ export async function activityReads(tx: Db, brandId: string, adAccountId: string
 
 /**
  * The one plain line Connections shows for an account's log: off with its reason, not read yet, read but not used (the
- * owner's switch is off), on but its last read failed (increases wait), or on. `used`: the brand's switch.
+ * owner's switch is off), on but its last read failed (increases wait), on but part of it was too long to read (those dates
+ * are checked by snapshots), or on. `used`: the brand's switch.
  */
 export function activityLine(st: { capability: "on" | "not_available"; reason: string | null; coveredUntil: Date | null }, used: boolean,
-  reads: { lastAttemptAt: Date | null; lastGoodAt: Date | null } = { lastAttemptAt: null, lastGoodAt: null }): string {
+  reads: { lastAttemptAt: Date | null; lastGoodAt: Date | null } = { lastAttemptAt: null, lastGoodAt: null }, tooLong: string[] = []): string {
   if (st.capability === "not_available") return logOff(st.reason ?? REASON_UNSUPPORTED);
   if (st.coveredUntil === null) return LOG_NOT_READ;
   if (!used) return LOG_READ_NOT_USED;
   if (reads.lastAttemptAt && reads.lastGoodAt && reads.lastAttemptAt.getTime() > reads.lastGoodAt.getTime()) return logReadFailed(reads.lastAttemptAt);
+  if (tooLong.length) return logTooLong(tooLong);
   return LOG_ON;
 }
 
-/** Connections' line for one brand's ad account: its log state, the brand's switch and its last reads. */
+/** Connections' line for one brand's ad account: its log state, the brand's switch, its last reads and what was too long to read. */
 export async function connectionsLine(tx: Db, brandId: string, adAccountId: string): Promise<string> {
-  return activityLine(await activityState(tx, brandId, adAccountId), (await activityUse(tx, brandId)).on, await activityReads(tx, brandId, adAccountId));
+  const now = await clockOf(tx);
+  return activityLine(await activityState(tx, brandId, adAccountId), (await activityUse(tx, brandId)).on, await activityReads(tx, brandId, adAccountId),
+    await tooLongDates(tx, brandId, adAccountId, now));
 }

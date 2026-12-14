@@ -22,7 +22,7 @@ import { submitPlan } from "@/cycle/plans";
 import { coverageGap, manualHold, outsideEditReason, SETTLE_MS } from "@/cycle/outside-edits";
 import { OUTSIDE_EDIT_ACTION, OUTSIDE_EDIT_BODY } from "@/domain/objects";
 import {
-  connectionsLine, coverage, LOG_READ_NOT_USED, PAGES_PER_READ, REASON_NOT_SWITCHED_ON, reasonBeforeSwitch, SNAPSHOTS_ONLY, unmatchedChanges, USE_ACTIVITY_LOG_HELP, USE_ACTIVITY_LOG_LABEL,
+  connectionsLine, coverage, LOG_READ_NOT_USED, PAGES_PER_READ, REASON_NOT_SWITCHED_ON, REASON_TOO_LONG, reasonBeforeSwitch, SNAPSHOTS_ONLY, unmatchedChanges, USE_ACTIVITY_LOG_HELP, USE_ACTIVITY_LOG_LABEL,
 } from "@/domain/activity";
 import { waitingGap } from "@/cycle/increases";
 import { campaignLines } from "@/ui/campaign-decisions";
@@ -446,7 +446,7 @@ describe("the owner's switch: acting on the activity log is off until the owner 
     }
   });
 
-  it("a long log is read at most a few pages per refresh, after insights, and what it did not reach is incomplete, never a fault (F6)", async () => {
+  it("a long log is read at most a few pages per refresh, after insights, and what it did not reach is checked by snapshots, never a fault (F6, I-2)", async () => {
     // 30 pages of the twin's 25 entries over Dec 6 to Dec 7 (renames: counted, never acted on)
     for (let i = 0; i < 750; i++) await logEntry(acct, { eventType: "update_ad_set_name", objectId: SCALE, at: new Date(at("2026-12-06", "12:00").getTime() + i * 2 * 60_000) });
     const m = countingFactory();
@@ -463,10 +463,36 @@ describe("the owner's switch: acting on the activity log is off until the owner 
     expect(ins.last_success_at).toBeTruthy();
     const [st] = await db()<{ capability: string; reason: string | null }[]>`select capability, reason from meta_activity_state where brand_id = ${brand} and ad_account_meta_id = ${acct}`;
     expect(st).toEqual({ capability: "on", reason: null });
-    // the 250 newest entries reach back to about 4:40 AM on Dec 7: the unread remainder (from the start of the week) is incomplete,
-    // what was read is complete
+    // the 250 newest entries reach back to about 4:40 AM on Dec 7: the unread remainder (from the start of the week) is not
+    // available, with its reason (ruling I-2: never incomplete, which would wait and expire); what was read is complete
     expect(await sys((tx) => coverage(tx, brand, acct, at("2026-12-07", "12:00"), at("2026-12-07", "18:00")))).toEqual({ state: "complete" });
-    expect(await sys((tx) => coverage(tx, brand, acct, EFFECTIVE, at("2026-12-07", "18:00")))).toEqual({ state: "incomplete", missingDates: ["2026-12-06", "2026-12-07"] });
+    expect(await sys((tx) => coverage(tx, brand, acct, EFFECTIVE, at("2026-12-07", "18:00")))).toEqual({ state: "not_available", reason: REASON_TOO_LONG });
+    expect(REASON_TOO_LONG).toBe("That part of the log was too long to read");
+  });
+
+  it("after an outage of several days, a busy log's unread days are checked by snapshots: the review is judged and labelled, nothing waits or expires (I-2)", async () => {
+    await refresh(at("2026-12-06", "00:00")); // the last good read
+    await DemoAdapter.injectFault(db(), "activity_partial", { type: "activity_partial", afterPages: 0, times: 99 });
+    for (const d of ["2026-12-06", "2026-12-07", "2026-12-08"]) await refresh(at(d, "18:00")); // the sign-in is out, say: every read fails
+    // while only failed reads left the gap, those days wait (incomplete), as before
+    expect(await sys((tx) => coverage(tx, brand, acct, EFFECTIVE, at("2026-12-08", "18:00")))).toMatchObject({ state: "incomplete" });
+    await DemoAdapter.clearFaults(db());
+    // a busy log: 750 entries over Dec 8 12:00 to Dec 9 13:00 (renames: never acted on); the first good read gets 10 pages
+    for (let i = 0; i < 750; i++) await logEntry(acct, { eventType: "update_ad_set_name", objectId: SCALE, at: new Date(at("2026-12-08", "12:00").getTime() + i * 2 * 60_000) });
+    await refresh(at("2026-12-10", "00:00"));
+    // it reached back to about 4:40 AM on Dec 9: Dec 6 to Dec 9 were left unread by the page budget only
+    expect(await sys((tx) => coverage(tx, brand, acct, EFFECTIVE, WINDOW_END))).toEqual({ state: "not_available", reason: REASON_TOO_LONG });
+    expect(await sys((tx) => coverage(tx, brand, acct, at("2026-12-09", "12:00"), at("2026-12-10", "00:00")))).toEqual({ state: "complete" });
+    expect(await sys((tx) => connectionsLine(tx, brand, acct))).toBe("Activity log: on, but part of it was too long to read (Dec 6, Dec 7, Dec 8, Dec 9); those days are checked by snapshots");
+    // due at 00:00 on Dec 12: judged on its figures, labelled snapshots; it neither waits nor expires
+    await refresh(at("2026-12-12", "00:00"));
+    expect(await increaseRow()).toMatchObject({ status: "held", edits_checked: "snapshots", assessment: expect.objectContaining({ verdict: "hold", extraPurchases: 2 }) });
+    expect(await openAlert(`cycle_increase_unchecked:${recordId}`)).toBeNull();
+    // a transient failure after that still waits: its dates are incomplete
+    await DemoAdapter.injectFault(db(), "activity_partial", { type: "activity_partial", afterPages: 0, times: 99 });
+    await refresh(at("2026-12-12", "18:00"));
+    expect(await sys((tx) => coverage(tx, brand, acct, at("2026-12-12", "06:00"), at("2026-12-12", "18:00")))).toEqual({ state: "incomplete", missingDates: ["2026-12-12"] });
+    expect(await sys((tx) => connectionsLine(tx, brand, acct))).toBe("Activity log: on, but the last read failed on Dec 12; increases wait until it is read");
   });
 });
 
