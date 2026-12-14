@@ -27,6 +27,8 @@ import { cutoffSyncFactory, ensureFresh, SyncWriteRefused } from "@/cycle/freshn
 import { withdrawAction } from "@/cycle/expire";
 import { reconcileUnknownWrites } from "@/cycle/unknown-writes";
 import { describeCutoff } from "@/ui/cycle/labels";
+import { ownerNumbers } from "@/cycle/numbers";
+import { lastChangeText } from "@/ui/home-data";
 
 /**
  * The 10 PM cutoff on the simulated Meta adapter (APP_ENV=demo): no money moves. The cutoff is the only
@@ -1233,6 +1235,51 @@ describe("fix wave (R31)", () => {
     expect(a.skipReason).toMatch(/^Read-back before switching on did not match: the end time of ad set \S+ on Meta differs from the approved one\. Nothing was switched on\./);
     const proposal = (a.receipt as { proposal_id: string }).proposal_id;
     expect((await db()`select count(*)::int as n from budget_reservations where proposal_id = ${proposal} and status = 'held'`)[0].n).toBe(0);
+  });
+
+  /** The structure sync after a launch: no hold on the launch's objects and no manual-edit alert for them. */
+  async function noOutsideEdit(objects: string[]) {
+    await setNow(at(NEXT, "00:05"));
+    await syncStructure(brand, acct);
+    const held = await db()<{ meta_id: string }[]>`select meta_id from meta_objects where meta_id = any(${objects}) and manual_override_until is not null`;
+    expect(held).toEqual([]);
+    const alerts = await db()<{ title: string }[]>`select title from alerts where brand_id = ${brand} and kind = 'manual_override' and dedupe_key = any(${objects.map((o) => `manual:${o}`)})`;
+    expect(alerts).toEqual([]);
+  }
+
+  it("C1 (I-1): a test the 10 PM run launches is its own write at the next structure sync, and Home's last change is Ads Pilot's", async () => {
+    const launch = await launchMove();
+    await published([moveOf("pause", TEST), launch]);
+    await cutoff(TEN);
+    const a = byMove(await actionsNow(), launch);
+    expect(a.execStatus).toBe("executed");
+    const r = a.receipt as { campaign: string; adset: string; ad: string };
+    const objects = [r.campaign, r.adset, r.ad];
+    expect(objects.every(Boolean)).toBe(true);
+    await noOutsideEdit(objects);
+    const n = await sys((tx) => ownerNumbers(tx, brand, acct, { from: D, to: D }, at(NEXT, "00:10")));
+    expect(lastChangeText(n.lastChange)).toMatch(/^New test at PHP [\d,.]+\/day by Ads Pilot, Dec 12$/);
+  });
+
+  it("C1 (I-1): a launch whose switch-on fails part-way and is paused back is its own write at the next structure sync", async () => {
+    const launch = await launchMove();
+    await published([moveOf("pause", TEST), launch]);
+    const switchedOn: string[] = [];
+    // the ad's read-back after the switch-on is refused: the ad, ad set and campaign already switched on are paused back
+    const h = hookFactory((prop, args) => {
+      if (prop === "setStatus" && args[2] === "ACTIVE") switchedOn.push(String(args[1]));
+      if (switchedOn.length && prop === "getObject" && args[0] === "ad") throw new MetaApiError("invalid", "Meta refused to read the ad");
+    });
+    await cutoff(TEN, h.factory);
+    const a = byMove(await actionsNow(), launch);
+    expect(a.execStatus).toBe("failed");
+    const objects = [...new Set(switchedOn)];
+    expect(objects.length).toBe(3); // the ad, its ad set and the campaign
+    for (const o of objects) {
+      const [st] = await db()<{ status: string }[]>`select data->>'status' as status from demo_meta_state where meta_id = ${o}`;
+      expect(st.status).toBe("PAUSED");
+    }
+    await noOutsideEdit(objects);
   });
 
   it("C1: a wait before anything reached Meta is still only deferred", async () => {

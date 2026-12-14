@@ -238,7 +238,12 @@ export async function executeFolderBatch(batchId: string, version: number, facto
       // ads first, then the ad set and campaign we created. Meta holds delivery until the start time.
       for (const [, r] of okAds) await adapter.setStatus("ad", r.adId!, "ACTIVE");
       if (!t.existing_adset_meta_id) for (const id of Object.values(res.adsets)) await adapter.setStatus("adset", id, "ACTIVE");
-      if (res.createdCampaign) await adapter.setStatus("campaign", res.campaignId, "ACTIVE");
+      if (res.createdCampaign) {
+        await adapter.setStatus("campaign", res.campaignId, "ACTIVE");
+        // stored as our own write, so the next structure sync does not take it for an outside edit (I-1); a failed read-back
+        // stores nothing and changes nothing about the launch
+        await storeOwn(adapter, batch.brand_id, p.id, "campaign", res.campaignId);
+      }
       for (const id of Object.values(res.adsets)) {
         const adset = await adapter.getObject("adset", id);
         if (!t.existing_adset_meta_id) {
@@ -255,7 +260,7 @@ export async function executeFolderBatch(batchId: string, version: number, facto
       }
       if (problems.length) {
         // read-back mismatch: switch everything we turned on back off (ads, ad sets, the campaign), keep the drafts for correction
-        const stillOn = await pauseBack(adapter, res, t.existing_adset_meta_id);
+        const stillOn = await pauseBack(adapter, res, t.existing_adset_meta_id, batch.brand_id, p.id);
         const said = `Read-back after switching on did not match: ${problems.join(", ")}.`;
         return await pausedBackFail(batch, p, items, said, stillOn, launchId);
       }
@@ -318,7 +323,7 @@ export async function executeFolderBatch(batchId: string, version: number, facto
       // the journal refused the write first, so that write never left (M1): the owner reads the fixed sentence, never Meta's
       // refusal. A switch-on already part-way is paused back as for any failed switch-on.
       if (switchingOn && created && adapter) {
-        const stillOn = await pauseBack(adapter, created, t.existing_adset_meta_id);
+        const stillOn = await pauseBack(adapter, created, t.existing_adset_meta_id, batch.brand_id, p.id);
         return owned(await pausedBackFail(batch, p, items, err.message, stillOn, launchId, NOT_SENT_TITLE), err.message);
       }
       return owned(await failBatch(batch, p, items, err.message, true, created, adapter, undefined, [], NOT_SENT_TITLE), err.message);
@@ -327,7 +332,7 @@ export async function executeFolderBatch(batchId: string, version: number, facto
     if (switchingOn && !ambiguous && created && adapter) {
       // Meta refused a step of the switch-on (or its read-back): what was already switched on is paused again, and only
       // what Meta confirms paused is reported so
-      const stillOn = await pauseBack(adapter, created, t.existing_adset_meta_id);
+      const stillOn = await pauseBack(adapter, created, t.existing_adset_meta_id, batch.brand_id, p.id);
       const out = await pausedBackFail(batch, p, items, `Switching on failed: ${(err as Error).message.slice(0, 300)}.`, stillOn, launchId);
       return stillOn.length ? out : owned(out, LAUNCH_SWITCH_REFUSED);
     }
@@ -371,16 +376,32 @@ async function itemTo(tx: Db, itemId: string, brandId: string, to: string, reaso
  * Pauses back what a switch-on turned on: every ad, the ad sets it created and the campaign it created. Returns the ids
  * whose pause call failed (they may still be on). Joining an existing ad set never changes that ad set.
  */
-async function pauseBack(adapter: MetaAdapter, res: SharedResult, existingAdset: string | null): Promise<string[]> {
+async function pauseBack(adapter: MetaAdapter, res: SharedResult, existingAdset: string | null, brandId: string, proposalId: string): Promise<string[]> {
   const failed: string[] = [];
   for (const o of switchable(res, existingAdset)) {
     try {
       await adapter.setStatus(o.level, o.id, "PAUSED");
     } catch {
       failed.push(label(o));
+      continue;
     }
+    // the paused state is stored as our own write (I-1)
+    await storeOwn(adapter, brandId, proposalId, o.level, o.id);
   }
   return failed;
+}
+
+/**
+ * Reads an object back after a status write of ours and stores it as our own write, as the scheduler does. A read-back
+ * that fails stores nothing: the launch's outcome and its money handling never depend on it.
+ */
+async function storeOwn(adapter: MetaAdapter, brandId: string, proposalId: string, level: "ad" | "adset" | "campaign", id: string): Promise<void> {
+  try {
+    const snap = await adapter.getObject(level, id);
+    await withSystem((tx) => applySnapshot(tx, brandId, snap, { kind: "own_write", proposalId }));
+  } catch {
+    // nothing stored; the next structure sync reads the object as before
+  }
 }
 
 /** What a switch-on turns on, in order: every created ad, the ad sets it created and the campaign it created. */
