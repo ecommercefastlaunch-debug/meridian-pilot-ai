@@ -676,14 +676,21 @@ describe("sales attribution: backfill, reconcile and drain", () => {
     await runBackfill(id, at(NOW.getTime() - 2 * DAY), { pageSize: 1, budgetMs: 0 });
     expect(await orderIds(id)).toEqual(["8601", "8602", "8603"]);
     expect((await intervals(id, "backfill")).some((x) => x.state !== "done")).toBe(true);
-    // the matcher (Task 9) found one order's ad unknown
-    const [o3] = await db()<{ id: string }[]>`select id from pos_orders where connection_id = ${id} and order_external_id = '8603'`;
-    await sys((tx) => tx`insert into pos_order_matches (order_id, brand_id, level, state, rule_version) values (${o3.id}, ${brand}, 'none', 'unknown_ad', 1)`);
+    // the matcher (Task 9) found one order's ad unknown, saw no delivery for another placed three days ago (still inside
+    // Meta's 7-day re-fetch window), and cannot ever confirm delivery for a third (T9-R6: that one is never retried)
+    const orderOf = async (ext: string) => (await db()<{ id: string }[]>`select id from pos_orders where connection_id = ${id} and order_external_id = ${ext}`)[0];
+    const [o1, o2, o3] = [await orderOf("8601"), await orderOf("8602"), await orderOf("8603")];
+    await sys((tx) => tx`insert into pos_order_matches (order_id, brand_id, level, state, reason, rule_version) values
+      (${o3.id}, ${brand}, 'none', 'unknown_ad', 'not_in_mirror', 1),
+      (${o2.id}, ${brand}, 'none', 'conflict', 'ad_not_delivering', 1),
+      (${o1.id}, ${brand}, 'none', 'unknown_ad', 'delivery_unknown', 1)`);
     const r = await runReconcile(id, NOW);
     expect(r).toMatchObject({ pending: 0, more: false });
     expect((await sys((tx) => dirtyBatch(tx, id, 10))).map((b) => b.orderExternalId).sort()).toEqual(["8601", "8602"]);
     const slot = "2026-12-10T04:00:00.000Z";
     expect(await jobsLike(`attr_rematch:${o3.id}:retry:%`)).toMatchObject([{ idempotency_key: `attr_rematch:${o3.id}:retry:${slot}` }]);
+    expect(await jobsLike(`attr_rematch:${o2.id}:retry:%`)).toMatchObject([{ idempotency_key: `attr_rematch:${o2.id}:retry:${slot}` }]);
+    expect(await jobsLike(`attr_rematch:${o1.id}:retry:%`)).toEqual([]);
     expect(await jobsLike(`attr_snapshot:${brand}:%`)).toMatchObject([{ idempotency_key: `attr_snapshot:${brand}:${slot}` }]);
     expect(await jobsLike(`pos_drain:${id}:%`)).toMatchObject([{ status: "queued" }]);
     expect(await jobsLike(`pos_backfill:${id}:%`)).toMatchObject([{ idempotency_key: `pos_backfill:${id}:resume:${slot}` }]);

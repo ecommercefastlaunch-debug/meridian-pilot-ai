@@ -1,6 +1,8 @@
 import type { Db } from "@/lib/db";
 import { audit } from "@/domain/audit";
-import { localDate, tzOffsetMs } from "@/domain/slots";
+import { addDaysLocal, localDate, tzOffsetMs } from "@/domain/slots";
+import { HISTORY_DAYS } from "@/domain/sync";
+import { appNow } from "@/lib/clock";
 import { UserError } from "@/lib/errors";
 import { AuthError, type Role } from "@/server/auth";
 import type { RouteKey } from "@/pos/route";
@@ -22,7 +24,7 @@ export const MATCH_RULE_VERSION = 1;
 export const META_SOURCES: string[] = ["facebook", "fb", "instagram", "ig", "meta", "messenger", "an"];
 
 export type MatchState = "matched" | "partial_level" | "post_only" | "non_meta" | "unattributed" | "unknown_ad" | "conflict" | "not_a_purchase" | "route_disabled" | "needs_brand";
-export type MatchReason = "no_evidence" | "unresolved_macro" | "invalid_format" | "wrong_account" | "hierarchy_mismatch" | "ad_not_delivering" | "ids_disagree" | "not_in_mirror" | "insights_not_synced" | "owner" | null;
+export type MatchReason = "no_evidence" | "unresolved_macro" | "invalid_format" | "wrong_account" | "hierarchy_mismatch" | "ad_not_delivering" | "ids_disagree" | "not_in_mirror" | "insights_not_synced" | "delivery_unknown" | "owner" | null;
 export type MatchMethod = "native_ad_id" | "utm_content" | "both_agree" | "owner_correction";
 
 export interface MatchDecision {
@@ -50,6 +52,26 @@ export function storedReason(r: IdReject): "no_evidence" | "unresolved_macro" | 
 const DELIVERY_DAYS = 28;
 /** The shop's own day when an ad account's time zone is not known. */
 const FALLBACK_TZ = "Asia/Manila";
+/** Days every insights sync fetches again (`syncInsights`' default `refetchDays`). */
+const REFETCH_DAYS = 7;
+/** A day's numbers count as downloaded only when fetched at least this long after the day ended (T9-R6). */
+const SETTLE_MS = 6 * 3_600_000;
+
+/**
+ * The instant an account-local day ends: the account's midnight that starts the next day. The offset is sampled at that
+ * local midnight itself (iterated), not at UTC midnight, so a day that is 23 or 25 hours long ends at the right instant.
+ */
+export function accountDayEnd(tz: string, day: string): Date {
+  const next = addDaysLocal(day, 1);
+  const wall = Date.parse(`${next}T00:00:00Z`);
+  let t = wall - tzOffsetMs(tz, new Date(wall));
+  for (let i = 0; i < 3; i++) {
+    const again = wall - tzOffsetMs(tz, new Date(t));
+    if (again === t) break;
+    t = again;
+  }
+  return new Date(t);
+}
 
 interface OrderForMatch {
   id: string;
@@ -149,11 +171,17 @@ async function scopedParent(tx: Db, o: OrderForMatch, level: "campaign" | "adset
 }
 
 /**
- * Whether the ad had an impression in the 28 account-local days up to the order's day: `yes`; `no`; or `not_synced` when
- * there was none and the order's own day is not known yet (no insights row for the ad that day, and the account's last
- * successful insights sync ended before that day did). A synced day with a row of zero impressions is a final `no`.
+ * Whether the ad delivered in the 28 account-local days up to the order's day (controller ruling T9-R6).
+ * - `yes`: some day has impressions > 0 or spend > 0.
+ * - `no` (final): every day of the window is proven downloaded and shows no delivery. A day is proven when an account-level
+ *   insights row for it was fetched at least 6 hours after the day ended AND the day is inside the account's downloaded
+ *   history; the ad's own row for that day, if any, must also be fetched that late and carry a number (both NULL is unknown).
+ *   A sync timestamp alone is never proof.
+ * - `pending`: some day is not proven but can still be downloaded (inside the re-fetch window, or inside the history goal
+ *   still being filled, for an account mapped to the brand).
+ * - `unknown` (terminal): some day is not proven and no sync will ever fetch it again.
  */
-async function delivered(tx: Db, o: OrderForMatch, account: string, adMetaId: string): Promise<"yes" | "no" | "not_synced"> {
+async function delivered(tx: Db, o: OrderForMatch, account: string, adMetaId: string, now: Date): Promise<"yes" | "no" | "pending" | "unknown"> {
   const [a] = await tx<{ tz: string | null }[]>`
     select ma.timezone_name as tz from asset_grants g join meta_assets ma on ma.id = g.asset_id
     where g.brand_id = ${o.brand_id} and g.kind = 'ad_account' and g.meta_id = ${account} order by g.created_at desc limit 1`;
@@ -166,23 +194,44 @@ async function delivered(tx: Db, o: OrderForMatch, account: string, adMetaId: st
     tz = FALLBACK_TZ;
     day = localDate(tz, at);
   }
-  const [r] = await tx<{ ok: boolean; day_row: boolean }[]>`
-    select
-      exists (select 1 from insights_daily
-        where brand_id = ${o.brand_id} and ad_account_meta_id = ${account} and level = 'ad' and object_meta_id = ${adMetaId}
-          and date between (${day}::date - ${DELIVERY_DAYS - 1}::int) and ${day}::date and coalesce(impressions, 0) > 0) as ok,
-      exists (select 1 from insights_daily
-        where brand_id = ${o.brand_id} and ad_account_meta_id = ${account} and level = 'ad' and object_meta_id = ${adMetaId} and date = ${day}::date) as day_row`;
-  if (r.ok) return "yes";
-  if (r.day_row) return "no";
-  // the instant the order's account-local day ended
-  const [y, m, d] = day.split("-").map(Number);
-  const nextMidnight = new Date(Date.UTC(y, m - 1, d + 1));
-  const dayEnd = new Date(nextMidnight.getTime() - tzOffsetMs(tz, nextMidnight));
-  const [s] = await tx<{ ok: boolean }[]>`
-    select exists (select 1 from sync_state where brand_id = ${o.brand_id} and ad_account_meta_id = ${account} and kind = 'insights'
-      and last_success_at >= ${dayEnd}) as ok`;
-  return s.ok ? "no" : "not_synced";
+  const from = addDaysLocal(day, -(DELIVERY_DAYS - 1));
+  const adRows = await tx<{ date: string; impressions: bigint | null; spend_minor: bigint | null; fetched_at: Date }[]>`
+    select date::text as date, impressions, spend_minor, fetched_at from insights_daily
+    where brand_id = ${o.brand_id} and ad_account_meta_id = ${account} and level = 'ad' and object_meta_id = ${adMetaId}
+      and date between ${from}::date and ${day}::date`;
+  if (adRows.some((r) => (r.impressions ?? 0n) > 0n || (r.spend_minor ?? 0n) > 0n)) return "yes";
+
+  const accountRows = await tx<{ date: string; fetched_at: Date }[]>`
+    select date::text as date, max(fetched_at) as fetched_at from insights_daily
+    where brand_id = ${o.brand_id} and ad_account_meta_id = ${account} and level = 'account' and date between ${from}::date and ${day}::date
+    group by date`;
+  const [h] = await tx<{ since: string | null; oldest: string | null }[]>`
+    select s.cursor->>'historySince' as since,
+      (select min(date)::text from insights_daily d where d.brand_id = s.brand_id and d.ad_account_meta_id = s.ad_account_meta_id and d.level = 'account') as oldest
+    from sync_state s where s.brand_id = ${o.brand_id} and s.ad_account_meta_id = ${account} and s.kind = 'insights'`;
+  const [g] = await tx<{ ok: boolean }[]>`select exists (select 1 from asset_grants where brand_id = ${o.brand_id} and kind = 'ad_account' and meta_id = ${account}) as ok`;
+  const historyStart = h?.since ?? h?.oldest ?? null;
+  const today = localDate(tz, now);
+  const refetchFrom = addDaysLocal(today, -REFETCH_DAYS);
+  const goal = addDaysLocal(today, -(HISTORY_DAYS - 1));
+  const accountFetched = new Map(accountRows.map((r) => [r.date, r.fetched_at]));
+  const adByDay = new Map(adRows.map((r) => [r.date, r]));
+
+  let missing = false;
+  let downloadable = false;
+  for (let d = from; d <= day; d = addDaysLocal(d, 1)) {
+    const settled = accountDayEnd(tz, d).getTime() + SETTLE_MS;
+    const acc = accountFetched.get(d);
+    const ad = adByDay.get(d);
+    const proven = historyStart !== null && d >= historyStart && acc !== undefined && acc.getTime() >= settled
+      && (ad === undefined || (ad.fetched_at.getTime() >= settled && !(ad.impressions === null && ad.spend_minor === null)));
+    if (proven) continue;
+    missing = true;
+    // a sync fetches it again: the re-fetch window, or the history goal not yet downloaded (an account never synced has none)
+    if (g.ok && (d >= refetchFrom || (d >= goal && (historyStart === null || d < historyStart)))) downloadable = true;
+  }
+  if (!missing) return "no";
+  return downloadable ? "pending" : "unknown";
 }
 
 /**
@@ -213,7 +262,7 @@ const blank = (candidates: string[]): Omit<MatchDecision, "level" | "state" | "r
 });
 
 /** The decision, the route version it was made under, and the creative resolution for an ad-level credit. */
-async function decide(tx: Db, o: OrderForMatch, opts: { treatRouteAs?: "provisional" }): Promise<{ decision: MatchDecision; configVersion: number; resolution: Resolution }> {
+async function decide(tx: Db, o: OrderForMatch, opts: { treatRouteAs?: "provisional" }, now: Date): Promise<{ decision: MatchDecision; configVersion: number; resolution: Resolution }> {
   const evidence = await adIdEvidence(tx, o);
   const candidates = candidatesOf(evidence);
   const route = await routeConfig(tx, o.connection_id, o.route_key);
@@ -282,9 +331,10 @@ async function decide(tx: Db, o: OrderForMatch, opts: { treatRouteAs?: "provisio
   const term = checkMetaId(o.ev_utm_term);
   if ((camp.ok && ad.campaign !== null && camp.id !== ad.campaign) || (term.ok && ad.adset !== null && term.id !== ad.adset))
     return out({ level: "none", state: "conflict", reason: "hierarchy_mismatch", provisional });
-  const delivery = await delivered(tx, o, ad.account, adMetaId);
-  // not synced yet: provisional, retried like an unknown ad after the next sync (the reconcile re-queues `unknown_ad`)
-  if (delivery === "not_synced") return out({ level: "none", state: "unknown_ad", reason: "insights_not_synced", provisional });
+  const delivery = await delivered(tx, o, ad.account, adMetaId, now);
+  // not downloaded yet: retried like an unknown ad after the next sync; never downloadable again: terminal, earns nothing
+  if (delivery === "pending") return out({ level: "none", state: "unknown_ad", reason: "insights_not_synced", provisional });
+  if (delivery === "unknown") return out({ level: "none", state: "unknown_ad", reason: "delivery_unknown", provisional });
   if (delivery === "no") return out({ level: "none", state: "conflict", reason: "ad_not_delivering", provisional });
 
   const fields = carriedBy.get(adMetaId) ?? new Set<string>();
@@ -303,7 +353,7 @@ async function decide(tx: Db, o: OrderForMatch, opts: { treatRouteAs?: "provisio
 export async function decideMatch(tx: Db, orderId: string, o: { treatRouteAs?: "provisional" } = {}): Promise<MatchDecision> {
   const order = await loadOrder(tx, orderId);
   if (!order) throw new UserError("That order is not in the ledger.");
-  return (await decide(tx, order, o)).decision;
+  return (await decide(tx, order, o, await appNow(tx))).decision;
 }
 
 interface StoredMatch {
@@ -392,7 +442,7 @@ export async function rematchOrder(tx: Db, orderId: string, now: Date, o: { rule
   if (!order) throw new UserError("That order is not in the ledger.");
   const cur = await currentMatch(tx, orderId, order.brand_id);
   if (cur?.method === "owner_correction" && (await correctionStands(tx, order, cur))) return { changed: false, inserted: false, state: cur.state };
-  const { decision, configVersion, resolution } = await decide(tx, order, {});
+  const { decision, configVersion, resolution } = await decide(tx, order, {}, now);
   const next = rowOf(decision, resolution);
   const changed = !cur || differs(cur, next, CHANGE_KEYS);
   const inserted = changed || differs(cur, next, RECORD_KEYS) || cur.rule_version !== ruleVersion || (cur.route_config_version ?? 0) !== configVersion;

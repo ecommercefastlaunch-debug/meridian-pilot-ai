@@ -401,7 +401,7 @@ export async function runReconcile(
 /**
  * Database only, after the windows: ask for a detail read of at most 200 orders that look stuck (stage `returning`, or still
  * placed to delivered 14 days after placing) and were last applied more than 24 hours ago, at most once a day each; re-match
- * the orders whose ad was unknown; date the creatives (`attr_snapshot`); drain the dirty set; resume an unfinished backfill.
+ * the orders the next Meta sync may change (ad unknown, numbers not downloaded, no delivery inside the re-fetch window); date the creatives (`attr_snapshot`); drain the dirty set; resume an unfinished backfill.
  */
 async function afterWindows(tx: Tx, ctx: ConnectionCtx, now: Date): Promise<void> {
   const slot = reconcileSlot(now).toISOString();
@@ -416,9 +416,15 @@ async function afterWindows(tx: Tx, ctx: ConnectionCtx, now: Date): Promise<void
       and (f.connection_id is null or (f.applied_seq >= f.requested_seq and f.requested_at < ${dayAgo}))
     order by o.applied_at, o.order_external_id limit ${UNRESOLVED_LIMIT}`;
   for (const s of stuck) await markDirty(tx, { id: ctx.id, brandId: s.brand_id }, s.order_external_id, "unresolved", now);
+  // re-match what the next Meta sync may change (T9-R6): an ad not in the mirror yet, a day whose numbers are not downloaded
+  // yet, and a "no delivery" verdict for an order placed inside the 7-day re-fetch window (8 days covers any time zone).
+  // Never `delivery_unknown`: those days can no longer be downloaded, so the verdict is final.
   const unknown = await tx<{ id: string; brand_id: string }[]>`
     select o.id, o.brand_id from pos_order_matches m join pos_orders o on o.id = m.order_id
-    where o.connection_id = ${ctx.id} and m.is_current and m.state = 'unknown_ad' order by o.id`;
+    where o.connection_id = ${ctx.id} and m.is_current
+      and ((m.state = 'unknown_ad' and m.reason in ('not_in_mirror', 'insights_not_synced'))
+        or (m.state = 'conflict' and m.reason = 'ad_not_delivering' and coalesce(o.placed_at, o.first_seen_at) >= ${new Date(now.getTime() - 8 * 86_400_000)}))
+    order by o.id`;
   for (const u of unknown) await enqueueRematch(tx, { orderId: u.id, brandId: u.brand_id, tenantId: ctx.tenantId }, `retry:${slot}`);
   await enqueue(tx, { kind: "attr_snapshot", lane: "internal", brandId: ctx.brandId, tenantId: ctx.tenantId, payload: { brandId: ctx.brandId }, idempotencyKey: `attr_snapshot:${ctx.brandId}:${slot}` });
   if ((await dirtyBatch(tx, ctx.id, 1)).length > 0) await enqueueDrain(tx, ref, now);

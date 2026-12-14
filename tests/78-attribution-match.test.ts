@@ -1,7 +1,9 @@
 import { beforeAll, describe, expect, it } from "vitest";
 import { db, drain, freshDemo, sys } from "./helpers";
 import { withBrandScope } from "@/lib/db";
-import { countingFactory } from "./cycle-helpers";
+import { countingFactory, setNow } from "./cycle-helpers";
+import { appNow } from "@/lib/clock";
+import { runReconcile } from "@/pos/sync";
 import { ADSET_A, ADSET_B, AD_A, AD_B, CAMPAIGN_1, POST_1, SHOP_A, enableAttribution, seedAd, seedPosConnection, seedSpend } from "./pos-helpers";
 import { BIG_ID, order } from "./pos-fixtures";
 import type { DemoIds } from "@/demo/seed";
@@ -15,7 +17,7 @@ import { applyOrderSnapshot, loadConnectionCtx } from "@/pos/ledger";
 import { audienceOf, recordAudience, snapshotHistory } from "@/attribution/history";
 import { checkMetaId, evidenceIds } from "@/attribution/evidence";
 import { DEFAULT_AD_FIELDS, routeConfig, setRouteState } from "@/attribution/routes";
-import { MATCH_RULE_VERSION, META_SOURCES, correctMatch, decideMatch, rematchOrder, storedReason } from "@/attribution/match";
+import { MATCH_RULE_VERSION, META_SOURCES, accountDayEnd, correctMatch, decideMatch, rematchOrder, storedReason } from "@/attribution/match";
 import { crmOverlap, linkCrm } from "@/attribution/crosswalk";
 import { HANDLERS } from "@/jobs/handlers";
 import type { JobRow } from "@/jobs/queue";
@@ -36,6 +38,8 @@ const CAMPAIGN_X = "120210000000000002", CAMPAIGN_HAND = "120210000000000003";
 const SHOP_CHAT = "900201", SHOP_RULES = "900202", SHOP_MOVE = "900206";
 const AD_XB = "120210000000000122", ADSET_XB = "120210000000000123", CAMPAIGN_XB = "120210000000000124";
 const AD_DLV = "120210000000000133", AD_PEND = "120210000000000144";
+const AD_OUT = "120210000000000155", AD_DAY = "120210000000000166", AD_NULL = "120210000000000177", AD_RQ = "120210000000000188", AD_NEW_RQ = "120210000000000199";
+const SHOP_RQ = "900207";
 const POST_2 = "100000000000002_200000000000002", POST_3 = "100000000000003_200000000000003";
 const NOW = new Date("2026-12-10T04:00:00Z");
 const D = (iso: string) => new Date(iso);
@@ -68,16 +72,33 @@ const matchRows = async (ext: string, cid = conn) => db()<MatchRow[]>`
   where o.connection_id = ${cid} and o.order_external_id = ${ext} order by m.is_current, m.decided_at`;
 const rematch = async (ext: string, o?: { ruleVersion?: number }, cid = conn) => {
   const id = await orderId(ext, cid);
-  // the wall clock, so attempts sort after the ones the queued jobs made
-  return sys((tx) => rematchOrder(tx, id, new Date(), o));
+  // the application clock (set to NOW in beforeAll), as the queued jobs use: attempts sort in the order they were made
+  return sys(async (tx) => rematchOrder(tx, id, await appNow(tx), o));
 };
 const decide = async (ext: string, cid = conn) => {
   const id = await orderId(ext, cid);
   return sys((tx) => decideMatch(tx, id));
 };
-/** The account's last successful insights sync (what `delivered` reads to tell "not synced yet" from "no delivery"). */
-const stampInsights = (at: Date) => db()`insert into sync_state (brand_id, ad_account_meta_id, kind, last_success_at) values (${brand}, ${ACCT}, 'insights', ${at})
-  on conflict (brand_id, ad_account_meta_id, kind) do update set last_success_at = excluded.last_success_at`;
+/**
+ * Proof that the account's days were downloaded (T9-R6): an account-level insights row per day, fetched `lagHours` after
+ * the day ended in Manila (default 12), and the account's downloaded history starting at `historySince`.
+ */
+async function cover(from: string, to: string, o: { lagHours?: number } = {}): Promise<void> {
+  for (let d = new Date(`${from}T00:00:00Z`); d.toISOString().slice(0, 10) <= to; d = new Date(d.getTime() + 86_400_000)) {
+    const day = d.toISOString().slice(0, 10);
+    // Manila midnight ends the day at 16:00 UTC
+    const fetched = new Date(d.getTime() + 16 * 3_600_000 + (o.lagHours ?? 12) * 3_600_000);
+    await db()`insert into insights_daily (brand_id, ad_account_meta_id, level, object_meta_id, date, currency, spend_minor, impressions, fetched_at)
+      values (${brand}, ${ACCT}, 'account', ${ACCT}, ${day}, 'PHP', 100000, 10000, ${fetched})
+      on conflict (ad_account_meta_id, level, object_meta_id, date, attribution_setting) do update set fetched_at = excluded.fetched_at`;
+  }
+}
+const historySince = (day: string) => db()`insert into sync_state (brand_id, ad_account_meta_id, kind, last_success_at, cursor) values (${brand}, ${ACCT}, 'insights', ${NOW}, ${db().json({ historySince: day } as never)})
+  on conflict (brand_id, ad_account_meta_id, kind) do update set last_success_at = excluded.last_success_at, cursor = excluded.cursor`;
+const reconcileJobs = async (ext: string, cid: string) => {
+  const id = await orderId(ext, cid);
+  return (await db()<{ n: number }[]>`select count(*)::int as n from jobs where idempotency_key like ${`attr_rematch:${id}:retry:%`}`)[0].n;
+};
 const comparable = (rows: Record<string, unknown>[]) =>
   stableStringify(rows.map((r) => Object.fromEntries(Object.entries(r).map(([k, v]) => [k, typeof v === "bigint" ? `${v}n` : v instanceof Date ? v.toISOString() : v]))));
 
@@ -101,8 +122,14 @@ beforeAll(async () => {
   await db()`update library_creatives set object_story_id = ${POST_1} where creative_meta_id = any(${[CR_A, CR_B]})`;
   await sys((tx) => snapshotHistory(tx, brand, D("2026-11-01T00:00:00Z")));
   for (const ad of [AD_A, AD_B, AD_MULTI]) await seedSpend(brand, ACCT, ad, "2026-12-01", 50_000n);
-  // the account's insights are synced through 9 December (Manila): an ad with no row on an earlier day did not deliver
-  await stampInsights(D("2026-12-09T20:00:00Z"));
+  // the application clock reads 10 December, 12:00 Manila; the account's history is downloaded from 1 September, and every
+  // day through 9 December was fetched after it ended, except a 10-day outage (20 to 29 September) no sync re-fetches now
+  await setNow(NOW);
+  await historySince("2026-09-01");
+  // the demo's own account rows were written by the real clock; only the rows below say what was downloaded when
+  await db()`delete from insights_daily where ad_account_meta_id = ${ACCT} and level = 'account'`;
+  await cover("2026-09-01", "2026-12-09");
+  await db()`delete from insights_daily where ad_account_meta_id = ${ACCT} and level = 'account' and date between '2026-09-20' and '2026-09-29'`;
 });
 
 describe("sales attribution: matching", () => {
@@ -506,24 +533,74 @@ describe("sales attribution: matching", () => {
     expect(await matchOf("1502")).toMatchObject({ state: "post_only", post_id: POST_1 });
   });
 
-  it("fix 4 (T9-R3): a day whose insights are not synced yet is retried; a synced day without delivery is final", async () => {
-    await seedAd(brand, ACCT, { ad: AD_PEND, adset: ADSET_X, campaign: CAMPAIGN_X, name: "Pending (test)" });
-    await seedSpend(brand, ACCT, AD_PEND, "2026-10-01", 10_000n);
-    // placed on 12 December (Manila); the account's insights are synced through 9 December only
-    await ingest(order({ id: "3901", ad_id: AD_PEND, link: LINK, inserted_at: "2026-12-12T04:00:00", updated_at: "2026-12-12T04:00:00" }));
-    // unknown_ad is the state the reconcile re-queues after every sync (src/pos/sync.ts, afterWindows)
-    expect(await matchOf("3901")).toMatchObject({ state: "unknown_ad", reason: "insights_not_synced", level: "none", ad_meta_id: null });
-    const requeued = await db()`select o.order_external_id from pos_order_matches m join pos_orders o on o.id = m.order_id
-      where o.connection_id = ${conn} and m.is_current and m.state = 'unknown_ad' and o.order_external_id = '3901'`;
-    expect(requeued).toHaveLength(1);
-    // a synced row for that very day with no impressions is final at once
-    await seedSpend(brand, ACCT, AD_PEND, "2026-12-14", 0n, { impressions: 0 });
-    await ingest(order({ id: "3902", ad_id: AD_PEND, link: LINK, inserted_at: "2026-12-14T04:00:00", updated_at: "2026-12-14T04:00:00" }));
-    expect(await matchOf("3902")).toMatchObject({ state: "conflict", reason: "ad_not_delivering" });
-    // once the sync covers 12 December, the retry settles it
-    await stampInsights(D("2026-12-13T00:00:00Z"));
-    expect(await rematch("3901")).toEqual({ changed: true, inserted: true, state: "conflict" });
-    expect(await matchOf("3901")).toMatchObject({ state: "conflict", reason: "ad_not_delivering" });
+  it("fix round 2 (T9-R6): an outage day never downloaded is not proof the ad stopped", async () => {
+    await seedAd(brand, ACCT, { ad: AD_OUT, adset: ADSET_X, campaign: CAMPAIGN_X, name: "Outage (test)" });
+    // placed inside the 10-day outage, too old for any sync to fetch again: nothing can confirm or deny delivery
+    await ingest(order({ id: "4201", ad_id: AD_OUT, link: LINK, inserted_at: "2026-09-29T04:00:00", updated_at: "2026-09-29T04:00:00" }));
+    expect(await matchOf("4201")).toMatchObject({ state: "unknown_ad", reason: "delivery_unknown", level: "none", ad_meta_id: null });
+    // its window starts before the downloaded history, whose goal (180 days) is still being filled: wait, do not judge
+    await ingest(order({ id: "4202", ad_id: AD_OUT, link: LINK, inserted_at: "2026-09-10T04:00:00", updated_at: "2026-09-10T04:00:00" }));
+    expect(await matchOf("4202")).toMatchObject({ state: "unknown_ad", reason: "insights_not_synced" });
+    // a window wholly downloaded with no delivery is final
+    await ingest(order({ id: "4203", ad_id: AD_OUT, link: LINK, inserted_at: "2026-11-20T04:00:00", updated_at: "2026-11-20T04:00:00" }));
+    expect(await matchOf("4203")).toMatchObject({ state: "conflict", reason: "ad_not_delivering" });
+  });
+
+  it("fix round 2 (T9-R6): a row written during the order's day is not final, and empty numbers are unknown", async () => {
+    await seedAd(brand, ACCT, { ad: AD_DAY, adset: ADSET_X, campaign: CAMPAIGN_X, name: "Same day (test)" });
+    // the ad's only row for 8 December was written that afternoon (Manila), before the day ended
+    await db()`insert into insights_daily (brand_id, ad_account_meta_id, level, object_meta_id, date, currency, spend_minor, impressions, fetched_at)
+      values (${brand}, ${ACCT}, 'ad', ${AD_DAY}, '2026-12-08', 'PHP', 0, 0, ${D("2026-12-08T06:00:00Z")})`;
+    await ingest(order({ id: "4301", ad_id: AD_DAY, link: LINK, inserted_at: "2026-12-08T04:00:00", updated_at: "2026-12-08T04:00:00" }));
+    expect(await matchOf("4301")).toMatchObject({ state: "unknown_ad", reason: "insights_not_synced" });
+
+    await seedAd(brand, ACCT, { ad: AD_NULL, adset: ADSET_X, campaign: CAMPAIGN_X, name: "Empty numbers (test)" });
+    // Meta left out both numbers for 25 November (stored as NULL): not "no delivery"; too old to fetch again
+    await db()`insert into insights_daily (brand_id, ad_account_meta_id, level, object_meta_id, date, currency, spend_minor, impressions)
+      values (${brand}, ${ACCT}, 'ad', ${AD_NULL}, '2026-11-25', 'PHP', null, null)`;
+    await ingest(order({ id: "4302", ad_id: AD_NULL, link: LINK, inserted_at: "2026-11-25T04:00:00", updated_at: "2026-11-25T04:00:00" }));
+    expect(await matchOf("4302")).toMatchObject({ state: "unknown_ad", reason: "delivery_unknown" });
+    // spend without an impression count is delivery
+    await db()`update insights_daily set spend_minor = 500 where ad_account_meta_id = ${ACCT} and level = 'ad' and object_meta_id = ${AD_NULL}`;
+    expect(await rematch("4302")).toMatchObject({ changed: true, state: "matched" });
+  });
+
+  it("fix round 2 (T9-R6): a day ends at the account's own midnight, across a DST change", () => {
+    expect(accountDayEnd("Asia/Manila", "2026-12-01").toISOString()).toBe("2026-12-01T16:00:00.000Z");
+    // Santiago leaves summer time at 00:00 on 5 April 2026 (clocks go back to 23:00): 4 April lasts 25 hours
+    expect(accountDayEnd("America/Santiago", "2026-04-04").toISOString()).toBe("2026-04-05T04:00:00.000Z");
+    expect(accountDayEnd("America/New_York", "2026-03-08").toISOString()).toBe("2026-03-09T04:00:00.000Z");
+  });
+
+  it("fix round 2 (T9-R6): the reconcile retries what may still change and never what cannot", async () => {
+    const PROVEN = { listDetailAgree: true, idField: "id" };
+    const c = (await seedPosConnection(brand, { shopId: SHOP_RQ, accounts: [ACCT], watermarkAt: new Date(NOW.getTime() - 6 * 3_600_000), contract: PROVEN })).id;
+    await sys((tx) => setRouteState(tx, c, brand, "form", "verified", ["ad_id", "p_utm_content"], `user:${owner.id}`, NOW));
+    await seedAd(brand, ACCT, { ad: AD_RQ, adset: ADSET_X, campaign: CAMPAIGN_X, name: "Re-queue (test)" });
+    const put = (id: string, day: string, ad = AD_RQ) => ingest(order({ id, shop_id: SHOP_RQ, ad_id: ad, link: LINK, inserted_at: `${day}T04:00:00`, updated_at: `${day}T04:00:00` }), { cid: c });
+    await put("4401", "2026-09-29"); // inside the outage: terminal
+    await put("4402", "2026-12-04"); // every day downloaded, inside the 7-day re-fetch window: final for now
+    await put("4403", "2026-12-10"); // today: waiting for Meta's numbers
+    await put("4404", "2026-11-20"); // every day downloaded, older than the re-fetch window: final
+    await put("4405", "2026-12-04", AD_NEW_RQ); // an ad not in Ads Pilot yet
+    expect((await matchOf("4401", c)).reason).toBe("delivery_unknown");
+    expect(await matchOf("4402", c)).toMatchObject({ state: "conflict", reason: "ad_not_delivering" });
+    expect((await matchOf("4403", c)).reason).toBe("insights_not_synced");
+    expect(await matchOf("4404", c)).toMatchObject({ state: "conflict", reason: "ad_not_delivering" });
+    expect((await matchOf("4405", c)).reason).toBe("not_in_mirror");
+
+    await runReconcile(c, await appNow(db()));
+    expect(await reconcileJobs("4401", c)).toBe(0);
+    expect(await reconcileJobs("4402", c)).toBe(1);
+    expect(await reconcileJobs("4403", c)).toBe(1);
+    expect(await reconcileJobs("4404", c)).toBe(0);
+    expect(await reconcileJobs("4405", c)).toBe(1);
+
+    // the next sync writes the ad's numbers for 4 December: the queued retry credits it
+    await seedSpend(brand, ACCT, AD_RQ, "2026-12-04", 20_000n);
+    await drain(undefined, 20, ["attr_rematch"]);
+    expect(await matchOf("4402", c)).toMatchObject({ state: "matched", ad_meta_id: AD_RQ });
+    expect((await matchOf("4401", c)).reason).toBe("delivery_unknown");
   });
 
   it("fix 1: an order that cannot earn credit cannot be corrected", async () => {
