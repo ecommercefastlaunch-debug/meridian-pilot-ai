@@ -9,7 +9,7 @@ import { classifyRoute, MARKETPLACE_SOURCES, ROUTE_RULE_VERSION } from "@/pos/ro
 import { GROUP_OF, STATUS_MAP_V1, stageOf, type Stage } from "@/pos/status";
 import { isKept, retainedMinor } from "@/pos/money";
 import {
-  LEDGER_FIELDS, applyOrderSnapshot, dirtyBatch, enqueueRematch, loadConnectionCtx, markApplied, markDirty, type ConnectionCtx,
+  LEDGER_FIELDS, applyOrderSnapshot, dirtyBatch, enqueueRematch, loadConnectionCtx, markApplied, markDirty, xrefBrandClashes, type ConnectionCtx,
 } from "@/pos/ledger";
 
 /**
@@ -17,12 +17,12 @@ import {
  * its signed money movements, applied exactly once whatever the order and the number of times a snapshot arrives. Every
  * id and value here is synthetic.
  */
-const SHOP_PREPAID = "900003", SHOP_RULES = "900004";
+const SHOP_PREPAID = "900003", SHOP_RULES = "900004", SHOP_MOVE = "900005", SHOP_TENANT = "900006", SHOP_KINDS = "900007";
 const D = (day: number, hour = 10) => new Date(Date.UTC(2026, 11, day, hour));
 const NOW = D(10);
 let ids: DemoIds;
 let brand: string;
-let ctxA: ConnectionCtx, ctxB: ConnectionCtx, ctxPre: ConnectionCtx, ctxRules: ConnectionCtx;
+let ctxA: ConnectionCtx, ctxB: ConnectionCtx, ctxPre: ConnectionCtx, ctxRules: ConnectionCtx, ctxMove: ConnectionCtx, ctxTenant: ConnectionCtx, ctxKinds: ConnectionCtx;
 
 const apply = (c: ConnectionCtx, o: RawOrder, t: Date, from: "list" | "detail" = "detail") => sys((tx) => applyOrderSnapshot(tx, c, o, from, t));
 type Row = Record<string, unknown> & {
@@ -54,6 +54,11 @@ beforeAll(async () => {
   ctxB = await ctx((await seedPosConnection(ids.brands.shop, { shopId: SHOP_B })).id);
   ctxPre = await ctx((await seedPosConnection(brand, { shopId: SHOP_PREPAID, contract: { prepaidVerified: true } })).id);
   ctxRules = await ctx((await seedPosConnection(brand, { shopId: SHOP_RULES })).id);
+  ctxMove = await ctx((await seedPosConnection(brand, { shopId: SHOP_MOVE })).id);
+  ctxTenant = await ctx((await seedPosConnection(brand, { shopId: SHOP_TENANT })).id);
+  ctxKinds = await ctx((await seedPosConnection(brand, { shopId: SHOP_KINDS, contract: {
+    kindRules: [{ field: "order_type", equals: "exchange", kind: "exchange" }, { field: "order_type", equals: "replacement", kind: "replacement" }, { field: "x", equals: "y", kind: "sale" }],
+  } })).id);
 });
 
 describe("sales attribution: the order ledger", () => {
@@ -108,6 +113,21 @@ describe("sales attribution: the order ledger", () => {
     await apply(ctxA, order({ ...base, id: "502", shop_id: SHOP_A, status: 3 }), D(3));
     const [u] = await orderRow("502");
     expect([u.payment_kind, u.collected_minor, u.retained_minor, isKept(keptInput(u))]).toEqual(["unknown", null, null, false]);
+  });
+
+  it("A5.3 a full prepaid refund that includes shipping takes retained value to zero, not below", async () => {
+    const base = { id: "516", shop_id: SHOP_PREPAID, total_price: 1299, shipping_fee: 100, prepaid: 1399, status: 3, status_history: [{ status: 3, updated_at: "2026-12-03T03:00:00" }] };
+    await apply(ctxPre, order({ ...base, updated_at: "2026-12-03T03:00:00" }), D(3));
+    let [o] = await orderRow("516", ctxPre);
+    expect([o.payment_kind, o.collected_minor, o.retained_minor, isKept(keptInput(o))]).toEqual(["prepaid", 129900n, 129900n, true]);
+    await apply(ctxPre, order({ ...base, updated_at: "2026-12-06T03:00:00", refunds: [{ id: "r1", amount: 1399, inserted_at: "2026-12-06T03:00:00" }] }), D(6));
+    [o] = await orderRow("516", ctxPre);
+    expect([o.retained_minor, isKept(keptInput(o)), o.refunded_minor]).toEqual([0n, false, 139900n]);
+    // the shipping part of the refund is its own amount, never in retained value
+    expect((await adjustmentKeys("516", ctxPre)).map((a) => [a.event_key, a.kind, a.amount_minor])).toEqual([
+      ["col:3:2026-12-03T03:00:00.000Z", "collection", 129900n], ["rf:r1", "refund", -129900n], ["rf:r1:excess", "shipping_deduction", -10000n],
+    ]);
+    expect(retainedMinor(129900n, [{ kind: "refund", amountMinor: -139900n }])).toBe(0n);
   });
 
   it("A5.4 two partial refunds", async () => {
@@ -186,13 +206,32 @@ describe("sales attribution: the order ledger", () => {
   });
 
   it("equal times with different content are ambiguous", async () => {
-    await apply(ctxA, order({ id: "508", cod: 1200, total_price: 1200, status: 2, updated_at: "2026-12-03T03:00:00" }), D(3));
+    const t = "2026-12-03T03:00:00";
+    // two list rows of one time that differ
+    await apply(ctxA, order({ id: "508", cod: 1200, total_price: 1200, status: 2, updated_at: t }), D(3), "list");
     const [before] = await orderRow("508");
-    const r = await apply(ctxA, order({ id: "508", cod: 1200, total_price: 1200, status: 3, updated_at: "2026-12-03T03:00:00" }), D(4));
+    const r = await apply(ctxA, order({ id: "508", cod: 1200, total_price: 1200, status: 3, updated_at: t }), D(4), "list");
     expect(r).toEqual({ orderId: before.id, outcome: "ambiguous", dirty: true, rematch: false });
     expect(await db()`select reason, requested_seq, applied_seq from pos_order_refresh where connection_id = ${ctxA.id} and order_external_id = '508'`)
-      .toEqual([{ reason: "ambiguous", requested_seq: 1n, applied_seq: 0n }]);
+      .toEqual([{ reason: "ambiguous", requested_seq: 2n, applied_seq: 0n }]);
     expect((await orderRow("508"))[0]).toEqual(before);
+  });
+
+  it("two detail reads of one time that differ are settled by the detail re-read", async () => {
+    const t = "2026-12-03T03:00:00";
+    const first = order({ id: "514", cod: 1200, total_price: 1200, status: 2, updated_at: t });
+    const second = order({ id: "514", cod: 1200, total_price: 1200, status: 3, updated_at: t });
+    await apply(ctxA, first, D(3));
+    const [before] = await orderRow("514");
+    expect(await apply(ctxA, second, D(4))).toEqual({ orderId: before.id, outcome: "ambiguous", dirty: true, rematch: false });
+    expect((await orderRow("514"))[0]).toEqual(before);
+    // the drain reads the order: the detail it gets decides, and the order is no longer dirty
+    const [req] = (await sys((tx) => dirtyBatch(tx, ctxA.id, 100))).filter((x) => x.orderExternalId === "514");
+    expect(await apply(ctxA, second, D(5))).toMatchObject({ outcome: "updated", dirty: false, rematch: true });
+    await sys((tx) => markApplied(tx, ctxA.id, "514", req.requestedSeq));
+    expect((await sys((tx) => dirtyBatch(tx, ctxA.id, 100))).find((x) => x.orderExternalId === "514")).toBeUndefined();
+    expect((await orderRow("514"))[0].stage).toBe("delivered");
+    expect(await apply(ctxA, second, D(6))).toMatchObject({ outcome: "unchanged" });
   });
 
   it("a list row never overrides a detail read of the same time, and a detail read of that time completes a list row", async () => {
@@ -231,7 +270,12 @@ describe("sales attribution: the order ledger", () => {
     // a later read shows a prepaid amount the shop's contract has not verified: the payment kind becomes unknown
     await apply(ctxA, order({ ...base, prepaid: 100, updated_at: "2026-12-04T03:00:00", status_history: [{ status: 16, updated_at: "2026-12-03T03:00:00" }] }), D(4));
     const [o] = await orderRow("513");
-    expect([o.payment_kind, o.collected_minor, o.retained_minor, o.collection_basis]).toEqual(["unknown", 120000n, 120000n, "status"]);
+    // the row reads as one clean read of the latest snapshot would: 16 with an unknown payment kind is "collected, amount pending"
+    expect([o.payment_kind, o.collected_minor, o.retained_minor, o.collection_basis]).toEqual(["unknown", null, null, "status"]);
+    await apply(ctxA, order({ ...base, id: "515", prepaid: 100, updated_at: "2026-12-04T03:00:00", status_history: [{ status: 16, updated_at: "2026-12-03T03:00:00" }] }), D(4));
+    const [clean] = await orderRow("515");
+    const cols = (r: Row) => [r.payment_kind, r.collected_minor, r.retained_minor, r.collection_basis, r.stage, r.collected_at, r.refunded_minor];
+    expect(cols(o)).toEqual(cols(clean));
     // the provider's own time replaces the observed one: still one collection, one status event for 16
     expect(await adjustmentKeys("513")).toEqual([{ event_key: "col:16:2026-12-03T03:00:00.000Z", kind: "collection", amount_minor: 120000n }]);
     expect(await eventKeys("513")).toEqual(["st:16:2026-12-03T03:00:00.000Z"]);
@@ -247,6 +291,15 @@ describe("sales attribution: the order ledger", () => {
     await apply(ctxA, order({ id: "512", order_currency: "XXX", cod: 1200, total_price: 1200, status: 16 }), NOW);
     const [u] = await orderRow("512");
     expect([u.money_state, u.currency, u.currency_raw, u.collected_minor]).toEqual(["unknown_currency", null, "XXX", null]);
+  });
+
+  it("an explicit null is read like an omitted field: known money and evidence are never erased", async () => {
+    await apply(ctxA, order({ id: "517", cod: 1200, total_price: 1200, partner_fee: 85, ad_id: AD_A, status: 2, updated_at: "2026-12-02T03:00:00" }), D(2));
+    await apply(ctxA, order({ id: "517", cod: 1200, total_price: null, partner_fee: null, ad_id: null, status: 3, updated_at: "2026-12-03T03:00:00" }), D(3));
+    const [o] = await orderRow("517");
+    expect([o.stage, o.merchandise_minor, o.courier_fee_minor, o.money_state, o.ev_ad_id]).toEqual(["delivered", 120000n, 8500n, "ok", AD_A]);
+    expect((await adjustmentKeys("517")).map((a) => [a.event_key, a.amount_minor])).toEqual([["fee:partner", -8500n]]);
+    expect(o.raw_amounts).toMatchObject({ total_price: "1200", partner_fee: "85" });
   });
 
   it("evidence is never erased or replaced", async () => {
@@ -313,12 +366,60 @@ describe("sales attribution: the order ledger", () => {
     const queued = await rematches();
     await apply(ctxA, order({ id: "702", total_price: 400, order_returned_ids: ["602"], status: 6, display_id: "10702", inserted_at: "2026-12-06T03:00:00", updated_at: "2026-12-09T03:00:00" }), D(9));
     expect([await rematches(), (await orderRow("602"))[0].retained_minor]).toEqual([queued, 120000n]);
-    // a return pointing to two orders is linked to both, and its value is never split by guess
+    // a return pointing to two orders is linked to both; its value is never split by guess: both are pending reconciliation
     await apply(ctxA, original("603"), D(4));
     await apply(ctxA, original("604"), D(4));
     await apply(ctxA, order({ id: "703", total_price: 400, order_returned_ids: ["603", "604"], status: 0 }), D(9));
-    expect([(await orderRow("603"))[0].retained_minor, (await orderRow("604"))[0].retained_minor]).toEqual([120000n, 120000n]);
+    for (const id of ["603", "604"]) {
+      const [x] = await orderRow(id);
+      expect([x.collected_minor, x.retained_minor, isKept(keptInput(x))]).toEqual([120000n, null, false]);
+    }
     expect(await db()`select count(*)::int as n from pos_order_links where related_external_id in ('603', '604') and related_order_id is not null`).toEqual([{ n: 2 }]);
+    expect(await db()`select count(*)::int as n from pos_order_adjustments a join pos_orders o on o.id = a.order_id where o.order_external_id in ('603', '604') and a.kind = 'return_value'`).toEqual([{ n: 0 }]);
+  });
+
+  it("a return whose value cannot be read leaves its original pending reconciliation, never at full value", async () => {
+    const original = (id: string) => order({ id, cod: 1200, total_price: 1200, status: 16, updated_at: "2026-12-04T03:00:00", status_history: [{ status: 16, updated_at: "2026-12-04T03:00:00" }] });
+    await apply(ctxA, original("605"), D(4));
+    await apply(ctxA, order({ id: "705", total_price: "12.5", order_returned_ids: ["605"], status: 0 }), D(6));
+    await apply(ctxA, original("606"), D(4));
+    await apply(ctxA, order({ id: "706", order_currency: "VND", total_price: 400, order_returned_ids: ["606"], status: 0 }), D(6));
+    for (const id of ["605", "606"]) {
+      const [x] = await orderRow(id);
+      expect([x.collected_minor, x.retained_minor, isKept(keptInput(x))]).toEqual([120000n, null, false]);
+    }
+    // once the return is canceled the original is whole again
+    await apply(ctxA, order({ id: "705", total_price: "12.5", order_returned_ids: ["605"], status: 6, updated_at: "2026-12-07T03:00:00" }), D(7));
+    expect((await orderRow("605"))[0].retained_minor).toBe(120000n);
+  });
+
+  it("a return's links follow its latest read: moving from one original to another counts once", async () => {
+    const original = (id: string) => order({ id, cod: 1200, total_price: 1200, status: 16, updated_at: "2026-12-04T03:00:00", status_history: [{ status: 16, updated_at: "2026-12-04T03:00:00" }] });
+    await apply(ctxA, original("607"), D(4));
+    await apply(ctxA, original("608"), D(4));
+    await apply(ctxA, order({ id: "707", total_price: 400, order_returned_ids: ["607"], status: 0, updated_at: "2026-12-05T03:00:00" }), D(5));
+    expect((await orderRow("607"))[0].retained_minor).toBe(80000n);
+    await apply(ctxA, order({ id: "707", total_price: 400, order_returned_ids: ["608"], status: 0, updated_at: "2026-12-06T03:00:00" }), D(6));
+    const state = async () => ({
+      o1: (await orderRow("607"))[0].retained_minor, o2: (await orderRow("608"))[0].retained_minor,
+      links: (await db()`select related_external_id from pos_order_links l join pos_orders o on o.id = l.order_id where o.connection_id = ${ctxA.id} and o.order_external_id = '707'`).map((l) => l.related_external_id),
+      ret: (await db()`select o.order_external_id, a.amount_minor from pos_order_adjustments a join pos_orders o on o.id = a.order_id where o.connection_id = ${ctxA.id} and a.event_key = 'ret:707'`),
+    });
+    const expected = { o1: 120000n, o2: 80000n, links: ["608"], ret: [{ order_external_id: "608", amount_minor: -40000n }] };
+    expect(await state()).toEqual(expected);
+    // a read that does not carry the related field keeps the stored link
+    await apply(ctxA, { id: "707", shop_id: SHOP_A, status: 1, updated_at: "2026-12-07T03:00:00" } as unknown as RawOrder, D(7), "list");
+    expect(await state()).toEqual(expected);
+  });
+
+  it("a partial return with no return order linked is pending reconciliation until the return arrives", async () => {
+    const h = [{ status: 16, updated_at: "2026-12-04T03:00:00" }, { status: 15, updated_at: "2026-12-05T03:00:00" }];
+    await apply(ctxA, order({ id: "609", cod: 1200, total_price: 1200, status: 15, updated_at: "2026-12-05T03:00:00", status_history: h }), D(5));
+    let [o] = await orderRow("609");
+    expect([o.stage, o.collected_minor, o.retained_minor, isKept(keptInput(o))]).toEqual(["partial_return", 120000n, null, false]);
+    await apply(ctxA, order({ id: "709", total_price: 400, order_returned_ids: ["609"], status: 0 }), D(6));
+    [o] = await orderRow("609");
+    expect([o.retained_minor, isKept(keptInput(o))]).toEqual([80000n, true]);
   });
 
   it("a newer hint during a read keeps the order dirty", async () => {
@@ -353,6 +454,77 @@ describe("sales attribution: the order ledger", () => {
     expect(await db()`select distinct brand_id from pos_order_status_events where order_id = ${o.id}`).toEqual([{ brand_id: ids.brands.shop }]);
     // without rules the connection's brand is the order's, and it is ok
     expect((await orderRow("42"))[0]).toMatchObject({ brand_id: brand, brand_state: "ok" });
+  });
+
+  it("an order moved to another brand by a rule takes every row of its own along", async () => {
+    const P = "300000000000005";
+    await apply(ctxMove, order({ id: "620", shop_id: SHOP_MOVE, cod: 1200, total_price: 1200, status: 16 }), D(4));
+    await apply(ctxMove, order({ id: "720", shop_id: SHOP_MOVE, total_price: 400, partner_fee: 30, ad_id: AD_A, page_id: P, order_returned_ids: ["620"], status: 1, updated_at: "2026-12-05T03:00:00" }), D(5));
+    const [o] = await orderRow("720", ctxMove);
+    expect(o.brand_id).toBe(brand);
+    await sys(async (tx) => {
+      await tx`insert into pos_order_matches (order_id, brand_id, level, state, rule_version) values (${o.id}, ${brand}, 'none', 'not_a_purchase', 1)`;
+      await tx`insert into pos_order_xref (order_id, brand_id, source, external_id) values (${o.id}, ${brand}, 'crm', 'X-720')`;
+      await markDirty(tx, { id: ctxMove.id, brandId: brand }, "720", "hint", D(5));
+      await tx`insert into pos_brand_rules (brand_id, connection_id, match_field, match_value, target_brand_id) values (${brand}, ${ctxMove.id}, 'page_id', ${P}, ${ids.brands.shop})`;
+    });
+    await apply(ctxMove, order({ id: "720", shop_id: SHOP_MOVE, total_price: 400, partner_fee: 30, ad_id: AD_A, page_id: P, order_returned_ids: ["620"], status: 2, updated_at: "2026-12-06T03:00:00" }), D(6));
+    expect((await orderRow("720", ctxMove))[0]).toMatchObject({ brand_id: ids.brands.shop, brand_state: "ok" });
+    for (const t of ["pos_order_status_events", "pos_order_adjustments", "pos_order_links", "pos_order_evidence", "pos_order_matches", "pos_order_xref"]) {
+      const rows = await db().unsafe(`select distinct brand_id from ${t} where order_id = $1`, [o.id]);
+      expect([t, rows]).toEqual([t, [{ brand_id: ids.brands.shop }]]);
+    }
+    expect(await db()`select brand_id from pos_order_refresh where connection_id = ${ctxMove.id} and order_external_id = '720'`).toEqual([{ brand_id: ids.brands.shop }]);
+  });
+
+  it("a crosswalk row that would clash in the new brand stays where it is, counted, and the apply goes on", async () => {
+    const P = "300000000000006";
+    await apply(ctxMove, order({ id: "621", shop_id: SHOP_MOVE, status: 1, updated_at: "2026-12-05T03:00:00" }), D(5));
+    const [o] = await orderRow("621", ctxMove);
+    const [other] = await orderRow("42", ctxB);
+    await sys(async (tx) => {
+      await tx`insert into pos_order_xref (order_id, brand_id, source, external_id) values (${o.id}, ${brand}, 'crm', 'X-CLASH'), (${o.id}, ${brand}, 'webcake', 'X-621')`;
+      await tx`insert into pos_order_xref (order_id, brand_id, source, external_id) values (${other.id}, ${ids.brands.shop}, 'crm', 'X-CLASH')`;
+      await tx`insert into pos_brand_rules (brand_id, connection_id, match_field, match_value, target_brand_id) values (${brand}, ${ctxMove.id}, 'page_id', ${P}, ${ids.brands.shop})`;
+    });
+    expect(await sys((tx) => xrefBrandClashes(tx, ctxMove.id))).toBe(0);
+    // the page id only arrives on a later read (evidence fills where the row has none), and moves the order
+    expect(await apply(ctxMove, order({ id: "621", shop_id: SHOP_MOVE, page_id: P, status: 3, updated_at: "2026-12-07T03:00:00" }), D(7))).toMatchObject({ outcome: "updated" });
+    expect((await orderRow("621", ctxMove))[0].brand_id).toBe(ids.brands.shop);
+    expect(await db()`select source, external_id, brand_id from pos_order_xref where order_id = ${o.id} order by source`).toEqual([
+      { source: "crm", external_id: "X-CLASH", brand_id: brand }, { source: "webcake", external_id: "X-621", brand_id: ids.brands.shop },
+    ]);
+    expect(await sys((tx) => xrefBrandClashes(tx, ctxMove.id))).toBe(1);
+  });
+
+  it("a brand rule pointing into another tenant is never followed", async () => {
+    const P = "300000000000008";
+    const foreign = await sys(async (tx) => {
+      const [t] = await tx<{ id: string }[]>`insert into tenants (name) values ('Other tenant (test)') returning id`;
+      const [b] = await tx<{ id: string }[]>`insert into brands (tenant_id, name, slug) values (${t.id}, 'Other brand (test)', 'other-brand-test') returning id`;
+      await tx`insert into pos_brand_rules (brand_id, connection_id, match_field, match_value, target_brand_id) values (${brand}, ${ctxTenant.id}, 'page_id', ${P}, ${b.id})`;
+      return b.id;
+    });
+    await apply(ctxTenant, order({ id: "640", shop_id: SHOP_TENANT, page_id: P, ad_id: AD_A, status: 1 }), NOW);
+    expect((await orderRow("640", ctxTenant))[0]).toMatchObject({ brand_id: brand, brand_state: "needs_brand" });
+    for (const t of ["pos_orders", "pos_order_status_events", "pos_order_evidence", "pos_order_refresh"])
+      expect([t, (await db().unsafe(`select count(*)::int as n from ${t} where brand_id = $1`, [foreign]))[0].n]).toEqual([t, 0]);
+  });
+
+  it("an exchange or a replacement at status 16 is never collected or kept, and a sale that turns into one loses its collection", async () => {
+    expect(ctxKinds.kindRules).toEqual([{ field: "order_type", equals: "exchange", kind: "exchange" }, { field: "order_type", equals: "replacement", kind: "replacement" }]);
+    for (const [id, kind] of [["630", "exchange"], ["631", "replacement"]]) {
+      await apply(ctxKinds, order({ id, shop_id: SHOP_KINDS, order_type: kind, cod: 1200, total_price: 1200, status: 16 }), NOW);
+      const [o] = await orderRow(id, ctxKinds);
+      expect([o.order_kind, o.stage, o.collected_minor, o.retained_minor, isKept(keptInput(o))]).toEqual([kind, "collected", null, null, false]);
+      expect(await adjustments(id, ctxKinds)).toEqual([]);
+    }
+    await apply(ctxKinds, order({ id: "632", shop_id: SHOP_KINDS, cod: 1200, total_price: 1200, status: 16, updated_at: "2026-12-03T03:00:00" }), D(3));
+    expect((await orderRow("632", ctxKinds))[0].collected_minor).toBe(120000n);
+    await apply(ctxKinds, order({ id: "632", shop_id: SHOP_KINDS, order_type: "exchange", cod: 1200, total_price: 1200, status: 16, updated_at: "2026-12-04T03:00:00" }), D(4));
+    const [o] = await orderRow("632", ctxKinds);
+    expect([o.order_kind, o.collected_minor, o.retained_minor, o.collection_basis]).toEqual(["exchange", null, null, "none"]);
+    expect(await adjustments("632", ctxKinds)).toEqual([]);
   });
 
   it("routes", () => {

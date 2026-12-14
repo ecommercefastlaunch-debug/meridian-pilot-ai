@@ -9,14 +9,15 @@ import type { Stage } from "@/pos/status";
 export const RETAINED_KINDS: ReadonlySet<string> = new Set(["refund", "partial_refund", "return_value"]);
 
 /**
- * Collected merchandise plus the refund, partial_refund and return_value adjustments (each negative). Null when nothing is
- * collected, or when the collected amount could not be read: "collected, amount pending" is never zero.
+ * Collected merchandise plus the refund, partial_refund and return_value adjustments (each negative), never below zero: a
+ * full refund removes the purchase, and shipping refunded with it is not merchandise. Null when nothing is collected, or
+ * when the collected amount could not be read: "collected, amount pending" is never zero.
  */
 export function retainedMinor(collectedMinor: bigint | null, adjustments: Array<{ kind: string; amountMinor: bigint }>): bigint | null {
   if (collectedMinor === null) return null;
   let v = collectedMinor;
   for (const a of adjustments) if (RETAINED_KINDS.has(a.kind)) v += a.amountMinor;
-  return v;
+  return v < 0n ? 0n : v;
 }
 
 /** Stages in which a collected sale still counts: delivered only for a prepaid order (COD is collected at 16, not 3). */

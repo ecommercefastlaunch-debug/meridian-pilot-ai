@@ -48,6 +48,7 @@ export type DirtyReason = "hint" | "partial" | "ambiguous" | "unresolved" | "lat
 interface OrderRow {
   id: string;
   brand_id: string;
+  connection_id: string;
   order_external_id: string;
   display_ref: string | null;
   system_ref: string | null;
@@ -95,6 +96,9 @@ async function lockOrder(tx: Db, connectionId: string, orderExternalId: string):
   await tx`select pg_advisory_xact_lock(hashtextextended(${connectionId}::text || ':' || ${orderExternalId}::text, 0))`;
 }
 
+/** Whether a snapshot carries a field. An explicit null reads like an omitted field: it never erases a known value. */
+const has = (raw: RawOrder, f: string) => raw[f] !== undefined && raw[f] !== null;
+
 /** Order of two provider times; a missing or unreadable time is older than any time, so it can never claim to be newer. */
 function compareTimes(a: Date | null, b: Date | null): number {
   const x = a?.getTime() ?? Number.NEGATIVE_INFINITY;
@@ -135,22 +139,38 @@ function mergedEvidence(cur: OrderRow | undefined, e: Evidence): Evidence {
 
 /** Which brand the order belongs to: the connection's, unless the shop sells for several brands and a rule says otherwise. */
 async function brandOf(tx: Db, conn: ConnectionCtx, ev: Evidence, snapshotTags: string[]): Promise<{ brandId: string; brandState: "ok" | "needs_brand" }> {
-  const rules = await tx<{ match_field: string; match_value: string; target_brand_id: string }[]>`
-    select match_field, match_value, target_brand_id from pos_brand_rules where connection_id = ${conn.id} order by created_at, id`;
+  const rules = await tx<{ match_field: string; match_value: string; target_brand_id: string; same_tenant: boolean }[]>`
+    select r.match_field, r.match_value, r.target_brand_id, (b.tenant_id = ${conn.tenantId}::uuid) as same_tenant
+    from pos_brand_rules r join brands b on b.id = r.target_brand_id
+    where r.connection_id = ${conn.id} order by r.created_at, r.id`;
   if (rules.length === 0) return { brandId: conn.brandId, brandState: "ok" };
   const tags = new Set([...ev.tags, ...snapshotTags]);
-  const hit = rules.find((r) => (r.match_field === "page_id" && ev.pageId === r.match_value) || (r.match_field === "tag" && tags.has(r.match_value)));
+  // a rule whose target brand is in another tenant is never followed: nothing is written across tenants
+  const hit = rules.find((r) => r.same_tenant && ((r.match_field === "page_id" && ev.pageId === r.match_value) || (r.match_field === "tag" && tags.has(r.match_value))));
   return hit ? { brandId: hit.target_brand_id, brandState: "ok" } : { brandId: conn.brandId, brandState: "needs_brand" };
 }
 
-/** Every table hanging off an order carries its brand; when the order moves brand, they move with it. */
-async function moveChildrenToBrand(tx: Db, orderId: string, brandId: string): Promise<void> {
+/**
+ * Every table hanging off an order carries its brand; when the order moves brand, they move with it, and so does its
+ * refresh request. A crosswalk row that would clash with one the new brand already holds (unique brand, source, external
+ * id) stays where it is: the apply never aborts on it, and `xrefBrandClashes` counts it for the diagnostic.
+ */
+async function moveChildrenToBrand(tx: Db, connectionId: string, orderExternalId: string, orderId: string, brandId: string): Promise<void> {
   await tx`update pos_order_status_events set brand_id = ${brandId} where order_id = ${orderId} and brand_id <> ${brandId}`;
   await tx`update pos_order_adjustments set brand_id = ${brandId} where order_id = ${orderId} and brand_id <> ${brandId}`;
   await tx`update pos_order_links set brand_id = ${brandId} where order_id = ${orderId} and brand_id <> ${brandId}`;
   await tx`update pos_order_evidence set brand_id = ${brandId} where order_id = ${orderId} and brand_id <> ${brandId}`;
   await tx`update pos_order_matches set brand_id = ${brandId} where order_id = ${orderId} and brand_id <> ${brandId}`;
-  await tx`update pos_order_xref set brand_id = ${brandId} where order_id = ${orderId} and brand_id <> ${brandId}`;
+  await tx`update pos_order_xref x set brand_id = ${brandId} where x.order_id = ${orderId} and x.brand_id <> ${brandId}
+    and not exists (select 1 from pos_order_xref y where y.brand_id = ${brandId} and y.source = x.source and y.external_id = x.external_id)`;
+  await tx`update pos_order_refresh set brand_id = ${brandId} where connection_id = ${connectionId} and order_external_id = ${orderExternalId} and brand_id <> ${brandId}`;
+}
+
+/** Crosswalk rows left on another brand than their order's because the order's brand already held the same reference. */
+export async function xrefBrandClashes(tx: Db, connectionId: string): Promise<number> {
+  const [r] = await tx<{ n: number }[]>`select count(*)::int as n from pos_order_xref x join pos_orders o on o.id = x.order_id
+    where o.connection_id = ${connectionId} and x.brand_id <> o.brand_id`;
+  return r.n;
 }
 
 /** Appends every non-empty evidence value the snapshot carries; returns how many were new. */
@@ -176,7 +196,7 @@ async function writeEvidenceColumns(tx: Db, cur: OrderRow, ev: Evidence, route: 
       ev_source_label = ${ev.sourceLabel}, ev_tags = ${ev.tags.length > 0 ? ev.tags : null}::text[],
       route_key = ${route}, brand_id = ${brand.brandId}, brand_state = ${brand.brandState}
     where id = ${cur.id}`;
-  if (brand.brandId !== cur.brand_id) await moveChildrenToBrand(tx, cur.id, brand.brandId);
+  if (brand.brandId !== cur.brand_id) await moveChildrenToBrand(tx, cur.connection_id, cur.order_external_id, cur.id, brand.brandId);
 }
 
 /** What a re-match depends on: stage, money and evidence. A change here queues `attr_rematch`. */
@@ -213,7 +233,7 @@ function moneyOf(raw: RawOrder, n: NormalizedOrder, cur: OrderRow | undefined, c
   const fill: Record<string, unknown> = {};
   for (const f of [...Object.keys(n.rawAmounts), F.currency]) {
     const stored = cur.raw_amounts[f];
-    if (raw[f] === undefined && typeof stored === "string") fill[f] = stored;
+    if (!has(raw, f) && typeof stored === "string") fill[f] = stored;
   }
   if (Object.keys(fill).length === 0) return n;
   const again = normalizeOrder({ ...raw, ...fill } as RawOrder, conn);
@@ -226,13 +246,13 @@ type EventIn = { code: number; stage: Stage; at: Date; basis: "provider" | "obse
 function statusEvents(raw: RawOrder, n: NormalizedOrder, statusCode: number | null, knownCodes: Set<number>, now: Date): EventIn[] {
   const out: EventIn[] = [];
   const upd = n.sourceUpdatedAt ? n.sourceUpdatedAt.toISOString() : "none";
-  const historyCarried = raw[F.history] !== undefined;
+  const historyCarried = has(raw, F.history);
   if (historyCarried)
     for (const h of n.statusHistory)
       out.push(h.at
         ? { code: h.code, stage: stageOf(h.code), at: h.at, basis: "provider", key: `st:${h.code}:${h.at.toISOString()}` }
         : { code: h.code, stage: stageOf(h.code), at: now, basis: "observed", key: `obs:${h.code}:${upd}` });
-  if (raw[F.status] !== undefined && statusCode !== null && !knownCodes.has(statusCode) && !out.some((e) => e.code === statusCode))
+  if (has(raw, F.status) && statusCode !== null && !knownCodes.has(statusCode) && !out.some((e) => e.code === statusCode))
     out.push({ code: statusCode, stage: stageOf(statusCode), at: now, basis: "observed", key: `obs:${statusCode}:${upd}` });
   return out;
 }
@@ -250,21 +270,40 @@ async function stageTimes(tx: Db, orderId: string): Promise<Record<string, { at:
   return times;
 }
 
-/** Writes retained value (collected plus the signed refund and return adjustments) and the total refunded (positive; null: none). */
+/**
+ * Writes retained value and the total refunded (positive, every `rf:` row; null when none). Retained value is collected
+ * merchandise plus the signed refund and return adjustments, floored at zero, except that it is null ("collected, amount
+ * pending": pending reconciliation, never a guess and never zero) when
+ * - a live return points to this order but its value cannot be put on it: the return points to more than one order, its
+ *   money cannot be read, or it is in another currency; or
+ * - the order is in stage `partial_return` and no live return order points to it (how much came back is not known).
+ */
 async function refreshRetained(tx: Db, orderId: string): Promise<void> {
-  const [o] = await tx<{ collected_minor: bigint | null }[]>`select collected_minor from pos_orders where id = ${orderId}`;
-  const adj = await tx<{ kind: string; amount_minor: bigint }[]>`select kind, amount_minor from pos_order_adjustments where order_id = ${orderId}`;
-  const refunds = adj.filter((a) => a.kind === "refund" || a.kind === "partial_refund");
+  const [o] = await tx<{ collected_minor: bigint | null; stage: Stage; currency: string | null; connection_id: string; order_external_id: string }[]>`
+    select collected_minor, stage, currency, connection_id, order_external_id from pos_orders where id = ${orderId}`;
+  const adj = await tx<{ kind: string; amount_minor: bigint; event_key: string }[]>`select kind, amount_minor, event_key from pos_order_adjustments where order_id = ${orderId}`;
+  const refunds = adj.filter((a) => a.event_key.startsWith("rf:"));
   const refunded = refunds.length === 0 ? null : refunds.reduce((s, a) => s - a.amount_minor, 0n);
-  const retained = retainedMinor(o.collected_minor, adj.map((a) => ({ kind: a.kind, amountMinor: a.amount_minor })));
+  // returns are found by the original's order id within the same connection: an order id is unique only in its own shop
+  const returns = await tx<{ order_kind: string; stage: Stage; money_state: string; merchandise_minor: bigint | null; currency: string | null; links: number }[]>`
+    select r.order_kind, r.stage, r.money_state, r.merchandise_minor, r.currency,
+      (select count(*)::int from pos_order_links l2 where l2.order_id = r.id and l2.kind = 'return_of') as links
+    from pos_order_links l join pos_orders r on r.id = l.order_id
+    where l.kind = 'return_of' and l.related_external_id = ${o.order_external_id} and r.connection_id = ${o.connection_id} and r.id <> ${orderId}`;
+  const live = returns.filter((r) => r.order_kind === "return" && r.stage !== "canceled" && r.stage !== "removed");
+  const unreadable = live.some((r) => r.links !== 1 || r.money_state !== "ok" || r.merchandise_minor === null || r.currency === null || r.currency !== o.currency);
+  const partialUnexplained = o.stage === "partial_return" && live.length === 0;
+  const retained = unreadable || partialUnexplained ? null : retainedMinor(o.collected_minor, adj.map((a) => ({ kind: a.kind, amountMinor: a.amount_minor })));
   await tx`update pos_orders set retained_minor = ${retained}, refunded_minor = ${refunded} where id = ${orderId}`;
 }
 
 /**
- * Keeps the return_value adjustment a return order puts on the order it points to: minus the return's merchandise, key
- * `ret:<return order id>`. Only for a return that points to exactly one order (a value is never split by guess), whose
- * merchandise is readable and in the original's currency, and that is not canceled or deleted; a canceled return gives
- * the value back. Returns the originals whose retained value moved, so their match can be refreshed.
+ * Keeps a return order's links and the return_value adjustment it puts on the order it points to: minus the return's
+ * merchandise, key `ret:<return order id>`. The links follow the latest read that carries the related field (a link it no
+ * longer names is removed); a read without the field keeps them. A value is put on an original only for a live return
+ * that points to exactly one order, whose money is readable and in the original's currency; otherwise no value is
+ * guessed and the original reads as pending reconciliation (`refreshRetained`). A canceled return gives the value back.
+ * With `only`, just that original is settled and no link is changed. Returns the originals whose retained value moved.
  */
 async function syncReturnValue(
   tx: Db,
@@ -277,38 +316,42 @@ async function syncReturnValue(
 ): Promise<string[]> {
   const moved: string[] = [];
   const isReturn = ret.order_kind === "return" && ret.stage !== "canceled" && ret.stage !== "removed" && current.length === 1;
-  for (const ext of [...new Set([...current, ...stored])].sort()) {
-    if (only !== undefined && ext !== only) continue;
-    if (current.includes(ext))
+  if (only === undefined) {
+    const gone = stored.filter((x) => !current.includes(x));
+    if (gone.length) await tx`delete from pos_order_links where order_id = ${ret.id} and kind = 'return_of' and related_external_id = any(${gone}::text[])`;
+    for (const ext of current)
       await tx`insert into pos_order_links (order_id, brand_id, related_external_id, kind)
         values (${ret.id}, ${ret.brand_id}, ${ext}, 'return_of') on conflict (order_id, kind, related_external_id) do nothing`;
+  }
+  for (const ext of [...new Set([...current, ...stored])].sort()) {
+    if (only !== undefined && ext !== only) continue;
     if (ext === ret.order_external_id) continue;
-    const active = isReturn && current.includes(ext);
     // the original is locked like any order being applied; it never waits on a return's lock, so this cannot deadlock
     await lockOrder(tx, conn.id, ext);
     const orig = await readRow(tx, conn.id, ext, true);
     if (!orig) continue; // the link waits with related_order_id null until the original arrives
-    await tx`update pos_order_links set related_order_id = ${orig.id} where order_id = ${ret.id} and kind = 'return_of' and related_external_id = ${ext}`;
+    if (current.includes(ext))
+      await tx`update pos_order_links set related_order_id = ${orig.id} where order_id = ${ret.id} and kind = 'return_of' and related_external_id = ${ext}`;
     const key = `ret:${ret.order_external_id}`;
     const before = await tx<{ amount_minor: bigint }[]>`select amount_minor from pos_order_adjustments where order_id = ${orig.id} and event_key = ${key}`;
     let changed = false;
-    if (active && ret.money_state === "ok" && ret.merchandise_minor !== null && ret.currency !== null && ret.currency === orig.currency) {
-      const amount = -ret.merchandise_minor;
+    const readable = ret.money_state === "ok" && ret.merchandise_minor !== null && ret.currency !== null && ret.currency === orig.currency;
+    if (isReturn && current.includes(ext) && readable) {
+      const amount = -ret.merchandise_minor!;
       if (!before.length || before[0].amount_minor !== amount) {
         await tx`insert into pos_order_adjustments (order_id, brand_id, kind, amount_minor, currency, occurred_at, basis, event_key)
           values (${orig.id}, ${orig.brand_id}, 'return_value', ${amount}, ${ret.currency}, ${ret.placed_at ?? now}, ${ret.placed_at ? "provider" : "observed"}, ${key})
           on conflict (order_id, event_key) do update set amount_minor = excluded.amount_minor, currency = excluded.currency`;
         changed = true;
       }
-    } else if (!active && before.length) {
-      // a return that stopped (canceled, deleted, no longer a return) gives the value back
+    } else if (before.length) {
+      // stopped (canceled, deleted, no longer a return, no longer linked) or no longer readable: no value stays on the original
       await tx`delete from pos_order_adjustments where order_id = ${orig.id} and event_key = ${key}`;
       changed = true;
     }
-    // an active return whose value cannot be read (or is in another currency) leaves the original as it was
-    if (!changed) continue;
     await refreshRetained(tx, orig.id);
-    moved.push(orig.id);
+    const [after] = await tx<{ retained_minor: bigint | null }[]>`select retained_minor from pos_orders where id = ${orig.id}`;
+    if (changed || after.retained_minor !== orig.retained_minor) moved.push(orig.id);
   }
   return moved;
 }
@@ -354,13 +397,17 @@ export async function applyOrderSnapshot(
       if (rematch) await enqueueRematch(tx, { orderId: cur.id, brandId: brand.brandId, tenantId: conn.tenantId }, sha16);
       return { orderId: cur.id, outcome: equalListAfterDetail ? "unchanged" : "stale", dirty: false, rematch };
     }
-    if (cmp === 0 && !(from === "detail" && cur.applied_from === "list")) {
+    // a detail read of the same time decides when the stored row is a list row, or when a read was asked for (an
+    // ambiguous pair, a hint): that is the drain's own re-read, so an ambiguity settles instead of staying dirty forever
+    const asked = from === "detail" && cur.applied_from === "detail"
+      && (await tx`select 1 from pos_order_refresh where connection_id = ${conn.id} and order_external_id = ${n.externalId} and applied_seq < requested_seq`).length > 0;
+    if (cmp === 0 && !(from === "detail" && cur.applied_from === "list") && !asked) {
       await markDirty(tx, { id: conn.id, brandId: cur.brand_id }, n.externalId, "ambiguous", now);
       return { orderId: cur.id, outcome: "ambiguous", dirty: true, rematch: false };
     }
   }
 
-  const carried = (f: string) => raw[f] !== undefined;
+  const carried = (f: string) => has(raw, f);
   const m = moneyOf(raw, n, cur, conn);
   const statusCode = !cur || carried(F.status) ? n.statusCode : cur.status_code;
   const removed = !cur || carried(F.removed) ? n.removed : cur.removed;
@@ -380,7 +427,7 @@ export async function applyOrderSnapshot(
       values (${brand.brandId}, ${conn.id}, ${n.externalId}, ${now}) returning id`;
     orderId = ins.id;
   } else orderId = cur.id;
-  const base: OrderRow = cur ?? ({ id: orderId, brand_id: brand.brandId, order_external_id: n.externalId } as OrderRow);
+  const base: OrderRow = cur ?? ({ id: orderId, brand_id: brand.brandId, connection_id: conn.id, order_external_id: n.externalId } as OrderRow);
 
   await tx`update pos_orders set
       display_ref = ${keep(F.display, n.displayRef, cur?.display_ref)}, system_ref = ${keep(F.system, n.systemRef, cur?.system_ref)},
@@ -407,7 +454,11 @@ export async function applyOrderSnapshot(
 
   // collected: COD (or a deposit) once 16 is reached; prepaid once delivered or collected; never for a return, exchange or
   // replacement. 16 with an unknown payment kind or unreadable money is "collected, amount pending": no amount, never zero.
-  const existingCollection = (await tx<{ id: string; event_key: string; amount_minor: bigint; basis: string }[]>`
+  // The row's collected amount is always what one clean read of this snapshot gives. A recorded collection row is kept
+  // (one per order, dated by the stage its own key names) unless the order stops being a sale: then it is removed, so no
+  // reader can count it.
+  if (kind !== "sale") await tx`delete from pos_order_adjustments where order_id = ${orderId} and kind = 'collection'`;
+  const existingCollection = kind !== "sale" ? undefined : (await tx<{ id: string; event_key: string; amount_minor: bigint; basis: string }[]>`
     select id, event_key, amount_minor, basis from pos_order_adjustments where order_id = ${orderId} and kind = 'collection'`)[0];
   const deliveredOrCollected = [times.delivered, times.collected].filter((t) => t !== undefined).sort((x, y) => x.at.getTime() - y.at.getTime())[0];
   const collectEvent = kind !== "sale" ? undefined
@@ -415,27 +466,26 @@ export async function applyOrderSnapshot(
     : m.paymentKind === "prepaid" ? deliveredOrCollected
     : undefined;
   const pending = kind === "sale" && !collectEvent && times.collected !== undefined && m.paymentKind === "unknown";
-  const collected = collectEvent !== undefined || (kind === "sale" && existingCollection !== undefined);
-  const collectedMinor = collected && m.moneyState === "ok" ? a.merchandise : null;
-  if (collected && collectedMinor !== null && m.currency !== null) {
-    // a recorded collection keeps being dated by the stage its own key names, whatever the payment kind reads now
-    const recordedCode = existingCollection ? Number(existingCollection.event_key.split(":")[1]) : null;
-    const ev16 = collectEvent ?? (recordedCode !== null && Number.isSafeInteger(recordedCode) ? times[stageOf(recordedCode)] : undefined);
-    const key = ev16 ? `col:${ev16.code}:${ev16.basis === "provider" ? ev16.at.toISOString() : "obs"}` : existingCollection!.event_key;
-    if (!existingCollection) {
+  const collectedMinor = collectEvent && m.moneyState === "ok" ? a.merchandise : null;
+  const recordedCode = existingCollection ? Number(existingCollection.event_key.split(":")[1]) : null;
+  const dating = collectEvent ?? (recordedCode !== null && Number.isSafeInteger(recordedCode) ? times[stageOf(recordedCode)] : undefined);
+  const colKey = dating ? `col:${dating.code}:${dating.basis === "provider" ? dating.at.toISOString() : "obs"}` : null;
+  if (!existingCollection) {
+    if (collectEvent && collectedMinor !== null && m.currency !== null)
       await tx`insert into pos_order_adjustments (order_id, brand_id, kind, amount_minor, currency, occurred_at, basis, event_key)
-        values (${orderId}, ${brand.brandId}, 'collection', ${collectedMinor}, ${m.currency}, ${ev16!.at}, ${ev16!.basis}, ${key})
+        values (${orderId}, ${brand.brandId}, 'collection', ${collectedMinor}, ${m.currency}, ${collectEvent.at}, ${collectEvent.basis}, ${colKey!})
         on conflict (order_id, event_key) do nothing`;
-    } else {
-      // one collection per order: a corrected amount, or the provider's own time replacing the observed one
-      if (existingCollection.amount_minor !== collectedMinor)
-        await tx`update pos_order_adjustments set amount_minor = ${collectedMinor}, currency = ${m.currency} where id = ${existingCollection.id}`;
-      if (ev16 && existingCollection.basis === "observed" && ev16.basis === "provider")
-        await tx`update pos_order_adjustments set event_key = ${key}, occurred_at = ${ev16.at}, basis = 'provider' where id = ${existingCollection.id}`;
-    }
+  } else {
+    // one collection per order: a corrected amount, or the provider's own time replacing the observed one
+    if (collectedMinor !== null && m.currency !== null && existingCollection.amount_minor !== collectedMinor)
+      await tx`update pos_order_adjustments set amount_minor = ${collectedMinor}, currency = ${m.currency} where id = ${existingCollection.id}`;
+    if (dating && colKey && existingCollection.basis === "observed" && dating.basis === "provider")
+      await tx`update pos_order_adjustments set event_key = ${colKey}, occurred_at = ${dating.at}, basis = 'provider' where id = ${existingCollection.id}`;
   }
 
-  // refunds, each once by its provider id: `refund` when it takes what is kept to zero or below, else `partial_refund`
+  // refunds, each once by its provider id: `refund` when it takes what is kept to zero, else `partial_refund`. A refund
+  // lowers retained value by at most what is still kept (collected merchandise less earlier refunds and returns); the rest
+  // of it (the shipping refunded with it) is its own `shipping_deduction` row, key `rf:<id>:excess`, never in retained value.
   if (carried(conn.refundField) && m.moneyState === "ok" && m.currency !== null && m.refunds.length > 0) {
     const adj = await tx<{ kind: string; amount_minor: bigint; event_key: string }[]>`select kind, amount_minor, event_key from pos_order_adjustments where order_id = ${orderId}`;
     const keys = new Set(adj.map((x) => x.event_key));
@@ -444,11 +494,19 @@ export async function applyOrderSnapshot(
     for (const r of m.refunds) {
       const key = `rf:${r.id}`;
       if (keys.has(key)) continue;
-      const after = running === null ? null : running - r.amount;
+      const part = running === null || r.amount <= running ? r.amount : running;
+      const excess = r.amount - part;
+      const after = running === null ? null : running - part;
       const refundKind = after === null || after <= 0n ? "refund" : "partial_refund";
+      const at = r.at ?? now;
+      const basis = r.at ? "provider" : "observed";
       await tx`insert into pos_order_adjustments (order_id, brand_id, kind, amount_minor, currency, occurred_at, basis, event_key)
-        values (${orderId}, ${brand.brandId}, ${refundKind}, ${-r.amount}, ${m.currency}, ${r.at ?? now}, ${r.at ? "provider" : "observed"}, ${key})
+        values (${orderId}, ${brand.brandId}, ${refundKind}, ${-part}, ${m.currency}, ${at}, ${basis}, ${key})
         on conflict (order_id, event_key) do nothing`;
+      if (excess > 0n)
+        await tx`insert into pos_order_adjustments (order_id, brand_id, kind, amount_minor, currency, occurred_at, basis, event_key)
+          values (${orderId}, ${brand.brandId}, 'shipping_deduction', ${-excess}, ${m.currency}, ${at}, ${basis}, ${`${key}:excess`})
+          on conflict (order_id, event_key) do nothing`;
       keys.add(key);
       running = after;
     }
@@ -468,7 +526,7 @@ export async function applyOrderSnapshot(
 
   const stageCol = (s: keyof typeof STAGE_TIME_COLUMNS) => times[s] ?? null;
   await tx`update pos_orders set
-      collected_minor = ${collectedMinor}, collection_basis = ${collected || pending ? "status" : "none"},
+      collected_minor = ${collectedMinor}, collection_basis = ${collectEvent || pending ? "status" : "none"},
       confirmed_at = ${stageCol("confirmed")?.at ?? null}, confirmed_at_basis = ${stageCol("confirmed")?.basis ?? null},
       shipped_at = ${stageCol("shipped")?.at ?? null}, shipped_at_basis = ${stageCol("shipped")?.basis ?? null},
       delivered_at = ${stageCol("delivered")?.at ?? null}, delivered_at_basis = ${stageCol("delivered")?.basis ?? null},
@@ -484,7 +542,8 @@ export async function applyOrderSnapshot(
   const self = (await readRow(tx, conn.id, n.externalId))!;
   const originalsMoved = current.length + stored.length > 0 ? await syncReturnValue(tx, conn, self, current, stored, now) : [];
   // this order as an original: returns that arrived before it. Only this order's own link is settled here, under the lock
-  // already held, so two originals of one return never wait on each other.
+  // already held, so two originals of one return never wait on each other. The lookup is scoped by connection: a return
+  // in another shop that names the same order number is not this order's return.
   const waiting = await tx<{ order_external_id: string }[]>`
     select distinct r.order_external_id from pos_order_links l join pos_orders r on r.id = l.order_id
     where r.connection_id = ${conn.id} and l.related_external_id = ${n.externalId} and l.kind = 'return_of' and l.order_id <> ${orderId}
