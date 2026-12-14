@@ -474,7 +474,11 @@ export interface MetaAdapter {
   listCreatives(adAccountId: string, cursor: string | null): Promise<HistoryPage<CreativeInfo>>;
   listAdImages(adAccountId: string, cursor: string | null): Promise<HistoryPage<MediaImage>>;
   listAdVideos(adAccountId: string, cursor: string | null): Promise<HistoryPage<MediaVideo>>;
-  /** Promotable posts of a Page, dark (ad-created) posts included. Needs pages_read_engagement; throws a permission error without it. */
+  /**
+   * A Page's posts for the library: its published posts (published_posts), then the posts made for ads (ads_posts: dark
+   * and ad-created posts), as one listing. Needs pages_read_engagement; throws a permission error without it. A refusal of
+   * ads_posts (no campaign management, or Meta's #100) ends the listing with `attention` and the published posts kept.
+   */
   listPagePosts(pageId: string, cursor: string | null): Promise<HistoryPage<PagePost>>;
   /** One post, to validate reuse right before it is used. */
   getPost(pageId: string, postId: string): Promise<PagePost | PostGone>;

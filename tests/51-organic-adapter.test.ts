@@ -170,6 +170,7 @@ describe("organic reads (live adapter, injected fetch)", () => {
     const ig = await g.listInstagramMedia("1784", "1000", null);
     expect(ig.items[0].publishedAt).toBeNull();
     expect((await g.listPagePosts("1000", null)).items[0].createdTime).toBeNull(); // the Page posts listing's mapping too
+    expect((await g.listPagePosts("1000", pagePostsCursor("ads_posts", null))).items[0].createdTime).toBeNull(); // and its ads_posts edge's
     // the whole page stores: the bad item with no time, so it is never ranked by age
     const [conn] = await db()<{ id: string }[]>`select id from meta_connections limit 1`;
     const src = await sys((tx) => ensureOrganicSource(tx, brand, { platform: "facebook", ownerId: "1000", pageId: "1000", connectionId: conn.id }));

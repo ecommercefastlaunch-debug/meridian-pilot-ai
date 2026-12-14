@@ -283,7 +283,7 @@ export async function refreshCandidates(db: Db, brandId: string, s?: AutopilotSe
     const records = await organicRecords(db, brandId, await appNow(db));
     const byPost = new Map(records.map((r) => [r.postId, r]));
     const peersOf = peerGroups(records);
-    // each Page's organic source: a post the organic listing has not stored (a dark or promotable-only post) follows its Page's access
+    // each Page's organic source: a post the organic listing has not stored (a dark post, listed only among the posts made for ads) follows its Page's access
     const pageAccess = new Map((await db<{ owner_meta_id: string; access: string }[]>`
       select owner_meta_id, access from organic_sources where brand_id = ${brandId} and platform = 'facebook'`).map((r) => [r.owner_meta_id, r.access]));
     const posts = await db<{ asset_id: string; post_id: string; message: string | null; cta_link: string | null; page_id: string | null; published: boolean; created: Date | null; purchases: number; spend: bigint | null }[]>`
@@ -318,7 +318,7 @@ export async function refreshCandidates(db: Db, brandId: string, s?: AutopilotSe
         if (n > 0) { rank -= 25; reasons.push("Same opening line as a higher-ranked creative"); }
       }
       // the organic sentence stays apart from the paid one above
-      // the exploration route is only for content KNOWN to be published with no ranking yet: a dark or promotable-only post
+      // the exploration route is only for content KNOWN to be published with no ranking yet: a dark post
       // (made inside an ad, never on the Page), or one whose published state Meta did not say, carries no organic standing
       // and competes by rank alone
       const rec = byPost.get(p.post_id) ?? null;

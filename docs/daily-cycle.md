@@ -855,8 +855,9 @@ summary; the full list, with each Graph contract and what goes wrong if the assu
    `promotable_posts` no longer exists. Not verified: the fields both edges accept (in particular
    `is_eligible_for_promotion`, `promotable_id`, `call_to_action` and the `attachments{media_type,target{id}}`
    expansion), that `ads_posts` pages with cursors, that Meta accepts `exclude_dynamic_ads=true` on `ads_posts`, which error Meta gives on `ads_posts` without `pages_manage_ads`
-   and `ads_management` (only a permission error ends the listing with "Posts made inside ads are not listed: Meta
-   needs campaign management allowed for that."; another error fails the posts import and says so), and Meta's note
+   and `ads_management` (a permission error ends the listing with "Posts made inside ads are not listed: Meta
+   needs campaign management allowed for that.", Meta's #100 with "Posts made inside ads are not listed: Meta did
+   not accept the request for them."; another error fails the posts import and says so), and Meta's note
    that `published_posts` returns about 600 ranked posts a year (older published posts may not be listed).
 2. Instagram media (`{ig-user}/media`, `{ig-media}`): the field set, its paging, and that both listings come
    newest first. If not newest first, a regular refresh may read one extra page; the weekly pass reads all.
