@@ -131,6 +131,28 @@ Same names in Vercel and the worker's env file; different values per environment
 
 Live spend is never enabled by installing: a new brand starts in Observe, staging cannot activate, and production needs your approval (or a standing authorization you create) for every test.
 
+## Release 0014 to 0017: the daily cycle records and screens
+
+Four migrations, applied in this order: `0014_finish_core.sql`, `0015_candidate_calendar.sql`,
+`0016_organic_inventory.sql`, `0017_account_activity.sql`. `npm run db:migrate` applies whichever are missing,
+in order. Part 3 (decision records, the owner's numbers and the screens) adds no migration of its own.
+
+1. Take a restore point (point-in-time recovery or `pg_dump`).
+2. `DATABASE_URL=... npm run db:migrate`.
+3. Deploy the web app and the Mac worker together, from the same commit: promote the deployment in Vercel and
+   run `bash scripts/mac-worker/install.sh <environment>` on the Mac right after. Both send changes to Meta
+   through the journal of Ads Pilot's own changes and read the new tables, so the two must not run different
+   builds. Without 0017, pauses still go through, but every other write to Meta is refused with "the
+   own-writes journal is not installed: apply migration 0017".
+
+**Rollback:** roll back the web app and the worker together first (the previous deployment and the previous
+commit). To remove the schema too, run the rollbacks newest first: `migrations/rollback/0017_down.sql`, then
+`0016_down.sql`, then `0015_down.sql`, then `0014_down.sql`. `0017`, `0016` and `0015` each refuse, and
+change nothing, while history they would remove exists (an outside edit that held something, Instagram tests,
+plan actions with a candidate key or calendar). `0014_down.sql` does not refuse; it removes the increase
+records. Each file runs once: `0014_down.sql` cannot run twice (its first step reads columns it removes, so a
+second run stops with an error and changes nothing). Details: [daily cycle, section 7](daily-cycle.md#7-rollback).
+
 ## Monitoring
 
 - **Health:** `/api/healthz` (web, checks the database) and the worker's `/healthz` (database plus a loop heartbeat, and the commit it runs as `version`; `install.sh` waits for the old worker to exit and only reports success when the new commit answers). Point an uptime monitor at both.

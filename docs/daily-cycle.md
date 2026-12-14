@@ -514,6 +514,139 @@ running after its test window. Without a last day, no promotion is offered. Winn
 the authorization they were promoted under: saving a new authorization does not restart them, and the plan
 shows each one as ended.
 
+### Decision records
+
+Every decision the cycle makes leaves a record, whether it ran or not. Records are kept in
+`autopilot_decisions` under these keys (`src/cycle/records.ts`):
+
+| Key | Written when |
+| --- | --- |
+| `cycle:<action id>` | A change ran, or a later read-back settled an unconfirmed change as run |
+| `cycle-not:<action id>` | An action did not run: you disapproved it, the 6 PM re-check removed it, or the 10 PM run skipped, cancelled, expired or failed it |
+| `cycle-hold:<account>:<date>:<target>` | Noon held something (the target is the ad set, test or candidate) |
+| `cycle-omit:<account>:<date>:<move id>` | An allowed move the plan did not choose, or chose and then refused |
+| `cycle-omit:<account>:<date>:refused:<hash>` | Duet sent an id that was not an allowed move (only a hash is kept, never the text) |
+| `cycle-test:<test id>:<judged or retired>` | A test was judged, or retired (paused on Meta, its creative marked tested) |
+| `cycle-day:<account>:<date>` | No plan was made that day: "No plan was made: the noon call did not arrive", or "Automation was switched on after noon, so no plan was due" |
+
+A record is never an action. Nothing reads a record to decide what runs, so a hold, an omitted move or a
+refused id can never be submitted, approved, sent, or have money reserved for it. Records are written inside
+the routines Duet already calls (noon, 6 PM, each refresh, 10 PM, 11 PM, 8 AM). If one cannot be saved, the
+routine carries on with the same result and an alert says "A decision record was not saved".
+
+A record of an action that did not run keeps your choice: approved or disapproved, in the app or in the
+chat, and when. If nobody chose, it says so: on Campaigns that reads "No one disapproved it before the review
+closed". A record never keeps a person's name.
+
+Where you see them: **Held today** on Autopilot, the **Evidence** section on each campaign's page ("See
+evidence" under the campaign's line on Campaigns), and the chat ("Why was … held today?"). Holds, moves that
+were not chosen or did not run, and the cost per purchase limit are shown to owners only. A member sees what
+ran and what will run. The Evidence section shows a campaign's last 10 records.
+
+### Edits made outside Ads Pilot
+
+Four times a day, each refresh reads Meta's account activity log for every managed account. Ads Pilot also
+keeps a journal of every change it sends to Meta itself. An entry in Meta's log that no journal row explains is
+an edit made outside Ads Pilot. The matching rules, the permissions and what Meta's log does not promise are
+in [Meta capabilities, "Account activity log"](meta-capabilities.md#account-activity-log).
+
+An outside edit to a budget, a status or a schedule on a managed campaign, ad set or ad does the same as a
+change found by comparing two snapshots:
+
+- The object is left alone for 7 days from the edit (never shortened), with the note "Edited outside Ads
+  Pilot; left alone for 7 days". At noon that ad set is held with "You changed this ad set yourself on Dec 7.
+  Ads Pilot leaves it alone until Dec 14.". When the change was found by comparing snapshots, the time is when
+  the refresh noticed it: "You changed this ad set yourself (noticed on Dec 7). Ads Pilot leaves it alone
+  until Dec 14.".
+- An increase being measured on that ad set (or on its campaign, when the campaign owns the budget) is held
+  without figures, for example "Its budget was changed outside Ads Pilot on Dec 7, so this increase is not
+  measured". A pause or turn-on reads "It was paused or turned on outside Ads Pilot on …", a schedule change
+  "Its schedule was changed outside Ads Pilot on …".
+- The alert: "This was changed outside Ads Pilot. Ads Pilot leaves it alone for 7 days and does not measure
+  increases made before the change." with "Nothing to do if the change was yours."
+- An entry is acted on only once it is 30 minutes old, because the last 24 hours are matched again on every
+  read and a younger match may still change.
+
+How an increase's review checked for outside edits depends on the account's log over the review days:
+
+- **Complete** (the log was read to the end): the result is judged and labelled "Edits checked by the
+  activity log".
+- **Incomplete** (a read failed, was throttled or stopped part-way, or left a gap): the review waits. If the
+  gap is still there when its time runs out, the record expires with "Edits outside Ads Pilot could not be
+  checked for Dec 9, Dec 10".
+- **Not available** (Meta refused the log, it was never read, or the days are before the journal started):
+  judged as before and labelled "Edits checked by snapshots only". Connections says "Activity log: off." with
+  the reason.
+
+Edits made before Ads Pilot started recording its own changes for an account cannot be told apart from its
+own. They are never treated as someone else's. A pause is never stopped by the journal: if its journal row
+cannot be written, the pause is still sent.
+
+### The owner's numbers
+
+One reader (`src/cycle/numbers.ts`) gives every figure the owner sees: Home, Autopilot, the chat and the
+morning summary all read it, so they cannot disagree. It reads stored rows only and decides nothing.
+
+There are two profit lines, and they are never mixed:
+
+- **"Est. profit after ads, <dates>"**: purchases times the offer's contribution per order, minus ad spend,
+  with the note "Estimate. Not verified profit.". When the offer's costs are not entered as real it reads
+  "Profit unverified: enter this offer's real costs" (on Home, a link to Setup), or "Profit unverified: no
+  offer is chosen for these ads".
+- **"Verified net profit, <from> to <to>"**: order revenue minus refunds, payment fees, cost per sale and ad
+  spend, from your signed order import. It is shown once per currency for the whole brand, never per account
+  or campaign, to owners only. It covers final days only: a day counts once its ad spend is final, so the
+  title names the days it covers and a second line names the rest ("Dec 12 to Dec 15 are not final yet"). An
+  order imported twice is counted once, and a refund is subtracted. When a figure
+  cannot be given, the line names the first thing missing and where to enter it: "Needs your order records",
+  "Needs healthy payment tracking", "Needs costs for <offer>: tick "These costs are real (any may be zero)"
+  under "What an order is worth" in Autopilot's Setup", "Needs costs for <offer>: enter its payment fees and
+  cost per sale in Settings, "Costs and margin"", "Needs complete ad spend for <days>", "Needs accounts in one
+  time zone", "Some order records have no currency", or "Not shown for accounts with more than one offer".
+
+The cooldown noon applies is the longer of **Between increases** and the brand policy's **Cooldown between
+changes**, which the 10 PM run enforces. A promotion inside the cooldown is held at noon, so the plan never
+offers one the 10 PM run would refuse: "Its budget changed 20 h ago; the next change waits for the 24-hour
+cooldown (Between increases: 24 h; Cooldown between changes: 24 h).".
+
+### The screens
+
+- **Home** opens with one block per account ("Account total (prospecting and retargeting)"): spend,
+  purchases, cost per purchase and ROAS; for owners the estimate, **Last change** and **Room left today**;
+  then verified net profit; then one button ("See today's plan", "Review today's plan" or "See what ran").
+- **Autopilot** opens with the strip: "Tonight: +PHP 600/day in 3 actions · you can veto until 10:00 PM ·
+  PHP 450/day held", with the time left counted beside it. Before review it says "plan made, review opens at
+  8:00 PM". A draft not yet published between 8 and 10 PM says "Tonight: Not published for review yet. If it
+  is published before 10:00 PM it gets its full two-hour review and then runs." When nothing will run it says
+  "Tonight: nothing runs" with the reason, and each waiting action's chip reads "Does not run tonight". After
+  the run it says what ran and what did not. Disapproving an action takes it out of the strip's amount and
+  count at once. **Held today** lists the holds in four groups: "Does not pass the profit
+  rule", "Not enough data yet", "No room" and "Not allowed", each with its stored reason.
+- An unconfirmed change reads "Not confirmed". It is never sent again. The next refresh reads it back from
+  Meta; once Meta shows the change it reads "Ran", its alert is closed and its record is written.
+- **Campaigns**: under each managed campaign, "Last increase" and one line, for example "Morning routine ·
+  Raised PHP 1,000/day → PHP 1,200/day on Dec 6 · +PHP 1,000 spend, +2 purchases · cost per extra purchase
+  PHP 500 (limit PHP 400) · Hold · Observed before and after", then "See evidence". An increase that was set
+  back reads "Set back to PHP 1,000/day on Dec 8". One still being measured reads "Still measuring". A
+  campaign Ads Pilot has not raised reads "No budget increase by Ads Pilot yet".
+- **Creatives** opens with **Next to test** (see [Creatives](creative-library-and-launch.md#7-next-to-test)).
+- **The chat** answers from the same reader and names its source line ("Meta, synced …"). A question about
+  tonight's plan shows tonight's card, and "Why was … held today?" shows the held card with the same reasons as Autopilot.
+
+The same verdict reads the same on every screen. A PHP 1,000 increase that brought 2 extra purchases, against
+a PHP 400 limit, reads "cost per extra purchase PHP 500 (limit PHP 400)" and "Hold" on Campaigns, Autopilot,
+the chat, the 11 PM learning and the morning summary (`tests/62-owner-agreement.test.ts`).
+
+### Manual launches
+
+A launch you send yourself (Launch from folder, an existing post or a new audience) is not part of the
+daily cycle, but its money is counted the same way. If Meta's answer to switching it on is lost, the launch may
+be live, so its money stays counted by every limit: the alert says "The money stays counted until Ads Pilot
+has read the ad's state again.". The next refresh reads it back. If it is live, the alert then says "The
+launch was read back live; it is now counted as a running ad.". If Ads Pilot cannot tell which part reached
+Meta, it says "Ads Pilot cannot tell what part of this launch reached Meta. Check Ads Manager, pause or
+remove what the launch left there, then press Refresh now."
+
 ## 6. Emergency stop
 
 | You want | Do this | What happens |
@@ -528,10 +661,19 @@ shows each one as ended.
 ## 7. Rollback
 
 1. Turn the cycle off (**Pause the daily cycle**) and pause the Duet routines.
-2. Redeploy the previous build in Vercel (Deployments, the previous production deployment, Promote). Then
-   save each account's authorization again in Setup, so the previous build's limits are written fresh.
+2. Redeploy the previous build in Vercel (Deployments, the previous production deployment, Promote), and put
+   the Mac worker back on the same previous commit (`bash scripts/mac-worker/install.sh <environment>`): the web
+   app and the worker always run the same build. Then save each account's authorization again in Setup, so the
+   previous build's limits are written fresh.
 3. Then, only if you also want the tables gone, run the rollbacks against the database, newest first:
-   `migrations/rollback/0016_down.sql`, then `0015_down.sql`, then `0014_down.sql`, then `0013_down.sql`.
+   `migrations/rollback/0017_down.sql`, then `0016_down.sql`, then `0015_down.sql`, then `0014_down.sql`,
+   then `0013_down.sql`.
+   - `0017_down.sql` removes the account activity log (entries and each account's state), the journal of
+     Ads Pilot's own writes and the review's edits label. It refuses, and changes nothing, once an outside edit
+     has held something ("Edits outside Ads Pilot already held increases; this rollback would lose that
+     history. Keep migration 0017.") or once an increase record says how its edits were checked ("Increase
+     records say how their edits were checked; this rollback would lose that history. Keep migration
+     0017."). Decision records need no rollback: they are rows in the existing decisions table.
    - `0016_down.sql` removes the imported published posts and Instagram media with their organic numbers and
      source states, each candidate's organic standing, and Instagram as a creative source (Instagram
      candidates that never had a test are deleted). It refuses, and changes nothing, while any Instagram
@@ -546,8 +688,9 @@ shows each one as ended.
      lose them. Keep migration 0015.").
 
    Each rollback file runs once: it cannot be run again (its check reads what it removes). To repeat one,
-   apply its migration again first.
-   - `0014_down.sql` removes the increase records, the per-account test and reserve amounts (a brand with
+   apply its migration again first. `0014_down.sql` in particular cannot run twice: its first step reads the
+   columns it removes, so a second run stops with an error and changes nothing.
+   - `0014_down.sql` does not refuse: it removes the increase records, the per-account test and reserve amounts (a brand with
      one active authorization gets its amounts back in its settings first), and the new test states (a
      scheduled or unknown test goes back to launching).
    - `0013_down.sql` deletes the cycle's plans, runs, authorizations, research and guidance history.
@@ -558,7 +701,8 @@ shows each one as ended.
 ## 8. What was checked here, and what depends on you
 
 Checked here on December 12, 2026, again on December 13, 2026 after the core fixes (part 1 of finishing
-Ads Pilot), and again on December 14, 2026 after part 2 (tests from published posts and Instagram, and the
+Ads Pilot), on December 14, 2026 after part 3 (decision records, edits outside Ads Pilot, the owner's numbers
+and the screens), and before that on December 14, 2026 after part 2 (tests from published posts and Instagram, and the
 calendar set in the plan), again on December 14, 2026 after the final fixes to part 2, and once more after its last corrections, with the simulated Meta adapter and the simulated clock. No real Meta account, no
 spend.
 
@@ -575,7 +719,7 @@ spend.
 | A chat budget change during the cutoff waits for the cycle lock (two real database connections), drops nothing already sent, and is made against the new budget | same file | pass |
 | The 6 PM refresh (and the housekeeping it queues) launches nothing | same file | pass |
 | A five-day PHP 300 test with a PHP 1,200 pause point, launched and followed day by day through the connector until its pause: the noon plan offers the pause once it sees PHP 1,200 spent, and the 10 PM run makes it | `tests/41-cycle-day.test.ts` | pass: started December 1, 10:30 PM; about PHP 1,240 to PHP 1,340 spent at the noon of December 5 that offered the pause; about PHP 1,530 to PHP 1,620 spent in all after the 10 PM pause, above both the pause point and the planned PHP 1,500 (the simulator's numbers, which change from run to run; real Meta may deliver differently). The test checks only bounds true in every run |
-| Fourteen Manila days in a row (December 1 to 14, then the next 12 AM refresh) through the connector, every routine called twice, nobody reviewing, no test row seeded. The owner's limits for it, saved through the settings form's own path: a 50% increase per step and PHP 600 per test (a 50% step on PHP 600 adds enough spend over the 3 review days to be measured; see "How an increase is measured"). One trace: a Drive creative is launched (December 1, 10 PM; scheduled, its ids read back), delivers (testing from December 2), is judged ready to scale once 72 hours have passed (December 5), and is promoted at the first noon with three full matured days (December 7: PHP 600 to PHP 900 a day, its end date moved to the authorization's last day, baseline December 2 to 4 with about 20 purchases). It then sells less (under 3 purchases a day at PHP 900). The 12 AM refresh on December 13 reviews the raise: held, "No further increase", no extra cost per purchase. That night's learning labels it contradicted, and the next morning summary shows the same verdict. When it stops selling, the plan offers the loss pause (December 14), and after the 10 PM run the test is stopped. Late purchases and partial delivery are not part of this trace: they are covered in `tests/47-increase-records.test.ts` and `tests/34-cycle-cutoff.test.ts`. The trace starts from a Drive creative; a test from a Facebook post, a dark post or an Instagram post is traced in `tests/55-source-traces.test.ts` | same file | pass: 3 actions ran (the launch, the promotion, the pause), 12 Meta writes, all from 10 PM runs; 1 test created, by the cycle; no write outside managed campaigns; no increase offered or planned after the promotion; no token or secret in any of the connector's replies |
+| Fourteen Manila days in a row (December 1 to 14, then the next 12 AM refresh) through the connector, every routine called twice, nobody reviewing, no test row seeded. The owner's limits for it, saved through the settings form's own path: a 50% increase per step and PHP 600 per test (a 50% step on PHP 600 adds enough spend over the 3 review days to be measured; see "How an increase is measured"). One trace, from a published Facebook post: **Posts** is ticked in the owner's settings, the library refresh reads the Page through its own jobs, and the post is the only launch the plan offers on day 1. It is launched at 10 PM (scheduled, its ids read back, built from the post itself with no upload), delivers, is judged ready to scale once 72 hours have passed, and is promoted at the first noon with three full matured days (PHP 600 to PHP 900 a day, its end date moved to the authorization's last day). It then sells less at PHP 900. The 12 AM refresh that reviews the raise holds it: "No further increase", no extra cost per purchase (the simulator's sales; the PHP 500 marginal-cost hold is pinned in `tests/62-owner-agreement.test.ts`). That night's learning labels it contradicted, and the next morning summary shows the same verdict. When it stops selling, the plan offers the loss pause, and after the 10 PM run the test is stopped. The decision records follow the same post: the launch, the test's judgment and retirement carry its candidate key; the holds after the promotion are recorded against its ad set. Late purchases and partial delivery are not part of this trace: they are covered in `tests/47-increase-records.test.ts` and `tests/34-cycle-cutoff.test.ts`. A Drive video, a dark post and an Instagram post are traced in `tests/55-source-traces.test.ts` | same file, the last case | pass: 3 actions ran (the launch, the promotion, the pause), all Meta writes from 10 PM runs; 1 test created, by the cycle; no write outside managed campaigns; no increase offered or planned after the promotion; no token or secret in any of the connector's replies |
 | Tests never reach Meta: outbound Meta traffic is blocked and a live adapter is refused | `tests/42-offline-guard.test.ts` | 2 cases, all pass |
 | One clock: syncs, the data age check, reservations and execution all read the same (simulated) time | `tests/43-time-source.test.ts` | 2 cases, all pass |
 | Each account has its own test amount and "keep unassigned" amount; an authorization without them offers no new test and no increase | `tests/44-account-limits.test.ts` | 12 cases, all pass |
@@ -591,7 +735,29 @@ spend.
 | Instagram posts: off until the owner ticks them, built from the media's own id (never re-uploaded), each refusal with its reason, a 10 PM read that skips or defers, a lost switch-on answer stays unconfirmed with its money held, one offer per account, unticked Drive and post sources, a creative Meta refused set aside until its source changes or for 7 days, a caption that is only a link named "an Instagram post" | `tests/54-instagram-reuse.test.ts` | 18 cases, all pass |
 | Each valid source (a Drive video, a published Facebook post, a dark post, an Instagram reel) traced through the connector the way Duet calls it, from the library to the creative the simulated Meta received and one receipt, with the same identity at every step; no token, Meta address or caption tail in any connector reply; an Instagram post made ineligible after noon is skipped with nothing made | `tests/55-source-traces.test.ts` | 6 cases, all pass |
 | A decision still being measured is looked at again at the next night's 11 PM learning, even when that call lands a few seconds earlier in the minute | `tests/35-cycle-learning.test.ts` | 21 cases, all pass |
-| The whole test suite, types, the build and the browser tests | `npm run typecheck`, `npm test`, `npm run build`, `npm run test:e2e` | December 14, 2026, after the last corrections to part 2: types clean, 930 tests in 56 files, all pass, build passes. The browser tests were run after the final fixes were merged: 28 of 28 pass. The phone-layout case (`e2e/floating-assistant.spec.ts`) is no longer flaky: the test measured the chat panel before it had followed the window size, and the test now waits for it (a change to the test only). Before the final fixes, after part 2: types clean. 897 tests in 56 files, all pass (no test is expected to fail any more: the post-only launch passes). Build passes. Earlier record: December 13, 2026, after part 1: 725 tests in 49 files, 724 passed and 1 expected to fail |
+| Every decision leaves one record under a stable key (ran, not run with the owner's choice and its time, held, omitted, refused, judged, retired, no plan); a record never runs, is never submitted and never reserves money; a record that cannot be saved raises an alert and changes nothing else | `tests/56-decision-records.test.ts` | 21 cases, all pass |
+| Meta's account activity log and the journal of Ads Pilot's own writes: matching, the three coverage states, unknown objects, edits before the journal, paging faults, a pause never stopped by the journal | `tests/57-account-activity.test.ts` | 63 cases, all pass |
+| The one reader of the owner's numbers: the estimate and verified net profit kept apart, verified only for final days with their dates, once per currency for the brand, every "Needs …" sentence, the cooldown rule | `tests/58-owner-numbers.test.ts` | 19 cases, all pass |
+| Next to test: the plan's own launches and offer, blocked and retired rows, the Instagram picture rule | `tests/59-candidates-view.test.ts` | 27 cases, all pass |
+| Home and Autopilot's top blocks, the strip in every plan state (including "Not published for review yet…"), Held today | `tests/60-home-autopilot.test.ts` | 25 cases, all pass |
+| Campaigns: each managed campaign's line, "Set back to …", the evidence, holds and limits for owners only | `tests/61-campaign-lines.test.ts` | 17 cases, all pass |
+| One PHP 500 hold reads the same on Home, Autopilot, the chat, Campaigns, the 11 PM learning and the morning summary; a hold is never sent; nothing private (tokens, Meta picture addresses, captions' links) reaches Duet, the chat, logs, audit, Notion or records; Notion down and hostile research change nothing | `tests/62-owner-agreement.test.ts` | 4 cases, all pass |
+| An outside edit holds the increase it touches (also inside a campaign-budget campaign), leaves the ad set alone for 7 days, waits 30 minutes, never acts twice | `tests/63-outside-edits.test.ts` | 23 cases, all pass |
+| The discovery tests at six times of day (03:00, 08:10, 14:00, 14:30, 15:20 and 23:50 UTC on December 12, 2026, by a fake clock in a temporary file, then deleted). The start-offset variable `SIM_START_HOURS` was tried first: with offsets 6, 13, 21 and 23 hours, 3 tests stay "launching" because the simulated clock and the database's own clock disagree, so it was not used | `tests/22-autopilot-discovery.test.ts` | 16 of 16 at each of the six times, and on the real clock |
+| The six owner cases in the browser, each on a laptop (1280×900) and a phone (375×812): the PHP 500 hold, missing profit, a refunded order imported twice, an Instagram permission lost after noon, a veto, an unknown receipt settled by a read-back. On the phone: no sideways scroll on Home, Autopilot, Campaigns, Creatives and the chat panel; Approve, Disapprove, Stop automation and See evidence inside the screen; the answer blocks first; a failed picture reads "No preview" with no broken-image icon | `e2e/owner-screens.spec.ts`, seeded by `scripts/seed-cycle-demo.ts --case <name>` | 6 of 6 pass (12 case-and-size checks) |
+| The whole test suite, types, the build and the browser tests | `npm run typecheck`, `npm test`, `npm run build`, `npm run test:e2e` | December 14, 2026, after part 3: types clean; 1,184 tests in 64 files, all pass; build passes; browser tests 34 of 34 pass, none flaky: `audience-test` 1, `autopilot-cycle` 8, `dashboard` 10, `floating-assistant` 5, `owner-screens` 6 (each case on a laptop at 1280×900 and a phone at 375×812, all pass), `scheduling` 4. Earlier, after the last corrections to part 2: types clean, 930 tests in 56 files, all pass, build passes. The browser tests were run after the final fixes were merged: 28 of 28 pass. The phone-layout case (`e2e/floating-assistant.spec.ts`) is no longer flaky: the test measured the chat panel before it had followed the window size, and the test now waits for it (a change to the test only). Before the final fixes, after part 2: types clean. 897 tests in 56 files, all pass (no test is expected to fail any more: the post-only launch passes). Build passes. Earlier record: December 13, 2026, after part 1: 725 tests in 49 files, 724 passed and 1 expected to fail |
+
+The discovery tests (`tests/22-autopilot-discovery.test.ts`) at six times of day, by a fake clock:
+
+| Time (UTC, December 12, 2026) | Manila time | Result |
+| --- | --- | --- |
+| 03:00 | 11:00 AM | 16 of 16 pass |
+| 08:10 | 4:10 PM | 16 of 16 pass |
+| 14:00 | 10:00 PM | 16 of 16 pass |
+| 14:30 | 10:30 PM | 16 of 16 pass |
+| 15:20 | 11:20 PM | 16 of 16 pass |
+| 23:50 | 7:50 AM (next day) | 16 of 16 pass |
+| Real clock | | 16 of 16 pass |
 
 | Depends on you (not checked here) | What to do |
 | --- | --- |
@@ -606,6 +772,28 @@ spend.
 | Organic numbers: reconnect with **Allow organic numbers** on Connections; with a Meta login configuration, add `read_insights` and `instagram_manage_insights` to it in Meta | [Creatives, section 6](creative-library-and-launch.md#6-published-posts-and-instagram) |
 | Choosing to test a second approved audience, or Instagram posts (both off until you tick them) | Section 4 |
 
+## 9. What is not verified against live Meta
+
+Everything below was exercised only against the simulated Meta adapter. Each item must be checked once, with
+an account the owner controls, read-only wherever the item allows it, before the owner relies on it. The
+details of each Graph contract are in [Meta capabilities](meta-capabilities.md).
+
+1. Published Page posts (`{page}/published_posts`): the field set the edge accepts, and its paging.
+2. Instagram media (`{ig-user}/media`, `{ig-media}`): the field set, its paging, and that both listings come
+   newest first.
+3. Organic numbers (`insights`): every metric name, and the permission each needs (`read_insights`,
+   `instagram_manage_insights`).
+4. The shape of Meta's eligibility answer on Instagram media (`boost_eligibility_info`).
+5. The Instagram creative: the body Ads Pilot sends to build an ad from an Instagram post's media id (field
+   names, that `object_id` is the Page, that copy fields are ignored). It has never been sent to Meta: check
+   it once before **Instagram posts** is ticked for a real account.
+6. The account activity log (`act_x/activities`): its parameters, its paging, how far back it reads, the
+   permission it needs, the shape of `extra_data`, and what `application_id` means.
+7. The Instagram media owner field (`owner{id}` on the single media read at 10 PM).
+8. Whether Instagram picture addresses load in the owner's browser with no referrer, and how long one lasts.
+9. One real refresh, timed on staging.
+10. The screens on the owner's phone.
+
 ## Known limits of the demo
 
 - A stop (**Stop automation**, **Stop managed delivery**, **Pause the daily cycle** or ending the
@@ -616,6 +804,17 @@ spend.
   is offered again, and Meta may refuse it again.
 - Before ticking **Instagram posts** for a real account, the Instagram creative needs one live check with an
   account you own (see the table above).
+- A pause sent while the journal of Ads Pilot's own writes cannot be written (a database failure) has no
+  journal row. Meta's log entry for it can then be read as an outside change, and the ad set is left alone for
+  7 days. This needs a database failure at the moment of the pause, so it should be rare.
+- If Meta records one change as two log entries of the same kind, the second can be read as an outside change
+  (UNVERIFIED: check on the first live reads of the activity log).
+- The web app and the Mac worker must be deployed together, from the same commit (see
+  [deployment](deployment.md#release-0014-to-0017-the-daily-cycle-records-and-screens)).
+- Edits made before Ads Pilot started recording its own changes for an account cannot be told apart from its
+  own; they are never treated as someone else's.
+- A person's change of the same kind and value, made within minutes of one of Ads Pilot's own changes, can be
+  taken for Ads Pilot's.
 
 - The media-buyer guidance (`skill_versions`) is one set for the whole installation, not one per tenant: a
   version promoted by one workspace admin is used by every brand's noon plan. With a single tenant (RD's
