@@ -211,5 +211,6 @@ Demo fixtures cost nothing. Ad spend is separate and controlled by the envelopes
 
 - Insights are synced at account and object level. Breakdowns (age, placement and so on) are checked for compatibility but not synced on a schedule yet.
 - Organic posting and comment replies are not built; the flags exist and default to off.
+- A read job that crashes the worker process is reclaimed when its lease expires and run again, about every 15 minutes, with no limit on attempts, until someone notices (the reclaim does not count `max_attempts`).
 - Nothing has run against the real Meta API, Google Drive API or the Claude API with a production key; the staging verification script is the first live check of each.
 - The chat connector has been tested with the protocol's JSON-RPC messages and the OAuth flow in automated tests, not yet from Claude itself. The first live check above is the way to find differences between the documentation and real responses.
