@@ -4,7 +4,7 @@ import { requireUser } from "@/server/session";
 import { brandRead, loadBrand } from "@/ui/data";
 import { FlashMessages, Tag } from "@/ui/components";
 import { FocusReturn } from "@/ui/dialog";
-import { buildKpis, change, goalFor, leadEvent, type Kpi } from "@/ui/kpis";
+import { buildKpis, change, goalFor, outcomeEvent, type Kpi } from "@/ui/kpis";
 import { loadReviewQueue, queuedCount, ReviewPanel, ReviewRow } from "@/ui/review";
 import { readScope } from "@/ui/scope";
 import { TrendChart } from "@/ui/trend";
@@ -42,7 +42,7 @@ export default async function Home({ params, searchParams }: { params: Promise<{
   const scope = await readScope(brandId, ctx.accounts, sp);
   const preset = (ctx.brand.outcome_preset ?? "ecommerce") as Preset;
   const goal = goalFor(preset);
-  const event = goal === "sales" ? "purchase" : leadEvent(preset).event;
+  const event = outcomeEvent(preset);
   const actionType = EVENT_ACTION_TYPE[event] ?? event;
   const inScope = ctx.accounts.filter((a) => scope.accountIds.includes(a.metaId));
 

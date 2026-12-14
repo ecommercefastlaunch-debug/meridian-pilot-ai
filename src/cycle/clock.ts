@@ -96,5 +96,6 @@ export function nextPlanLabel(now: Date): string {
  * at midnight): midnight less the review length, 10:00 PM. After it, nothing from an unpublished draft runs that night.
  */
 export function lastFullReviewPublish(cycleDate: string): Date {
-  return new Date(manilaAt(addDaysLocal(cycleDate, 1), "00:00").getTime() - REVIEW_MS);
+  // the day ends where the cutoff window closes (the window rule itself, never a second literal)
+  return new Date(windowClose("cutoff", manilaAt(cycleDate, WINDOWS.cutoff.start)).getTime() - REVIEW_MS);
 }

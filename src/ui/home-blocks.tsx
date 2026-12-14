@@ -1,7 +1,7 @@
 import Link from "next/link";
 import { BTN } from "@/ui/components";
 import { amount } from "@/ui/cycle/labels";
-import { EST_NOTE, estLabel, matchedLine, PROFIT_UNVERIFIED, roasShown, untiedLine, VERIFIED_LABEL, type OwnerNumbers } from "@/cycle/numbers";
+import { countLabels, EST_NOTE, estLabel, matchedLine, PROFIT_UNVERIFIED, roasShown, untiedLine, VERIFIED_LABEL, type OwnerNumbers } from "@/cycle/numbers";
 import { LAST_CHANGE_LABEL, lastChangeText, ROOM_LEFT_LABEL, roomLeftShown, type HomeBlock, type HomeVerified } from "./home-data";
 
 /** A figure, or the reason it is missing, in words (never 0, never blank). */
@@ -63,8 +63,8 @@ export function HomeBlocks({ blocks, verified, verifiedError = null, button, bra
             </div>
             <dl className="grid grid-cols-2 md:grid-cols-4">
               <Cell label="Spend" value={n.spendMinor !== null ? amount(n.spendMinor, n.currency) : null} missing={gone} />
-              <Cell label="Purchases" value={n.purchases !== null ? String(n.purchases) : null} missing={gone} />
-              <Cell label="Cost per purchase" value={n.cppMinor !== null ? amount(n.cppMinor, n.currency) : null} missing={n.purchases === 0 ? "No purchases yet" : gone} />
+              <Cell label={countLabels(n.event).count} value={n.purchases !== null ? String(n.purchases) : null} missing={gone} />
+              <Cell label={countLabels(n.event).cost} value={n.cppMinor !== null ? amount(n.cppMinor, n.currency) : null} missing={n.purchases === 0 ? countLabels(n.event).none : gone} />
               <Cell label="ROAS" value={n.roas !== null ? roasShown(n.roas).toFixed(2) : null} missing={n.spendMinor === 0n ? "No spend yet" : gone} />
             </dl>
             <div className="space-y-3 border-t border-rule px-4 py-3 text-[14px]">

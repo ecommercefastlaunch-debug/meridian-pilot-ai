@@ -441,10 +441,11 @@ export async function tonight(tx: Db, brandId: string, accountId: string, now: D
   const currency = plan?.currency ?? acct?.currency ?? "";
   const actions = plan ? (await tx`select * from plan_actions where plan_id = ${plan.id} order by priority, created_at, id`).map(toAction) : [];
   const run = actions.filter(willRunTonight);
+  // exact prefixes (M13): an account id holds "_", which a LIKE pattern would read as "any character"
   const prefix = `${accountId}:${date}:`;
   const dayRecords = await tx<{ key: string; status: string; status_reason: string | null; evidence: Record<string, unknown>; budget_change_minor: bigint | null }[]>`
     select key, status, status_reason, evidence, budget_change_minor from autopilot_decisions where brand_id = ${brandId}
-      and (key like ${`cycle-hold:${prefix}%`} or key like ${`cycle-omit:${prefix}%`} or key = ${keys.day(accountId, date)}
+      and (starts_with(key, ${`cycle-hold:${prefix}`}) or starts_with(key, ${`cycle-omit:${prefix}`}) or key = ${keys.day(accountId, date)}
         or key = any(${actions.flatMap((a) => [keys.ran(a.id), keys.notRun(a.id)])}))
     order by key`;
   const holdCounts: Record<HoldCategory | "other", number> = { economics: 0, evidence: 0, capacity: 0, authority: 0, other: 0 };

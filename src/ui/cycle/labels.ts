@@ -156,8 +156,12 @@ export function chip(a: PlanActionRow, state: string): { label: string; tone: To
 export const DOES_NOT_RUN = "Does not run tonight";
 /** A draft still unpublished from 10 PM: it can no longer finish its review before midnight, so the run never sends it. */
 export const UNPUBLISHED = "The plan was not published for review, so nothing from it runs tonight";
-/** A draft not yet published between 8 and 10 PM: it can still be published, and then runs after its full review. */
-export const notPublishedYet = (by: Date) => `Not published for review yet. If it is published before ${clock(by)} it gets its full two-hour review and then runs.`;
+/**
+ * A draft not yet published between 8 and 10 PM: it can still be published and then gets its full review, which closes after
+ * the 10 PM call, so it runs only when the owner presses the control before the day ends (P3-R19; docs/daily-cycle.md section 2).
+ */
+export const notPublishedYet = (by: Date) =>
+  `Not published for review yet. If it is published before ${clock(by)} it gets its full two-hour review; it then runs only when you press ${RUN_NOW}, before 11:59 PM.`;
 
 export const PLAN_STATE_LABEL: Record<string, string> = {
   done: "Ran", expired: "Expired", no_authority: "Skipped: no standing authorization", draft: "Not published yet", review: "Pending review", locked: "Locked", superseded: "Replaced",
@@ -257,6 +261,15 @@ export function tonightStrip(s: { deltaMinor: bigint; actions: number; vetoUntil
   if (s.heldMinor > 0n) parts.push(`${perDay(s.heldMinor, currency)} held`);
   return parts.join(" · ");
 }
+
+/**
+ * The strip once review has closed and a run finished while this plan still has actions waiting (a run stopped at the time limit,
+ * deferred or not yet sent): how many, and the control that sends them before the day ends.
+ */
+export const waitingStrip = (n: number, heldMinor: bigint, currency: string) =>
+  [`Tonight: ${n} waiting; press ${RUN_NOW} before 11:59 PM`, ...(heldMinor > 0n ? [`${perDay(heldMinor, currency)} held`] : [])].join(" · ");
+/** The Autopilot page's control that runs the cutoff by hand, word for word as on screen. */
+export const RUN_NOW = "Run approved actions now";
 
 /** The strip's part once review has closed and the run has not finished (chosen here). */
 export const REVIEW_CLOSED = "review closed";

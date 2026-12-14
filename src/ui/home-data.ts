@@ -6,6 +6,8 @@ import { currentPlans } from "@/cycle/plans";
 import { dateRange, LAST_CHANGE_YOU, ownerNumbers, VERIFIED_LABEL, verifiedProfit, type LastChange, type OwnerNumbers, type VerifiedProfit, type Window } from "@/cycle/numbers";
 import { savepoint } from "@/cycle/records";
 import { log } from "@/lib/log";
+import { outcomeEvent } from "@/ui/kpis";
+import type { Preset } from "@/domain/measurement";
 
 /**
  * Home's answer first (D18): one block per selected account with the owner-numbers reader's own figures, and one button that
@@ -24,21 +26,24 @@ export const HOME_UNREADABLE = "Could not be read";
 export const NO_CHANGE_YET = "No change yet";
 
 /**
- * The one button: "See what ran" once the 10 PM run finished (or the plan is done); "Review today's plan" while a published
- * plan's review is open; otherwise (no plan, not published yet, review closed and the run not finished) "See today's plan".
- * Always a link to the plan on Autopilot; it changes nothing.
+ * The one button: "See what ran" once the plan is done (a finished cutoff run alone never counts: its review may still be open,
+ * or actions may still be waiting); "Review today's plan" while a published plan's review is open; otherwise (no plan, not
+ * published yet, review closed and the plan not done) "See today's plan". Always a link to the plan on Autopilot; it changes nothing.
  */
-export function homeButton(plan: { status: string; reviewClosesAt: Date | null; cutoffFinishedAt: Date | null } | null, now: Date, brandId = ""): { label: string; href: string } {
+export function homeButton(plan: { status: string; reviewClosesAt: Date | null; cutoffFinishedAt?: Date | null } | null, now: Date, brandId = ""): { label: string; href: string } {
   const href = `/b/${brandId}/autopilot#plan`;
-  if (plan && (plan.cutoffFinishedAt || plan.status === "done")) return { label: HOME_BUTTON.ran, href };
+  if (plan && plan.status === "done") return { label: HOME_BUTTON.ran, href };
   if (plan && plan.status === "published" && plan.reviewClosesAt && now < plan.reviewClosesAt) return { label: HOME_BUTTON.review, href };
   return { label: HOME_BUTTON.see, href };
 }
 
-/** "PHP 1,200/day by Ads Pilot, Dec 6"; "Paused by you, Dec 8"; NO_CHANGE_YET. */
+/**
+ * "PHP 1,200/day by Ads Pilot, Dec 6"; "Paused by you, Dec 8"; a change found by comparing snapshots: "Changed by you, noticed
+ * Dec 8"; NO_CHANGE_YET.
+ */
 export function lastChangeText(c: LastChange | null): string {
   if (!c) return NO_CHANGE_YET;
-  return `${c.text} by ${c.by === LAST_CHANGE_YOU ? "you" : c.by}, ${shortDate(manilaDate(c.at))}`;
+  return `${c.text} by ${c.by === LAST_CHANGE_YOU ? "you" : c.by}, ${c.noticed ? "noticed " : ""}${shortDate(manilaDate(c.at))}`;
 }
 
 /** The last 7 complete Manila days before `now`. */
@@ -89,13 +94,16 @@ export async function homeBlocks(tx: Db, brandId: string, accountIds: string[], 
   const accounts = await tx<{ meta_id: string; label: string | null; currency: string | null }[]>`
     select g.meta_id, coalesce((select ba.name from brand_accounts ba where ba.brand_id = g.brand_id and ba.ad_account_meta_id = g.meta_id), ma.name) as label, ma.currency
     from asset_grants g join meta_assets ma on ma.id = g.asset_id where g.brand_id = ${brandId} and g.kind = 'ad_account'`;
+  // M4: the blocks count the brand's outcome event exactly as Home's headline numbers below them do
+  const [b] = await tx<{ outcome_preset: string | null }[]>`select outcome_preset from brands where id = ${brandId}`;
+  const event = outcomeEvent((b?.outcome_preset ?? "ecommerce") as Preset);
   const unknown = accountIds.find((id) => !accounts.some((a) => a.meta_id === id));
   if (unknown) throw new Error("This ad account is not connected to this brand");
   const blocks: HomeBlock[] = [];
   for (const id of accountIds) {
     const accountName = accounts.find((n) => n.meta_id === id)?.label || "Ad account";
     try {
-      const numbers = await savepoint(tx, (sp) => ownerNumbers(sp, brandId, id, window, now));
+      const numbers = await savepoint(tx, (sp) => ownerNumbers(sp, brandId, id, window, now, { event }));
       blocks.push({ accountId: id, accountName, scope: ACCOUNT_TOTAL, numbers, error: null });
     } catch (e) {
       log.warn("home: a block could not be read", { block: "account", error: (e as Error)?.constructor?.name ?? "unknown" });

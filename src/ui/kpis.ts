@@ -32,6 +32,11 @@ export function goalFor(preset: Preset): "sales" | "leads" {
   return preset === "ecommerce" ? "sales" : "leads";
 }
 
+/** The one event the brand's outcome is counted by (Home's headline and its account blocks both use it: M4). */
+export function outcomeEvent(preset: Preset): string {
+  return goalFor(preset) === "sales" ? "purchase" : leadEvent(preset).event;
+}
+
 export function leadEvent(preset: Preset) {
   return preset === "paid_training" ? { event: "registration", label: "Leads", costLabel: "Cost per lead", note: "Registrations (Meta)" } : { event: "lead", label: "Leads", costLabel: "Cost per lead", note: "Raw leads (Meta)" };
 }

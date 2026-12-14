@@ -14,10 +14,10 @@ import { addDaysLocal } from "@/domain/slots";
 import { cashCeiling } from "@/domain/budget";
 import { untrustedText } from "@/lib/untrusted";
 import type { HoldCategory } from "@/cycle/moves";
-import { heldTarget, savepoint, tonight as tonightOf } from "@/cycle/records";
+import { heldTarget, savepoint, tonight as tonightOf, willRunTonight } from "@/cycle/records";
 import { log } from "@/lib/log";
 import { sourceLine } from "@/cycle/numbers";
-import { afterRunStrip, NO_PLAN_YET, planState, ranNotice, stripForState } from "@/ui/cycle/labels";
+import { afterRunStrip, NO_PLAN_YET, planState, ranNotice, stripForState, undispatched, waitingStrip } from "@/ui/cycle/labels";
 
 export interface AutopilotTest {
   id: string;
@@ -423,7 +423,10 @@ export async function autopilotTop(tx: Db, brandId: string, now: Date, owner: bo
       const held = owner ? t.heldMinor : 0n;
       const p = plans.find((x) => x.id === t.planId) ?? plans.find((x) => x.adAccountMetaId === id);
       const finished = cut?.finished_at ? new Date(cut.finished_at) : null;
-      if (p && (p.status === "done" || finished)) {
+      // a plan has run only when the PLAN is done (I2): a finished cutoff run says nothing about a plan whose review is still open
+      // (a late publish) or whose actions are still waiting (a run stopped at the time limit, deferred actions), nor about
+      // another account's plan
+      if (p && p.status === "done") {
         const ran = t.recordKeys.filter((k) => k.startsWith("cycle:")).length;
         const notRun = t.recordKeys.filter((k) => k.startsWith("cycle-not:")).length;
         const text = afterRunStrip(ranNotice({ ...p, cutoffFinishedAt: finished }), { ran, notRun, heldMinor: held }, currency);
@@ -431,6 +434,13 @@ export async function autopilotTop(tx: Db, brandId: string, now: Date, owner: bo
         continue;
       }
       const state = p ? planState(p, now, today, t.live) : t.live ? "draft" : "not_live";
+      // review closed and a run finished, but this plan still has actions waiting to be sent: say how many, and what sends them
+      const waiting = p && state === "locked" && finished ? p.actions.filter((a) => undispatched(a) && willRunTonight(a)).length : 0;
+      if (waiting > 0) {
+        const text = waitingStrip(waiting, held, currency);
+        lines.push({ ...base, currency, tonight, text, state, pageText: text });
+        continue;
+      }
       const strip = (liveCountdown: boolean) => stripForState(state, { ...tonight, heldMinor: held }, currency, now, manilaAt(today, "20:00"), { liveCountdown });
       lines.push({ ...base, currency, tonight, text: strip(false), state, pageText: strip(state === "review") });
     } catch (e) {

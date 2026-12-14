@@ -7,9 +7,9 @@ import { CurrencyError, currentEconomics, thresholds, type Thresholds } from "@/
 import { getSettings } from "@/autopilot/settings";
 import { amount, perDay, shortDate, when } from "./format";
 import { SETTLE_MS } from "./outside-edits";
+import { activityUse } from "@/domain/activity";
 import { manilaDate } from "./clock";
 import { daysOf, localMidnight, uncoveredDays } from "./increases";
-import { activityUse } from "@/domain/activity";
 import { localDate, addDaysLocal } from "@/domain/slots";
 import { roomLeftWhy, tonight as tonightOf } from "./records";
 
@@ -79,7 +79,23 @@ export function needsSpend(days: string[]): string {
   return `Needs complete ad spend for ${dayList(days)}`;
 }
 /** The accounts of one currency keep their days in different time zones, so orders cannot be cut to the same days. */
+/** The labels of the counted event and its cost (M4): "Purchases" only for purchases; another event is named. */
+export function countLabels(event: string): { count: string; cost: string; none: string } {
+  const e = event.toLowerCase();
+  if (e === "purchase") return { count: "Purchases", cost: "Cost per purchase", none: "No purchases yet" };
+  if (e === "lead") return { count: "Leads", cost: "Cost per lead", none: "No leads yet" };
+  if (e === "registration") return { count: "Registrations", cost: "Cost per registration", none: "No registrations yet" };
+  const words = e.replace(/_/g, " ");
+  return { count: `Results (${words})`, cost: `Cost per result (${words})`, none: "No results yet" };
+}
+
 export const NEEDS_ONE_TZ = "Needs accounts in one time zone";
+/**
+ * I3: the orders carry no ad account, so with ad spend in a second currency in the same days nobody can tell which spend earned
+ * them (chosen here, word for word).
+ */
+export const oneCurrency = (currencies: string[]) =>
+  `Needs ad spend in one currency: this brand's accounts report in ${currencies.slice(0, -1).join(", ")} and ${currencies[currencies.length - 1]}`;
 /** An account's time zone is not known (Meta has not given it yet), so its days cannot be cut. */
 export const NEEDS_TZ = "Needs this account's time zone from Meta; refresh the account";
 /** The offer's values are in another currency than the account's figures: no conversion is assumed. */
@@ -106,9 +122,17 @@ export type EstProfit =
   | { kind: "estimate"; minor: bigint; basis: "verified" }
   | { kind: "estimate"; minor: null; basis: "targets" }
   | { kind: "missing"; text: string };
-export interface LastChange { at: Date; by: typeof LAST_CHANGE_US | typeof LAST_CHANGE_YOU; text: string }
+/**
+ * `noticed`: the change was found by comparing snapshots (M8), so only THAT the object was changed and WHEN it was noticed are
+ * known (`at` is when it was noticed); never its current budget as if that were the change.
+ */
+export interface LastChange { at: Date; by: typeof LAST_CHANGE_US | typeof LAST_CHANGE_YOU; text: string; noticed?: true }
+/** The words of a change found only by comparing snapshots. */
+export const CHANGED_OUTSIDE = "Changed";
 export interface OwnerNumbers {
   accountId: string; currency: string; window: Window;
+  /** The event `purchases` counts (lower case; "purchase" unless the caller or the settings name another): `countLabels` names it. */
+  event: string;
   /** Days of the window Meta reported; 0 means no figures (`noData` says why). */
   days: number; noData: string | null;
   /** Days of the window whose figures are final by the coverage rule, of all its days; `partial` says so when fewer. */
@@ -280,8 +304,8 @@ async function lastChange(tx: Db, brandId: string, accountId: string, currency: 
     where brand_id = ${brandId} and ad_account_meta_id = ${accountId} and starts_with(key, 'cycle:') and status = 'executed' and created_at <= ${now}
     order by created_at desc, id desc limit 1`;
   // a snapshot that found an outside edit sets the 7-day hold from the application clock: the edit was seen 7 days before it ends
-  const [theirs] = await tx<{ seen: Date; daily_budget_minor: bigint | null; status: string | null }[]>`
-    select manual_override_until - make_interval(days => ${OUTSIDE_EDIT_HOLD_DAYS}::int) as seen, daily_budget_minor, status from meta_objects
+  const [theirs] = await tx<{ seen: Date; meta_id: string }[]>`
+    select manual_override_until - make_interval(days => ${OUTSIDE_EDIT_HOLD_DAYS}::int) as seen, meta_id from meta_objects
     where brand_id = ${brandId} and ad_account_meta_id = ${accountId} and management = 'managed' and manual_override_until is not null
       and manual_override_until - make_interval(days => ${OUTSIDE_EDIT_HOLD_DAYS}::int) <= ${now}
     order by manual_override_until desc limit 1`;
@@ -290,16 +314,20 @@ async function lastChange(tx: Db, brandId: string, accountId: string, currency: 
     const text = budget !== null ? (ours.kind === "launch_test" ? `New test at ${perDay(budget, currency)}` : perDay(budget, currency)) : KIND_WORDS[ours.kind] ?? "Changed";
     return { at: new Date(ours.created_at), by: LAST_CHANGE_US, text };
   })() : null;
-  const b: LastChange | null = theirs ? {
-    at: new Date(theirs.seen), by: LAST_CHANGE_YOU,
-    text: theirs.status === "PAUSED" ? "Paused" : theirs.daily_budget_minor !== null ? perDay(BigInt(theirs.daily_budget_minor), currency) : "Changed",
-  } : null;
+  // a snapshot difference tells only that the object was changed and when it was noticed (M8): its budget now is not the change
+  // only when the owner switched the log on, and only entries from that moment on (off: as before, snapshots only)
+  const use = await activityUse(tx, brandId);
+  // with the log on, a snapshot notice that a settled log entry on the same object already explains (made before it was noticed,
+  // inside its hold) is that same edit: the log's entry says what it was
+  const [explained] = use.on && theirs ? await tx<{ n: number }[]>`
+    select 1 as n from meta_activity where brand_id = ${brandId} and ad_account_meta_id = ${accountId} and object_meta_id = ${theirs.meta_id}
+      and match_state = 'unmatched' and kind in ('budget', 'status', 'schedule') and not time_unparsed and event_at >= ${use.since}
+      and event_at <= ${theirs.seen} and event_at <= ${new Date(now.getTime() - SETTLE_MS)} and event_at > ${theirs.seen}::timestamptz - make_interval(days => ${OUTSIDE_EDIT_HOLD_DAYS}::int) limit 1` : [];
+  const b: LastChange | null = theirs && !explained ? { at: new Date(theirs.seen), by: LAST_CHANGE_YOU, text: CHANGED_OUTSIDE, noticed: true } : null;
   // the account activity log, when it has an entry: who is "Ads Pilot" (a journaled write of ours) or "you" (anyone else);
   // never a person's name, none is stored
   // an unmatched entry younger than SETTLE_MS is provisional (it may still be matched to a write of ours): not shown as "you" yet
   const settled = new Date(now.getTime() - SETTLE_MS);
-  // only when the owner switched the log on, and only entries from that moment on (off: as before, snapshots only)
-  const use = await activityUse(tx, brandId);
   const acts = !use.on ? [] : await tx<{ event_at: Date; kind: string; event_type: string; match_state: string; new_value: string | null; daily: boolean; lifetime: boolean }[]>`
     select distinct on (a.match_state) a.event_at, a.kind, a.event_type, a.match_state, a.new_value,
       o.daily_budget_minor is not null as daily, o.lifetime_budget_minor is not null as lifetime from meta_activity a
@@ -349,15 +377,19 @@ export async function sourceLine(tx: Db, brandId: string, accountIds: string[], 
 // ------------------------------------------------------------------------------------------ the reader
 
 /** The owner's figures for one ad account and a window of its reporting dates (inclusive). Throws when the account is not the brand's. */
-export async function ownerNumbers(tx: Db, brandId: string, adAccountId: string, window: Window, now: Date): Promise<OwnerNumbers> {
+export async function ownerNumbers(tx: Db, brandId: string, adAccountId: string, window: Window, now: Date, opts: { event?: string } = {}): Promise<OwnerNumbers> {
   const [acct] = await accountsOf(tx, brandId, [adAccountId]);
   if (!acct) throw new Error("This ad account is not connected to this brand");
   const currency = acct.currency ?? "";
   const s = await getSettings(tx, brandId);
-  const t = await windowTotals(tx, brandId, adAccountId, s.goalEvent, window);
+  // the counted event: the caller's (Home counts the brand's outcome event, as its headline does: M4), else the Autopilot's
+  const event = (opts.event ?? s.goalEvent).toLowerCase();
+  const t = await windowTotals(tx, brandId, adAccountId, event, window);
+  // the estimate stays on the Autopilot's own event (its contribution per order is per purchase of that event)
+  const g = event === s.goalEvent.toLowerCase() ? t : await windowTotals(tx, brandId, adAccountId, s.goalEvent, window);
   const m = await offerMap(tx, brandId, adAccountId);
   const has = t.days > 0 && currency !== "";
-  const { est, untied } = has ? await estimate(tx, t, m, currency) : { est: { kind: "missing", text: NO_DATA } as EstProfit, untied: 0 };
+  const { est, untied } = has ? await estimate(tx, g, m, currency) : { est: { kind: "missing", text: NO_DATA } as EstProfit, untied: 0 };
   const totalDays = daysOf(window.from, window.to).length;
   const coveredDays = totalDays - (await notFinalDays(tx, brandId, acct, window, s.conversionLagHours, now)).length;
 
@@ -365,7 +397,7 @@ export async function ownerNumbers(tx: Db, brandId: string, adAccountId: string,
   const tn = await tonightOf(tx, brandId, adAccountId, now);
   const room = currency ? await roomLeftWhy(tx, brandId, adAccountId, currency) : { minor: null, reason: NO_DATA };
   return {
-    accountId: adAccountId, currency, window, days: t.days, noData: has ? null : NO_DATA,
+    accountId: adAccountId, currency, window, event, days: t.days, noData: has ? null : NO_DATA,
     coveredDays, totalDays, partial: coveredDays < totalDays ? partialLine(coveredDays, totalDays) : null,
     spendMinor: has ? t.spendMinor : null, purchases: has ? t.purchases : null, valueMinor: has ? t.valueMinor : null,
     cppMinor: has && t.purchases > 0 ? t.spendMinor / BigInt(t.purchases) : null,
@@ -385,6 +417,7 @@ export async function ownerNumbers(tx: Db, brandId: string, adAccountId: string,
  * A figure exists only when every check passes; otherwise `needs` names, in order, the first thing missing:
  *  - the brand has more than one offer (orders carry no offer, so they cannot be told apart), or an account sells several: MULTI_OFFER;
  *  - no offer: NO_OFFER; the currency's accounts keep different time zones: NEEDS_ONE_TZ;
+ *  - an account in another currency spent in the covered days, or has days in them that are not final: `oneCurrency` (I3);
  *  - no order records in the window: NEEDS_ORDERS;
  *  - no day of the window has final ad spend (coverage rule; today or later never is): `needsSpend(dates)`. Otherwise the figure is
  *    for the final part of the window only (the longest run of final days from its start, `covered`), never mixing final and
@@ -432,7 +465,13 @@ export async function verifiedProfit(tx: Db, brandId: string, window: Window, no
     const orders = { from: localMidnight(tz, span.from), to: localMidnight(tz, addDaysLocal(span.to, 1)) };
     const r = (await reconcile(tx, brandId, offerId, span.from, span.to, 7, orders)).find((x) => x.currency === currency);
     const matched = r && r.crmSales > 0 ? { matched: r.matchedToAd, total: r.crmSales } : null;
+    // I3: an account in another currency that spent in these days, or whose days are not final yet, may have earned these orders
+    let otherCurrency = false;
+    for (const a of accounts.filter((x) => x.currency !== currency)) {
+      if ((await windowTotals(tx, brandId, a.id, s.goalEvent, span)).spendMinor > 0n || (await notFinalDays(tx, brandId, a, span, s.conversionLagHours, now)).length > 0) otherCurrency = true;
+    }
     const need = async (): Promise<string | null> => {
+      if (otherCurrency) return oneCurrency(currencies);
       if (!r || r.crmSales === 0) return NEEDS_ORDERS;
       if (!covered) return needsSpend(missingDays);
       const econ = await currentEconomics(tx, offerId);

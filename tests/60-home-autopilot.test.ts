@@ -1,4 +1,4 @@
-import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { db, sys } from "./helpers";
 import { at, baseAuthorization, cycleBrand, cycleSeed, secondAccount, setNow, stampSync } from "./cycle-helpers";
 import { saveCycleAuthorization } from "@/cycle/authorization";
@@ -15,6 +15,10 @@ import { NEEDS_ORDERS, VERIFIED_LABEL, estLabel, ownerNumbers, verifiedProfit } 
 import { CYCLE_TOOLS } from "@/mcp/cycle-tools";
 import { ACCOUNT_TOTAL, HOME_BUTTON, LAST_CHANGE_LABEL, ROOM_LEFT_LABEL, homeBlocks, homeButton, lastChangeText, verifiedTitle } from "@/ui/home-data";
 import { autopilotTop, heldToday, loadCycle, metaPicture } from "@/ui/autopilot-data";
+import { lastFullReviewPublish } from "@/cycle/clock";
+import { countLabels } from "@/cycle/numbers";
+import { outcomeEvent } from "@/ui/kpis";
+import { brandMetrics } from "@/domain/measurement";
 import { DOES_NOT_RUN, HELD_TODAY, HOLD_GROUP, REVIEW_PLAN, UNPUBLISHED, chip, countdown, planState, tonightStrip, verdictLine } from "@/ui/cycle/labels";
 import { thumbImgAttrs } from "@/ui/thumb-img";
 import { dayList, needsSpend, notFinalLine } from "@/cycle/numbers";
@@ -54,7 +58,14 @@ beforeAll(async () => {
   await seed.adset(A, "demo_ha_ca", "Home answer winner", PHP(1200));
   await seed.discoveryTest({ adset: A, campaign: "demo_ha_ca", state: "scaling", daily: PHP(1000), startedAt: at("2026-11-25", "10:00"), key: "ha:winner" });
   await stampSync(brand, acct, at("2026-12-10", "07:00"));
+  // M4 / F12: Home's blocks count the brand's outcome event, as its headline does. These cases count purchases, so the brand
+  // here sells (the demo brand is a paid training, whose outcome is a registration); restored after the file
+  [{ preset: presetWas }] = await db()<{ preset: string | null }[]>`select outcome_preset as preset from brands where id = ${brand}`;
+  await db()`update brands set outcome_preset = 'ecommerce' where id = ${brand}`;
 }, 120_000);
+
+let presetWas: string | null = null;
+afterAll(async () => { await db()`update brands set outcome_preset = ${presetWas} where id = ${brand}`; });
 
 beforeEach(async () => {
   await db()`delete from insights_daily where brand_id = ${brand}`;
@@ -209,7 +220,9 @@ describe("the strip at the top of Autopilot", () => {
     // a draft still unpublished at 9 PM can still be published (and then runs after its full two-hour review): nothing is
     // promised as running, no countdown, and the strip says what would make it run
     const [nine] = await strip(at(D, "21:00"));
-    expect(nine.text).toBe("Tonight: Not published for review yet. If it is published before 10:00 PM it gets its full two-hour review and then runs.");
+    // P3-R19 (replaces the earlier wording, which promised an automatic run): the review closes after the 10 PM call, so it runs
+    // only when the owner presses the control before the day ends
+    expect(nine.text).toBe("Tonight: Not published for review yet. If it is published before 10:00 PM it gets its full two-hour review; it then runs only when you press Run approved actions now, before 11:59 PM.");
     expect(nine.state).toBe("awaiting_publish");
     expect(planState({ status: "draft", cycleDate: D } as never, at(D, "21:00"), D, true)).toBe("awaiting_publish");
     expect(planState({ status: "draft", cycleDate: D } as never, at(D, "21:59"), D, true)).toBe("awaiting_publish");
@@ -219,7 +232,17 @@ describe("the strip at the top of Autopilot", () => {
     expect(card9.notRunning.map((x) => x.state)).toEqual(card9.notRunning.map(() => "Not published for review yet"));
     expect(card9.notRunning.length).toBeGreaterThan(0);
     expect(homeButton({ status: "draft", reviewClosesAt: null, cutoffFinishedAt: null }, at(D, "21:00")).label).toBe(HOME_BUTTON.see);
-    // from 10 PM a publish could no longer finish its review before midnight: nothing from it runs tonight
+    // from 10 PM a publish could no longer finish its review before midnight: nothing from it runs tonight; Home's button and the
+    // chat card agree at 10:05 PM as at 9 PM
+    const card10 = await withBrandScope([brand], (tx) => tonightCard(tx, brand, at(D, "22:05"), true));
+    expect(card10.actions).toEqual([]);
+    expect(card10.notRunning.length).toBeGreaterThan(0);
+    expect(card10.notRunning.map((x) => x.state)).toEqual(card10.notRunning.map(() => UNPUBLISHED));
+    expect(homeButton({ status: "draft", reviewClosesAt: null, cutoffFinishedAt: null }, at(D, "22:05")).label).toBe(HOME_BUTTON.see);
+    expect((await withBrandScope([brand], (tx) => homeBlocks(tx, brand, [acct], at(D, "22:05")))).button.label).toBe(HOME_BUTTON.see);
+    expect((await withBrandScope([brand], (tx) => homeBlocks(tx, brand, [acct], at(D, "21:00")))).button.label).toBe(HOME_BUTTON.see);
+    // the boundary comes from the cutoff window's own end, less the two-hour review
+    expect(lastFullReviewPublish(D)).toEqual(at(D, "22:00"));
     const [late] = await strip(at(D, "22:05"));
     expect(late.text).toBe(`Tonight: nothing runs · ${UNPUBLISHED}`);
     expect(UNPUBLISHED).toBe("The plan was not published for review, so nothing from it runs tonight");
@@ -229,6 +252,23 @@ describe("the strip at the top of Autopilot", () => {
     expect(chip(a, "unpublished")).toEqual({ label: DOES_NOT_RUN, tone: "neutral" });
     expect(chip(a, "not_live")).toEqual({ label: "Does not run tonight", tone: "neutral" });
     expect(chip(a, "awaiting_publish").label).toBe("Pending review");
+  });
+
+  it("M13 / F14: tonight matches record keys by exact prefix: another account whose id differs only where this one has '_' is not counted", async () => {
+    await plan();
+    await hold(A, "economics", "Home answer winner", "Costly.", PHP(100));
+    // the same key with the account id's "_" replaced: a LIKE pattern would read "_" as any character and count it
+    const twin = acct.replace("_", "X");
+    expect(twin).not.toBe(acct);
+    await sys((tx) => recordDecision(tx, {
+      brandId: brand, key: `cycle-hold:${twin}:${D}:demo_ha_twin`, kind: "hold", adAccountId: acct, adsetMetaId: "demo_ha_twin", rationale: "Twin", statusReason: "Twin", status: "held",
+      budgetChangeMinor: PHP(900), currency: "PHP", ruleRef: "cycle:noon", source: "loop", createdAt: at(D, "12:00"),
+      evidence: { disposition: "held", links: {}, expected: null, target: "demo_ha_twin", subject: "Twin", category: "economics", failedChecks: [], figures: { amountMinor: String(PHP(900)), category: "economics" } },
+    }, { notion: false }));
+    const t = await sys((tx) => tonight(tx, brand, acct, at(D, "20:30")));
+    expect(t.holdCounts.economics).toBe(1);
+    expect(t.heldMinor).toBe(PHP(100));
+    expect(t.recordKeys).toEqual([`cycle-hold:${acct}:${D}:${A}`]);
   });
 
   it("fix round: a hold of a group this reader does not know is still counted, as other", async () => {
@@ -269,6 +309,62 @@ describe("the strip at the top of Autopilot", () => {
     const now = at(D, "22:10");
     await setNow(now);
     expect((await strip(now))[0].text).toBe("Ran at 10:02 PM · 1 change ran · 1 did not run");
+  });
+
+  // I2 / F9: a plan counts as ran only when the PLAN is done, never because a cutoff run finished
+  const cutoffRun = (finished: string, status = "partial") =>
+    db()`insert into cycle_runs (brand_id, routine, slot, caller, status, started_at, finished_at) values (${brand}, 'cutoff', ${at(D, "22:00")}, 'duet', ${status}, ${at(D, "22:00")}, ${at(D, finished)})`;
+
+  it("a plan published at 9:30 PM keeps its open review after the 10 PM call: deadline and countdown, never 'nothing was sent'", async () => {
+    await plan();
+    await db()`update daily_plans set published_at = ${at(D, "21:30")}, review_closes_at = ${at(D, "23:30")} where brand_id = ${brand}`;
+    await cutoffRun("22:01"); // "Review still open until 11:30 PM": the call finished, the plan did not run
+    const [line] = await strip(at(D, "22:05"));
+    expect(line.state).toBe("review");
+    expect(line.text).toBe("Tonight: +PHP 600/day in 3 actions · you can veto until 11:30 PM (1 h 25 min)");
+    expect(line.pageText).toBe("Tonight: +PHP 600/day in 3 actions · you can veto until 11:30 PM");
+    const home = await withBrandScope([brand], (tx) => homeBlocks(tx, brand, [acct], at(D, "22:05")));
+    expect(home.button.label).toBe(HOME_BUTTON.review);
+    expect(homeButton({ status: "published", reviewClosesAt: at(D, "23:30"), cutoffFinishedAt: at(D, "22:01") }, at(D, "22:05")).label).toBe(HOME_BUTTON.review);
+    // after its review closed, before anything ran: review closed, never "See what ran"
+    expect(homeButton({ status: "published", reviewClosesAt: at(D, "23:30"), cutoffFinishedAt: at(D, "22:01") }, at(D, "23:35")).label).toBe(HOME_BUTTON.see);
+  });
+
+  it("a run stopped with an action deferred says what is still waiting and the control that sends it", async () => {
+    const { actionIds } = await plan({ actions: [
+      { kind: "budget_increase", impact: PHP(300), exec: "executed" }, { kind: "budget_increase", impact: PHP(200), exec: "deferred" }, { kind: "launch_test", impact: PHP(100) },
+    ] });
+    await db()`update plan_actions set receipt = ${db().json({ at: at(D, "22:02").toISOString() } as never)} where id = ${actionIds[0]}`;
+    await cutoffRun("22:04");
+    const [line] = await strip(at(D, "22:10"));
+    expect(line.text).toBe("Tonight: 2 waiting; press Run approved actions now before 11:59 PM");
+    expect(line.state).toBe("locked");
+    expect((await withBrandScope([brand], (tx) => homeBlocks(tx, brand, [acct], at(D, "22:10")))).button.label).toBe(HOME_BUTTON.see);
+  });
+
+  it("two accounts: one account's finished run never flips the other account's line", async () => {
+    const [g] = await db()<{ brand_id: string }[]>`select brand_id from asset_grants where kind = 'ad_account' and meta_id = 'act_demo_ash'`;
+    const ash = await secondAccount(brand);
+    try {
+      // account A's plan ran (done); account B's was published at 9:30 PM and its review is still open
+      const { actionIds } = await plan({ status: "done", actions: [{ kind: "budget_increase", impact: PHP(300), exec: "executed" }] });
+      await db()`update plan_actions set receipt = ${db().json({ at: at(D, "22:02").toISOString() } as never)} where id = ${actionIds[0]}`;
+      await sys((tx) => recordDecision(tx, { brandId: brand, key: `cycle:${actionIds[0]}`, kind: "increase", adAccountId: acct, rationale: "Raise", status: "executed", currency: "PHP", ruleRef: "cycle:budget_increase", createdAt: at(D, "22:02") }, { notion: false }));
+      const [p] = await db()<{ id: string }[]>`insert into daily_plans (brand_id, ad_account_meta_id, cycle_date, version, status, currency, published_at, review_closes_at, submitted_by, summary)
+        values (${brand}, ${ash}, ${D}::date, 1, 'published', 'PHP', ${at(D, "21:30")}, ${at(D, "23:30")}, 'test', 'Tonight') returning id`;
+      await db()`insert into plan_actions (plan_id, brand_id, ad_account_meta_id, kind, level, meta_id, idempotency_key, spend_impact_minor, exec_status, proposed)
+        values (${p.id}, ${brand}, ${ash}, 'budget_increase', 'adset', 'demo_ha_ash', ${`plan:ha:${p.id}:0`}, ${PHP(150)}, 'not_dispatched', ${db().json({ dailyBudgetMinor: String(PHP(150)) } as never)})`;
+      await sys((tx) => saveCycleAuthorization(tx, brand, baseAuthorization(ash), OWNER()));
+      await cutoffRun("22:03", "done");
+      const lines = await strip(at(D, "22:10"));
+      expect(lines.map((l) => [l.accountId, l.state, l.text])).toEqual([
+        [acct, "ran", "Ran at 10:02 PM · 1 change ran"],
+        [ash, "review", "Tonight: +PHP 150/day in 1 action · you can veto until 11:30 PM (1 h 20 min)"],
+      ].sort((a, b) => a[0].localeCompare(b[0])));
+    } finally {
+      await db()`delete from cycle_authorizations where brand_id = ${brand} and ad_account_meta_id = ${ash}`;
+      await db()`update asset_grants set brand_id = ${g.brand_id} where kind = 'ad_account' and meta_id = ${ash}`;
+    }
   });
 
   it("before noon the strip says no plan yet; a day with no plan gives its stored reason", async () => {
@@ -405,6 +501,29 @@ describe("Home", () => {
     expect(homeButton({ status: "draft", reviewClosesAt: null, cutoffFinishedAt: null }, at(D, "15:00"), brand)).toEqual({ label: HOME_BUTTON.see, href: `/b/${brand}/autopilot#plan` });
     // review closed, the run not finished yet
     expect(homeButton({ status: "executing", reviewClosesAt: at(D, "22:00"), cutoffFinishedAt: null }, at(D, "22:01")).label).toBe(HOME_BUTTON.see);
+  });
+
+  it("M4 / F12: with a lead outcome, the blocks count leads from the same rows as the headline numbers, and say so", async () => {
+    await db()`update brands set outcome_preset = 'leadgen' where id = ${brand}`;
+    try {
+      for (const [d, leads, buys] of [["2026-12-07", 5, 1], ["2026-12-08", 7, 2]] as const) {
+        await db()`insert into insights_daily (brand_id, ad_account_meta_id, level, object_meta_id, date, currency, spend_minor, impressions, link_clicks, actions, action_values, fetched_at)
+          values (${brand}, ${acct}, 'account', ${acct}, ${d}::date, 'PHP', ${PHP(600)}, 1000, 20, ${db().json({ lead: leads, purchase: buys })}, ${db().json({ purchase: buys * 60_000 })}, ${at("2026-12-10", "07:00")})`;
+      }
+      const now = at("2026-12-10", "09:00");
+      await setNow(now);
+      const w = { from: "2026-12-03", to: "2026-12-09" };
+      const { blocks } = await sys((tx) => homeBlocks(tx, brand, [acct], now, w));
+      // the headline's own reader, as Home's page calls it (the brand's outcome event, account rows, the same dates)
+      const head = await sys((tx) => brandMetrics(tx, brand, w.from, w.to, { level: "account", objectIds: [acct], primaryEvent: outcomeEvent("leadgen") }));
+      const headCount = (head.daily.get("PHP") ?? []).reduce((x, p) => x + p.conversions, 0);
+      expect(headCount).toBe(12);
+      expect(blocks[0].numbers).toMatchObject({ event: "lead", purchases: headCount, spendMinor: PHP(1200), cppMinor: PHP(100) });
+      expect(countLabels(blocks[0].numbers!.event)).toEqual({ count: "Leads", cost: "Cost per lead", none: "No leads yet" });
+      expect(countLabels("purchase").count).toBe("Purchases");
+    } finally {
+      await db()`update brands set outcome_preset = 'ecommerce' where id = ${brand}`;
+    }
   });
 
   it("Home blocks use the owner numbers and show estimate and verified profit apart", async () => {

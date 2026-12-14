@@ -11,10 +11,11 @@ import { afterEach } from "vitest";
 import { publishMorningSummary } from "@/cycle/summary";
 import { runDailyLearning } from "@/cycle/learning";
 import { OBSERVED_LABEL, ROOM_NOT_CONNECTED, ROOM_OTHER_CURRENCY, roomLeftWhy } from "@/cycle/records";
+import { lastChangeText } from "@/ui/home-data";
 import {
   EST_LABEL, EST_NOTE, LAST_CHANGE_US, LAST_CHANGE_YOU, MULTI_OFFER, NEEDS_ORDERS, PROFIT_UNVERIFIED, VERIFIED_LABEL,
   matchedLine, needsCosts, ownerNumbers, sourceLine, untiedLine, verifiedProfit,
-  NEEDS_ONE_TZ, NEEDS_TZ, currencyMismatch, needsCostEntries, needsRealCosts, needsSpend, partialLine, roasShown,
+  NEEDS_ONE_TZ, NEEDS_TZ, oneCurrency, currencyMismatch, needsCostEntries, needsRealCosts, needsSpend, partialLine, roasShown,
 } from "@/cycle/numbers";
 
 /**
@@ -297,6 +298,37 @@ describe("verified net profit", () => {
     }
   });
 
+  it("I3 / F11: accounts in two currencies: no verified figure, and the line names both currencies", async () => {
+    const [g] = await db()<{ brand_id: string }[]>`select brand_id from asset_grants where kind = 'ad_account' and meta_id = 'act_demo_ash'`;
+    const ash = await secondAccount(brand);
+    const [m] = await db()<{ id: string; currency: string | null }[]>`select ma.id, ma.currency from asset_grants g join meta_assets ma on ma.id = g.asset_id where g.meta_id = ${ash}`;
+    await db()`update meta_assets set currency = 'USD' where id = ${m.id}`;
+    await db()`insert into offer_costs (offer_id, brand_id, currency, payment_fee_bp, payment_fee_fixed_minor, variable_cost_minor) values (${ids.offers.masterclass}, ${brand}, 'PHP', 0, 0, 0)`;
+    try {
+      for (const d of ["2026-12-07", "2026-12-08", "2026-12-09"]) await insight(A, d, PHP(100), 1);
+      await sys((tx) => importCrmEvents(tx, brand, batch([order("o-1", "purchase", 600, "demo_ad_1")])));
+      // the USD account spent in the window, read final: the PHP orders may have come from either account's ads
+      for (const d of ["2026-12-07", "2026-12-08", "2026-12-09"]) {
+        await db()`insert into insights_daily (brand_id, ad_account_meta_id, level, object_meta_id, date, currency, spend_minor, impressions, link_clicks, actions, action_values, fetched_at)
+          values (${brand}, ${ash}, 'account', ${ash}, ${d}::date, 'USD', 5000, 100, 1, '{}', '{}', ${REREAD})`;
+      }
+      await stampSync(brand, ash, REREAD);
+      const all = await vp();
+      expect(all.map((v) => v.currency)).toEqual(["PHP", "USD"]);
+      expect(all[0]).toMatchObject({ currency: "PHP", minor: null, needs: oneCurrency(["PHP", "USD"]) });
+      expect(all[1].minor).toBeNull();
+      expect(oneCurrency(["PHP", "USD"])).toBe("Needs ad spend in one currency: this brand's accounts report in PHP and USD");
+      // with no spend and every day final in the USD account, the PHP figure stands
+      await db()`delete from insights_daily where brand_id = ${brand} and ad_account_meta_id = ${ash}`;
+      expect((await vp())[0]).toMatchObject({ currency: "PHP", minor: PHP(600 - 300), needs: null });
+    } finally {
+      await db()`delete from insights_daily where brand_id = ${brand} and ad_account_meta_id = ${ash}`;
+      await db()`delete from sync_state where brand_id = ${brand} and ad_account_meta_id = ${ash}`;
+      await db()`update meta_assets set currency = ${m.currency} where id = ${m.id}`;
+      await db()`update asset_grants set brand_id = ${g.brand_id} where kind = 'ad_account' and meta_id = ${ash}`;
+    }
+  });
+
   it("a duplicate refunded order counts once", async () => {
     await insight(A, "2026-12-08", PHP(100), 1);
     await db()`insert into offer_costs (offer_id, brand_id, currency, payment_fee_bp, payment_fee_fixed_minor, variable_cost_minor) values (${ids.offers.masterclass}, ${brand}, 'PHP', 0, 0, 0)`;
@@ -400,7 +432,10 @@ describe("where the figures come from", () => {
     await db()`update meta_objects set daily_budget_minor = ${PHP(1500)}, manual_override_until = ${new Date(edited.getTime() + 7 * 86_400_000)} where brand_id = ${brand} and meta_id = ${A}`;
     try {
       n = await sys((tx) => ownerNumbers(tx, brand, acct, W, NINE));
-      expect(n.lastChange).toEqual({ at: edited, by: LAST_CHANGE_YOU, text: "PHP 1,500/day" });
+      // M8 / F13 (changed by ruling: it used to show the object's current budget as if that were the change): a snapshot
+      // difference says only that the object was changed, and when that was noticed
+      expect(n.lastChange).toEqual({ at: edited, by: LAST_CHANGE_YOU, text: "Changed", noticed: true });
+      expect(lastChangeText(n.lastChange)).toBe("Changed by you, noticed Dec 8");
     } finally {
       await db()`update meta_objects set daily_budget_minor = ${PHP(1200)}, manual_override_until = null where brand_id = ${brand} and meta_id = ${A}`;
     }
