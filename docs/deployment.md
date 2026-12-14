@@ -68,7 +68,7 @@ Preview and production refuse to start without `SESSION_SECRET`, `TOKEN_ENCRYPTI
 ## 5. Mac worker
 
 1. On the Mac, run `bash scripts/mac-worker/install.sh <staging|production>`. It pulls the Vercel variables and sets `WORKER_CONCURRENCY`.
-2. Run exactly one worker per environment. More are safe (jobs are claimed with leases and idempotency keys) but not needed.
+2. Run exactly one worker per environment. A second worker can reclaim a job the first is still running once it passes its 15-minute lease: a read would run twice, and a write would become `blocked` while it is still being sent.
 
 ## 6. Meta app
 
@@ -169,6 +169,7 @@ check that this returns one row:
 - **In the app:** each brand shows stale-data and disconnected banners, tracking health and open alerts. Failed jobs and refused changes appear in **Decisions** and **History**.
 - **Expired leases:** the worker reclaims jobs left `running` past their 15-minute lease (for example after it was restarted mid-job) at start-up and then about once a minute: reads are queued again, writes become `blocked` and are never sent again. It enqueues nothing new.
 - **A reclaimed write blocks that brand's spending changes.** While a write job is `blocked` with an unknown outcome, every later change that adds spend for that brand (a launch, an activation, a resume, a budget change, a scheduled delivery) is refused with "An earlier write has an unknown outcome; resolve the operator task first". Pauses and budget decreases still run. Nothing reconciles the job and no screen clears it today, and nothing alerts the owner yet (the worker only logs "reaped expired jobs"). An operator resolves it by hand: check in Ads Manager what that write did, correct the object in the app if needed, then mark the job finished in the database (for example `update jobs set status = 'failed', last_error = 'resolved by hand: <what you found>' where id = '<job id>' and status = 'blocked'`). To find them: `select id, kind, brand_id, finished_at from jobs where status = 'blocked' and error_class = 'ambiguous'`.
+- Do not run the install script while a launch or the 10 PM run is in progress: restarting the worker in the middle of a write leaves that write `blocked` as above.
 - Watch for: jobs stuck in `queued` (worker down), repeated `throttled` lanes (Meta rate limits), `evidence_incomplete` decisions (tracking).
 
 ## Backup and restore
