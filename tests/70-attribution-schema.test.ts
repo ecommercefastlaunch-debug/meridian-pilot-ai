@@ -157,8 +157,8 @@ describe("sales attribution: schema, switch, registry, offline guard", () => {
   it("every POS job kind is registered", async () => {
     expect(POS_KINDS).toEqual(["pos_check", "pos_diagnose", "pos_backfill", "pos_reconcile", "pos_drain", "attr_rematch", "attr_snapshot", "attr_tag_audit"]);
     expect(POS_KINDS.every((k) => typeof HANDLERS[k] === "function")).toBe(true);
-    // a kind whose task is built skips a job that names no brand with the switch on (Task 4: attr_snapshot, attr_tag_audit; Task 5: pos_check; Task 6: pos_backfill, pos_reconcile, pos_drain; Task 9: attr_rematch)
-    const BUILT: string[] = ["pos_check", "pos_backfill", "pos_reconcile", "pos_drain", "attr_rematch", "attr_snapshot", "attr_tag_audit"];
+    // a kind whose task is built skips a job that names no brand with the switch on (Task 4: attr_snapshot, attr_tag_audit; Task 5: pos_check; Task 10: pos_diagnose; Task 6: pos_backfill, pos_reconcile, pos_drain; Task 9: attr_rematch)
+    const BUILT: string[] = ["pos_check", "pos_diagnose", "pos_backfill", "pos_reconcile", "pos_drain", "attr_rematch", "attr_snapshot", "attr_tag_audit"];
     for (const k of POS_KINDS) expect(await HANDLERS[k]({ kind: k, payload: {} } as unknown as JobRow)).toEqual({ skipped: BUILT.includes(k) ? "off" : "not built yet" });
   });
 
