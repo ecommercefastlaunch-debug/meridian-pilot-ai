@@ -333,8 +333,14 @@ test("unknown-receipt: the unconfirmed change reads so, and once the read-back s
   const proposals = async () => (await db<{ n: number }[]>`select count(*)::int as n from proposals where target_meta_id = ${String(s.seeded.target)} and action = 'change_budget'`)[0].n;
   const [w0, p0] = [await writes(), await proposals()];
   const again = stepOf("unknown-receipt", "cutoff", s.cycleDate);
-  const actions = (again.cutoff as { plans: Array<{ actions: Array<{ kind: string; exec_status: string }> }> }).plans.flatMap((x) => x.actions);
-  expect(actions.find((a) => a.kind === "budget_increase")?.exec_status).toBe("executed");
+  // the night's run already finished, so the call answers with that run's stored result (no plans walked again); either way the
+  // action stays executed and nothing is written
+  const report = again.cutoff as { plans?: Array<{ actions: Array<{ kind: string; exec_status: string }> }>; stopped?: string };
+  expect(report, "the 10 PM step answered").toBeTruthy();
+  expect(report.stopped).toBeUndefined();
+  for (const a of (report.plans ?? []).flatMap((x) => x.actions)) if (a.kind === "budget_increase") expect(a.exec_status).toBe("executed");
+  const [act] = await db<{ exec_status: string }[]>`select exec_status from plan_actions where id = ${String(s.seeded.actionId)}`;
+  expect(act.exec_status).toBe("executed");
   expect(await writes(), "no budget write sent again").toBe(w0);
   expect(await proposals(), "no new budget proposal").toBe(p0);
 });
