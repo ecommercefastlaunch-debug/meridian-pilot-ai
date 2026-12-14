@@ -376,18 +376,18 @@ async function itemTo(tx: Db, itemId: string, brandId: string, to: string, reaso
  */
 async function pauseBack(adapter: MetaAdapter, res: SharedResult, existingAdset: string | null, brandId: string, proposalId: string): Promise<string[]> {
   const failed: string[] = [];
-  const paused: Array<{ level: "ad" | "adset" | "campaign"; id: string }> = [];
-  for (const o of switchable(res, existingAdset)) {
+  const tried = switchable(res, existingAdset);
+  for (const o of tried) {
     try {
       await adapter.setStatus(o.level, o.id, "PAUSED");
-      paused.push(o);
     } catch {
       failed.push(label(o));
     }
   }
-  // the paused state is stored as our own write (I-1), only after every pause was sent (M-1): a read never uses the call a
-  // pause needed
-  for (const o of paused) await storeOwn(adapter, brandId, proposalId, o.level, o.id);
+  // every object it tried to pause is read back and stored as our own write (I-1), only after every pause was sent (M-1): a
+  // read never uses the call a pause needed. One whose pause failed is stored as Meta reads it (still ACTIVE), so the next
+  // sync does not take it for an outside edit (m-1); a failed read stores nothing
+  for (const o of tried) await storeOwn(adapter, brandId, proposalId, o.level, o.id);
   return failed;
 }
 

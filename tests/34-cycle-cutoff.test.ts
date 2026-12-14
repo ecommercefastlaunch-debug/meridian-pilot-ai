@@ -1359,6 +1359,32 @@ describe("fix wave (R31)", () => {
     expect(await stored(adset)).toBe("ACTIVE");
   });
 
+  it("V1 (m-1): a pause-back whose campaign pause is refused stores the campaign as read back, so the next sync raises no false manual edit", async () => {
+    const launch = await launchMove();
+    await published([moveOf("pause", TEST), launch]);
+    const switchedOn: string[] = [];
+    // the ad's read-back after the switch-on is refused, so everything is paused back; Meta refuses the campaign's pause
+    const h = hookFactory((prop, args) => {
+      if (prop === "setStatus" && args[2] === "ACTIVE") switchedOn.push(String(args[1]));
+      if (switchedOn.length && prop === "getObject" && args[0] === "ad") throw new MetaApiError("invalid", "Meta refused to read the ad");
+      if (prop === "setStatus" && args[0] === "campaign" && args[2] === "PAUSED") throw new MetaApiError("invalid", "Meta refused to pause the campaign");
+    });
+    await cutoff(TEN, h.factory);
+    const a = byMove(await actionsNow(), launch);
+    const campaign = switchedOn[switchedOn.length - 1]; // ads first, then the ad set, then the campaign
+    expect(switchedOn.length).toBe(3);
+    // the outcome, money and receipt are those of a failed pause-back, unchanged: "may be live", money held, test unknown
+    expect(a.execStatus).toBe("ambiguous");
+    expect(a.skipReason).toBe(`This test was switched on, did not read back as approved, and pausing it again failed for campaign ${campaign}; it may be live and will not be sent again. Check it in Ads Manager.`);
+    expect(a.receipt).toMatchObject({ outcome: "ambiguous", item_status: "failed", campaign: null, adset: null, ad: null,
+      detail: `Switching on failed: Meta refused to read the ad. Pausing it again failed for campaign ${campaign}, which may still be on: check Ads Manager now.` });
+    expect(await launchState(a.idempotencyKey!)).toEqual({ state: "unknown", batch: "failed", proposal: "failed", reservation: "held" });
+    expect(await onMeta(campaign)).toBe("ACTIVE");
+    // stored as Meta reads it back: ACTIVE, as our own write
+    expect(await stored(campaign)).toBe("ACTIVE");
+    await noOutsideEdit([campaign]);
+  });
+
   it("C1: a wait before anything reached Meta is still only deferred", async () => {
     const launch = await launchMove();
     await published([moveOf("pause", TEST), launch]);
