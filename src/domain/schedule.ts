@@ -556,6 +556,7 @@ export async function executeItem(itemId: string, version: number, factory: Adap
     if (!it) return { done: { status: "stale", detail: "Item no longer exists" } };
     if (it.version !== version) return { done: { status: "stale", detail: `Item changed (v${it.version}); this job was for v${version}` } };
     if (it.status !== "queued") return { done: { status: "stale", detail: `Item is ${it.status}` } };
+    const now = await appNow(tx); // one clock for the whole validation
     const [batch] = await tx<{ status: string; template_version: number }[]>`select status, template_version from schedule_batches where id = ${it.batch_id}`;
     const t = await getTemplate(tx, it.template_id);
     const block = async (reason: string, to: ItemStatus = "held") => {
@@ -571,27 +572,26 @@ export async function executeItem(itemId: string, version: number, factory: Adap
     if (Number(p.params.schedule_version) !== it.version) return block("Approval was for an earlier version of this item");
     const current = await currentInputHash(tx, p, t.ad_account_meta_id);
     if (current.hash !== p.input_hash) return block("Policy changed since approval; approvals do not carry over");
-    const approvedByPerson = await hasValidApproval(tx, p);
+    const approvedByPerson = await hasValidApproval(tx, p, now);
     const coveredByStanding = !approvedByPerson && (p.status_reason ?? "").startsWith("Covered by standing_authorization:");
     if (coveredByStanding) {
       const saId = (p.status_reason ?? "").split(":")[1];
       const [sa] = await tx<{ revoked_at: Date | null; expires_at: Date }[]>`select revoked_at, expires_at from standing_authorizations where id = ${saId}`;
-      if (!sa || sa.revoked_at || sa.expires_at <= new Date()) return block("The standing authorization was revoked or expired");
+      if (!sa || sa.revoked_at || sa.expires_at <= now) return block("The standing authorization was revoked or expired");
     } else if (!approvedByPerson) return block("Approval expired before execution");
     if (it.drive_file_version_id) {
       const [dv] = await tx<{ status: string; file_status: string }[]>`select v.status, f.status as file_status from drive_file_versions v join drive_files f on f.id = v.drive_file_row_id where v.id = ${it.drive_file_version_id}`;
       if (!dv || dv.status === "blocked" || dv.status === "superseded" || ["removed", "access_lost"].includes(dv.file_status)) return block("The Drive source file was removed, replaced or access was lost; review before launching");
     }
     const ctx = await accountContext(tx, it.brand_id, t.ad_account_meta_id);
-    const policy = await effectivePolicy(tx, it.brand_id, t.ad_account_meta_id);
+    const policy = await effectivePolicy(tx, it.brand_id, t.ad_account_meta_id, null, now);
     const actor: Actor = approvedByPerson ? { kind: "user", id: "approval", role: "approver" } : { kind: "agent", id: "scheduler" };
     const auth = coveredByStanding ? authorize(policy, "schedule_delivery", { kind: "agent", id: "scheduler" }, false) : { decision: "execute" as const, reason: "Approved by a person" };
     if (auth.decision !== "execute") return block(`Not authorised now: ${auth.reason}`);
-    const reasons = await preflight(tx, { ctx, action: "schedule_delivery", actor: { kind: "agent", id: "scheduler" }, policy, target: null });
+    const reasons = await preflight(tx, { ctx, action: "schedule_delivery", actor: { kind: "agent", id: "scheduler" }, policy, target: null, now });
     if (reasons.length) return block(reasons.join("; "));
 
     // time: never activate late unless the template explicitly allows delivering within the window
-    const now = await appNow(tx);
     let start = it.slot_start!;
     const end = it.slot_end!;
     if (start.getTime() - now.getTime() < 10 * 60_000) {
@@ -605,7 +605,7 @@ export async function executeItem(itemId: string, version: number, factory: Adap
       tenantId: ctx.tenantId, brandId: it.brand_id, proposalId: p.id, adAccountId: t.ad_account_meta_id, budgetOwnerMetaId: null, currency: it.currency,
       dailyDeltaMinor: it.daily_budget_minor, accountDate: localDate(t.timezone, start), policy, isExperiment: true,
       window: { start, end }, scheduleItemId: it.id, scheduleVersion: it.version,
-    });
+    }, now);
     if (!r.ok) return block(`Budget limits: ${r.reason}`);
     await tx`update proposals set status = 'executing' where id = ${p.id}`;
     return { it, t, p, ctx, start, end };
@@ -786,6 +786,9 @@ export async function monitorSchedules(brandId: string, factory: AdapterFactory 
   const items = await withSystem((tx) => tx<ItemRow[]>`select * from schedule_items where brand_id = ${brandId} and status = any(${["review_pending", "queued", "meta_scheduled", "eligible", "delivering", "awaiting_capacity", "paused_draft_verified"]})`);
   const [ctl] = await withSystem((tx) => tx<{ automation_stopped: boolean }[]>`select automation_stopped from automation_controls where brand_id = ${brandId}`);
   for (const it of items) {
+    // a Drive batch still waiting for its settings has no template (and no slot) yet: nothing to watch, and it must not
+    // stop the monitor for the brand's other items
+    if (!it.template_id) continue;
     await withSystem(async (tx) => {
       const now = await appNow(tx);
       const t = await getTemplate(tx, it.template_id);
@@ -827,9 +830,16 @@ export async function monitorSchedules(brandId: string, factory: AdapterFactory 
         return;
       }
       if (adset.status === "PAUSED" && cur.status !== "completed") {
-        // a person paused it in Ads Manager: their decision wins, and it is never resumed automatically
-        await transition(tx, cur, "held", "Paused by a person outside the dashboard. Not resumed automatically.", "system:monitor");
-        await tx`update meta_objects set pause_reason = 'human' where meta_id = ${adset.metaId}`;
+        // a pause with no recorded reason was made by a person in Ads Manager: their decision wins, and it is never resumed
+        // automatically. A pause Ads Pilot recorded (the cycle at a test's limit, an emergency stop) keeps its own reason.
+        const [mine] = await tx<{ pause_reason: string | null }[]>`select pause_reason from meta_objects where brand_id = ${brandId} and meta_id = ${adset.metaId}`;
+        if (mine?.pause_reason && mine.pause_reason !== "human") {
+          const why = ["agent", "emergency"].includes(mine.pause_reason) ? "Paused by Ads Pilot." : `Paused on Meta (${mine.pause_reason}).`;
+          await transition(tx, cur, "held", why, "system:monitor");
+        } else {
+          await transition(tx, cur, "held", "Paused by a person outside the dashboard. Not resumed automatically.", "system:monitor");
+          await tx`update meta_objects set pause_reason = 'human' where meta_id = ${adset.metaId}`;
+        }
         bump("held");
         return;
       }

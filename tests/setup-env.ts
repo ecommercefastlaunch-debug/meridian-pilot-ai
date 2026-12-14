@@ -13,3 +13,19 @@ process.env.SESSION_SECRET = "test-session-secret-0123456789abcdef";
 process.env.CRM_WEBHOOK_SECRET = "test-crm-secret";
 process.env.CUSTOMER_HASH_SALT = "test-salt";
 process.env.TOKEN_ENCRYPTION_KEYS = `1:${Buffer.alloc(32, 7).toString("base64")}`;
+process.env.META_LIVE_ADAPTER = "forbidden";
+
+// Nothing in the suite may reach Meta: block its hosts at the global fetch.
+const META_HOST = /(^|\.)(facebook\.com|fbcdn\.net|instagram\.com)$/;
+const realFetch = globalThis.fetch;
+globalThis.fetch = ((input: RequestInfo | URL, init?: RequestInit) => {
+  const raw = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+  let host = "";
+  try {
+    host = new URL(raw).hostname.toLowerCase();
+  } catch {
+    // relative or malformed URL: not a Meta host
+  }
+  if (META_HOST.test(host)) return Promise.reject(new Error(`Outbound Meta traffic is blocked in tests: ${host}`));
+  return realFetch(input, init);
+}) as typeof fetch;

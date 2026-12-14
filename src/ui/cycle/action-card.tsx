@@ -3,7 +3,8 @@ import { ThumbImg } from "@/ui/thumb-img";
 import { SubmitButton } from "@/ui/submit-button";
 import type { CycleActionView, CyclePlanView } from "@/ui/autopilot-data";
 import { approveAction, approveAll, cancelAction, disapproveAction, disapproveAll, editPlanAction, runApprovedNowAction } from "@/app/b/[brandId]/autopilot/actions";
-import { amount, change, chip, clock, effect, headline, isReviewState, notionUrl, ranNotice, settledReason, undispatched, when } from "./labels";
+import { verdictWords, type BusinessVerdict } from "@/autopilot/economics";
+import { amount, change, chip, clock, effect, endDateLine, headline, isReviewState, notionUrl, ranNotice, settledReason, undispatched, when } from "./labels";
 
 const LEVEL = { campaign: "Campaign", adset: "Ad set", ad: "Ad" } as const;
 
@@ -11,11 +12,15 @@ const LEVEL = { campaign: "Campaign", adset: "Ad set", ad: "Ad" } as const;
 const METRICS: Array<[string, string, "money" | "count" | "ratio"]> = [
   ["spendMinor", "Spend", "money"], ["purchases", "Purchases", "count"], ["cppMinor", "Cost per purchase", "money"], ["incrementalCppMinor", "Cost per extra purchase", "money"],
   ["maxCppMinor", "Cost per purchase limit", "money"], ["minRoas", "ROAS floor", "ratio"], ["extraSpendMinor", "Extra spend", "money"], ["extraPurchases", "Extra purchases", "count"],
+  ["incrementalContributionMinor", "Extra contribution", "money"],
 ];
+/** The one stored verdict on the ad set's last increase (moves.ts copies it from the record; absent while unmeasured). */
+const VERDICTS: BusinessVerdict[] = ["increase_allowed", "hold", "reverse", "no_further_increase", "profit_unverified"];
 
 function metrics(e: Record<string, unknown> | null, currency: string | null): Array<[string, string]> {
   if (!e) return [];
   const out: Array<[string, string]> = [];
+  if (typeof e.verdict === "string" && (VERDICTS as string[]).includes(e.verdict)) out.push(["Verdict", verdictWords(e.verdict as BusinessVerdict)]);
   for (const [k, label, kind] of METRICS) {
     const v = e[k];
     if (v === null || v === undefined || v === "") continue;
@@ -43,6 +48,7 @@ export function ActionCard({ a, plan, state, role, today, now, hidden, thumbSrc 
   const title = headline(a, a.kind === "launch_test" ? a.names.asset ?? a.names.target : a.names.target);
   const path = [a.names.campaign, a.names.adset, a.names.ad].filter(Boolean) as string[];
   const before = change(a, cur);
+  const endDate = endDateLine(a.previous, a.proposed);
   const figures = metrics(a.evidence, cur);
   const id = `act-${a.id}`;
   const open = isReviewState(state);
@@ -75,6 +81,7 @@ export function ActionCard({ a, plan, state, role, today, now, hidden, thumbSrc 
         {/* on phones the body uses the full card width, so the buttons sit side by side */}
         <div className="col-span-2 min-w-0 sm:col-span-1 sm:col-start-2">
           {before ? <p className="mt-2 text-[15px] font-medium tabular-nums">{before}</p> : null}
+          {endDate ? <p className="mt-0.5 text-[14px] tabular-nums">{endDate}</p> : null}
           {a.reason ? <p className="mt-1 text-[14px]">{a.reason}</p> : null}
           {figures.length ? (
             <dl className="mt-2 flex flex-wrap gap-x-4 gap-y-1 text-[13px] tabular-nums">

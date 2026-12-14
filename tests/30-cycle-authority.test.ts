@@ -24,7 +24,7 @@ beforeAll(async () => {
   await db()`insert into autopilot_settings (brand_id, reserve_minor, scale_step_pct) values (${brand}, ${PHP(100)}, 20) on conflict (brand_id) do update set reserve_minor = excluded.reserve_minor`;
   base = {
     adAccountId: "act_demo_client", actions: ["pause", "budget_decrease", "launch_test"], campaignIds: null,
-    dailyBudgetMinor: PHP(5000), currency: "PHP", testDailyMinor: PHP(300), stopCppMinor: null, stopCppDays: null, stopRoasBp: null,
+    dailyBudgetMinor: PHP(5000), currency: "PHP", testDailyMinor: PHP(300), reserveMinor: PHP(100), stopCppMinor: null, stopCppDays: null, stopRoasBp: null, lifetimeEnvelopeMinor: null,
     expiresAt: new Date(now.getTime() + 30 * 86400_000),
   };
 });
@@ -67,10 +67,14 @@ describe("standing authorization", () => {
     const eff = await sys((tx) => effectivePolicy(tx, brand, "act_demo_client", null, now));
     expect(eff.mode).toBe("approval");
   });
-  it("stores the test daily amount when the brand has autopilot settings", async () => {
-    await sys((tx) => saveCycleAuthorization(tx, brand, { ...base, testDailyMinor: PHP(250) }, owner));
+  it("stores the test amount and reserve on the authorization and leaves the brand settings alone", async () => {
+    await db()`update autopilot_settings set test_daily_minor = 77700 where brand_id = ${brand}`;
+    await sys((tx) => saveCycleAuthorization(tx, brand, { ...base, testDailyMinor: PHP(250), reserveMinor: PHP(150) }, owner));
+    const [a] = await db()<{ test_daily_minor: bigint; reserve_minor: bigint }[]>`
+      select test_daily_minor, reserve_minor from cycle_authorizations where brand_id = ${brand} and ad_account_meta_id = 'act_demo_client' and revoked_at is null`;
+    expect([a.test_daily_minor, a.reserve_minor]).toEqual([PHP(250), PHP(150)]);
     const [s] = await db()<{ test_daily_minor: bigint }[]>`select test_daily_minor from autopilot_settings where brand_id = ${brand}`;
-    expect(s.test_daily_minor).toBe(PHP(250));
+    expect(s.test_daily_minor).toBe(77700n);
     const [{ n }] = await db()<{ n: number }[]>`select count(*)::int as n from cycle_authorizations where brand_id = ${brand} and revoked_at is null`;
     expect(n).toBe(1);
   });

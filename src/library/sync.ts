@@ -551,9 +551,10 @@ export async function libraryHistoryChunk(brandId: string, adAccountId: string, 
     const adapter = await factory(ctx.connectionId, "read");
     const data = await adapter.getInsightsDaily(adAccountId, "ad", from, to);
     await withSystem(async (tx) => {
+      const fetchedAt = await appNow(tx);
       for (const r of data) {
         if (r.currency && r.currency !== ctx.currency) throw new MetaApiError("invalid", `Insights currency ${r.currency} differs from account currency ${ctx.currency}`);
-        await storeInsightRow(tx, brandId, adAccountId, ctx.currency!, r);
+        await storeInsightRow(tx, brandId, adAccountId, ctx.currency!, r, fetchedAt);
         rows += 1;
       }
       await finalizeAccount(tx, brandId, adAccountId, null);

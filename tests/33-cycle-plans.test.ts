@@ -1,7 +1,7 @@
 import { afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { resetEnvCache } from "@/lib/env";
 import { db, sys } from "./helpers";
-import { at, cycleBrand, cycleSeed, setNow } from "./cycle-helpers";
+import { at, cycleBrand, cycleSeed, setNow, measurableStep } from "./cycle-helpers";
 import { setAgentProvider, type AgentProvider } from "@/agents/llm";
 import { ask } from "@/autopilot/chat";
 import { resumeAutomation, stopAutomation } from "@/domain/emergency";
@@ -65,6 +65,7 @@ beforeAll(async () => {
   let o;
   ({ brand, acct, ids, owner: o } = await cycleBrand());
   owner = o;
+  await measurableStep(brand, owner); // a 50% step: the PHP 300 ready test's promotion can be measured (final wave I2)
   approver = { id: ids.users.approver, role: "approver" };
   operator = { id: ids.users.operator, role: "operator" };
   viewer = { id: ids.users.viewer, role: "viewer" };
@@ -79,11 +80,13 @@ beforeAll(async () => {
   await seed.adset(LOSER, "c_pl_lose", "Old winner", PHP(3700));
   await seed.discoveryTest({ adset: LOSER, campaign: "c_pl_lose", state: "scaling", daily: PHP(3700), startedAt: at("2026-11-20", "10:00"), key: "pl:lose" });
   for (const d of ["2026-12-07", "2026-12-08", "2026-12-09"]) await seed.insight(LOSER, d, PHP(1000), 0);
+  // its last increase passed review (it is paused now for its recent losses, before any increase rule)
+  await seed.increase({ adset: LOSER, previous: PHP(3000), next: PHP(3700), effectiveAt: at("2026-11-28", "22:00"), status: "passed", baseline: { from: "2026-11-24", to: "2026-11-26", spend: PHP(9000), purchases: 30 } });
 
-  // 8 purchases for PHP 800 since Dec 8: ready to scale, but only PHP 200 of the scaling budget is free
+  // 12 purchases for PHP 1,200 since Dec 6 (Dec 7-9 are the promotion's baseline): ready to scale, but only PHP 200 of the scaling budget is free
   await seed.adset(READY, "c_pl_ready", "Masterclass ready test", PHP(300));
-  await seed.discoveryTest({ adset: READY, campaign: "c_pl_ready", state: "ready_to_scale", daily: PHP(300), startedAt: at("2026-12-08", "10:00"), key: "pl:ready" });
-  for (const d of ["2026-12-08", "2026-12-09", "2026-12-10", "2026-12-11"]) await seed.insight(READY, d, PHP(200), 2);
+  await seed.discoveryTest({ adset: READY, campaign: "c_pl_ready", state: "ready_to_scale", daily: PHP(300), startedAt: at("2026-12-05", "10:00"), key: "pl:ready" });
+  for (const d of ["2026-12-06", "2026-12-07", "2026-12-08", "2026-12-09", "2026-12-10", "2026-12-11"]) await seed.insight(READY, d, PHP(200), 2);
 
   asset = await seed.candidate("Morning routine hook", 10);
 
@@ -189,7 +192,7 @@ describe("the standing authorization's stop conditions (I5)", () => {
     await setStop(PHP(400), 2, null);
     const ev = await sys((tx) => decisionEvidence(tx, brand, acct, NOON));
     expect(ev.allowedMoves.map((m) => m.moveId).sort()).toEqual([`pause:${LOSER}`, `pause:${READY}`, `pause:${TEST}`].sort());
-    expect(ev.holds).toContainEqual({ subject: "Stopped", reason: "Stopped: cost per purchase above PHP 400.00 for 2 days. No budget increase, resume or new test is offered for this account until results recover or you change the authorization." });
+    expect(ev.holds).toContainEqual(expect.objectContaining({ subject: "Stopped", reason: "Stopped: cost per purchase above PHP 400.00 for 2 days. No budget increase, resume or new test is offered for this account until results recover or you change the authorization." }));
     const { rejected } = await submit([`pause:${TEST}`, `budget_increase:${READY}`, `launch_test:${asset}`]);
     expect(rejected.map((r) => r.move_id).sort()).toEqual([`budget_increase:${READY}`, `launch_test:${asset}`].sort());
   });
@@ -359,7 +362,7 @@ describe("edits and cancel", () => {
 
   it("edits can only make a change smaller than the rules offered", async () => {
     const p = await publishedPlan();
-    const inc = byMove(p.actions, `budget_increase:${READY}`); // PHP 300 -> PHP 360 offered
+    const inc = byMove(p.actions, `budget_increase:${READY}`); // PHP 300 -> PHP 450 offered (a 50% step)
     const test = byMove(p.actions, `launch_test:${asset}`); // PHP 300 a day offered
     const pause = byMove(p.actions, `pause:${TEST}`);
     // a decrease offered from PHP 300 down to PHP 200 (simulated on the pause row: no reverse move in this data)
@@ -368,7 +371,7 @@ describe("edits and cancel", () => {
     const before = await actionsOf(p.id);
     const edit = (id: string, v: bigint) => sys((tx) => editAction(tx, brand, owner, id, { dailyBudgetMinor: v }, at(D, "20:30")));
     const SMALLER = "Edits can only make this change smaller";
-    await expect(edit(inc.id, PHP(400))).rejects.toThrow(SMALLER); // past the offered step
+    await expect(edit(inc.id, PHP(460))).rejects.toThrow(SMALLER); // past the offered step
     await expect(edit(inc.id, PHP(300))).rejects.toThrow(SMALLER); // no longer an increase
     await expect(edit(test.id, PHP(301))).rejects.toThrow(SMALLER); // a test above PHP 300
     await expect(edit(pause.id, PHP(150))).rejects.toThrow(SMALLER); // a decrease below what was offered
@@ -381,9 +384,12 @@ describe("edits and cancel", () => {
     const edited = (await actionsOf(v2.id)).find((r) => r.carried_from === inc.id)!;
     expect(edited).toMatchObject({ spend_impact_minor: PHP(30), material_edit: true, review_status: "pending" });
     expect(edited.proposed.dailyBudgetMinor).toBe(String(PHP(330)));
-    // the bound stays the rules' offer, not the last edit: back up to PHP 360 is still allowed, PHP 361 is not
-    await expect(sys((tx) => editAction(tx, brand, owner, edited.id, { dailyBudgetMinor: PHP(361) }, at(D, "20:35")))).rejects.toThrow(SMALLER);
-    await sys((tx) => editAction(tx, brand, owner, edited.id, { dailyBudgetMinor: PHP(360) }, at(D, "20:36")));
+    // a promotion keeps the end date it was reviewed with
+    expect(edited.proposed.endTime).toBe(inc.proposed!.endTime);
+    expect(typeof edited.proposed.endTime).toBe("string");
+    // the bound stays the rules' offer, not the last edit: back up to PHP 450 is still allowed, PHP 451 is not
+    await expect(sys((tx) => editAction(tx, brand, owner, edited.id, { dailyBudgetMinor: PHP(451) }, at(D, "20:35")))).rejects.toThrow(SMALLER);
+    await sys((tx) => editAction(tx, brand, owner, edited.id, { dailyBudgetMinor: PHP(450) }, at(D, "20:36")));
   });
 
   it("only an owner or approver can approve an edited action; operators still approve the rest", async () => {

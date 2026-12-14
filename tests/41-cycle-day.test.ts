@@ -1,7 +1,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { db, drain, DemoAdapter, sys } from "./helpers";
-import { at, countingFactory, cycleBrand, cycleSeed, setNow } from "./cycle-helpers";
+import { at, baseAuthorization, countingFactory, cycleBrand, cycleSeed, demoAdset, measurableStep, setNow } from "./cycle-helpers";
 import type { AdapterFactory } from "@/domain/executor";
 import type { MetaAdapter } from "@/meta/types";
 import { makeDemoVideo, type DemoIds } from "@/demo/seed";
@@ -10,15 +10,16 @@ import { createGoogleConnection } from "@/drive/inbox";
 import { createFolderBatch } from "@/launch/batch";
 import { syncLocalAssets } from "@/library/sync";
 import { refreshCandidates } from "@/autopilot/discovery";
-import { syncStructure } from "@/domain/sync";
-import { optInManagement } from "@/domain/workflow";
 import { exchange, issueCode, principalFor, registerClient, type McpPrincipal, type Scope } from "@/mcp/oauth";
 import { handleRpc } from "@/mcp/server";
 import { currentPlans, reviewAction, type PlanActionRow } from "@/cycle/plans";
 import { ask, confirmAction } from "@/autopilot/chat";
 import { setClaudeCliExec } from "@/agents/runtime/claude-cli";
 import { resetEnvCache } from "@/lib/env";
-import { addDaysLocal } from "@/domain/slots";
+import { addDaysLocal, localDate } from "@/domain/slots";
+import { saveSettings } from "@/autopilot/settings";
+import { saveCycleAuthorization } from "@/cycle/authorization";
+import { encryptSecret } from "@/lib/crypto";
 
 /**
  * A whole Manila day of the daily cycle, driven the way Duet drives it: one MCP tools/call per routine slot through
@@ -27,10 +28,6 @@ import { addDaysLocal } from "@/domain/slots";
  *
  * Simulated Meta only (APP_ENV=demo, DemoAdapter): no money moves. The cycle tools build their own adapters, so
  * "@/meta" is wrapped here to count every Meta read and write the day makes (countingFactory around the real adapter).
- *
- * The day is 2026-12-01, which lies before the wall clock. In demo the executor's data-age check reads the wall clock
- * while the cycle reads the simulated one (Ruling R18); syncs stamp the wall clock, so with the simulated day in the past
- * both checks see fresh data and the real checks run unchanged. docs/daily-cycle.md explains this limitation.
  */
 
 const meta = vi.hoisted(() => ({ factory: null as AdapterFactory | null }));
@@ -45,7 +42,7 @@ vi.mock("@/meta", async (importOriginal) => {
 
 const { adapterForConnection: realAdapter } = await vi.importActual<typeof import("@/meta")>("@/meta");
 
-// a day before the wall clock (see the note at the top): the 1st of December 2026, a Tuesday
+// the 1st of December 2026, a Tuesday
 const D = "2026-12-01";
 const day = (n: number) => addDaysLocal(D, n);
 const PREV = day(-1);
@@ -78,8 +75,13 @@ let rdReadOnly: McpPrincipal; // RD looking at cycle_status from another connect
 
 type CallResult = { result?: { isError?: boolean; structuredContent?: Record<string, unknown>; content: Array<{ text: string }> }; error?: { message: string } };
 let rpcId = 0;
-const rpc = async (p: McpPrincipal, name: string, args: Record<string, unknown> = {}) =>
-  (await handleRpc({ jsonrpc: "2.0", id: ++rpcId, method: "tools/call", params: { name, arguments: args } }, p)) as CallResult;
+/** Every connector response, as Duet would receive it (scanned for secrets by the multi-day case). */
+const responses: string[] = [];
+const rpc = async (p: McpPrincipal, name: string, args: Record<string, unknown> = {}) => {
+  const r = (await handleRpc({ jsonrpc: "2.0", id: ++rpcId, method: "tools/call", params: { name, arguments: args } }, p)) as CallResult;
+  responses.push(JSON.stringify(r, (_k, v) => (typeof v === "bigint" ? v.toString() : v)));
+  return r;
+};
 const text = (r: CallResult) => r.result?.content[0]?.text ?? r.error?.message ?? "";
 
 /** One Duet routine call at a Manila time. Fails the test on an error unless `refused` is expected. */
@@ -96,12 +98,15 @@ async function refused(hhmm: string, name: string, args: Record<string, unknown>
   return text(r);
 }
 
+/** The bearer tokens issued to the connectors (they must never come back in a response). */
+const bearers: string[] = [];
 /** A real token through the OAuth path, so roles are the user's live memberships on the consented brands. */
 async function connect(userId: string, scopes: Scope[]): Promise<McpPrincipal> {
   const c = await registerClient({ client_name: "Duet", redirect_uris: [REDIRECT] });
   const verifier = randomBytes(32).toString("base64url");
   const code = await sys((tx) => issueCode(tx, { clientId: c.client_id, userId, tenantId: ids.tenantId, brandIds: [brand], scopes, codeChallenge: createHash("sha256").update(verifier).digest("base64url"), redirectUri: REDIRECT, resource: null }));
   const t = await exchange(new URLSearchParams({ grant_type: "authorization_code", code, code_verifier: verifier, client_id: c.client_id, redirect_uri: REDIRECT }));
+  bearers.push(t.access_token, t.refresh_token);
   return (await principalFor(`Bearer ${t.access_token}`))!;
 }
 
@@ -118,7 +123,8 @@ function countMeta(wrap?: (a: MetaAdapter) => MetaAdapter) {
 const LAUNCH_OPS = ["uploadVideo", "uploadImage", "createCampaign", "createAdSet", "createCreative", "createAd"];
 
 /**
- * The Meta writes each executed action caused. A pause or budget change is one write on its own object; a test launch
+ * The Meta writes each executed action caused. A pause or budget change is one write on its own object (a promotion's
+ * budget change also sets the ad set's end date); a test launch
  * is one campaign, one ad set and one ad (1:1:1) created once, plus the creative and media they need and the status
  * set on each new object, each once.
  */
@@ -139,7 +145,10 @@ function expectOneWriteEach(writes: string[], executed: PlanActionRow[]) {
   for (const a of executed) {
     const w = per.get(a.id)!;
     if (a.kind === "pause") expect(w, `${a.kind} ${a.metaId}`).toEqual([`setStatus:${a.metaId}`]);
-    else if (a.kind === "budget_increase" || a.kind === "budget_decrease") expect(w, `${a.kind} ${a.metaId}`).toEqual([`setDailyBudget:${a.metaId}`]);
+    // a promotion also moves the ad set's end date to the authorization's last day, once, after the budget
+    else if (a.kind === "budget_increase" || a.kind === "budget_decrease") {
+      expect(w, `${a.kind} ${a.metaId}`).toEqual([`setDailyBudget:${a.metaId}`, ...(typeof a.proposed?.endTime === "string" ? [`setAdSetSchedule:${a.metaId}`] : [])]);
+    }
     else {
       for (const op of ["createCampaign", "createAdSet", "createAd"]) expect(w.filter((x) => x.startsWith(`${op}:`)), `${op} for the test`).toHaveLength(1);
       const r = a.receipt as { campaign: string; adset: string; ad: string };
@@ -157,21 +166,7 @@ function expectOneWriteEach(writes: string[], executed: PlanActionRow[]) {
 /** Puts the demo Meta objects back as the plan expects them and re-syncs the mirror (as tests/34 does). */
 async function resetMeta() {
   await DemoAdapter.clearFaults(db());
-  for (const o of OBJECTS) {
-    const now = new Date().toISOString();
-    for (const row of [
-      { id: o.campaign, account: acct, level: "campaign", name: `${o.name} campaign`, objective: "OUTCOME_SALES", status: "ACTIVE", special_ad_categories: [], updated_time: now },
-      { id: o.adset, account: acct, level: "adset", name: o.name, campaign_id: o.campaign, status: "ACTIVE", daily_budget: o.budget.toString(), optimization_goal: "OFFSITE_CONVERSIONS", updated_time: now },
-    ]) {
-      await db()`insert into demo_meta_state (account_meta_id, kind, meta_id, data) values (${acct}, ${row.level}, ${row.id}, ${db().json(row as never)})
-        on conflict (account_meta_id, kind, meta_id) do update set data = excluded.data`;
-    }
-  }
-  await syncStructure(brand, acct);
-  for (const o of OBJECTS) {
-    const [m] = await db()<{ management: string }[]>`select management from meta_objects where meta_id = ${o.campaign}`;
-    if (m.management !== "managed") await sys((tx) => optInManagement(tx, brand, o.campaign, owner));
-  }
+  for (const o of OBJECTS) await demoAdset(brand, acct, owner, o);
   await db()`update meta_objects set manual_override_until = null, pause_reason = null where brand_id = ${brand}`;
 }
 
@@ -198,6 +193,7 @@ beforeAll(async () => {
   let o;
   ({ brand, acct, ids, owner: o } = await cycleBrand());
   owner = o;
+  await measurableStep(brand, owner); // a 50% step: the PHP 300 ready test's promotion can be measured (final wave I2)
 
   // two Drive creatives, imported and prepared (the copy passes the claims check), so a test can really launch
   await sys(async (tx) => {
@@ -220,13 +216,16 @@ beforeAll(async () => {
 
   await setNow(at(D, "00:00"));
   await resetMeta();
-  const seed = cycleSeed(brand, acct, ids, at(PREV, "23:30"));
+  // the insights were fetched just after midnight, once the days before D had matured (a row fetched earlier is not covered)
+  const seed = cycleSeed(brand, acct, ids, at(D, "00:05"));
   await seed.discoveryTest({ adset: TEST, campaign: "demo_day_c_test", state: "testing", daily: PHP(300), startedAt: at(day(-6), "10:00"), key: "day:test" });
   for (const n of [-5, -4, -3, -2, -1]) await seed.insight(TEST, day(n), PHP(200), 0);
   await seed.discoveryTest({ adset: LOSER, campaign: "demo_day_c_lose", state: "scaling", daily: PHP(3700), startedAt: at(day(-22), "10:00"), key: "day:lose" });
   for (const n of [-5, -4, -3]) await seed.insight(LOSER, day(n), PHP(1000), 0);
-  await seed.discoveryTest({ adset: READY, campaign: "demo_day_c_ready", state: "ready_to_scale", daily: PHP(300), startedAt: at(day(-4), "10:00"), key: "day:ready" });
-  for (const n of [-4, -3, -2, -1]) await seed.insight(READY, day(n), PHP(200), 2);
+  await seed.increase({ adset: LOSER, previous: PHP(3000), next: PHP(3700), effectiveAt: at(day(-14), "22:00"), status: "passed", baseline: { from: day(-18), to: day(-16), spend: PHP(9000), purchases: 30 } });
+  // started a week ago with the six days before D reported, so three full matured days are the promotion's baseline
+  await seed.discoveryTest({ adset: READY, campaign: "demo_day_c_ready", state: "ready_to_scale", daily: PHP(300), startedAt: at(day(-7), "10:00"), key: "day:ready" });
+  for (const n of [-6, -5, -4, -3, -2, -1]) await seed.insight(READY, day(n), PHP(200), 2);
   // the owner turned the cycle on the evening before; every slot of the day counts from then
   await db()`update cycle_settings set enabled_at = ${at(PREV, "23:30")} where brand_id = ${brand}`;
 
@@ -246,9 +245,13 @@ beforeEach(async () => {
   await db()`update automation_controls set automation_stopped = false, reason = null where brand_id = ${brand}`;
   // an earlier case's cycle writes: their cooldowns and reservations must not leak into the next case
   await db()`delete from budget_reservations where proposal_id in (select id from proposals where brand_id = ${brand} and (proposed_by = 'agent:cycle' or rule_ref = 'manual'))`;
+  await db()`delete from increase_records where proposal_id in (select id from proposals where brand_id = ${brand} and (proposed_by = 'agent:cycle' or rule_ref = 'manual'))`;
   await db()`delete from proposals where brand_id = ${brand} and (proposed_by = 'agent:cycle' or rule_ref = 'manual') and action <> 'schedule_delivery'`;
   await db()`update proposals set status = 'cancelled' where brand_id = ${brand} and proposed_by = 'agent:cycle' and status <> 'executed'`;
   await db()`update discovery_tests set state = 'cancelled' where brand_id = ${brand} and created_by = 'agent:cycle' and state not in ('cancelled')`;
+  // the seeded tests go back to their seeded states: an earlier case's cutoff or refresh may have moved them on (reconcileTests)
+  await db()`update discovery_tests set state = case idempotency_key when 'day:test' then 'testing' when 'day:lose' then 'scaling' else 'ready_to_scale' end,
+    state_reason = null, paused_at = null, decided_at = null where brand_id = ${brand} and created_by = 'test' and idempotency_key in ('day:test', 'day:lose', 'day:ready')`;
   // an earlier case's launched test is taken down, so its budget does not count against the next case
   const launched = (await db()<{ id: string | null }[]>`
     select unnest(array[i.campaign_meta_id, i.adset_meta_id, i.ad_meta_id]) as id from schedule_items i join schedule_batches b on b.id = i.batch_id
@@ -426,7 +429,7 @@ describe("a Manila day", () => {
   it("the midnight boundary: a 23:50 cutoff runs on today's account day, a 00:10 refresh on tomorrow's", async () => {
     const m = countMeta();
     let launch = "";
-    await noonPlan((e) => [PAUSE_TEST, (launch = launchMoveOf(e))]);
+    await noonPlan((e) => [PAUSE_TEST, PAUSE_LOSER, RAISE_READY, (launch = launchMoveOf(e))]);
     // published late (9:50 PM), so review lasts until 11:50 PM; the 10 PM call does nothing for it
     await routine("21:50", "publish_evening_review");
     const early = await routine("22:00", "run_cutoff");
@@ -436,8 +439,14 @@ describe("a Manila day", () => {
     await routine("23:50", "run_cutoff");
     const [plan] = await plans();
     expect(plan.status).toBe("done");
-    expect(plan.actions.map((a) => a.execStatus)).toEqual(["executed", "executed"]);
+    expect(plan.actions.map((a) => a.execStatus)).toEqual(["executed", "executed", "executed", "executed"]);
     expectOneWriteEach(m.writes, plan.actions);
+    // the increase the 23:50 cutoff ran: reserved on the account day the cutoff ran in, executed at the cycle's clock
+    const increase = byMove(plan.actions, RAISE_READY);
+    const [reservation] = await db()<{ account_date: string }[]>`select account_date::text from budget_reservations where proposal_id = ${increase.proposalId}`;
+    expect(reservation.account_date).toBe(D);
+    const [proposal] = await db()<{ executed_at: Date }[]>`select executed_at from proposals where id = ${increase.proposalId}`;
+    expect(Math.abs(proposal.executed_at.getTime() - at(D, "23:50").getTime())).toBeLessThan(5 * 60_000);
     const [cutRun] = await db()<{ slot: Date; status: string }[]>`select slot, status from cycle_runs where brand_id = ${brand} and routine = 'cutoff'`;
     expect(cutRun).toEqual({ slot: at(D, "22:00"), status: "done" });
     // the test starts 30 minutes later, 00:20 Manila on the 2nd (still the 1st in UTC): its money is reserved on the
@@ -451,10 +460,12 @@ describe("a Manila day", () => {
     // 00:10: the refresh belongs to tomorrow's midnight slot and syncs tomorrow's account day; the learning call still
     // belongs to last night's 11 PM slot
     const writes = m.writes.length;
-    const before = new Date();
+    // the refresh stamps fetched_at on the application clock; rows the setup synced on the real clock are not this refresh's
+    const before = at(NEXT, "00:10");
     const ref = await routine("00:10", "refresh_data", {}, NEXT);
     expect(ref).toMatchObject({ slot: at(NEXT, "00:00").toISOString(), partial: false });
-    const [day] = await db()<{ max: string }[]>`select max(date)::text as max from insights_daily where brand_id = ${brand} and ad_account_meta_id = ${acct} and fetched_at >= ${before}`;
+    const [day] = await db()<{ max: string }[]>`select max(date)::text as max from insights_daily where brand_id = ${brand} and ad_account_meta_id = ${acct}
+      and fetched_at >= ${before} and fetched_at < ${at(NEXT, "01:00")}`;
     expect(day.max).toBe(NEXT);
     await routine("00:10", "run_daily_learning", {}, NEXT);
     const [learnRun] = await db()<{ slot: Date }[]>`select slot from cycle_runs where brand_id = ${brand} and routine = 'learning'`;
@@ -502,10 +513,12 @@ describe("a Manila day", () => {
     const after = [...m.writes];
     const [raced] = await plans();
     expectOneWriteEach(after, raced.actions.filter((a) => a.execStatus === "executed"));
-    // then twice in a row: the stored result, and nothing more is sent
+    // then twice in a row: the stored result, and nothing more is sent; the data is fresh now, so nothing is synced again
+    const listed = m.reads.filter((r) => r.startsWith("listObjects:")).length;
     const cut = await twice("22:01", "run_cutoff");
     expect(cut.again.result!.structuredContent).toEqual(cut.first);
     expect(m.writes).toEqual(after);
+    expect(m.reads.filter((r) => r.startsWith("listObjects:")).length).toBe(listed);
     const learn = await twice("23:00", "run_daily_learning");
     expect(learn.again.result!.structuredContent).toEqual(learn.first);
 
@@ -527,17 +540,17 @@ describe("a Manila day", () => {
     const raised = BigInt(String((byMove(published.actions, RAISE_READY).proposed as { dailyBudgetMinor: string }).dailyBudgetMinor));
     expect(raised).toBeGreaterThan(PHP(300));
 
-    // RD asks the floating chat (answered by the Claude CLI on the Mac) to set the ready ad set to PHP 400 a day
+    // RD asks the floating chat (answered by the Claude CLI on the Mac) to set the ready ad set to PHP 500 a day
     process.env.CHAT_PROVIDER = "mac_cli";
     resetEnvCache();
     await db()`delete from worker_heartbeats`;
     await db()`insert into worker_heartbeats (worker_id, environment, host, pid, started_at, last_seen_at) values ('mac-day', 'demo', 'mac', 1, now(), now())`;
     setClaudeCliExec(async () => ({ code: 0, stdout: JSON.stringify({ type: "result", subtype: "success", is_error: false,
-      result: JSON.stringify({ reply: "Setting it to PHP 400 a day needs your Confirm.", question: null, actions: [{ type: "set_budget", level: "adset", metaId: READY, dailyBudget: "400" }] }) }) }));
+      result: JSON.stringify({ reply: "Setting it to PHP 500 a day needs your Confirm.", question: null, actions: [{ type: "set_budget", level: "adset", metaId: READY, dailyBudget: "500" }] }) }) }));
     let chatActionId: string;
     try {
       await setNow(at(D, "21:58"));
-      const t = await ask(brand, owner, { threadId: null, clientId: "day-chat-0001-xxxx", text: "Set the ready test to PHP 400 a day", context: { account: acct } });
+      const t = await ask(brand, owner, { threadId: null, clientId: "day-chat-0001-xxxx", text: "Set the ready test to PHP 500 a day", context: { account: acct } });
       await drain(undefined, 5, ["chat_turn"]);
       const [ca] = await db()<{ id: string; status: string }[]>`select id, status from chat_actions where message_id = ${t.messageId} and kind = 'set_budget'`;
       expect(ca.status).toBe("needs_confirmation");
@@ -597,15 +610,15 @@ describe("a Manila day", () => {
     expect(done.status).toBe("queued");
     const proposalId = (done.receipt as { proposal: string }).proposal;
     const [p] = await db()<{ params: { new_daily_budget_minor: string }; spend_at_risk_minor: bigint }[]>`select params, spend_at_risk_minor from proposals where id = ${proposalId}`;
-    expect(p.params.new_daily_budget_minor).toBe(PHP(400).toString());
-    expect(BigInt(p.spend_at_risk_minor)).toBe(PHP(400) - raised);
+    expect(p.params.new_daily_budget_minor).toBe(PHP(500).toString());
+    expect(BigInt(p.spend_at_risk_minor)).toBe(PHP(500) - raised);
     // it then runs through the same executor: its inputs still match, so it writes once, from the new budget
     await drain(undefined, 5, ["execute_proposal"]);
     const [after] = await db()<{ status: string }[]>`select status from proposals where id = ${proposalId}`;
     expect(after.status).toBe("executed");
     const [o] = await db()<{ daily_budget_minor: bigint }[]>`select daily_budget_minor from meta_objects where meta_id = ${READY}`;
-    expect(BigInt(o.daily_budget_minor)).toBe(PHP(400));
-    expect(m.writes).toEqual([`setStatus:${LOSER}`, `setDailyBudget:${READY}`, `setDailyBudget:${READY}`]);
+    expect(BigInt(o.daily_budget_minor)).toBe(PHP(500));
+    expect(m.writes).toEqual([`setStatus:${LOSER}`, `setDailyBudget:${READY}`, `setAdSetSchedule:${READY}`, `setDailyBudget:${READY}`]);
   });
 
   it("the 6 PM refresh flags tonight's draft plan when an ad set changed in Ads Manager; the 10 PM run skips it", async () => {
@@ -649,6 +662,286 @@ describe("a Manila day", () => {
     const [plan] = await plans();
     expect(byMove(plan.actions, launch)).toMatchObject({ execStatus: "not_dispatched", reviewStatus: "pending" });
     expect(await batches()).toBe(batchesBefore);
+  });
+});
+
+describe("several Manila days", () => {
+  // never seeds a discovery test: the launched test exists only because Duet's routines made it
+  it("an eligible creative is launched and followed with no seeded test row", async () => {
+    countMeta();
+    // the finished test was already switched off on Meta (this is the file's last case, so nothing after it relies on it being on; a case added below starts from resetMeta, which turns it back on), so the account has room for a new test
+    await DemoAdapter.humanEdit(db(), TEST, { status: "PAUSED" });
+    // day 1: the refreshes, a noon plan with only the new test, the evening review and the 10 PM cutoff
+    for (const hhmm of ["00:00", "06:00", "12:00"]) await routine(hhmm, "refresh_data");
+    let launch = "";
+    await noonPlan((e) => [(launch = launchMoveOf(e))]);
+    await routine("18:00", "refresh_data");
+    await routine("20:00", "publish_evening_review");
+    await routine("22:00", "run_cutoff");
+    const [plan] = await plans();
+    expect(plan.actions.map((a) => a.moveId)).toEqual([launch]);
+    const a = byMove(plan.actions, launch);
+    expect(a).toMatchObject({ execStatus: "executed", skipReason: null });
+    const receipt = a.receipt as { test_id: string; adset: string };
+    expect(receipt.adset).toBeTruthy();
+
+    // day 2: the night and morning refreshes follow the test up
+    await routine("00:00", "refresh_data", {}, NEXT);
+    await routine("06:00", "refresh_data", {}, NEXT);
+    const [t] = await db()<{ state: string; adset_meta_id: string | null; started_at: Date | null }[]>`
+      select state, adset_meta_id, started_at from discovery_tests where created_by = 'agent:cycle' and id = ${receipt.test_id}`;
+    expect({ state: t.state, linked: t.adset_meta_id !== null, started: t.started_at !== null }).toEqual({ state: "testing", linked: true, started: true });
+  });
+
+  // Many simulated days, every routine of every day called twice through the connector, nobody reviewing. Never seeds a
+  // discovery test, a test state or an increase record: everything below exists because Duet's routines made it. It changes
+  // the owner's limits (step, lag, per-change cap) and keeps them, so it stays the file's last case. The reversal branch is
+  // not driven here: tests/47 "a reversal that runs restores the last verified amount…" pins it.
+  it("a creative goes from launch to delivery, judgment, promotion, a measured hold and a final stop, with no seeded row and no operator input", async () => {
+    const m = countMeta();
+    responses.length = 0;
+    const before = new Set((await db()<{ id: string }[]>`select id from discovery_tests where brand_id = ${brand}`).map((r) => r.id));
+
+    // the owner's limits for this run, saved through their own settings path: a 50% step, the brand's per-change cap to match,
+    // a 72-hour lag, 3 purchases, no reverse; and PHP 600 per test. A review needs PHP 400 of extra spend over its 3 days: a 50%
+    // step on PHP 600 adds PHP 900 a budget (about PHP 837 delivered, never under PHP 418 with the simulator's day-to-day
+    // noise), where one on PHP 300 adds PHP 450 (about PHP 418, and below PHP 400 on unlucky days)
+    await setNow(at(PREV, "23:40"));
+    await sys((tx) => saveSettings(tx, brand, { conversionLagHours: 72, minPurchases: 3, allowReverse: false }, `user:${owner.id}`));
+    await measurableStep(brand, owner, 50);
+    await sys((tx) => saveCycleAuthorization(tx, brand, { ...baseAuthorization(acct), testDailyMinor: PHP(600) }, owner));
+    const [auth] = await db()<{ expires_at: Date }[]>`select expires_at from cycle_authorizations where brand_id = ${brand} and ad_account_meta_id = ${acct} and revoked_at is null`;
+    // the file's seeded ad sets were switched off in Ads Manager: this run neither uses nor needs them
+    for (const id of [TEST, LOSER, READY]) await DemoAdapter.humanEdit(db(), id, { status: "PAUSED" });
+    // a Meta token stored on the account's connection, as a real connection has one (the simulated adapter never sends it):
+    // neither it nor its stored ciphertext may ever come back in a connector response
+    const metaToken = `EAAfake${randomBytes(24).toString("hex")}`;
+    const sealed = encryptSecret(metaToken);
+    await db()`update meta_connections set token_ciphertext = ${sealed.ciphertext}, token_key_version = ${sealed.keyVersion}
+      where id = (select connection_id from meta_assets where kind = 'ad_account' and meta_id = ${acct})`;
+    bearers.push(metaToken, sealed.ciphertext);
+
+    const ran: PlanActionRow[] = [];
+    /** The writes each night's cutoff made (each night checked against that night's executed actions). */
+    const cutoffWrites: string[] = [];
+    const offeredIncreases: Array<{ date: string; moveId: string }> = [];
+    const plannedIncreases: Array<{ date: string; moveId: string }> = [];
+    let adset = "";
+    let ad = "";
+    let testId = "";
+    const ours = <M extends { kind: string; metaId?: string | null }>(moves: M[], kind: string) => moves.filter((x) => x.kind === kind && x.metaId === adset);
+
+    /** One Duet call and its duplicate; only the 10 PM cutoff may write to Meta. */
+    async function twice(date: string, hhmm: string, name: string, args: Record<string, unknown> = {}) {
+      // Meta's hourly call budget (src/meta/guard.ts) counts calls on the wall clock, which barely moves here: each slot on the
+      // hour comes at least an hour after the last one's calls, so it starts with the budget unused, as it would in Manila
+      if (hhmm.endsWith(":00")) await db()`delete from meta_calls`;
+      const w = m.writes.length;
+      const first = await routine(hhmm, name, args, date);
+      const again = await rpc(duet, name, args);
+      if (name === "submit_plan") expect(text(again)).toMatch(/already/i);
+      else expect(again.result?.isError, `${name} again at ${date} ${hhmm}: ${text(again)}`).toBeFalsy();
+      if (name !== "run_cutoff") expect(m.writes.length, `${name} at ${date} ${hhmm} wrote to Meta`).toBe(w);
+      return first;
+    }
+    const test = async () => (await db()<{ state: string; adset_meta_id: string | null; ad_meta_id: string | null; started_at: Date | null; created_by: string }[]>`
+      select state, adset_meta_id, ad_meta_id, started_at, created_by from discovery_tests where id = ${testId}`)[0];
+    const records = () => db()<{ id: string; kind: string; status: string; previous_budget_minor: bigint; new_budget_minor: bigint; baseline_purchases: number; review_due_at: Date; assessment: Record<string, unknown> | null }[]>`
+      select id, kind, status, previous_budget_minor, new_budget_minor, baseline_purchases, review_due_at, assessment from increase_records where brand_id = ${brand} and budget_owner_meta_id = ${adset}`;
+
+    /**
+     * One Manila day: every routine at its slot, twice. `pick` chooses Duet's moves from the noon evidence; `afterMidnight` runs
+     * right after the 00:00 refresh (the moment a stage is checked). Returns the evidence, the summary and the day's executed actions.
+     */
+    async function runDay(date: string, pick: (ev: Record<string, unknown>) => string[], afterMidnight?: (date: string) => Promise<void>) {
+      await twice(date, "00:00", "refresh_data");
+      await afterMidnight?.(date);
+      await twice(date, "06:00", "refresh_data");
+      const summary = await twice(date, "08:00", "publish_morning_summary");
+      await twice(date, "12:00", "refresh_data");
+      await twice(date, "12:01", "cycle_status");
+      const ev = await twice(date, "12:05", "get_decision_evidence", { account: acct });
+      const moves = ev.allowedMoves as Array<{ moveId: string; kind: string; metaId: string | null; metrics: Record<string, unknown>; proposed: Record<string, unknown> }>;
+      for (const x of ours(moves, "budget_increase")) offeredIncreases.push({ date, moveId: x.moveId });
+      const chosen = pick(ev);
+      await twice(date, "12:10", "submit_plan", { account: acct, summary: "Follow the test.", actions: chosen.map((x) => ({ move_id: x })) });
+      await twice(date, "18:00", "refresh_data");
+      await twice(date, "20:00", "publish_evening_review");
+      const w = m.writes.length;
+      await twice(date, "22:00", "run_cutoff");
+      const [plan] = await plans(date);
+      const done = plan ? plan.actions.filter((a) => a.execStatus === "executed") : [];
+      for (const a of plan?.actions ?? []) if (a.kind === "budget_increase") plannedIncreases.push({ date, moveId: a.moveId! });
+      // the day's writes are exactly the executed actions' writes
+      expectOneWriteEach(m.writes.slice(w), done);
+      cutoffWrites.push(...m.writes.slice(w));
+      ran.push(...done);
+      await twice(date, "23:00", "run_daily_learning");
+      return { ev, moves, summary, done };
+    }
+
+    // ---------------------------------------------------------------- day 1: the launch
+    let n = 0;
+    const d1 = await runDay(day(n), (ev) => [launchMoveOf(ev)]);
+    expect(d1.done.map((a) => a.kind)).toEqual(["launch_test"]);
+    const receipt = d1.done[0].receipt as { test_id: string; campaign: string; adset: string; ad: string };
+    testId = receipt.test_id;
+    adset = receipt.adset;
+    ad = receipt.ad;
+    let t = await test();
+    expect(t).toMatchObject({ state: "scheduled", adset_meta_id: adset, ad_meta_id: ad, created_by: "agent:cycle" });
+    // the creative sells: 6 purchases a day at PHP 600
+    await DemoAdapter.setAdProfile(db(), ad, { cpmMinor: 10_000, ctrBp: 200, lpvRateBp: 10_000, purchaseRateBp: 650, purchaseValueMinor: 60_000 });
+
+    // ---------------------------------------------------------------- day 2: delivery
+    n++;
+    await runDay(day(n), () => []);
+    t = await test();
+    const [o] = await db()<{ start_time: Date }[]>`select start_time from meta_objects where meta_id = ${adset}`;
+    expect(t.state).toBe("testing");
+    expect(t.started_at).toEqual(o.start_time);
+
+    // ---------------------------------------------------------------- day 3 on: judged, then promoted
+    let promoted: PlanActionRow | null = null;
+    let readyOn = "";
+    let offered: { moveId: string; metrics: Record<string, unknown>; proposed: Record<string, unknown> } | undefined;
+    while (!promoted) {
+      n++;
+      expect(n, "the promotion is offered within two weeks").toBeLessThan(14);
+      const r = await runDay(day(n), (ev) => {
+        offered = ours(ev.allowedMoves as Array<{ moveId: string; kind: string; metaId: string | null; metrics: Record<string, unknown>; proposed: Record<string, unknown> }>, "budget_increase")[0];
+        return offered ? [offered.moveId] : [];
+      }, async (date) => {
+        const tt = await test();
+        const hours = (at(date, "00:00").getTime() - tt.started_at!.getTime()) / 3_600_000;
+        // judged ready only once the 72-hour lag has passed since delivery started; testing until then
+        if (!readyOn && tt.state === "ready_to_scale") readyOn = date;
+        expect(tt.state, `${date}, ${hours} h after the start`).toBe(readyOn ? "ready_to_scale" : "testing");
+        if (readyOn === date) expect(hours).toBeGreaterThanOrEqual(72);
+        else if (!readyOn) expect(hours).toBeLessThan(72);
+      });
+      promoted = r.done.find((a) => a.kind === "budget_increase") ?? null;
+      // the first noon with three full matured days offers it; it runs that night
+      expect(!!offered, `${day(n)}: an increase is offered exactly when it runs`).toBe(!!promoted);
+    }
+    expect(readyOn).toBeTruthy();
+    expect(offered!.metrics).toMatchObject({ rule: "promote", baseline: { days: 3 } });
+    // about 6 a day (the simulator's day-to-day noise moves the exact count)
+    const baselinePurchases = (offered!.metrics.baseline as { purchases: number }).purchases;
+    expect(baselinePurchases).toBeGreaterThanOrEqual(15);
+    expect(offered!.proposed).toMatchObject({ endTime: auth.expires_at.toISOString() });
+    // the baseline is the three days after the start day, and the promotion comes at the first noon after they matured (72 h)
+    const startDay = localDate("Asia/Manila", t.started_at!);
+    expect(offered!.metrics.baseline).toMatchObject({ from: addDaysLocal(startDay, 1), to: addDaysLocal(startDay, 3) });
+    const promoDay = day(n);
+    expect(promoDay).toBe(addDaysLocal(startDay, 6));
+    t = await test();
+    expect(t.state).toBe("scaling");
+    expect(promoted.evidence).toMatchObject({ rule: "promote", baseline: { days: 3 } });
+    expect(promoted.proposed).toMatchObject({ endTime: auth.expires_at.toISOString() });
+    const [after] = await db()<{ end_time: Date; daily_budget_minor: bigint }[]>`select end_time, daily_budget_minor from meta_objects where meta_id = ${adset}`;
+    expect(after.end_time).toEqual(auth.expires_at);
+    let [rec] = await records();
+    expect(rec).toMatchObject({ kind: "promotion", previous_budget_minor: PHP(600), new_budget_minor: PHP(900), status: "unresolved", baseline_purchases: baselinePurchases });
+    expect(await records()).toHaveLength(1);
+
+    // ---------------------------------------------------------------- the day after: the raise does not pay
+    // about 2.8 purchases a day at PHP 900, fewer than the 6 a day at PHP 600: no lift
+    await DemoAdapter.setAdProfile(db(), ad, { purchaseRateBp: 200 });
+    const dueAt = rec.review_due_at;
+    let heldOn = "";
+    while (!heldOn) {
+      n++;
+      expect(n, "the review is due within a week of the promotion").toBeLessThan(30);
+      await runDay(day(n), () => [], async (date) => {
+        [rec] = await records();
+        if (at(date, "00:00") < dueAt) { expect(rec.status, `${date}: still measured`).toBe("unresolved"); return; }
+        // the first refresh past the due time reviews it
+        expect(rec.status).toBe("held");
+        expect(rec.assessment).toMatchObject({ verdict: "no_further_increase", marginalCpp: null });
+        heldOn = date;
+      });
+    }
+    // no increase between the promotion and the review: neither offered nor planned
+    expect(offeredIncreases.filter((x) => x.date > promoDay)).toEqual([]);
+    expect(plannedIncreases.filter((x) => x.date > promoDay)).toEqual([]);
+    // that night's learning labelled the promotion's decision by its record
+    const [dec] = await db()<{ outcome_label: string | null }[]>`select outcome_label from autopilot_decisions where brand_id = ${brand} and key = ${`cycle:${promoted.id}`}`;
+    expect(dec.outcome_label).toBe("contradicted");
+
+    // ---------------------------------------------------------------- then: it stops selling, and is paused
+    await DemoAdapter.setAdProfile(db(), ad, { purchaseRateBp: 0 });
+    let paused: PlanActionRow | null = null;
+    let first = true;
+    while (!paused) {
+      n++;
+      expect(n, "the loss pause is offered within a week").toBeLessThan(40);
+      const r = await runDay(day(n), (ev) => ours(ev.allowedMoves as Array<{ moveId: string; kind: string; metaId: string | null }>, "pause").map((x) => x.moveId));
+      if (first) {
+        // the morning after the review: the summary shows the one stored verdict
+        const inc = (r.summary.increases as Array<{ adsetMetaId: string; verdict: string | null; marginalCpp: string | null }>);
+        expect(inc[0]).toMatchObject({ adsetMetaId: adset, verdict: "no_further_increase", marginalCpp: null });
+        first = false;
+      }
+      paused = r.done.find((a) => a.kind === "pause" && a.metaId === adset) ?? null;
+    }
+    expect(paused.evidence).toMatchObject({ rule: "scaling_loss" });
+    n++;
+    await twice(day(n), "00:00", "refresh_data");
+    expect((await test()).state).toBe("stopped");
+
+    // ---------------------------------------------------------------- over the whole run
+    // no increase on this ad set was offered or planned after the promotion
+    expect(offeredIncreases.filter((x) => x.date > promoDay)).toEqual([]);
+    expect(plannedIncreases.filter((x) => x.date > promoDay)).toEqual([]);
+    // one test, created by the cycle; no other test was created by anyone
+    const made = (await db()<{ id: string; created_by: string }[]>`select id, created_by from discovery_tests where brand_id = ${brand}`).filter((x) => !before.has(x.id));
+    expect(made).toEqual([{ id: testId, created_by: "agent:cycle" }]);
+    // every Meta write of the run belongs to one executed action of a cycle plan, each sent once: the launch, the promotion, the pause
+    expect(ran.map((a) => a.kind)).toEqual(["launch_test", "budget_increase", "pause"]);
+    expect(m.writes).toEqual(cutoffWrites);
+    expect(m.writes.slice(-3)).toEqual([`setDailyBudget:${adset}`, `setAdSetSchedule:${adset}`, `setStatus:${adset}`]);
+    for (const a of ran) {
+      const [p] = await db()<{ proposed_by: string; status: string }[]>`select proposed_by, status from proposals where id = ${a.proposalId}`;
+      expect(p, `${a.kind}: an executed cycle proposal`).toEqual({ proposed_by: "agent:cycle", status: "executed" });
+    }
+    // no write touched an object outside what the brand manages: every changed object's campaign is managed
+    for (const w of m.writes.filter((x) => x.startsWith("set"))) {
+      const id = w.slice(w.indexOf(":") + 1);
+      const [o] = await db()<{ management: string }[]>`select c.management from meta_objects o join meta_objects c on c.meta_id = o.campaign_meta_id and c.level = 'campaign'
+        where o.brand_id = ${brand} and o.meta_id = ${id}`;
+      expect(o?.management, `${w}: managed`).toBe("managed");
+    }
+    // and every create went to the authorized account, and everything it made sits under a campaign the brand manages
+    const creates = m.writes.filter((x) => x.startsWith("create"));
+    expect(creates.length).toBeGreaterThan(0);
+    for (const w of creates) expect(w.slice(w.indexOf(":") + 1), `${w}: the authorized account`).toBe(acct);
+    const createdObjects = await db()<{ meta_id: string; level: string; management: string | null }[]>`
+      select s.meta_id, o.level, c.management from launch_steps s join schedule_batches b on b.launch_id = s.launch_id
+        left join meta_objects o on o.meta_id = s.meta_id left join meta_objects c on c.meta_id = o.campaign_meta_id and c.level = 'campaign'
+      where b.brand_id = ${brand} and b.requested_by = 'agent:cycle' and s.meta_id is not null
+        and (s.step_key in ('campaign', 'adset') or s.step_key like 'adset:%' or s.step_key like 'ad:%')`;
+    expect(createdObjects.length).toBeGreaterThanOrEqual(3);
+    for (const o of createdObjects) expect(o.management, `${o.level} ${o.meta_id}: under a managed campaign`).toBe("managed");
+    // the one increase ran inside the standing authorization, at most the 50% step, with no record before it (nothing failed
+    // or unmeasured yet); after its review held it, nothing raised this ad set again
+    const [grant] = await db()<{ actions: string[]; created_at: Date; expires_at: Date }[]>`select actions, created_at, expires_at from cycle_authorizations
+      where brand_id = ${brand} and ad_account_meta_id = ${acct} and revoked_at is null`;
+    const [ex] = await db()<{ executed_at: Date }[]>`select executed_at from proposals where id = ${promoted.proposalId}`;
+    expect(grant.actions).toContain("budget_increase");
+    expect(ex.executed_at > grant.created_at && ex.executed_at < grant.expires_at).toBe(true);
+    const step = BigInt(String(promoted.proposed!.dailyBudgetMinor)) - BigInt(String(promoted.previous!.dailyBudgetMinor));
+    expect(step).toBe(PHP(300));
+    const recs = await records();
+    expect(recs.map((x) => [x.status, x.new_budget_minor])).toEqual([["held", PHP(900)]]);
+    const [raises] = await db()<{ n: number }[]>`select count(*)::int as n from proposals where brand_id = ${brand} and target_meta_id = ${adset} and action = 'change_budget' and status = 'executed'`;
+    expect(raises.n).toBe(1);
+    // nothing Duet received carried a token or secret: not its own bearer tokens, not a Meta token, not an app secret
+    const secrets = [...bearers, ...Object.entries(process.env).filter(([k, v]) => /SECRET|TOKEN|KEY|PASSWORD/i.test(k) && v && v.length >= 8).map(([, v]) => v!)];
+    const all = responses.join("\n");
+    expect(responses.length).toBeGreaterThan(n * 20);
+    for (const word of ["access_token", "refresh_token", "token_ciphertext", "Bearer "]) expect(all.includes(word), word).toBe(false);
+    for (const secret of secrets) expect(all.includes(secret), "a secret value in a response").toBe(false);
   });
 });
 

@@ -1,6 +1,6 @@
 import { beforeAll, describe, expect, it, vi } from "vitest";
 import { db, DemoAdapter, sys } from "./helpers";
-import { at, countingFactory, cycleBrand, cycleSeed, setNow } from "./cycle-helpers";
+import { at, countingFactory, cycleBrand, cycleSeed, demoAdset, setNow } from "./cycle-helpers";
 import { currentPlans, publishPlans, submitPlan } from "@/cycle/plans";
 import { syncStructure } from "@/domain/sync";
 import { optInManagement } from "@/domain/workflow";
@@ -168,6 +168,46 @@ describe("18:00 recheck", () => {
     expect(chip(row(GONE), "review").label).toBe("Skipped");
     expect(row(GONE).invalidReason).toBe("This ad set no longer exists on Meta");
     expect(chip(row(KEPT), "review").label).toBe("Pending review");
+  });
+
+  it("the 18:00 refresh removes an increase that stopped qualifying, with the reason", async () => {
+    const D4 = "2026-12-18";
+    const UP = "demo_rc_up";
+    // only this case's scaling ad set is in play: the ad sets above stop counting (put back at the end)
+    const earlier = (await db()<{ id: string; state: string }[]>`select id, state from discovery_tests where brand_id = ${brand} and idempotency_key like 'rc:%'`);
+    await db()`update discovery_tests set state = 'stopped' where brand_id = ${brand} and idempotency_key like 'rc:%'`;
+    try {
+      await setNow(at(D4, "06:00"));
+      await demoAdset(brand, acct, owner, { adset: UP, campaign: `${UP}_c`, name: "Recheck winner", budget: 100_000n });
+      const seed = cycleSeed(brand, acct, ids, at(D4, "05:30"));
+      // never raised since it became a scaling ad set; Dec 13-15 (matured on Dec 18) are its baseline: 6 purchases for PHP 600
+      await seed.discoveryTest({ adset: UP, campaign: `${UP}_c`, state: "scaling", daily: 100_000n, startedAt: at("2026-12-10", "10:00"), key: "rc:up" });
+      for (const d of ["2026-12-11", "2026-12-12", "2026-12-13", "2026-12-14", "2026-12-15", "2026-12-16", "2026-12-17"]) await seed.insight(UP, d, 20_000n, 2);
+
+      const early = await refreshData(brand, at(D4, "06:00"), { caller: "test" });
+      expect(early.flagged).toEqual([]);
+      await setNow(at(D4, "12:00"));
+      const { plan, rejected } = await sys((tx) => submitPlan(tx, brand, { account: acct, summary: "Raise the winner.", actions: [{ move_id: `budget_increase:${UP}` }] }, at(D4, "12:00"), "test"));
+      expect(rejected).toEqual([]);
+      const [inc] = await db()<{ id: string }[]>`select id from plan_actions where plan_id = ${plan.id}`;
+      // after noon its baseline days lose every purchase; the ad set itself is unchanged on Meta
+      await db()`update insights_daily set actions = '{"purchase":0}', action_values = '{"purchase":0}' where object_meta_id = ${UP}`;
+      const noon = await refreshData(brand, at(D4, "12:05"), { caller: "test" });
+      expect(noon.flagged).toEqual([]);
+
+      await setNow(at(D4, "18:00"));
+      const c = countingFactory();
+      const r = await refreshData(brand, at(D4, "18:00"), { caller: "test", factory: c.factory });
+      expect(c.writes).toEqual([]);
+      expect(r.flagged.map((f) => f.actionId)).toEqual([inc.id]);
+      expect(r.flagged[0].reason).toMatch(/^No longer qualifies: Holding Recheck winner at .* The next plan is made at 12:00 PM on 2026-12-19\.$/);
+      const [row] = await db()<{ review_status: string; invalid_reason: string }[]>`select review_status, invalid_reason from plan_actions where id = ${inc.id}`;
+      expect(row).toEqual({ review_status: "invalidated", invalid_reason: r.flagged[0].reason });
+    } finally {
+      for (const t of earlier) await db()`update discovery_tests set state = ${t.state} where id = ${t.id}`;
+      await db()`update discovery_tests set state = 'stopped' where brand_id = ${brand} and idempotency_key = 'rc:up'`;
+      await db()`update insights_daily set actions = '{"purchase":2}', action_values = '{"purchase":120000}' where object_meta_id = ${UP}`;
+    }
   });
 
   it("does not look at a plan from another day or one already closed out", async () => {

@@ -1,6 +1,6 @@
 import { withSystem, type Db } from "@/lib/db";
 import { activationEnabled } from "@/lib/env";
-import { appNow } from "@/lib/clock";
+import { appNow, clockOf } from "@/lib/clock";
 import { jsonSafe } from "@/lib/json";
 import { formatMoney } from "@/lib/money";
 import { adapterForConnection } from "@/meta";
@@ -42,10 +42,14 @@ export interface FolderPlan extends LaunchPlan {
   adsets: Array<{ key: string; name: string; targeting: Record<string, unknown> | null; daily_budget_minor: string | null; lifetime_budget_minor: string | null; audience_row_id: string | null }>;
 }
 
-type Outcome = { status: string; detail: string };
+/** `ambiguous`: the failure was a lost answer (MetaApiError class ambiguous), so the last write may have applied. */
+type Outcome = { status: string; detail: string; ambiguous?: boolean };
+
+/** Why a launch that is not the daily cycle's failed when Meta's answer to switching it on was lost. */
+export const LOST_SWITCH_ON = "Meta did not confirm the switch-on. It may be live: check it in Ads Manager.";
 
 interface BatchCtx {
-  batch: { id: string; brand_id: string; name: string | null; version: number; template_id: string; proposal_id: string; offer_id: string; purpose: string | null };
+  batch: { id: string; brand_id: string; name: string | null; version: number; template_id: string; proposal_id: string; offer_id: string; purpose: string | null; requested_by: string | null };
   t: { id: string; version: number; ad_account_meta_id: string; page_meta_id: string; ig_meta_id: string | null; dataset_meta_id: string | null; conversion_event: string; destination_url: string;
     objective: string; optimization_goal: string; custom_event_type: string; countries: string[]; age_min: number; age_max: number; placements: LaunchPlan["placements"]; naming_pattern: string;
     test_daily_budget_minor: bigint; lifetime_budget_minor: bigint | null; budget_basis: "daily" | "lifetime"; currency: string; timezone: string; start_at: Date; end_at: Date;
@@ -62,6 +66,7 @@ export async function executeFolderBatch(batchId: string, version: number, facto
   const prep = await withSystem(async (tx): Promise<{ done: Outcome } | BatchCtx> => {
     const [batch] = await tx<(BatchCtx["batch"] & { status: string; kind: string; template_version: number })[]>`select * from schedule_batches where id = ${batchId} for update`;
     if (!batch || !["folder", "reuse"].includes(batch.kind)) return { done: { status: "stale", detail: "Batch not found" } };
+    const now = await appNow(tx); // one clock for the whole validation
     if (batch.version !== version) return { done: { status: "stale", detail: `Batch changed (v${batch.version}); this job was for v${version}` } };
     if (!["approved", "scheduling"].includes(batch.status)) return { done: { status: "stale", detail: `Batch is ${batch.status}` } };
     const [t] = await tx<BatchCtx["t"][]>`select * from launch_templates where id = ${batch.template_id}`;
@@ -73,7 +78,7 @@ export async function executeFolderBatch(batchId: string, version: number, facto
       for (const it of items) await itemTo(tx, it.id, batch.brand_id, "review_pending", `Not sent: ${reason}. Approve again when this is fixed.`);
       await tx`update schedule_batches set status = 'awaiting_approval', proposal_id = null, version = version + 1, updated_at = now() where id = ${batchId}`;
       await tx`update proposals set status = 'cancelled', status_reason = ${reason.slice(0, 500)} where id = ${batch.proposal_id} and status in ('approved','pending')`;
-      await tx`update budget_reservations set status = 'released', settled_at = now() where proposal_id = ${batch.proposal_id} and status = 'held'`;
+      await tx`update budget_reservations set status = 'released', settled_at = ${now} where proposal_id = ${batch.proposal_id} and status = 'held'`;
       await raiseAlert(tx, { brandId: batch.brand_id, severity: "warning", kind: "launch_blocked", title: "A launch batch was not sent to Meta", body: reason, dedupeKey: `launch_blocked:${batchId}:${version}`, link: `/b/${batch.brand_id}/creatives/launch/${batchId}` });
       return { done: { status: "held", detail: reason } };
     };
@@ -97,17 +102,16 @@ export async function executeFolderBatch(batchId: string, version: number, facto
     if (current.hash !== p.input_hash) return block("The brand's policy changed since approval; approvals do not carry over");
     // an Autopilot discovery test is covered by the owner's Autopilot policy, checked again now; anything else needs a person's approval
     const autopilotCovered = batch.purpose === "discovery" && p.proposed_by === "agent:autopilot"
-      && authorize(await effectivePolicy(tx, batch.brand_id, t.ad_account_meta_id), "launch_test", { kind: "agent", id: "autopilot" }, false).decision === "execute";
-    if (!autopilotCovered && !(await hasValidApproval(tx, p))) return block(batch.purpose === "discovery" ? "Autopilot no longer covers this test (paused, stopped or the policy changed)" : "The approval expired before the batch was sent");
+      && authorize(await effectivePolicy(tx, batch.brand_id, t.ad_account_meta_id, null, now), "launch_test", { kind: "agent", id: "autopilot" }, false).decision === "execute";
+    if (!autopilotCovered && !(await hasValidApproval(tx, p, now))) return block(batch.purpose === "discovery" ? "Autopilot no longer covers this test (paused, stopped or the policy changed)" : "The approval expired before the batch was sent");
     const ctx = await accountContext(tx, batch.brand_id, t.ad_account_meta_id);
     if (!ctx) return block("The ad account is no longer mapped to this brand");
     if (ctx.currency !== t.currency) return block("The account currency changed since approval");
-    const policy = await effectivePolicy(tx, batch.brand_id, t.ad_account_meta_id);
-    const reasons = await preflight(tx, { ctx, action: "schedule_delivery", actor: { kind: "agent", id: "scheduler" }, policy, target: null });
+    const policy = await effectivePolicy(tx, batch.brand_id, t.ad_account_meta_id, null, now);
+    const reasons = await preflight(tx, { ctx, action: "schedule_delivery", actor: { kind: "agent", id: "scheduler" }, policy, target: null, now });
     if (reasons.length) return block(reasons.join("; "));
 
     // never activate late: a start that passed while the Mac was offline asks for a new time
-    const now = await appNow(tx);
     if (t.start_at.getTime() - now.getTime() < 10 * 60_000 && p.status === "approved") {
       const reason = `The start time (${t.start_at.toISOString()}) passed before the ads reached Meta, for example while the Mac was asleep. Nothing was sent. Choose a new start time and approve again.`;
       for (const it of items) await itemTo(tx, it.id, batch.brand_id, "review_pending", reason);
@@ -124,7 +128,7 @@ export async function executeFolderBatch(batchId: string, version: number, facto
         tenantId: ctx.tenantId, brandId: batch.brand_id, proposalId: p.id, adAccountId: t.ad_account_meta_id, budgetOwnerMetaId: null, currency: t.currency,
         dailyDeltaMinor: t.budget_basis === "lifetime" ? (t.lifetime_budget_minor! + BigInt(days) - 1n) / BigInt(days) : newDailyMinor(t, items),
         accountDate: localDate(t.timezone, t.start_at), policy, isExperiment: true, window: { start: t.start_at, end: t.end_at },
-      });
+      }, now);
       if (!r.ok) return block(`Budget limits: ${r.reason}`);
     }
     await tx`update proposals set status = 'executing' where id = ${p.id}`;
@@ -134,6 +138,7 @@ export async function executeFolderBatch(batchId: string, version: number, facto
   });
   if ("done" in prep) return prep.done;
   const { batch, t, p, launchId, items } = prep;
+  let switchingOn = false; // the creates are done and the launch has started switching things on
 
   try {
     // one cheap read first: an expired sign-in must show as such, not as a failed pre-launch check
@@ -151,6 +156,7 @@ export async function executeFolderBatch(batchId: string, version: number, facto
     let activated = false;
     const problems = [...res.problems];
     if (activationEnabled() && problems.length === 0) {
+      switchingOn = true;
       // ads first, then the ad set and campaign we created. Meta holds delivery until the start time.
       for (const [, r] of okAds) await adapter.setStatus("ad", r.adId!, "ACTIVE");
       if (!t.existing_adset_meta_id) for (const id of Object.values(res.adsets)) await adapter.setStatus("adset", id, "ACTIVE");
@@ -190,7 +196,7 @@ export async function executeFolderBatch(batchId: string, version: number, facto
         else await itemTo(tx, it.id, batch.brand_id, "paused_draft_verified", "Created paused on Meta and read back. Activation is disabled in this environment (staging), so nothing can spend.");
       }
       await settleReservation(tx, p.id, activated ? "committed" : "released");
-      await tx`update proposals set status = 'executed', executed_at = now(), result = ${tx.json(jsonSafe({ campaign: res.campaignId, adset: res.adsetId, ads: okAds.length, failed: failed.length, activated }) as never)} where id = ${p.id}`;
+      await tx`update proposals set status = 'executed', executed_at = ${await clockOf(tx)}, result = ${tx.json(jsonSafe({ campaign: res.campaignId, adset: res.adsetId, ads: okAds.length, failed: failed.length, activated }) as never)} where id = ${p.id}`;
       const status = failed.length ? "partially_failed" : "scheduled";
       await tx`update schedule_batches set status = ${status}, updated_at = now() where id = ${batch.id}`;
       await resolveAlert(tx, batch.brand_id, `launch_blocked:${batch.id}:${version}`);
@@ -222,7 +228,13 @@ export async function executeFolderBatch(batchId: string, version: number, facto
       return failBatch(batch, p, items, "Meta sign-in expired or was revoked, so nothing was sent. Reconnect Meta in Connections.", false);
     }
     const ambiguous = err instanceof MetaApiError && err.errorClass === "ambiguous";
-    return failBatch(batch, p, items, `${(err as Error).message}${ambiguous ? ". The outcome of the last step is unknown: check Ads Manager before launching again." : ""}`, !ambiguous);
+    // a lost answer keeps the money counted only where something follows it up: a launch made by the daily cycle
+    // (followUnknownLaunches / reconcileTests). Any other launch fails and releases it, saying what may have happened.
+    const followed = ambiguous && batch.requested_by === "agent:cycle";
+    const message = ambiguous && !followed && switchingOn
+      ? LOST_SWITCH_ON
+      : `${(err as Error).message}${ambiguous ? ". The outcome of the last step is unknown: check Ads Manager before launching again." : ""}`;
+    return failBatch(batch, p, items, message, !ambiguous, undefined, undefined, followed ? { ambiguous: true, launchId } : undefined);
   }
 }
 
@@ -249,19 +261,26 @@ async function itemTo(tx: Db, itemId: string, brandId: string, to: string, reaso
   await tx`insert into schedule_events (item_id, brand_id, from_status, to_status, version, reason, evidence, actor) values (${itemId}, ${brandId}, ${it?.status ?? null}, ${to}, ${it?.version ?? 1}, ${reason.slice(0, 600)}, ${tx.json(jsonSafe(evidence) as never)}, 'system:launch')`;
 }
 
-async function failBatch(batch: BatchCtx["batch"], p: ProposalRow, items: BatchCtx["items"], message: string, pauseBack: boolean, res?: SharedResult, adapter?: MetaAdapter): Promise<Outcome> {
+/**
+ * With `lost.ambiguous` the last write's answer was lost (it may have applied): once the launch created anything that can
+ * spend, its reservation stays held, so that money stays counted until a later read-back settles it (the daily cycle's
+ * followUnknownLaunches, or reconcileTests when nothing of it can spend).
+ */
+async function failBatch(batch: BatchCtx["batch"], p: ProposalRow, items: BatchCtx["items"], message: string, pauseBack: boolean, res?: SharedResult, adapter?: MetaAdapter,
+  lost?: { ambiguous: true; launchId: string }): Promise<Outcome> {
   let pausedBack = true;
   if (pauseBack && res && adapter) {
     for (const r of Object.values(res.ads)) if (r.adId) await adapter.setStatus("ad", r.adId, "PAUSED").catch(() => (pausedBack = false));
   }
   await withSystem(async (tx) => {
-    await settleReservation(tx, p.id, pausedBack ? "released" : "committed");
+    const mayBeLive = !!lost && (await launchFootprint(tx, lost.launchId)).ids.length > 0;
+    if (!mayBeLive) await settleReservation(tx, p.id, pausedBack ? "released" : "committed");
     await tx`update proposals set status = 'failed', status_reason = ${message.slice(0, 500)} where id = ${p.id}`;
     for (const it of items) await itemTo(tx, it.id, batch.brand_id, "failed", `${message} The draft is kept; correct it and approve again.`);
     await tx`update schedule_batches set status = 'failed', updated_at = now() where id = ${batch.id}`;
     await raiseAlert(tx, { brandId: batch.brand_id, severity: pausedBack ? "warning" : "critical", kind: "launch_failed", title: "Meta did not accept a launch batch", body: message, dedupeKey: `launch_failed:${batch.id}:${batch.version}`, link: `/b/${batch.brand_id}/creatives/launch/${batch.id}` });
   });
-  return { status: "failed", detail: message };
+  return lost ? { status: "failed", detail: message, ambiguous: true } : { status: "failed", detail: message };
 }
 
 /** New daily spend this batch adds: one budget per new ad set (rows in the same ad set share it). */

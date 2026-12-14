@@ -134,8 +134,8 @@ Good to know:
 
 ## 3. Check Duet before going live (spec section 16)
 
-Do this after the connector is reconnected and before you turn the cycle on. Both checks are harmless: the
-cycle is still off, so nothing can run.
+Do this after the connector is reconnected and before you turn the cycle on. These checks are harmless: the
+cycle is still off, so nothing can run, and a refresh only reads Meta.
 
 1. One recurring routine that calls `cycle_status` every hour for 3 hours:
 
@@ -153,12 +153,20 @@ cycle is still off, so nothing can run.
    Expected reply: a result with an empty plans list. With the cycle off there is no plan, so nothing is
    sent.
 
+3. Time one real refresh on staging, against the real ad account, before switching anything on. At 10 PM the
+   cutoff reads Meta itself when the 6 PM data is too old, and it gives that read at most 2.5 minutes (less if
+   the run has less time left). If the read does not finish in time, nothing that adds spend runs that night.
+   The 2.5 minutes is an estimate (each insights report waits on Meta before it answers), not a measurement.
+   Call `refresh_data` once and note how long it took from the call to the reply. If it took more than about
+   2 minutes, tell the developer before going live.
+
 Record what happened:
 
 | Check | Date | Calls that ran (times) | Did Duet ask for approval? | Result text | Notes |
 | --- | --- | --- | --- | --- | --- |
 | `cycle_status` every hour, 3 times | | | | | |
 | `run_cutoff` with the cycle off | | | | | |
+| One real refresh on staging, timed | | | | | How long it took: |
 
 If Duet asked for approval on `run_cutoff`, follow the last point of section 2: the cycle stays on, and the
 owner presses **Run approved actions now** each night after review closes.
@@ -168,13 +176,19 @@ owner presses **Run approved actions now** each night after review closes.
 On the brand's **Autopilot** page (owner only):
 
 1. Open **Setup**. Save your **Limits** and **What an order is worth** for the offer, if you have not.
+   Enter the offer's real costs (price paid, refunds, product cost, payment fees, shipping, profit wanted
+   per order) and tick **These costs are real**. Until you do, the offer shows "Profit unverified": the
+   plan may still offer new tests for it, but nothing for it is ever raised or promoted.
 2. In **Account authorizations**, fill in **Authorize this account** for the ad account. This is your
    spending grant, so nothing is filled in for you:
    - **What the 10 PM run may do**: pause ad sets that lose money, lower budgets, resume paused winners,
      raise budgets of winners, launch new tests, schedule tests for a later start;
    - **Existing campaigns it may change**. Leave all unticked to allow only the campaigns Autopilot manages;
    - **Daily budget**, in the account's currency: the most all of tonight's changes may add up to each day;
-   - **Each test, a day**, for example PHP 300;
+   - **Each test, a day**, for example PHP 300. This amount belongs to this account only; another account
+     can use a different one;
+   - **Keep unassigned, a day**: the part of the daily budget no change may use (0 keeps nothing back). It
+     belongs to this account only;
    - optional stop conditions: **Stop above cost per purchase** for **this many days** (1 if left empty),
      **Stop below ROAS**. They are checked every noon on the account's managed ad sets combined, on
      matured days only: cost per purchase above the stop on each of the last N matured days, or ROAS
@@ -182,9 +196,22 @@ On the brand's **Autopilot** page (owner only):
      of the managed spend, with the reason ("Stopped: cost per purchase above PHP 400.00 for 2 days"),
      and no budget increase, resume or new test until results recover or you change the authorization.
      Saving the authorization again restarts the ROAS count;
-   - **Last day it lasts**. The 10 PM run stops after it.
+   - optional **Most it may spend in total from today until the last day**: a hard cash ceiling. Nothing new
+     that adds spend is offered or sent unless the worst case (spend so far, plus 175% of each managed daily
+     budget for every day left) still fits. Meta may spend up to 175% of a daily budget on any one day, so
+     that is what each day is counted at. The total counts from the day the authorization is saved; saving
+     again starts a new total (the form shows what was spent under the current one, and is never prefilled,
+     so leaving the field empty saves no total limit). It counts only what Ads Pilot manages. Other campaigns
+     in this account are outside it;
+   - **Last day it lasts**. The 10 PM run stops after it. Winners stop on the last day of the authorization
+     they were promoted under.
 
    Press **Save authorization**.
+
+   An authorization saved before December 2026 has no test amount and no "keep unassigned" amount for the
+   account. Until you save it again, the plan offers no new test ("Confirm the test amount for this
+   account") and no budget increase, promotion or resume ("Confirm the reserve for this account"). Pauses
+   and lowered budgets are still offered. Nothing is filled in for you.
 3. Press **Turn on the daily cycle**.
 
 The account must be on Manila time. Otherwise the page says "Daily cycle needs a Manila-time account".
@@ -194,8 +221,14 @@ The brand's **Settings, Automation** page offers only Observe and Approval. Bran
 the account authorization above is the only standing grant, and outside the 10 PM run every change
 (the media buyer, rules, the MCP connector, the chat) waits for a person's approval.
 
-Testing money is 20% of the managed daily budget, at PHP 300 per test (1 campaign, 1 ad set, 1 ad). At
-PHP 5,000 a day that is PHP 1,000 for tests: 3 tests and PHP 100 left unassigned.
+Testing money is 20% of the account's daily budget, at the account's own amount per test (1 campaign, 1 ad
+set, 1 ad). At PHP 5,000 a day and PHP 300 per test that is PHP 1,000 for tests: 3 tests, and PHP 100 of the
+testing money left over. The rest of the daily budget, minus what you keep unassigned, is for scaling
+winners.
+
+On staging (`APP_ENV=preview` without `ALLOW_ACTIVATION=1`) ads are never switched on. A test the 10 PM run
+launches there stops at a paused draft that was read back from Meta, and the test then shows as stopped
+("Paused before it delivered"). That is expected on staging.
 
 ## 5. Every day
 
@@ -258,6 +291,70 @@ menu and chat button are hidden for the full-page capture. Setup
 (authorizations, limits, offer numbers, stops, Notion, research, guidance):
 [desktop](screenshots/cycle-setup-desktop.png), [phone](screenshots/cycle-setup-phone.png).
 
+### How a test is followed
+
+A test the 10 PM run launches moves through these states. Only verified facts move it: what the launch read
+back from Meta, the 10 PM run's own receipts, the ad set as the last refresh saw it, and the results
+synced from Meta. The refreshes move it along; they never change anything on Meta.
+
+| State | What it means | What moves it on |
+| --- | --- | --- |
+| Launching | The 10 PM run is creating it on Meta. | The launch is read back from Meta. |
+| Scheduled | It is on Meta (campaign, ad set and ad), waiting for its start, about 30 minutes after the run. | Meta reports delivery. |
+| Testing | It is spending. Its start is the ad set's start time. | Enough results, its approved limit, or a pause. |
+| Awaiting attribution | Its window ended or its ad set was paused. Late purchases are counted for the "Wait for late purchases" hours before it is judged. | The wait ends, then it is judged. |
+| Ready to scale | At least "Purchases to scale" purchases, cost per purchase within the limit and ROAS above the floor, after the wait for late purchases. | The plan offers a promotion once its first three full days have matured. |
+| Scaling | The promotion ran at 10 PM and Meta read back the new budget and end date. | An increase is measured (next section), or the ad set is paused. |
+| Stopped, inconclusive | Judged not worth more money, paused on Meta, or paused before it ever delivered. | Nothing. It is never restarted automatically. |
+| Failed, unknown | The launch did not happen ("failed"), or part of it may be on Meta and needs a look in Ads Manager ("unknown"). Neither is ever sent again. | An unknown test becomes failed once a later sync shows nothing of it can spend. |
+
+A test that should be paused (it lost money, or it reached its approved limit while it waits for room) is
+offered as a pause in the noon plan. The pause itself only ever happens at 10 PM.
+
+### How an increase is measured
+
+Every budget increase, including a promotion, is recorded once the 10 PM run has read the new budget back
+from Meta. The record keeps:
+
+- **The baseline, frozen at noon**: the last three full days before the change, counted in the account's
+  time zone. A day counts only once its late purchases are in ("Wait for late purchases") and its numbers
+  were fetched after that. With a 72-hour wait, a day counts from 12:00 AM three days later, that is 48 hours
+  after the day ended. The change day itself is never used, because it mixes two budgets.
+- **The review date**: the three days after the change day are compared with the baseline. The review is
+  due at 12:00 AM once the last of those days has matured. With a 72-hour wait, a raise on the 7th is
+  reviewed by the 12:00 AM refresh on the 13th. If the numbers for those days never arrive, the record
+  expires with the reason, unmeasured.
+
+A review needs at least your maximum cost per purchase in extra spend over those three days. A step that
+cannot add that much is never offered: the plan holds it, says by how much it falls short, and asks you to
+raise **Increase per step** or the budget. For example, 20% of a PHP 300 test adds PHP 180 over three days,
+less than a PHP 400 limit; 50% adds PHP 450.
+
+While an increase is being measured, nothing else changes that ad set's budget. The review gives one of
+five verdicts. The plan, the 11 PM learning, the morning summary and the action card all show this same
+verdict:
+
+- **Increase allowed**: the extra spend brought extra purchases within your cost per purchase limit and
+  added profit. The next step can be offered once three new full days qualify.
+- **Hold**: the evidence is not clear enough, or the extra purchases cost too much. No further increase.
+- **No further increase**: the extra spend brought no extra purchases, so there is no extra cost per
+  purchase to report. It is also the verdict for an increase that lost money when **Undo an increase that
+  lost money** is not ticked.
+- **Reverse**: it lost money, and you ticked **Undo an increase that lost money** in Limits.
+- **Profit unverified**: the offer's costs are not entered as real, so it cannot be judged.
+
+After a hold, a reversal, a "no further increase" or an expired record, that ad set is never raised
+automatically again. A budget you change by hand is not measured.
+
+A reversal is offered only when the verdict was **Reverse** and the budget is still exactly what the
+increase set. It goes back to the amount Meta confirmed before the increase. If anyone changed the budget
+since, nothing is restored.
+
+A promotion also moves the ad set's end date to the last day of your authorization, so a winner keeps
+running after its test window. Without a last day, no promotion is offered. Winners stop on the last day of
+the authorization they were promoted under: saving a new authorization does not restart them, and the plan
+shows each one as ended.
+
 ## 6. Emergency stop
 
 | You want | Do this | What happens |
@@ -266,24 +363,29 @@ menu and chat button are hidden for the full-page capture. Setup
 | Block every change now | **Stop automation** in the menu (top right, with Settings and Sign out) | Queued changes are cancelled, tonight's pending actions are dropped, every write is refused until you lift it. Ads keep running as they are. |
 | Ads off on Meta | **Stop managed delivery** in Setup (type STOP) | Asks Meta to pause every managed campaign, and reads each one back. |
 | Duet off | Pause or delete the routines in Duet, or remove the connector | No calls, so nothing runs. The page shows the slots as missed. |
+| Nothing added on old numbers | Nothing to do: the 10 PM run does it | The last regular refresh is at 6 PM, which is too old by 10 PM (the limit is 3 hours). Once review closes, the run reads Meta itself first, read-only. If that read fails or takes too long, nothing that adds spend (increases, resumes, new tests) is sent by that run. Pauses and lowered budgets still run. A later run the same night, once its read succeeds, can still send what was held back. |
 
 ## 7. Rollback
 
 1. Turn the cycle off (**Pause the daily cycle**) and pause the Duet routines.
-2. Redeploy the previous build in Vercel (Deployments, the previous production deployment, Promote).
-3. Then, only if you also want the tables gone, run `migrations/rollback/0013_down.sql` against the
-   database. It deletes the cycle's plans, runs, authorizations, research and guidance history. It does
-   not restart the old loop: old routines stay stopped and the brand policy stays in approval mode
-   (brand-wide Autopilot can no longer be turned on).
+2. Redeploy the previous build in Vercel (Deployments, the previous production deployment, Promote). Then
+   save each account's authorization again in Setup, so the previous build's limits are written fresh.
+3. Then, only if you also want the tables gone, run `migrations/rollback/0014_down.sql` first, then
+   `migrations/rollback/0013_down.sql`, against the database. `0014_down.sql` removes the increase records,
+   the per-account test and reserve amounts (a brand with one active authorization gets its amounts back in
+   its settings first), and the new test states (a scheduled or unknown test goes back
+   to launching). `0013_down.sql` deletes the cycle's plans, runs, authorizations, research and guidance
+   history. Neither restarts the old loop: old routines stay stopped and the brand policy stays in approval
+   mode (brand-wide Autopilot can no longer be turned on).
 
 ## 8. What was checked here, and what depends on you
 
-Checked here on December 12, 2026, with the simulated Meta adapter and the simulated clock. No real Meta
-account, no spend.
+Checked here on December 12, 2026, and again on December 13, 2026 after the core fixes (part 1 of finishing
+Ads Pilot), with the simulated Meta adapter and the simulated clock. No real Meta account, no spend.
 
 | Verified here | How | Count |
 | --- | --- | --- |
-| A full Manila day through the connector, the way Duet calls it: 12 AM, 6 AM refresh, 8 AM summary, noon refresh and plan, 6 PM refresh, 8 PM publish, review in the app, 10 PM cutoff, 11 PM learning | `tests/41-cycle-day.test.ts` | 7 cases, all pass |
+| A full Manila day through the connector, the way Duet calls it: 12 AM, 6 AM refresh, 8 AM summary, noon refresh and plan, 6 PM refresh, 8 PM publish, review in the app, 10 PM cutoff, 11 PM learning | `tests/41-cycle-day.test.ts` | 10 cases, all pass |
 | Only the 10 PM cutoff writes to Meta, one write per action (one 1:1:1 launch per test); every other routine only reads | same file, counting every Meta read and write | 3 actions ran, 3 sets of writes, 0 writes from other routines |
 | No response means pending actions run; a disapproved action is skipped | same file | pass |
 | Duet unavailable: no calls, the missed slots are listed, nothing runs and Meta is not even read | same file | 5 missed slots at 11:59 PM, 7 after midnight, 0 Meta calls |
@@ -293,7 +395,16 @@ account, no spend.
 | An increase whose funding pause Meta asked to wait is never sent unfunded: it waits, runs after the pause, and is skipped (or expires) with the reason if the pause never runs. A finished plan with an unconfirmed change never says "nothing sent" | `tests/34-cycle-cutoff.test.ts`, `tests/35-cycle-learning.test.ts` | pass |
 | A chat budget change during the cutoff waits for the cycle lock (two real database connections), drops nothing already sent, and is made against the new budget | same file | pass |
 | The 6 PM refresh (and the housekeeping it queues) launches nothing | same file | pass |
-| The whole test suite, types, the build and the browser tests | `npm test`, `npm run typecheck`, `npm run build`, `npx playwright test` | After the final fix wave: types clean. Build passes. 561 tests in 42 files, two full runs, 561 of 561 both times. Browser tests: 27 of 28 on the full run; the one known flaky phone test (`e2e/floating-assistant.spec.ts`, panel size read right after a window resize) passed in 2 of 4 runs alone |
+| Fourteen Manila days in a row (December 1 to 14, then the next 12 AM refresh) through the connector, every routine called twice, nobody reviewing, no test row seeded. The owner's limits for it, saved through the settings form's own path: a 50% increase per step and PHP 600 per test (a 50% step on PHP 600 adds enough spend over the 3 review days to be measured; see "How an increase is measured"). One trace: a Drive creative is launched (December 1, 10 PM; scheduled, its ids read back), delivers (testing from December 2), is judged ready to scale once 72 hours have passed (December 5), and is promoted at the first noon with three full matured days (December 7: PHP 600 to PHP 900 a day, its end date moved to the authorization's last day, baseline December 2 to 4 with about 20 purchases). It then sells less (under 3 purchases a day at PHP 900). The 12 AM refresh on December 13 reviews the raise: held, "No further increase", no extra cost per purchase. That night's learning labels it contradicted, and the next morning summary shows the same verdict. When it stops selling, the plan offers the loss pause (December 14), and after the 10 PM run the test is stopped. Late purchases and partial delivery are not part of this trace: they are covered in `tests/47-increase-records.test.ts` and `tests/34-cycle-cutoff.test.ts`. The trace starts from a Drive creative: a test from a Facebook or Instagram post comes with part 2 | same file | pass: 3 actions ran (the launch, the promotion, the pause), 12 Meta writes, all from 10 PM runs; 1 test created, by the cycle; no write outside managed campaigns; no increase offered or planned after the promotion; no token or secret in any of the connector's replies |
+| Tests never reach Meta: outbound Meta traffic is blocked and a live adapter is refused | `tests/42-offline-guard.test.ts` | 2 cases, all pass |
+| One clock: syncs, the data age check, reservations and execution all read the same (simulated) time | `tests/43-time-source.test.ts` | 2 cases, all pass |
+| Each account has its own test amount and "keep unassigned" amount; an authorization without them offers no new test and no increase | `tests/44-account-limits.test.ts` | 12 cases, all pass |
+| The cash ceiling: worst case at 175% of each managed daily budget, only managed campaigns, a new total on every save | `tests/45-cash-ceiling.test.ts` | 12 cases, all pass |
+| The one verdict on an increase (Increase allowed, Hold, Reverse, No further increase, Profit unverified), exact to the centavo | `tests/46-assess-increase.test.ts` | 10 cases, all pass |
+| Increase records: frozen baseline, review only on matured days fetched after they matured, late purchases, missing days, outside edits, the reversal | `tests/47-increase-records.test.ts` | 17 cases, all pass |
+| Revalidation at 6 PM and before the first 10 PM write only removes actions; worse results since noon stop an increase | `tests/48-revalidation.test.ts` | 10 cases, all pass |
+| A decision still being measured is looked at again at the next night's 11 PM learning, even when that call lands a few seconds earlier in the minute | `tests/35-cycle-learning.test.ts` | 21 cases, all pass |
+| The whole test suite, types, the build and the browser tests | `npm run typecheck`, `npm test`, `npm run build`, `npm run test:e2e` | December 13, 2026, after the final fixes: types clean. 725 tests in 49 files: 724 pass and 1 is expected to fail (the post-only launch, part 2). Build passes. Browser tests: 27 of 28 on the full run; the one known flaky phone test (`e2e/floating-assistant.spec.ts`, panel size read right after a window resize) passed 1 of 2 times alone |
 
 | Depends on you (not checked here) | What to do |
 | --- | --- |
@@ -307,13 +418,6 @@ account, no spend.
 
 ## Known limits of the demo
 
-- In the demo, the app's own clock can be moved (the simulated clock). The send step's "is the data fresh"
-  check still reads the real clock, and syncs stamp the real clock. So in the demo, a data-age check can
-  pass that would fail in simulated time. Production is not affected: there both clocks are the real clock.
-  The full-day test runs on a simulated day before today, so both checks see the data the day's refreshes
-  just read; the checks themselves are unchanged.
-- For the same reason, in the demo a budget increase's reservation is dated by the real clock's Manila
-  date. A test launch is dated by its start in the account's time zone.
 - The media-buyer guidance (`skill_versions`) is one set for the whole installation, not one per tenant: a
   version promoted by one workspace admin is used by every brand's noon plan. With a single tenant (RD's
   setup) this changes nothing; a second tenant would share it.

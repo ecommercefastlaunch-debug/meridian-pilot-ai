@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { db, drain, sys } from "./helpers";
-import { at, cycleBrand, cycleSeed, setNow } from "./cycle-helpers";
+import { at, cycleBrand, cycleSeed, setNow, measurableStep } from "./cycle-helpers";
 import { ask, confirmAction, threadState, type ChatContext } from "@/autopilot/chat";
 import { CLAUDE_CLI_FLAGS, runClaudeCli, setClaudeCliExec, spawnExec, type CliExec } from "@/agents/runtime/claude-cli";
 import type { CutoffReport } from "@/cycle/cutoff";
@@ -83,6 +83,7 @@ beforeAll(async () => {
   let o;
   ({ brand, acct, ids, owner: o } = await cycleBrand());
   owner = o;
+  await measurableStep(brand, owner); // a 50% step: the PHP 300 ready test's promotion can be measured (final wave I2)
   approver = { id: ids.users.approver, role: "approver" };
   operator = { id: ids.users.operator, role: "operator" };
   await setNow(at(D, "12:00"));
@@ -94,8 +95,9 @@ beforeAll(async () => {
   await seed.discoveryTest({ adset: LOSER, campaign: "c_cc_lose", state: "scaling", daily: PHP(3700), startedAt: at("2026-11-20", "10:00"), key: "cc:lose" });
   for (const d of ["2026-12-07", "2026-12-08", "2026-12-09"]) await seed.insight(LOSER, d, PHP(1000), 0);
   await seed.adset(READY, "c_cc_ready", "Masterclass ready test", PHP(300));
-  await seed.discoveryTest({ adset: READY, campaign: "c_cc_ready", state: "ready_to_scale", daily: PHP(300), startedAt: at("2026-12-08", "10:00"), key: "cc:ready" });
-  for (const d of ["2026-12-08", "2026-12-09", "2026-12-10", "2026-12-11"]) await seed.insight(READY, d, PHP(200), 2);
+  // started Dec 5: its three full matured days after the start (Dec 7-9) are the promotion's frozen baseline
+  await seed.discoveryTest({ adset: READY, campaign: "c_cc_ready", state: "ready_to_scale", daily: PHP(300), startedAt: at("2026-12-05", "10:00"), key: "cc:ready" });
+  for (const d of ["2026-12-06", "2026-12-07", "2026-12-08", "2026-12-09", "2026-12-10", "2026-12-11"]) await seed.insight(READY, d, PHP(200), 2);
   asset = await seed.candidate("Morning routine hook", 10);
 });
 

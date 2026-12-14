@@ -2,17 +2,19 @@ import type { Db } from "@/lib/db";
 import { UserError } from "@/lib/errors";
 import { formatMoney } from "@/lib/money";
 import { effectivePolicy } from "@/domain/policy";
+import { cashCeiling } from "@/domain/budget";
 import { addDaysLocal, localDate } from "@/domain/slots";
 import { adsetWindow, type Window } from "@/autopilot/loop";
-import { FUNDED_STATES, judge, OPEN_STATES, rankedCandidates, testEvidence, type TestEvidence, type TestRow, type Verdict } from "@/autopilot/discovery";
+import { accountSlots, judge, offeredCandidate, OPEN_STATES, rankedCandidates, testEvidence, type TestEvidence, type TestRow, type Verdict } from "@/autopilot/discovery";
 import { CurrencyError, currentEconomics, thresholds, type Thresholds } from "@/autopilot/economics";
 import { recentDecisions } from "@/autopilot/decisions";
 import { getSettings, type AutopilotSettings } from "@/autopilot/settings";
 import { loadPromotedMediaBuyerSkill } from "@/audience/skill";
 import { activeAuthorization, type CycleAction, type CycleAuthorization } from "./authorization";
-import { allowedMoves, OTHER_OFFER, PHP_TEST_DAILY_MINOR, TEST_ALLOCATION_PCT, type AllowedMove, type CandidateLine, type Hold, type MovesInput, type ScalingLine, type StopInput, type TestLine } from "./moves";
+import { allowedMoves, envelopes, type AllowedMove, type CandidateLine, type Hold, type MovesInput, type ScalingLine, type StopInput, type TestLine } from "./moves";
 import { manilaDate } from "./clock";
 import { EVENT_ACTION_TYPE } from "@/domain/measurement";
+import { baselineWindow, latestIncrease, readBudgetMinor } from "./increases";
 
 /**
  * The noon evidence bundle for one ad account: what Duet reads before it picks moves, and what
@@ -73,9 +75,10 @@ export interface DecisionEvidence {
     expiresAt: string | null;
   } | null;
   economics: EvidenceThresholds;
+  /** reserveMinor and testDailyMinor are the account authorization's (null: not confirmed for this account); the rest are the brand's. */
   settings: {
-    reserveMinor: string;
-    reserve: string;
+    reserveMinor: string | null;
+    reserve: string | null;
     testDailyMinor: string | null;
     testDaily: string | null;
     scaleStepPct: number;
@@ -108,9 +111,7 @@ const clip = (t: string, n: number) => (t.length <= n ? t : `${t.slice(0, n - 1)
 /** Free text (names, hooks, lessons) is copy, not customer data; still, drop anything shaped like a handle, address or phone number. */
 const clean = (t: string) => t.replace(/\S*@\S*/g, "[removed]").replace(/\+?\d{2,4}[\s-]\d{3,4}[\s-]\d{3,4}/g, "[removed]").replace(/\s+/g, " ").trim();
 
-const daysInclusive = (from: string, to: string) => Math.round((Date.parse(`${to}T00:00:00Z`) - Date.parse(`${from}T00:00:00Z`)) / 86_400_000) + 1;
-
-interface AdsetRow { meta_id: string; campaign_meta_id: string | null; name: string; status: string | null; daily_budget_minor: bigint | null }
+interface AdsetRow { meta_id: string; campaign_meta_id: string | null; name: string; status: string | null; daily_budget_minor: bigint | null; management: string; end_time: Date | null }
 interface ChangeRow { id: string; target_meta_id: string; action: string; executed_at: Date }
 
 /** The deterministic inputs for allowedMoves, plus what the bundle shows around them. */
@@ -137,14 +138,28 @@ async function collect(tx: Db, brandId: string, adAccountId: string, now: Date) 
   const money = (w: Window): MoneyWindow => ({ from: w.from, to: w.to, days: w.days, spendMinor: w.spendMinor.toString(), spend: fmt(w.spendMinor), purchases: w.purchases,
     valueMinor: w.valueMinor.toString(), value: fmt(w.valueMinor), matured: w.matured });
 
-  // economics of the first offer in scope (one cost per purchase limit per account plan)
+  /**
+   * Each line is judged on its own offer's economics in the account currency. A line without an offer has none (basis
+   * "missing": allowedMoves holds it "Profit unverified"), never another offer's. Economics in another currency are passed as
+   * they are: allowedMoves sees the mismatch and holds the line.
+   */
+  const thByOffer = new Map<string, Thresholds>();
+  const thFor = async (offer: string | null): Promise<Thresholds> => {
+    const key = offer ?? "";
+    const hit = thByOffer.get(key);
+    if (hit) return hit;
+    const econ = offer ? await currentEconomics(tx, offer) : null;
+    let t: Thresholds;
+    try { t = thresholds(econ, currency); } catch (e) {
+      if (!(e instanceof CurrencyError) || !econ) throw e;
+      t = thresholds(econ, econ.currency);
+    }
+    thByOffer.set(key, t);
+    return t;
+  };
+  // the first offer in scope: shown as the plan's economics only
   const offerId = s.offerIds[0] ?? null;
-  const econ = offerId ? await currentEconomics(tx, offerId) : null;
-  let th: Thresholds;
-  try { th = thresholds(econ, currency); } catch (e) {
-    if (!(e instanceof CurrencyError) || !econ) throw e;
-    th = thresholds(econ, econ.currency); // allowedMoves sees the mismatch and holds every scaling move
-  }
+  const th = await thFor(offerId);
   const policy = await effectivePolicy(tx, brandId, adAccountId, null, now);
   const maxDataAge = policy.brand?.max_data_age_minutes ?? 180;
 
@@ -156,17 +171,29 @@ async function collect(tx: Db, brandId: string, adAccountId: string, now: Date) 
     order by created_at, id`;
   const adsetIds = [...new Set(tests.map((t) => t.adset_meta_id).filter((x): x is string => !!x))];
   const adsets = new Map((await tx<AdsetRow[]>`
-    select meta_id, campaign_meta_id, name, status, daily_budget_minor from meta_objects
+    select meta_id, campaign_meta_id, name, status, daily_budget_minor, management, end_time from meta_objects
     where brand_id = ${brandId} and ad_account_meta_id = ${adAccountId} and level = 'adset' and meta_id = any(${adsetIds})`).map((r) => [r.meta_id, r]));
   // the last change on each ad set: the latest executed proposal that reached Meta by `now`
   const changes = new Map((await tx<ChangeRow[]>`
     select distinct on (target_meta_id) id, target_meta_id, action, executed_at from proposals
     where brand_id = ${brandId} and target_meta_id = any(${adsetIds}) and status = 'executed' and executed_at is not null and executed_at <= ${now}
     order by target_meta_id, executed_at desc, id desc`).map((r) => [r.target_meta_id, r]));
-  const oldBudgets = new Map((await tx<{ proposal_id: string; old_value: unknown }[]>`
-    select distinct on (proposal_id) proposal_id, old_value from autopilot_decisions
-    where brand_id = ${brandId} and proposal_id = any(${[...changes.values()].map((c) => c.id)}) and old_value is not null
-    order by proposal_id, created_at desc, id desc`).map((r) => [r.proposal_id, r.old_value]));
+  // the last executed raise on each ad set: a change_budget above the budget the executor saw before it (one that cannot be
+  // told apart from a raise counts as one). It must have a record, or the planner holds the ad set (decision 5).
+  const raises = new Map<string, { id: string; executedAt: Date }>();
+  for (const r of await tx<{ id: string; target_meta_id: string; executed_at: Date; next: unknown; before: unknown }[]>`
+    select p.id, p.target_meta_id, p.executed_at, p.params->'new_daily_budget_minor' as next,
+      (select a.detail->'before'->'daily_budget_minor' from audit_log a where a.proposal_id = p.id and a.action = 'execution.change_budget' order by a.id desc limit 1) as before
+    from proposals p
+    where p.brand_id = ${brandId} and p.target_meta_id = any(${adsetIds}) and p.action = 'change_budget' and p.status = 'executed' and p.executed_at is not null and p.executed_at <= ${now}
+    order by p.executed_at desc, p.id desc`) {
+    if (raises.has(r.target_meta_id)) continue;
+    const next = readBudgetMinor(r.next);
+    const before = readBudgetMinor(r.before);
+    if (next === null || before === null || next > before) raises.set(r.target_meta_id, { id: r.id, executedAt: new Date(r.executed_at) });
+  }
+  const baselineFor = (adset: string, after: string | null) =>
+    baselineWindow(tx, { adAccountId, adsetMetaId: adset, tz, goalEvent: s.goalEvent, lagHours: s.conversionLagHours, now, after });
 
   const nameOf = (t: TestRow) => clean(adsets.get(t.adset_meta_id ?? "")?.name ?? `Test ${t.id.slice(0, 8)}`);
   const windows: DecisionEvidence["windows"] = [];
@@ -180,10 +207,22 @@ async function collect(tx: Db, brandId: string, adAccountId: string, now: Date) 
   const scaling: ScalingLine[] = [];
   const scalingIds = new Set<string>();
   const scalingTests = tests.filter((x) => x.state === "scaling" && x.adset_meta_id);
-  const campaignIds = [...new Set(scalingTests.map((t) => adsets.get(t.adset_meta_id!)?.campaign_meta_id ?? t.campaign_meta_id).filter((x): x is string => !!x))];
+  const campaignOf = (t: TestRow) => adsets.get(t.adset_meta_id ?? "")?.campaign_meta_id ?? t.campaign_meta_id;
+  const campaignIds = [...new Set(tests.filter((t) => t.adset_meta_id).map(campaignOf).filter((x): x is string => !!x))];
   const campaigns = new Map((await tx<AdsetRow[]>`
-    select meta_id, campaign_meta_id, name, status, daily_budget_minor from meta_objects
+    select meta_id, campaign_meta_id, name, status, daily_budget_minor, management, end_time from meta_objects
     where brand_id = ${brandId} and ad_account_meta_id = ${adAccountId} and level = 'campaign' and meta_id = any(${campaignIds})`).map((r) => [r.meta_id, r]));
+  /**
+   * Ads Pilot changes an ad set only when both its own mirror row and its campaign's are managed (the owner opted the
+   * campaign in). An ad set not in the mirror yet is judged by the rules that follow, as before.
+   */
+  const unmanaged = (t: TestRow) => {
+    const o = adsets.get(t.adset_meta_id ?? "");
+    if (!o) return false;
+    const c = campaigns.get(o.campaign_meta_id ?? t.campaign_meta_id ?? "");
+    return o.management !== "managed" || c?.management !== "managed";
+  };
+  const notManaged = (name: string) => `${name} or its campaign is not managed by Ads Pilot, so it is left alone.`;
   // managed scaling ad sets that are not lines still spend from the scaling envelope
   let otherScaling = 0n;
   let exposureUnknown = false;
@@ -207,16 +246,17 @@ async function collect(tx: Db, brandId: string, adAccountId: string, now: Date) 
     const o = adsets.get(id);
     const campaign = o?.campaign_meta_id ?? t.campaign_meta_id;
     if (auth?.campaign_ids && !(campaign && auth.campaign_ids.includes(campaign))) {
-      holds.push({ subject: name, reason: `Not in the campaigns your standing authorization covers, so Autopilot leaves ${name} alone.` });
+      holds.push({ subject: name, category: "authority", reason: `Not in the campaigns your standing authorization covers, so Autopilot leaves ${name} alone.` });
       stillSpends(o, campaign);
       continue;
     }
-    if (!o) { holds.push({ subject: name, reason: `${name} was not found in the last sync of this account; nothing changes until it is.` }); stillSpends(o, campaign); continue; }
-    if (o.status !== "ACTIVE") { holds.push({ subject: name, reason: `${name} is ${String(o.status ?? "not active").toLowerCase()} on Meta, so it is left as it is.` }); continue; }
-    if (o.daily_budget_minor === null) { holds.push({ subject: name, reason: `${name} has no ad set daily budget, so its budget is not managed here.` }); stillSpends(o, campaign); continue; }
-    if ((t.offer_id ?? null) !== offerId) {
-      holds.push({ subject: name, reason: OTHER_OFFER });
-      stillSpends(o, campaign);
+    if (!o) { holds.push({ subject: name, category: "evidence", reason: `${name} was not found in the last sync of this account; nothing changes until it is.` }); stillSpends(o, campaign); continue; }
+    if (unmanaged(t)) { holds.push({ subject: name, category: "authority", reason: notManaged(name) }); stillSpends(o, campaign); continue; }
+    if (o.status !== "ACTIVE") { holds.push({ subject: name, category: "evidence", reason: `${name} is ${String(o.status ?? "not active").toLowerCase()} on Meta, so it is left as it is.` }); continue; }
+    if (o.daily_budget_minor === null) { holds.push({ subject: name, category: "evidence", reason: `${name} has no ad set daily budget, so its budget is not managed here.` }); stillSpends(o, campaign); continue; }
+    // a promotion moved its end date to its authorization's last day; past it Meta no longer delivers, and nothing restarts it
+    if (o.end_time && o.end_time <= now) {
+      holds.push({ subject: name, category: "evidence", reason: `${name} ended on ${localDate(tz, o.end_time)}, the last day of the authorization it was promoted under; it does not restart by itself.` });
       continue;
     }
     const change = changes.get(id) ?? null;
@@ -224,15 +264,19 @@ async function collect(tx: Db, brandId: string, adAccountId: string, now: Date) 
     // the change day mixes the old and new budgets, so both windows leave it out (loop.ts does the same)
     const pivot = change ? localDate(tz, change.executed_at) : startDay;
     const afterFrom = change ? addDaysLocal(pivot, 1) : startDay;
-    const n = Math.max(1, daysInclusive(afterFrom, maturedBy));
-    const after = await win(id, afterFrom, maturedBy);
-    const before = await win(id, addDaysLocal(pivot, -n), addDaysLocal(pivot, -1));
     const recent = await win(id, addDaysLocal(maturedBy, -2), maturedBy);
-    const old = change?.action === "change_budget" ? oldBudgets.get(change.id) : undefined;
-    const previous = old === undefined || old === null || !/^-?\d+$/.test(String(old)) ? null : BigInt(String(old));
+    // the last confirmed increase, by when it took effect; a later raise without a record of its own means no verified record
+    const last = await latestIncrease(tx, brandId, id);
+    const raise = raises.get(id) ?? null;
+    const unrecorded = raise !== null && (last === null || (raise.id !== last.proposalId && raise.executedAt > last.effectiveAt));
+    const record: ScalingLine["record"] = last && !unrecorded
+      ? { id: last.id, status: last.status, previousBudgetMinor: last.previousBudgetMinor, newBudgetMinor: last.newBudgetMinor, effectiveAt: last.effectiveAt, reviewDueAt: last.reviewDueAt,
+        timezone: last.accountTimezone, statusReason: last.statusReason, assessment: last.assessment }
+      : null;
     scaling.push({
-      adsetMetaId: id, campaignMetaId: campaign ?? "", name, dailyBudgetMinor: BigInt(o.daily_budget_minor), previousBudgetMinor: previous,
-      lastChangeAt: change ? new Date(change.executed_at) : null, before, after, recent, matured: after.matured,
+      adsetMetaId: id, campaignMetaId: campaign ?? "", name, dailyBudgetMinor: BigInt(o.daily_budget_minor), neverRaised: raise === null && last === null, record,
+      // the change day (or the start day) mixes two states, so the baseline starts after it
+      baseline: await baselineFor(id, pivot), lastChangeAt: change ? new Date(change.executed_at) : null, recent, thresholds: await thFor(t.offer_id ?? null),
     });
     await addWindows(id, name, "scaling", afterFrom, change ? new Date(change.executed_at) : null);
   }
@@ -251,7 +295,7 @@ async function collect(tx: Db, brandId: string, adAccountId: string, now: Date) 
         verdict = judge(t, ev, tth, s, now, maxDataAge);
       } catch (e) {
         if (!(e instanceof CurrencyError)) throw e;
-        holds.push({ subject: name, reason: e.message });
+        holds.push({ subject: name, category: "economics", reason: e.message });
       }
     }
     const spent = BigInt(t.spend_minor) > ev.spendMinor ? BigInt(t.spend_minor) : ev.spendMinor;
@@ -261,10 +305,18 @@ async function collect(tx: Db, brandId: string, adAccountId: string, now: Date) 
       maxSpend: formatMoney(BigInt(t.max_spend_minor), t.currency), maxDays: t.max_days, hypothesis: clip(clean(t.hypothesis), LESSON_MAX), verdict,
     });
     if (!open || (t.adset_meta_id && scalingIds.has(t.adset_meta_id))) continue;
+    // its budget still counts as committed (accountSlots sums the tests themselves); it is only left out of the moves
+    if (unmanaged(t)) { holds.push({ subject: name, category: "authority", reason: notManaged(name) }); continue; }
+    const mirror = adsets.get(t.adset_meta_id ?? "");
+    const testChange = t.adset_meta_id ? changes.get(t.adset_meta_id) : undefined;
+    const baseline = t.adset_meta_id && t.started_at
+      ? await baselineFor(t.adset_meta_id, testChange ? localDate(tz, testChange.executed_at) : localDate(tz, t.started_at))
+      : null;
     testLines.push({
       testId: t.id, adsetMetaId: t.adset_meta_id, campaignMetaId: t.campaign_meta_id, name, state: t.state, startedAt: t.started_at ? new Date(t.started_at) : null,
       pausedAt: t.paused_at ? new Date(t.paused_at) : null, spendMinor: BigInt(t.spend_minor), dailyBudgetMinor: BigInt(t.daily_budget_minor), maxSpendMinor: BigInt(t.max_spend_minor),
-      maxDays: t.max_days, evidence: ev, verdict, otherOffer: (t.offer_id ?? null) !== offerId,
+      maxDays: t.max_days, evidence: ev, verdict, thresholds: await thFor(t.offer_id ?? null),
+      adsetStatus: mirror?.status ?? null, endTime: mirror?.end_time ? new Date(mirror.end_time) : null, baseline,
     });
     if (t.adset_meta_id && !windows.some((w) => w.metaId === t.adset_meta_id)) {
       const change = changes.get(t.adset_meta_id);
@@ -274,7 +326,7 @@ async function collect(tx: Db, brandId: string, adAccountId: string, now: Date) 
   }
 
   // ---------------------------------------------------------------- candidates (best first; ties broken by key so the order never depends on the database)
-  const ranked = (await rankedCandidates(tx, brandId, 200)).filter((c) => c.status === "eligible")
+  const ranked = (await rankedCandidates(tx, brandId, 200)).filter(offeredCandidate)
     .sort((a, b) => b.rank - a.rank || a.key.localeCompare(b.key)).slice(0, 20);
   const assetNames = new Map((await tx<{ id: string; name: string }[]>`
     select id, name from library_assets where id = any(${ranked.map((c) => c.asset_id).filter((x): x is string => !!x)})`).map((r) => [r.id, r.name]));
@@ -285,25 +337,30 @@ async function collect(tx: Db, brandId: string, adAccountId: string, now: Date) 
 
   // ---------------------------------------------------------------- authority
   let authorized: CycleAction[] = [];
-  if (!auth) holds.unshift({ subject: acct.name, reason: "No standing authorization for this account, so nothing changes. The owner can approve one in Settings." });
-  else if (ctl?.stopped) holds.unshift({ subject: acct.name, reason: "Automation is stopped for this brand, so nothing changes." });
-  else if (auth.currency && auth.currency !== currency) holds.unshift({ subject: acct.name, reason: `The standing authorization is in ${auth.currency}; this account reports in ${currency}. Nothing changes until they match.` });
+  if (!auth) holds.unshift({ subject: acct.name, category: "authority", reason: "No standing authorization for this account, so nothing changes. The owner can approve one in Settings." });
+  else if (ctl?.stopped) holds.unshift({ subject: acct.name, category: "authority", reason: "Automation is stopped for this brand, so nothing changes." });
+  else if (auth.currency && auth.currency !== currency) holds.unshift({ subject: acct.name, category: "authority", reason: `The standing authorization is in ${auth.currency}; this account reports in ${currency}. Nothing changes until they match.` });
   else authorized = auth.actions as CycleAction[];
   const testsStopped = s.discoveryStopped || (s.suppressTestsUntil !== null && s.suppressTestsUntil > now);
-  if (testsStopped && candidates.length) holds.push({ subject: "Testing", reason: `New tests are stopped${s.discoveryStoppedReason || s.suppressReason ? ` (${s.discoveryStoppedReason ?? s.suppressReason})` : ""}, so no test is launched.` });
+  if (testsStopped && candidates.length) holds.push({ subject: "Testing", category: "authority", reason: `New tests are stopped${s.discoveryStoppedReason || s.suppressReason ? ` (${s.discoveryStoppedReason ?? s.suppressReason})` : ""}, so no test is launched.` });
 
-  // this account's funded tests in its currency (slotView is brand-wide)
-  const [{ committed }] = await tx<{ committed: bigint }[]>`
-    select coalesce(sum(daily_budget_minor), 0)::bigint as committed from discovery_tests
-    where brand_id = ${brandId} and ad_account_meta_id = ${adAccountId} and currency = ${currency} and state = any(${FUNDED_STATES})`;
+  // this account's testing room: its funded tests in its currency only (slotView is brand-wide)
+  const slots = await accountSlots(tx, brandId, adAccountId, currency, auth ?? { daily_budget_minor: null, test_daily_minor: null }, now);
   const stop = auth ? await stopInput(tx, auth, adAccountId, tz, maturedBy, s.goalEvent) : null;
+  // the authorization's hard cash ceiling: what reserveBudget will enforce at the cutoff, so nothing is offered that it would refuse
+  const cc = await cashCeiling(tx, brandId, adAccountId, now);
+  const cash: MovesInput["cash"] = cc.ceilingMinor === null ? null
+    : cc.blocked ? { blocked: cc.blocked }
+    : cc.daysToExpiry === null || cc.roomMinor === null ? { blocked: "The cash ceiling cannot be guaranteed: the authorization has no last day" }
+    : { roomMinor: cc.roomMinor, daysToExpiry: cc.daysToExpiry, ceilingMinor: cc.ceilingMinor };
   const input: MovesInput = {
-    currency, authorized, dailyBudgetMinor: auth?.daily_budget_minor != null ? BigInt(auth.daily_budget_minor) : 0n, reserveMinor: s.reserveMinor, testDailyMinor: s.testDailyMinor,
-    thresholds: th, scaling, tests: testLines, candidates: testsStopped ? [] : candidates, committedTestMinor: BigInt(committed),
+    currency, authorized, dailyBudgetMinor: auth?.daily_budget_minor != null ? BigInt(auth.daily_budget_minor) : 0n, reserveMinor: big(auth?.reserve_minor), testDailyMinor: big(auth?.test_daily_minor),
+    scaling, tests: testLines, candidates: testsStopped ? [] : candidates, committedTestMinor: slots.committedMinor,
     otherScalingCommittedMinor: otherScaling, scalingExposureUnknown: exposureUnknown, scaleStepPct: s.scaleStepPct,
-    scaleCooldownHours: s.scaleCooldownHours, allowReverse: s.allowReverse, minPurchases: s.minPurchases, now, stop,
+    scaleCooldownHours: s.scaleCooldownHours, allowReverse: s.allowReverse, minPurchases: s.minPurchases, now, stop, cash, testMaxDays: s.testMaxDays,
+    authorizationExpiresAt: auth?.expires_at ? new Date(auth.expires_at) : null,
   };
-  return { acct: { id: adAccountId, name: acct.name, currency, timezone: tz }, s, auth, th, offerId, input, holds, windows, shownTests, candidates, fmt };
+  return { acct: { id: adAccountId, name: acct.name, currency, timezone: tz }, s, auth, th, offerId, input, slots, holds, windows, shownTests, candidates, fmt };
 }
 
 /**
@@ -348,17 +405,46 @@ export async function movesInputFor(tx: Db, brandId: string, adAccountId: string
   return (await collect(tx, brandId, adAccountId, now)).input;
 }
 
+/** What is left of the testing room after the open slots are funded (less than one test). */
+function unassignedOf(slots: { allocationMinor: bigint; committedMinor: bigint; perTestMinor: bigint | null; openSlots: number }): bigint {
+  const free = slots.allocationMinor - slots.committedMinor;
+  return free > 0n ? free - BigInt(slots.openSlots) * (slots.perTestMinor ?? 0n) : 0n;
+}
+
+/** One account's money today exactly as the noon plan counts it (the same collect, accountSlots and envelopes). */
+export interface AccountMoney {
+  currency: string;
+  allocationMinor: bigint;
+  committedTestMinor: bigint;
+  /** Null: the test amount is not confirmed for this account. */
+  perTestMinor: bigint | null;
+  openSlots: number;
+  unassignedMinor: bigint;
+  /** Null: the reserve is not confirmed for this account. */
+  reserveMinor: bigint | null;
+  scalingMinor: bigint;
+  scalingCommittedMinor: bigint;
+}
+
+/** Null when the account has no active standing authorization: then no amount is set, and none is assumed. */
+export async function accountMoney(tx: Db, brandId: string, adAccountId: string, now: Date): Promise<AccountMoney | null> {
+  const c = await collect(tx, brandId, adAccountId, now);
+  if (!c.auth) return null;
+  const e = envelopes(c.input);
+  return {
+    currency: c.acct.currency, allocationMinor: c.slots.allocationMinor, committedTestMinor: c.slots.committedMinor, perTestMinor: c.slots.perTestMinor,
+    openSlots: c.slots.openSlots, unassignedMinor: unassignedOf(c.slots), reserveMinor: c.input.reserveMinor, scalingMinor: e.scalingMinor, scalingCommittedMinor: e.scalingCommittedMinor,
+  };
+}
+
 export async function decisionEvidence(tx: Db, brandId: string, adAccountId: string, now: Date): Promise<DecisionEvidence> {
   const c = await collect(tx, brandId, adAccountId, now);
   const { input, fmt, s } = c;
   const r = allowedMoves(input);
 
-  // the ledger uses the same numbers as the launch rule in allowedMoves
-  const allocation = (input.dailyBudgetMinor * TEST_ALLOCATION_PCT) / 100n;
-  const testDaily = input.testDailyMinor ?? (input.currency === "PHP" ? PHP_TEST_DAILY_MINOR : null);
-  const free = allocation - input.committedTestMinor;
-  const open = testDaily && testDaily > 0n && free > 0n ? free / testDaily : 0n;
-  const unassigned = free > 0n ? free - open * (testDaily ?? 0n) : 0n;
+  // the ledger is the account's testing room, the same numbers as the launch rule in allowedMoves
+  const { allocationMinor: allocation, perTestMinor: testDaily, openSlots: open } = c.slots;
+  const unassigned = unassignedOf(c.slots);
 
   const decisions = await recentDecisions(tx, brandId, 10);
   const tactics = await tx<{ topic: string; claim: string; updated_at: Date }[]>`
@@ -383,12 +469,12 @@ export async function decisionEvidence(tx: Db, brandId: string, adAccountId: str
       contributionBeforeAds: th.contributionBeforeAdsMinor !== null ? formatMoney(th.contributionBeforeAdsMinor, cur) : null,
       maxCppMinor: th.maxCppMinor?.toString() ?? null, maxCpp: th.maxCppMinor !== null ? formatMoney(th.maxCppMinor, cur) : null, minRoas: th.minRoas, basis: th.basis, note: th.note,
     },
-    settings: settingsOut(s, fmt),
+    settings: settingsOut(s, input, fmt),
     windows: c.windows,
     tests: c.shownTests,
     ledger: {
       allocationMinor: allocation.toString(), allocation: fmt(allocation), committedMinor: input.committedTestMinor.toString(), committed: fmt(input.committedTestMinor),
-      testDailyMinor: testDaily?.toString() ?? null, openSlots: Number(open), unassignedMinor: unassigned.toString(), unassigned: fmt(unassigned),
+      testDailyMinor: testDaily?.toString() ?? null, openSlots: open, unassignedMinor: unassigned.toString(), unassigned: fmt(unassigned),
     },
     candidates: c.candidates.map((x) => ({ assetId: x.assetId, postId: x.postId, name: x.name, rank: x.rank, why: x.why })),
     priorLessons,
@@ -407,9 +493,11 @@ function authorizationOut(a: CycleAuthorization): NonNullable<DecisionEvidence["
   };
 }
 
-function settingsOut(s: AutopilotSettings, fmt: (v: bigint) => string): DecisionEvidence["settings"] {
+function settingsOut(s: AutopilotSettings, input: MovesInput, fmt: (v: bigint) => string): DecisionEvidence["settings"] {
+  const { reserveMinor, testDailyMinor } = input;
   return {
-    reserveMinor: s.reserveMinor.toString(), reserve: fmt(s.reserveMinor), testDailyMinor: s.testDailyMinor?.toString() ?? null, testDaily: s.testDailyMinor !== null ? fmt(s.testDailyMinor) : null,
+    reserveMinor: reserveMinor?.toString() ?? null, reserve: reserveMinor !== null ? fmt(reserveMinor) : null,
+    testDailyMinor: testDailyMinor?.toString() ?? null, testDaily: testDailyMinor !== null ? fmt(testDailyMinor) : null,
     scaleStepPct: s.scaleStepPct, scaleCooldownHours: s.scaleCooldownHours, conversionLagHours: s.conversionLagHours, minPurchases: s.minPurchases, allowReverse: s.allowReverse, goalEvent: s.goalEvent,
   };
 }

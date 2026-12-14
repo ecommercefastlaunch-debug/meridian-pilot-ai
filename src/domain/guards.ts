@@ -1,4 +1,5 @@
 import type { Db } from "@/lib/db";
+import { clockOf } from "@/lib/clock";
 import type { Action, Actor, EffectivePolicy } from "./policy";
 import { POSITIVE_SPEND_ACTIONS } from "./policy";
 import type { StoredObject } from "./objects";
@@ -53,6 +54,11 @@ export interface PreflightInput {
   policy: EffectivePolicy;
   target: StoredObject | null;
   now?: Date;
+  /**
+   * False when this action adds no spend (a budget decrease): it is then never held back for stale data, tracking or an
+   * unknown earlier outcome, the checks that guard added exposure. Defaults to true for every positive-spend action.
+   */
+  addsSpend?: boolean;
 }
 
 /**
@@ -60,7 +66,7 @@ export interface PreflightInput {
  * These apply to humans and agents alike unless noted.
  */
 export async function preflight(db: Db, i: PreflightInput): Promise<string[]> {
-  const now = i.now ?? new Date();
+  const now = await clockOf(db, i.now);
   const reasons: string[] = [];
   const isAgent = i.actor.kind !== "user";
   const positive = POSITIVE_SPEND_ACTIONS.has(i.action);
@@ -78,7 +84,7 @@ export async function preflight(db: Db, i: PreflightInput): Promise<string[]> {
   if (ctx.grantStatus !== "verified") reasons.push("Ad account mapping is not verified");
   if (!ctx.currency) reasons.push("Account currency is unknown");
 
-  if (positive) {
+  if (positive && i.addsSpend !== false) {
     const maxAgeMin = i.policy.brand?.max_data_age_minutes ?? 180;
     const sync = await db<{ kind: string; last_success_at: Date | null }[]>`
       select kind, last_success_at from sync_state where brand_id = ${ctx.brandId} and ad_account_meta_id = ${ctx.adAccountId} and kind in ('structure','insights')`;
@@ -97,6 +103,12 @@ export async function preflight(db: Db, i: PreflightInput): Promise<string[]> {
   const t = i.target;
   if (t) {
     if (isAgent && t.management !== "managed") reasons.push("Object is monitor-only; opt it into management first");
+    if (isAgent && t.level !== "campaign") {
+      // an agent never writes below a campaign the owner has not handed to Ads Pilot, whatever the object's own flag says
+      const [c] = t.campaign_meta_id ? await db<{ management: string }[]>`
+        select management from meta_objects where brand_id = ${ctx.brandId} and level = 'campaign' and meta_id = ${t.campaign_meta_id}` : [];
+      if (c?.management !== "managed") reasons.push("Its campaign is monitor-only; opt the campaign into management first");
+    }
     if (isAgent && t.manual_override_until && t.manual_override_until > now) reasons.push("Manual override is active on this object");
     if ((i.action === "resume" || i.action === "activate") && t.pause_reason) {
       if (t.pause_reason === "rejected") reasons.push("Meta rejected this ad: correct it and request review instead of resuming");

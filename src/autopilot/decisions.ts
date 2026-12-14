@@ -1,4 +1,5 @@
 import type { Db } from "@/lib/db";
+import { clockOf } from "@/lib/clock";
 import { jsonSafe } from "@/lib/json";
 import { queueNotion } from "./notion-outbox";
 
@@ -36,6 +37,8 @@ export interface DecisionInput {
   statusReason?: string | null;
   proposalId?: string | null;
   nextEvaluationAt?: Date | null;
+  /** When the decision was made; defaults to the application clock. */
+  createdAt?: Date;
 }
 
 export interface DecisionRow {
@@ -75,11 +78,11 @@ export async function recordDecision(db: Db, d: DecisionInput): Promise<Decision
   const j = (v: unknown) => db.json(jsonSafe(v ?? null) as never);
   const [row] = await db<DecisionRow[]>`
     insert into autopilot_decisions (brand_id, key, kind, ad_account_meta_id, campaign_meta_id, adset_meta_id, ad_meta_id, post_id, test_id, hypothesis, rationale, evidence, baseline,
-      old_value, new_value, budget_change_minor, currency, expected, uncertainty, rule_ref, policy_version, lessons_used, source, status, status_reason, proposal_id, next_evaluation_at, outcome_label)
+      old_value, new_value, budget_change_minor, currency, expected, uncertainty, rule_ref, policy_version, lessons_used, source, status, status_reason, proposal_id, next_evaluation_at, outcome_label, created_at)
     values (${d.brandId}, ${d.key}, ${d.kind}, ${d.adAccountId ?? null}, ${d.campaignMetaId ?? null}, ${d.adsetMetaId ?? null}, ${d.adMetaId ?? null}, ${d.postId ?? null}, ${d.testId ?? null},
       ${d.hypothesis ?? ""}, ${d.rationale}, ${j(d.evidence ?? {})}, ${d.baseline ? j(d.baseline) : null}, ${d.oldValue === undefined ? null : j(d.oldValue)}, ${d.newValue === undefined ? null : j(d.newValue)},
       ${d.budgetChangeMinor ?? null}, ${d.currency ?? null}, ${d.expected ?? null}, ${d.uncertainty ?? null}, ${d.ruleRef}, ${d.policyVersion ?? null}, ${j(d.lessonsUsed ?? [])}, ${d.source ?? "loop"},
-      ${d.status ?? "planned"}, ${d.statusReason ?? null}, ${d.proposalId ?? null}, ${d.nextEvaluationAt ?? null}, ${d.nextEvaluationAt ? "pending" : null})
+      ${d.status ?? "planned"}, ${d.statusReason ?? null}, ${d.proposalId ?? null}, ${d.nextEvaluationAt ?? null}, ${d.nextEvaluationAt ? "pending" : null}, ${await clockOf(db, d.createdAt)})
     on conflict (brand_id, key) do update set status = excluded.status, status_reason = excluded.status_reason, evidence = excluded.evidence, proposal_id = coalesce(excluded.proposal_id, autopilot_decisions.proposal_id)
     returning *`;
   await queueNotion(db, d.brandId, "decisions", `decision:${row.id}`, decisionPayload(row));
@@ -87,7 +90,7 @@ export async function recordDecision(db: Db, d: DecisionInput): Promise<Decision
 }
 
 export async function recordOutcome(db: Db, brandId: string, decisionId: string, outcome: Record<string, unknown>, label: "supported" | "contradicted" | "inconclusive" | "observational" | "pending", nextEvaluationAt: Date | null = null): Promise<DecisionRow> {
-  const [row] = await db<DecisionRow[]>`update autopilot_decisions set outcome = ${db.json(jsonSafe(outcome) as never)}, outcome_label = ${label}, evaluated_at = now(), next_evaluation_at = ${nextEvaluationAt}
+  const [row] = await db<DecisionRow[]>`update autopilot_decisions set outcome = ${db.json(jsonSafe(outcome) as never)}, outcome_label = ${label}, evaluated_at = ${await clockOf(db)}, next_evaluation_at = ${nextEvaluationAt}
     where id = ${decisionId} and brand_id = ${brandId} returning *`;
   await queueNotion(db, brandId, "decisions", `decision:${row.id}`, decisionPayload(row));
   return row;

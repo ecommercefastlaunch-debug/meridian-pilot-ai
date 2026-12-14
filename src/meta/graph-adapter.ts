@@ -65,6 +65,8 @@ const INSIGHT_FIELDS = [
  * Real Marketing API adapter. Every write sets status PAUSED at creation; activation is a separate,
  * authorised call made only by the execution service.
  */
+export const LIVE_ADAPTER_FORBIDDEN = "A live Meta adapter cannot be constructed here";
+
 export class GraphAdapter implements MetaAdapter {
   readonly kind = "graph" as const;
   private client: GraphClient;
@@ -73,6 +75,8 @@ export class GraphAdapter implements MetaAdapter {
     private readonly hooks?: GraphClientHooks,
     private readonly fetchImpl?: typeof fetch,
   ) {
+    // Tests set META_LIVE_ADAPTER=forbidden; they may only build one by injecting their own fetch.
+    if (env().META_LIVE_ADAPTER === "forbidden" && !fetchImpl) throw new Error(LIVE_ADAPTER_FORBIDDEN);
     this.client = new GraphClient({ accessToken, appSecret: env().META_APP_SECRET, hooks, fetchImpl });
   }
 

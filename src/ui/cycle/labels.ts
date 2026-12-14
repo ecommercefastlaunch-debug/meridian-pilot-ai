@@ -61,6 +61,18 @@ export function change(a: PlanActionRow, currency: string | null): string {
   return "";
 }
 
+/** "Jan 12", Manila. */
+const shortDay = (d: Date) => new Intl.DateTimeFormat("en-US", { timeZone: MANILA, month: "short", day: "numeric" }).format(d);
+
+/** A promotion's end date: "End date: none → Jan 12" or "End date: Dec 17 → Jan 12" (Manila); null when the move sets none. */
+export function endDateLine(previous: Record<string, unknown> | null, proposed: Record<string, unknown> | null): string | null {
+  const next = proposed?.endTime;
+  if (typeof next !== "string" || Number.isNaN(Date.parse(next))) return null;
+  const prev = previous?.endTime;
+  const from = typeof prev === "string" && !Number.isNaN(Date.parse(prev)) ? shortDay(new Date(prev)) : "none";
+  return `End date: ${from} → ${shortDay(new Date(next))}`;
+}
+
 /** True while RD can still approve, disapprove or edit this plan version. */
 export const reviewOpen = (p: PlanRow, now: Date) => p.status === "published" && !!p.reviewClosesAt && now < p.reviewClosesAt;
 

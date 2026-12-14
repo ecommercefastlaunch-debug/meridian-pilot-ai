@@ -77,7 +77,7 @@ function PlanLine({ p, c, many }: { p: ActivityPlanView; c: CycleView; many: boo
 /** The last 14 days of plans: who chose what, what ran on the standing authorization, the receipts, and the tests. */
 export function Activity({ c, tests, maxCppMinor, brandId }: { c: CycleView; tests: AutopilotTest[]; maxCppMinor: bigint | null; brandId: string }) {
   const many = new Set(c.activity.map((p) => p.adAccountMetaId)).size > 1;
-  const active = tests.filter((t) => ["testing", "awaiting_attribution", "ready_to_scale", "scaling", "launching", "queued"].includes(t.state));
+  const active = tests.filter((t) => ["testing", "awaiting_attribution", "ready_to_scale", "scaling", "launching", "scheduled", "unknown", "queued"].includes(t.state));
   const finished = tests.filter((t) => !active.includes(t));
   return (
     <Panel title="Activity" aside={<span className="text-[13px] text-ink-soft">Last 14 days</span>}>

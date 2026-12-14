@@ -5,7 +5,6 @@ import { log } from "@/lib/log";
 import { audit } from "@/domain/audit";
 import { addDaysLocal, localDate } from "@/domain/slots";
 import { adsetWindow, type Window } from "@/autopilot/loop";
-import { marginal } from "@/autopilot/economics";
 import { recordOutcome, type DecisionRow } from "@/autopilot/decisions";
 import { queueNotion } from "@/autopilot/notion-outbox";
 import { getSettings, type AutopilotSettings } from "@/autopilot/settings";
@@ -14,6 +13,8 @@ import { queueResearchSplit } from "@/research/daily";
 import { manilaAt, slotFor } from "./clock";
 import { cycleLock } from "./invalidate";
 import { beginRun, finishRun, type Caller } from "./runs";
+import { increaseByProposal, recordThresholds, reviewIncreases, type IncreaseRecord, type IncreaseStatus } from "./increases";
+import { MEASURED } from "./moves";
 import { accountFacts, windowFigures, CONTRIBUTION_NOTE, offerThresholds, type AccountFacts, type WindowFigures } from "./summary";
 
 /**
@@ -27,15 +28,17 @@ import { accountFacts, windowFigures, CONTRIBUTION_NOTE, offerThresholds, type A
  *
  * Every comparison is observational: one change, no control group. It says so in an uncertainty note and never
  * calls contribution profit. A revisit whose window is still inside the lag is not labelled; it is queued again
- * for 24 hours, until the review horizon, when it is closed as inconclusive.
+ * for the next night's 11 PM learning slot, until the review horizon, when it is closed as inconclusive.
  */
 
 export interface LearningResult { revisited: number; summary: string; researchQueued: number }
 
 const DAY_MS = 24 * 3_600_000;
 const BEFORE_DAYS = 3;
-/** Decisions whose result is judged by marginal(): the ones that spent more. */
+/** Decisions that spent more: their label is the verdict stored on their increase record (increases.ts), never recomputed here. */
 const SCALING_KINDS = new Set(["increase", "promote"]);
+/** The record's status decides the label; only passed, held and reversed records carry a measured verdict (a held record without one is inconclusive). */
+const RECORD_LABEL: Record<IncreaseStatus, Label> = { unresolved: "pending", passed: "supported", held: "contradicted", reversed: "contradicted", expired: "inconclusive" };
 export const UNCERTAINTY = "Observational comparison of the days before and after one change, with no control group. Other changes, seasonality and late conversions can move these numbers, so treat it as evidence, not proof.";
 
 /**
@@ -71,6 +74,8 @@ export async function runDailyLearning(brandId: string, now: Date, opts: { calle
   try {
     const result = await withSystem(async (tx) => {
       await cycleLock(tx, brandId);
+      // first: increases whose review days have matured are judged against their frozen baselines (decision 5)
+      await reviewIncreases(tx, brandId, now);
       const r = await learn(tx, brandId, s.cycleDate, now);
       await audit(tx, { brandId, actor: `system:cycle:${opts.caller}`, action: "cycle.learning", detail: { slot: s.slot.toISOString(), caller: opts.caller, revisited: r.revisited } });
       return r;
@@ -103,7 +108,9 @@ async function learn(tx: Db, brandId: string, cycleDate: string, now: Date): Pro
       const r = await revisit(tx, d, settings, accounts, now, skillVersion);
       if (r.label === "pending") {
         waiting++;
-        await recordOutcome(tx, brandId, d.id, r.outcome, "pending", new Date(now.getTime() + DAY_MS));
+        // looked at again at the next night's 11 PM slot, not 24 hours after this call: a call that lands a little earlier
+        // in the minute tomorrow must still find it due
+        await recordOutcome(tx, brandId, d.id, r.outcome, "pending", manilaAt(addDaysLocal(cycleDate, 1), "23:00"));
       } else {
         await recordOutcome(tx, brandId, d.id, r.outcome, r.label, null);
         labelled.push({ d, r });
@@ -126,6 +133,11 @@ async function revisit(tx: Db, d: DecisionRow, s: AutopilotSettings, accounts: M
   const scaling = SCALING_KINDS.has(d.kind);
   const horizonEnds = new Date(d.created_at.getTime() + s.reviewHorizonDays * DAY_MS);
   const pastHorizon = now >= horizonEnds;
+
+  if (scaling) {
+    const rec = d.proposal_id ? await increaseByProposal(tx, d.proposal_id) : null;
+    if (rec) return fromRecord(tx, rec, s, base);
+  }
 
   let adset = d.adset_meta_id;
   if (!adset && d.test_id) adset = (await tx<{ adset_meta_id: string | null }[]>`select adset_meta_id from discovery_tests where id = ${d.test_id}`)[0]?.adset_meta_id ?? null;
@@ -151,26 +163,59 @@ async function revisit(tx: Db, d: DecisionRow, s: AutopilotSettings, accounts: M
 
   if (after.days <= 0 || !before.matured) {
     if (pastHorizon) {
-      return { label: scaling ? "inconclusive" : "observational", after: null, outcome: { ...base, ...windows, explanation: "No matured days after the change were reported by the review horizon, so there is nothing to compare." } };
+      return { label: "observational", after: null, outcome: { ...base, ...windows, explanation: "No matured days after the change were reported by the review horizon, so there is nothing to compare." } };
     }
-    return { label: "pending", after: null, outcome: { ...base, ...windows, explanation: "Still inside the conversion lag: late purchases can still arrive. Looking again in 24 hours." } };
+    return { label: "pending", after: null, outcome: { ...base, ...windows, explanation: "Still inside the conversion lag: late purchases can still arrive. Looking again at tomorrow's 11 PM learning." } };
   }
 
   if (!scaling) {
     return { label: "observational", after: windows.after, outcome: { ...base, ...windows, explanation: `Compared ${after.days} matured day(s) after the change with ${before.days} before it. No verdict: this kind of change is not judged on extra spend.` } };
   }
 
-  const m = marginal(before, after, th ?? { currency, contributionBeforeAdsMinor: null, maxCppMinor: null, minRoas: null, basis: "missing", note: "" }, { minExtraSpendMinor: th?.maxCppMinor ?? 0n, allowReverse: s.allowReverse });
-  const verdictOutcome = {
-    ...base, ...windows, verdict: m.verdict, explanation: m.explanation, extra_spend: formatMoney(m.extraSpendMinor, currency), extra_purchases: m.extraPurchases,
-    incremental_cpp: m.incrementalCppMinor !== null ? formatMoney(m.incrementalCppMinor, currency) : null,
-    incremental_contribution: m.incrementalContributionMinor !== null ? formatMoney(m.incrementalContributionMinor, currency) : null,
-  };
-  if (m.verdict === "insufficient_evidence") {
-    if (pastHorizon) return { label: "inconclusive", after: windows.after, outcome: verdictOutcome };
-    return { label: "pending", after: null, outcome: verdictOutcome };
+  // a spend increase with no increase record: no verdict is made up here (the planner would hold it as unrecorded)
+  return { label: "observational", after: windows.after, outcome: { ...base, ...windows, verdict: null,
+    explanation: `Compared ${after.days} matured day(s) after the change with ${before.days} before it. There is no increase record for this change, so no verdict is given.` } };
+}
+
+/**
+ * A spend increase labelled from its increase record: the same stored verdict the planner reads. The record's status decides
+ * first; an unresolved or expired record shows no verdict or figures (an expired record's review may rest on unconfirmed days),
+ * only its reason. The before window is the record's frozen baseline and the after window its review days, for display.
+ */
+async function fromRecord(tx: Db, r: IncreaseRecord, s: AutopilotSettings, base: Record<string, unknown>): Promise<Revisit> {
+  const c = r.currency;
+  const fmt = (v: bigint | null) => (v === null ? null : formatMoney(v, c));
+  const th = await recordThresholds(tx, r);
+  // held without an assessment (an outside edit, a missing baseline, a changed purchase event): nothing was measured
+  const label: Label = r.status === "held" && !r.assessment ? "inconclusive" : RECORD_LABEL[r.status];
+  const windows: Record<string, unknown> = { changed_on: localDate(r.accountTimezone, r.effectiveAt), contribution_note: CONTRIBUTION_NOTE };
+  let after: WindowFigures | null = null;
+  if (r.baselineFrom && r.baselineTo && r.baselineSpendMinor !== null && r.baselinePurchases !== null) {
+    windows.before = windowFigures({ from: r.baselineFrom, to: r.baselineTo, days: r.baselineDays ?? 0, spendMinor: r.baselineSpendMinor, purchases: r.baselinePurchases, valueMinor: r.baselineValueMinor ?? 0n }, th, c);
   }
-  return { label: m.verdict === "expand" ? "supported" : "contradicted", after: windows.after, outcome: verdictOutcome };
+  if (r.status !== "unresolved") {
+    // the review days, as the review read them (display only: the verdict is the stored one)
+    const w = await adsetWindow(tx, r.adAccountMetaId, r.budgetOwnerMetaId, s.goalEvent, r.reviewFrom, r.reviewTo, r.reviewTo);
+    after = windowFigures(w, th, c);
+    windows.after = after;
+  }
+  const stored = { increase_record_id: r.id, increase_status: r.status, verdict: null as string | null, assessment_version: null as number | null, failed: [] as string[] };
+  if (r.status === "unresolved") {
+    return { label, after: null, outcome: { ...base, ...windows, ...stored, explanation: `The increase is still being measured; its review is due ${localDate(r.accountTimezone, r.reviewDueAt)}. Looking again at tomorrow's 11 PM learning.` } };
+  }
+  const a = MEASURED.includes(r.status) ? r.assessment : null;
+  if (!a) {
+    return { label, after, outcome: { ...base, ...windows, ...stored, explanation: r.statusReason ?? "The increase was not measured, so no verdict is given." } };
+  }
+  // the review window's days (the extra spend was measured over these), not the baseline's
+  const days = Math.round((Date.parse(`${r.reviewTo}T00:00:00Z`) - Date.parse(`${r.reviewFrom}T00:00:00Z`)) / 86_400_000) + 1;
+  return {
+    label, after, outcome: {
+      ...base, ...windows, ...stored, verdict: a.verdict, assessment_version: a.version, failed: a.failed,
+      explanation: `The increase review judged the extra ${fmt(a.extraSpendMinor) ?? "spend"} of spend over ${days} day(s). ${r.status === "reversed" ? `${r.statusReason ?? "Reversed"}. ` : ""}${a.explanation}`,
+      extra_spend: fmt(a.extraSpendMinor), extra_purchases: a.extraPurchases, incremental_cpp: fmt(a.marginalCppDisplayMinor), incremental_contribution: fmt(a.extraContributionMinor),
+    },
+  };
 }
 
 /** The day's entry for the Notion Brain, under the stable key `day:<date>`. Returns the same text for the run result. */

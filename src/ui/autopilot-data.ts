@@ -11,6 +11,7 @@ import { missedSlots, type MissedSlot } from "@/cycle/runs";
 import type { MorningSummary } from "@/cycle/summary";
 import { researchReport, type ResearchReport } from "@/research/daily";
 import { addDaysLocal } from "@/domain/slots";
+import { cashCeiling } from "@/domain/budget";
 
 export interface AutopilotTest {
   id: string;
@@ -57,7 +58,7 @@ export async function loadAutopilot(tx: Db, brandId: string, testLimit = 12): Pr
       t.campaign_meta_id, t.ad_account_meta_id, t.created_at,
       coalesce((select v.original_filename from videos v where v.id::text = t.source_ref), (select left(a.details->>'message', 60) from discovery_candidates c join library_assets a on a.id = c.asset_id where c.id = t.candidate_id)) as name
     from discovery_tests t where t.brand_id = ${brandId}
-    order by case when t.state in ('launching', 'testing', 'awaiting_attribution', 'ready_to_scale', 'scaling', 'queued') then 0 else 1 end, t.created_at desc limit ${testLimit}`;
+    order by case when t.state in ('launching', 'scheduled', 'unknown', 'testing', 'awaiting_attribution', 'ready_to_scale', 'scaling', 'queued') then 0 else 1 end, t.created_at desc limit ${testLimit}`;
   const decisions = await recentDecisions(tx, brandId, 8);
   const offerRows = await tx<{ id: string; name: string }[]>`select id, name from offers where brand_id = ${brandId} and archived_at is null order by name`;
   const offers: OfferEconomics[] = [];
@@ -83,6 +84,8 @@ export async function loadAutopilot(tx: Db, brandId: string, testLimit = 12): Pr
 export const TEST_STATE_LABEL: Record<string, string> = {
   queued: "Queued",
   launching: "Launching",
+  scheduled: "Scheduled on Meta",
+  unknown: "Unconfirmed: check Meta",
   testing: "Testing",
   awaiting_attribution: "Awaiting attribution",
   ready_to_scale: "Ready to scale",
@@ -126,7 +129,11 @@ export interface CycleView {
   enabled: boolean;
   live: boolean;
   status: { label: CycleStatusLabel; reason: string | null };
-  accounts: Array<{ id: string; name: string; currency: string | null; manila: boolean; authorization: CycleAuthorization | null }>;
+  /**
+   * cashCeilingMinor: the active authorization's total limit until its last day (the account policy version's lifetime_envelope_minor);
+   * cashSpentMinor: what cashCeiling counts as already spent under it. Both null when there is no active ceiling.
+   */
+  accounts: Array<{ id: string; name: string; currency: string | null; manila: boolean; authorization: CycleAuthorization | null; cashCeilingMinor: bigint | null; cashSpentMinor: bigint | null }>;
   offers: string[];
   approvedBudget: Array<{ currency: string; minor: bigint }>;
   lastDuetAt: Date | null;
@@ -152,10 +159,15 @@ export async function loadCycle(tx: Db, brandId: string, now: Date): Promise<Cyc
   const [ctl] = await tx<{ automation_stopped: boolean }[]>`select automation_stopped from automation_controls where brand_id = ${brandId}`;
   const facts = await tx<{ meta_id: string; name: string | null; currency: string | null }[]>`
     select g.meta_id, ma.name, ma.currency from asset_grants g join meta_assets ma on ma.id = g.asset_id where g.brand_id = ${brandId} and g.kind = 'ad_account'`;
-  const accounts = state.accounts.map((a) => {
+  const accounts = [];
+  for (const a of state.accounts) {
     const f = facts.find((x) => x.meta_id === a.id);
-    return { id: a.id, name: f?.name ?? a.id, currency: f?.currency ?? null, manila: a.manila, authorization: a.authorization };
-  });
+    // the same figures reserveBudget enforces; only for an account with an active authorization that set a total
+    const cc = a.authorization ? await cashCeiling(tx, brandId, a.id, now) : null;
+    const active = cc !== null && cc.ceilingMinor !== null;
+    accounts.push({ id: a.id, name: f?.name ?? a.id, currency: f?.currency ?? null, manila: a.manila, authorization: a.authorization,
+      cashCeilingMinor: active ? cc.ceilingMinor : null, cashSpentMinor: active ? cc.spentMinor : null });
+  }
 
   let status: CycleView["status"];
   if (state.live) status = { label: "On", reason: null };

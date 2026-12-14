@@ -1,18 +1,22 @@
-import type { Db } from "@/lib/db";
+import type { Db, Tx } from "@/lib/db";
+import { log } from "@/lib/log";
 import { formatMoney } from "@/lib/money";
 import { appNow } from "@/lib/clock";
-import { audit } from "@/domain/audit";
+import { audit, resolveAlert } from "@/domain/audit";
+import { settleReservation } from "@/domain/budget";
 import { accountContext } from "@/domain/guards";
 import { effectivePolicy, authorize } from "@/domain/policy";
 import { localDate, localTime, addDaysLocal } from "@/domain/slots";
 import { EVENT_ACTION_TYPE } from "@/domain/measurement";
 import { approvalSummary, approveDiscoveryBatch, approveStandingBatch, getFolderBatch, prepareItem, refreshReadiness, requireStandingOwner, saveFolderSettings, LaunchError, type StandingApproval } from "@/launch/batch";
-import { activeAuthorization, cycleState } from "@/cycle/authorization";
+import { activeAuthorization, cycleState, type CycleAuthorization } from "@/cycle/authorization";
+import { CONFIRM_TEST_AMOUNT, TEST_ALLOCATION_PCT } from "@/cycle/moves";
 import { postSource } from "@/reuse/post";
 import { currentEconomics, performance, thresholds, type Thresholds } from "./economics";
 import { getSettings, type AutopilotSettings } from "./settings";
 import { proposeChange } from "./act";
 import { recordDecision } from "./decisions";
+import { batchFootprint } from "@/cycle/expire";
 
 /**
  * Discovery tests: always looking for the next ad worth scaling.
@@ -26,9 +30,14 @@ import { recordDecision } from "./decisions";
  * never start the same slot twice.
  */
 
-export const OPEN_STATES = ["launching", "testing", "awaiting_attribution", "ready_to_scale", "scaling"] as const;
+/**
+ * Test states. launching: being created on Meta; scheduled: created on Meta, its start still ahead; unknown: part of it
+ * may be on Meta (an ambiguous write or a lost readback), so it is left as it is and the owner checks it; testing:
+ * delivering. A failed, stopped, cancelled or inconclusive test frees its slot.
+ */
+export const OPEN_STATES = ["launching", "scheduled", "unknown", "testing", "awaiting_attribution", "ready_to_scale", "scaling"] as const;
 /** States whose daily budget still counts against the testing allocation. */
-export const FUNDED_STATES: string[] = ["launching", "testing", "ready_to_scale"];
+export const FUNDED_STATES: string[] = ["launching", "scheduled", "unknown", "testing", "ready_to_scale"];
 
 export interface SlotView {
   currency: string | null;
@@ -57,6 +66,27 @@ export async function slotView(db: Db, s: AutopilotSettings): Promise<SlotView> 
   if (!s.testAllocationMinor || !per) constraint = "No testing budget agreed yet";
   else if (open === 0) constraint = `All ${c.funded} test slot(s) are funded: ${formatMoney(committed, s.currency)} of the ${formatMoney(allocation, s.currency)} testing budget is committed and ${formatMoney(free > 0n ? free : 0n, s.currency)} is less than one ${formatMoney(per, s.currency)} test`;
   return { currency: s.currency, allocationMinor: allocation, perTestMinor: per, committedMinor: committed, funded: c.funded, openSlots: open, unassignedMinor: unassigned > 0n ? unassigned : 0n, queued: c.queued, constraint };
+}
+
+/**
+ * One ad account's testing room under its standing authorization: 20% of the authorization's daily budget, less the
+ * daily budgets of this brand's funded tests in this account and this currency. Other accounts and other currencies
+ * never use this room. perTestMinor null: the test amount is not confirmed for this account (no slot). A ready-to-scale
+ * test whose ad set is paused or past its end in the mirror cannot spend, so it holds no slot.
+ */
+export async function accountSlots(tx: Db, brandId: string, adAccountId: string, currency: string, auth: Pick<CycleAuthorization, "daily_budget_minor" | "test_daily_minor">, now: Date): Promise<{ allocationMinor: bigint; committedMinor: bigint; perTestMinor: bigint | null; openSlots: number }> {
+  const daily = auth.daily_budget_minor === null || auth.daily_budget_minor === undefined ? 0n : BigInt(auth.daily_budget_minor);
+  const allocation = (daily * TEST_ALLOCATION_PCT) / 100n;
+  const per = auth.test_daily_minor === null || auth.test_daily_minor === undefined ? null : BigInt(auth.test_daily_minor);
+  const [c] = await tx<{ committed: bigint }[]>`
+    select coalesce(sum(daily_budget_minor), 0)::bigint as committed from discovery_tests
+    where brand_id = ${brandId} and ad_account_meta_id = ${adAccountId} and currency = ${currency} and state = any(${FUNDED_STATES})
+      and not (state = 'ready_to_scale' and exists (select 1 from meta_objects o where o.meta_id = discovery_tests.adset_meta_id
+        and (o.status = 'PAUSED' or (o.end_time is not null and o.end_time <= ${now}))))`;
+  const committed = BigInt(c.committed);
+  const free = allocation - committed;
+  const open = per !== null && per > 0n && free > 0n ? Number(free / per) : 0;
+  return { allocationMinor: allocation, committedMinor: committed, perTestMinor: per, openSlots: open };
 }
 
 // ------------------------------------------------------------------------------- candidates
@@ -165,6 +195,9 @@ export async function refreshCandidates(db: Db, brandId: string, s?: AutopilotSe
   return { eligible: rows.filter((r) => r.status === "eligible").length, blocked: rows.filter((r) => r.status === "blocked").length };
 }
 
+/** The rule the noon plan uses to offer a candidate for a new test (evidence.ts), shared by revalidation. */
+export const offeredCandidate = (c: Pick<Candidate, "status">): boolean => c.status === "eligible";
+
 export async function rankedCandidates(db: Db, brandId: string, limit = 20): Promise<Candidate[]> {
   return db<Candidate[]>`select id, key, source, asset_id, video_id, post_id, offer_id, hook, rank::float as rank, reasons, status, blocked_reason
     from discovery_candidates where brand_id = ${brandId} and status in ('eligible', 'blocked') order by (status = 'eligible') desc, rank desc, updated_at desc limit ${limit}`;
@@ -271,7 +304,8 @@ async function preconditions(tx: Db, s: AutopilotSettings, standing?: StandingAp
   } else if (s.status !== "running") throw new DiscoveryError(`Autopilot is ${s.status}. Start or resume it before tests can launch.`);
   if (s.discoveryStopped) throw new DiscoveryError(`New tests are stopped${s.discoveryStoppedReason ? ` (${s.discoveryStoppedReason})` : ""}. Say "start looking for new tests again" to turn them back on.`);
   if (s.suppressTestsUntil && s.suppressTestsUntil > now) throw new DiscoveryError(`Testing is paused until ${s.suppressTestsUntil.toISOString()}${s.suppressReason ? ` (${s.suppressReason})` : ""}.`);
-  if (!s.testDailyMinor || !s.testAllocationMinor || !s.testMaxSpendMinor) throw new DiscoveryError("No testing budget agreed yet. Tell Ads Pilot how much to spend per test and on testing in total.");
+  // a cycle test is funded by the account's standing authorization, never by the brand's testing budget
+  if (!standing && (!s.testDailyMinor || !s.testAllocationMinor || !s.testMaxSpendMinor)) throw new DiscoveryError("No testing budget agreed yet. Tell Ads Pilot how much to spend per test and on testing in total.");
   if (standing) {
     const a = await activeAuthorization(tx, s.brandId, standing.adAccountId, now);
     if (!a || a.id !== standing.authorizationId) throw new DiscoveryError("This account's standing authorization changed or ended");
@@ -284,12 +318,12 @@ async function preconditions(tx: Db, s: AutopilotSettings, standing?: StandingAp
     }
     const policy = await effectivePolicy(tx, s.brandId, standing.adAccountId);
     if (policy.mode === "observe") throw new DiscoveryError("The spending policy is in observe mode");
-    return { now, policy };
+    return { now, policy, auth: a };
   }
   const policy = await effectivePolicy(tx, s.brandId, s.accountIds[0]);
   const auth = authorize(policy, "launch_test", { kind: "agent", id: "autopilot" }, false);
   if (auth.decision !== "execute") throw new DiscoveryError(`The spending policy does not let Autopilot launch tests: ${auth.reason}`);
-  return { now, policy };
+  return { now, policy, auth: null };
 }
 
 export interface OneTestResult { test: TestRow; funded: boolean; constraint: string | null; duplicate: boolean }
@@ -314,8 +348,24 @@ export async function testCreative(tx: Db, brandId: string, req: {
   const s = await getSettings(tx, brandId);
   const [prior] = await tx<TestRow[]>`select * from discovery_tests where brand_id = ${brandId} and idempotency_key = ${req.key}`;
   if (prior) return { test: prior, funded: prior.state !== "queued", constraint: prior.state_reason, duplicate: true };
-  const { now, policy } = await preconditions(tx, s, req.standing);
-  if (req.dailyMinor > s.testDailyMinor!) throw new DiscoveryError(`That is more than your per-test cap of ${formatMoney(s.testDailyMinor, s.currency)} a day`);
+  const { now, policy, auth } = await preconditions(tx, s, req.standing);
+  // with a standing authorization the cap, the room and the currency are the account's (its authorization), never the brand settings'
+  let room: { allocationMinor: bigint; committedMinor: bigint; currency: string | null };
+  if (req.standing) {
+    // never a fallback to the brand settings on the standing path: the account's own authorization decides, or nothing does
+    if (!auth) throw new DiscoveryError("This account's standing authorization changed or ended");
+    if (auth.test_daily_minor === null) throw new DiscoveryError(CONFIRM_TEST_AMOUNT);
+    if (!auth.currency) throw new DiscoveryError("The standing authorization has no currency: save it again in Setup");
+    const ctx = await accountContext(tx, brandId, req.standing.adAccountId);
+    if (!ctx?.currency || !ctx.timezone) throw new DiscoveryError("The ad account's currency or time zone is unknown: sync it first");
+    if (auth.currency !== ctx.currency) throw new DiscoveryError(`The standing authorization is in ${auth.currency}; this account reports in ${ctx.currency}`);
+    const cap = BigInt(auth.test_daily_minor);
+    if (req.dailyMinor > cap) throw new DiscoveryError(`That is more than this account's per-test amount of ${formatMoney(cap, ctx.currency)} a day`);
+    room = { ...(await accountSlots(tx, brandId, req.standing.adAccountId, ctx.currency, auth, now)), currency: ctx.currency };
+  } else {
+    if (req.dailyMinor > s.testDailyMinor!) throw new DiscoveryError(`That is more than your per-test cap of ${formatMoney(s.testDailyMinor, s.currency)} a day`);
+    room = { ...(await slotView(tx, s)), currency: s.currency };
+  }
   await refreshCandidates(tx, brandId, s);
   const [c] = await tx<Candidate[]>`select id, key, source, asset_id, video_id, post_id, offer_id, hook, rank::float as rank, reasons, status, blocked_reason
     from discovery_candidates where brand_id = ${brandId} and asset_id = ${req.assetId} order by (status = 'eligible') desc limit 1`;
@@ -323,11 +373,10 @@ export async function testCreative(tx: Db, brandId: string, req: {
   if (c.status === "testing") throw new DiscoveryError("This creative is already being tested");
   if (c.status === "blocked") throw new DiscoveryError(c.blocked_reason ?? "This creative is blocked from testing");
   if (c.status === "excluded") throw new DiscoveryError("You excluded this creative from testing");
-  const slots = await slotView(tx, s);
-  const fund = slots.allocationMinor - slots.committedMinor >= req.dailyMinor;
+  const fund = room.allocationMinor - room.committedMinor >= req.dailyMinor;
   if (req.standing && !fund) throw new DiscoveryError("Not enough room in today's budget");
   const t = await createTest(tx, s, c, { key: req.key, actor: req.actor, launch: fund, policyKey: policy.versionKey, now, dailyMinor: req.dailyMinor, startAt: req.startAt ?? null, standing: req.standing });
-  const constraint = fund ? null : `Queued: ${formatMoney(slots.committedMinor, s.currency)} of the ${formatMoney(slots.allocationMinor, s.currency)} testing budget is already committed, so it starts when a slot frees up`;
+  const constraint = fund ? null : `Queued: ${formatMoney(room.committedMinor, room.currency)} of the ${formatMoney(room.allocationMinor, room.currency)} testing budget is already committed, so it starts when a slot frees up`;
   await audit(tx, { brandId, actor: req.actor, action: "autopilot.creative_test", target: t.id, detail: { asset: req.assetId, funded: fund, daily: req.dailyMinor.toString(), key: req.key } });
   return { test: t, funded: fund, constraint, duplicate: false };
 }
@@ -341,7 +390,8 @@ async function createTest(tx: Db, s: AutopilotSettings, c: Candidate, o: { key: 
   const account = o.standing?.adAccountId ?? s.accountIds[0];
   const ctx = await accountContext(tx, s.brandId, account);
   if (!ctx?.currency || !ctx.timezone) throw new DiscoveryError("The ad account's currency or time zone is unknown: sync it first");
-  if (ctx.currency !== s.currency) throw new DiscoveryError(`The ad account reports in ${ctx.currency} but the testing budget is in ${s.currency}. Set a ${ctx.currency} amount.`);
+  // a cycle test's amount comes from the account's own authorization, so only the brand-settings path compares currencies
+  if (!o.standing && ctx.currency !== s.currency) throw new DiscoveryError(`The ad account reports in ${ctx.currency} but the testing budget is in ${s.currency}. Set a ${ctx.currency} amount.`);
   let pageId = offer.default_page_meta_id;
   let destination: string | null = offer.approved_urls[0] ?? null;
   let sourceRef = c.video_id ?? "";
@@ -361,10 +411,19 @@ async function createTest(tx: Db, s: AutopilotSettings, c: Candidate, o: { key: 
   const markets = s.markets.length ? s.markets : offer.markets;
   if (!markets.length) throw new DiscoveryError("No market chosen: add the countries Autopilot may target");
 
+  let daily = o.dailyMinor ?? s.testDailyMinor!;
+  let maxSpend = s.testMaxSpendMinor!;
+  if (o.standing) {
+    if (o.dailyMinor === undefined) throw new DiscoveryError(CONFIRM_TEST_AMOUNT);
+    daily = o.dailyMinor;
+    // the test's total: its days at its daily amount, lowered to the brand's max spend only when that is in this account's currency
+    maxSpend = daily * BigInt(s.testMaxDays);
+    if (s.currency === ctx.currency && s.testMaxSpendMinor && s.testMaxSpendMinor < maxSpend) maxSpend = s.testMaxSpendMinor;
+  }
   const [t] = await tx<TestRow[]>`
     insert into discovery_tests (brand_id, candidate_id, offer_id, ad_account_meta_id, currency, source, source_ref, hypothesis, slot_reason, daily_budget_minor, max_spend_minor, max_days,
       state, state_reason, idempotency_key, created_by)
-    values (${s.brandId}, ${c.id}, ${offer.id}, ${account}, ${ctx.currency}, ${c.source}, ${sourceRef}, ${hypothesis}, ${c.reasons.join("; ")}, ${o.dailyMinor ?? s.testDailyMinor!}, ${s.testMaxSpendMinor!}, ${s.testMaxDays},
+    values (${s.brandId}, ${c.id}, ${offer.id}, ${account}, ${ctx.currency}, ${c.source}, ${sourceRef}, ${hypothesis}, ${c.reasons.join("; ")}, ${daily}, ${maxSpend}, ${s.testMaxDays},
       ${o.launch ? "launching" : "queued"}, ${o.launch ? "Creating the campaign, ad set and ad (paused until scheduled)" : "Waiting for a free test slot"}, ${o.key}, ${o.actor})
     returning *`;
   await tx`update discovery_candidates set status = 'testing' where id = ${c.id}`;
@@ -529,6 +588,287 @@ export function judge(t: Pick<TestRow, "state" | "started_at" | "max_spend_minor
     return { state: "inconclusive", reason: `Inconclusive: ${figures} (${limits}); not enough purchases to tell.`, pause: false };
   }
   return null;
+}
+
+// ------------------------------------------------------------------------------- following tests (the daily cycle)
+
+export interface TestChange { testId: string; from: string; to: string; reason: string }
+
+type FollowedTest = TestRow & { schedule_item_id: string | null; updated_at: Date };
+interface ItemFact {
+  id: string; status: string; status_reason: string | null; campaign_meta_id: string | null; adset_meta_id: string | null; ad_meta_id: string | null;
+  slot_start: Date | null; slot_end: Date | null;
+  /** The item reached delivering or completed at some point (first delivery seen, or a recorded transition). */
+  delivered: boolean;
+}
+/** What one rule changes besides the state and its reason; null keeps the stored value. */
+interface Change {
+  to: string;
+  reason: string;
+  ids?: { campaign: string | null; adset: string | null; ad: string | null; item: string };
+  startedAt?: Date | null;
+  pausedAt?: Date | null;
+  decided?: boolean;
+  candidate?: { status: "blocked" | "tested"; reason: string | null };
+}
+/** The verified facts about one test, read from this database only; each is read once, when a rule first asks. */
+interface Facts {
+  t: FollowedTest;
+  now: Date;
+  item(): Promise<ItemFact | null>;
+  adsetStatus(): Promise<string | null>;
+  unsure(): Promise<boolean>;
+  ambiguous(): Promise<boolean>;
+  lastPauseAt(): Promise<Date | null>;
+  verdict(): Promise<Verdict | null>;
+  /** An executed promotion of this test that set its end date (the plan action the cutoff settled, or a read-back settled later). */
+  promoted(): Promise<boolean>;
+  /** What the test's launch left on Meta (batchFootprint): the ids it created and the steps whose outcome is unknown. */
+  footprint(): Promise<{ ids: string[]; unsure: string[] }>;
+  /**
+   * The ids known not to be able to spend, judged only on a complete structure sync of the account that finished after the
+   * test became unknown (before it, the mirror may predate our own writes, such as a launch switching its ads on): paused,
+   * archived or deleted in the mirror, or not listed by that sync (gone from Meta). Empty without such a sync.
+   */
+  cannotSpend(ids: string[]): Promise<Set<string>>;
+}
+interface Rule { from: readonly string[]; apply(f: Facts): Promise<Change | null> }
+
+const GONE = ["failed", "cancelled", "missed"];
+const MAYBE_ON_META = "Part of this test may be on Meta; check it in Ads Manager";
+const PAUSED_EARLY = "Paused before it delivered";
+const PAUSED_DRAFT = "Created paused on Meta and never switched on: this environment does not activate ads";
+/**
+ * An `unknown` launch is followed again (rules 1-3) only once its schedule item has the Meta ids a read-back verified and
+ * no step's outcome is unknown: followUnknownLaunches sets them when a sync shows the whole launch live. A launch that
+ * stopped part-way never gets them (its remaining steps are never sent), so row 10 decides it.
+ */
+const resolved = async (f: Facts, it: ItemFact | null): Promise<boolean> => f.t.state !== "unknown" || (!!it?.adset_meta_id && !(await f.unsure()));
+const linkOf = (it: ItemFact) => ({ campaign: it.campaign_meta_id, adset: it.adset_meta_id, ad: it.ad_meta_id, item: it.id });
+const onMeta = (it: ItemFact) => `campaign ${it.campaign_meta_id}, ad set ${it.adset_meta_id}, ad ${it.ad_meta_id}`;
+
+/**
+ * The lifecycle rules, in order: for a test in one of `from`, the first rule that returns a change wins. Each needs a
+ * verified fact (the schedule item the launch read back, the plan action's settled result, the ad set in our mirror, or
+ * judge() on synced Insights); nothing is assumed from a write that was only attempted.
+ */
+const RULES: Rule[] = [
+  // 0. paused before it delivered (a person in Ads Manager, or a safety pause such as a stop condition): respected, never
+  // retried automatically, and its slot is freed. First, so it wins over 1-3 (a paused ad set whose item still reads
+  // meta_scheduled must not be linked as scheduled and kept funded). An item that failed, was cancelled or missed is
+  // left to 4-5, which say whether part of it may still be on Meta.
+  { from: ["launching", "scheduled"], apply: async (f) => {
+    const it = await f.item();
+    if (it && (it.delivered || ["delivering", "completed", ...GONE].includes(it.status))) return null;
+    if (!f.t.adset_meta_id && !it?.adset_meta_id) return null; // nothing on Meta known to be paused
+    if (it?.status !== "held" && (await f.adsetStatus()) !== "PAUSED") return null;
+    return { to: "stopped", reason: it?.status === "paused_draft_verified" ? PAUSED_DRAFT : PAUSED_EARLY, ids: it?.adset_meta_id ? linkOf(it) : undefined, pausedAt: (await f.lastPauseAt()) ?? f.now, decided: true, candidate: { status: "tested", reason: null } };
+  } },
+  // 1. created on Meta and read back, start still ahead
+  { from: ["launching", "unknown"], apply: async (f) => {
+    const it = await f.item();
+    if (!it?.adset_meta_id || !["meta_scheduled", "eligible"].includes(it.status) || !(await resolved(f, it))) return null;
+    return { to: "scheduled", reason: `On Meta: ${onMeta(it)}${it.slot_start ? `; starts ${it.slot_start.toISOString()}` : ""}`, ids: linkOf(it) };
+  } },
+  // 2. delivery observed in Insights
+  { from: ["launching", "scheduled", "unknown"], apply: async (f) => {
+    const it = await f.item();
+    if (it?.status !== "delivering" || !(await resolved(f, it))) return null;
+    return { to: "testing", reason: `Delivering on Meta: ${onMeta(it)}`, ids: linkOf(it), startedAt: it.slot_start ?? f.now };
+  } },
+  // 3. its window ended after delivery
+  { from: ["launching", "scheduled", "testing", "unknown"], apply: async (f) => {
+    const it = await f.item();
+    if (it?.status !== "completed" || !(await resolved(f, it))) return null;
+    return { to: "awaiting_attribution", reason: `Its window ended${it.slot_end ? ` ${it.slot_end.toISOString()}` : ""}; late purchases are counted before it is judged`, ids: linkOf(it), startedAt: it.slot_start ?? f.t.started_at ?? f.now, pausedAt: it.slot_end ?? f.now };
+  } },
+  // 4. the launch did not happen, and nothing of it may be left on Meta (a launch whose last answer was lost may be: 5). An
+  // unknown launch a later sync read back (resolved) whose window then ended without delivery is decided here too
+  { from: ["launching", "scheduled", "unknown"], apply: async (f) => {
+    const it = await f.item();
+    if (!it || !GONE.includes(it.status) || (await f.unsure()) || (await f.ambiguous())) return null;
+    if (f.t.state === "unknown" && !(await resolved(f, it))) return null;
+    const reason = it.status_reason ?? `The launch ${it.status}`;
+    return { to: "failed", reason, candidate: { status: "blocked", reason } };
+  } },
+  // 5. part of it may be on Meta: left as it is, its slot kept, never sent again
+  { from: ["launching", "scheduled"], apply: async (f) => {
+    const it = await f.item();
+    if ((it && GONE.includes(it.status) && (await f.unsure())) || (await f.ambiguous())) return { to: "unknown", reason: MAYBE_ON_META };
+    return null;
+  } },
+  // 6. its ad set was paused (by its limit, the owner or a person in Ads Manager)
+  { from: ["testing"], apply: async (f) => {
+    if ((await f.adsetStatus()) !== "PAUSED") return null;
+    return { to: "awaiting_attribution", reason: "Its ad set is paused; late purchases are counted before it is judged", pausedAt: (await f.lastPauseAt()) ?? f.now };
+  } },
+  // 9. promoted: the promotion ran and its read-back confirmed the new end date (an executed plan action), so it scales. Before
+  // the verdict (7): a promotion that already ran on Meta is never undone by deciding the test stopped or inconclusive
+  { from: ["ready_to_scale", "testing", "awaiting_attribution"], apply: async (f) => {
+    if (!(await f.promoted())) return null;
+    return { to: "scaling", reason: "Promoted: the budget and the end date read back from Meta", decided: true };
+  } },
+  // 7. judged on synced results; a verdict that needs a pause is a plan move for the cutoff, never made here
+  { from: ["testing", "awaiting_attribution"], apply: async (f) => {
+    const v = await f.verdict();
+    if (!v || v.pause !== false || v.state === f.t.state) return null;
+    return { to: v.state, reason: v.reason, decided: true, candidate: ["inconclusive", "stopped"].includes(v.state) ? { status: "tested", reason: null } : undefined };
+  } },
+  // 8. its ad set is gone from Meta, or a scaling winner was switched off
+  { from: ["scheduled", "testing", "ready_to_scale", "scaling"], apply: async (f) => {
+    const st = await f.adsetStatus();
+    const gone = st === "ARCHIVED" || st === "DELETED";
+    if (!gone && !(f.t.state === "scaling" && st === "PAUSED")) return null;
+    return { to: "stopped", reason: gone ? `Its ad set was ${st!.toLowerCase()} on Meta` : "Its ad set was paused on Meta; it no longer scales", pausedAt: f.t.paused_at ?? f.now, decided: true, candidate: { status: "tested", reason: null } };
+  } },
+  // 10. an unknown launch turned out to leave nothing that can spend: no step is unknown any more, and every object it
+  // created is gone (the latest complete sync did not see it), archived, deleted or paused in the mirror
+  { from: ["unknown"], apply: async (f) => {
+    if (await f.unsure()) return null;
+    const { ids } = await f.footprint();
+    const off = await f.cannotSpend(ids);
+    if (ids.some((id) => !off.has(id))) return null;
+    const reason = ids.length ? "Nothing of this test can spend on Meta" : "Nothing of this test reached Meta";
+    return { to: "failed", reason, decided: true, candidate: { status: "blocked", reason } };
+  } },
+];
+
+function factsOf(tx: Db, t: FollowedTest, now: Date, ctx: () => Promise<{ s: AutopilotSettings; maxDataAge: number }>): Facts {
+  const once = <T>(read: () => Promise<T>) => { let p: Promise<T> | null = null; return () => (p ??= read()); };
+  const item = once(async () => t.batch_id ? (await tx<ItemFact[]>`
+      select i.id, i.status, i.status_reason, i.campaign_meta_id, i.adset_meta_id, i.ad_meta_id, i.slot_start, i.slot_end,
+        (i.first_delivery_at is not null or exists (select 1 from schedule_events e where e.item_id = i.id and e.to_status in ('delivering', 'completed'))) as delivered
+      from schedule_items i where i.batch_id = ${t.batch_id} order by i.created_at, i.id limit 1`)[0] ?? null : null);
+  const footprint = once(async () => (t.batch_id ? batchFootprint(tx, t.batch_id) : { ids: [], unsure: [] }));
+  /** The test's ad set: its own link, else the one its launch read back. */
+  const adsetId = async () => t.adset_meta_id ?? (await item())?.adset_meta_id ?? null;
+  return {
+    t, now, item,
+    adsetStatus: once(async () => {
+      const id = await adsetId();
+      return id ? (await tx<{ status: string | null }[]>`select status from meta_objects where brand_id = ${t.brand_id} and level = 'adset' and meta_id = ${id}`)[0]?.status ?? null : null;
+    }),
+    unsure: once(async () => (await footprint()).unsure.length > 0),
+    footprint,
+    cannotSpend: async (ids) => {
+      if (!ids.length) return new Set<string>();
+      const [ss] = await tx<{ attempt: Date }[]>`select last_attempt_at as attempt from sync_state
+        where brand_id = ${t.brand_id} and ad_account_meta_id = ${t.ad_account_meta_id} and kind = 'structure'
+          and last_success_at >= last_attempt_at and last_attempt_at > ${t.updated_at}`;
+      if (!ss) return new Set<string>();
+      const seen = await tx<{ meta_id: string; status: string | null }[]>`select meta_id, status from meta_objects
+        where brand_id = ${t.brand_id} and meta_id = any(${ids}) and last_synced_at >= ${ss.attempt}`;
+      const live = new Set(seen.filter((o) => !["PAUSED", "ARCHIVED", "DELETED"].includes(o.status ?? "")).map((o) => o.meta_id));
+      return new Set(ids.filter((id) => !live.has(id)));
+    },
+    promoted: once(async () => (await tx`
+      select 1 from plan_actions where brand_id = ${t.brand_id} and exec_status = 'executed' and evidence->>'rule' = 'promote' and evidence->>'testId' = ${t.id}
+        and jsonb_typeof(proposed->'endTime') = 'string' limit 1`).length > 0),
+    ambiguous: once(async () => (await tx`select 1 from plan_actions where brand_id = ${t.brand_id} and kind = 'launch_test' and idempotency_key = ${t.idempotency_key} and exec_status = 'ambiguous' limit 1`).length > 0),
+    lastPauseAt: once(async () => {
+      const id = await adsetId();
+      return id ? (await tx<{ executed_at: Date }[]>`
+        select executed_at from proposals where brand_id = ${t.brand_id} and target_meta_id = ${id} and action = 'pause' and status = 'executed'
+          and executed_at is not null and executed_at <= ${now} order by executed_at desc limit 1`)[0]?.executed_at ?? null : null;
+    }),
+    verdict: once(async () => {
+      if (!t.adset_meta_id || !t.started_at) return null;
+      const { s, maxDataAge } = await ctx();
+      let th: Thresholds;
+      try { th = thresholds(t.offer_id ? await currentEconomics(tx, t.offer_id) : null, t.currency); } catch { return null; } // a currency mismatch is a hold in the plan, not a verdict
+      return judge(t, await testEvidence(tx, t, s.goalEvent), th, s, now, maxDataAge);
+    }),
+  };
+}
+
+/**
+ * Brings each open test of the brand up to date with what is verified: the schedule item its launch read back, the
+ * plan action's settled result, the ad set in our mirror, and judge() on synced Insights (decision 3). It reads only
+ * this database and writes only discovery_tests and discovery_candidates; it never approves, proposes, funds or
+ * launches, and never calls Meta. Each change is one update guarded by the state it read, so a repeat (or a call
+ * racing this one) changes nothing, and a test frees its slot exactly once. `now` is the only clock it reads.
+ * One test that cannot be reconciled (an error reading or writing it) is skipped, logged and returned in `errors`;
+ * the others are still brought up to date (each test runs in its own savepoint, so its error does not abort the rest).
+ */
+export async function reconcileTests(tx: Db, brandId: string, now: Date, opts: { testId?: string } = {}): Promise<{ changed: TestChange[]; errors: Array<{ testId: string; error: string }> }> {
+  const tests = await tx<FollowedTest[]>`select * from discovery_tests where brand_id = ${brandId} and state = any(${[...OPEN_STATES]})
+    and (${opts.testId ?? null}::uuid is null or id = ${opts.testId ?? null}) order by created_at, id`;
+  const changed: TestChange[] = [];
+  const errors: Array<{ testId: string; error: string }> = [];
+  const ctx = new Map<string, Promise<{ s: AutopilotSettings; maxDataAge: number }>>();
+  const ctxOf = (account: string) => () => {
+    if (!ctx.has(account)) ctx.set(account, (async () => {
+      const s = await getSettings(tx, brandId);
+      const policy = await effectivePolicy(tx, brandId, account, null, now);
+      return { s, maxDataAge: policy.brand?.max_data_age_minutes ?? 180 };
+    })());
+    return ctx.get(account)!;
+  };
+  // inside a transaction a failed statement aborts it, so each test gets a savepoint; outside one, each statement stands alone
+  const isolated = <T>(fn: (db: Db) => Promise<T>): Promise<T> => ("savepoint" in tx ? (tx as Tx).savepoint((sp) => fn(sp as unknown as Db)) : fn(tx)) as Promise<T>;
+  for (const first of tests) {
+    try {
+      changed.push(...await isolated((db) => followTest(db, first, now, ctxOf(first.ad_account_meta_id))));
+    } catch (e) {
+      const error = (e instanceof Error ? e.message : String(e)).slice(0, 300);
+      log.warn("reconcileTests: test skipped", { brandId, testId: first.id, error });
+      errors.push({ testId: first.id, error });
+    }
+  }
+  return { changed, errors };
+}
+
+/** Moves one test through the rules until none applies. Returns its changes. */
+async function followTest(tx: Db, first: FollowedTest, now: Date, ctx: () => Promise<{ s: AutopilotSettings; maxDataAge: number }>): Promise<TestChange[]> {
+  const changed: TestChange[] = [];
+  let t = first;
+  // one rule per step, then the facts are read again: a test can move more than one step in one call (launching to
+  // awaiting attribution when its window already ended), and a second call finds nothing left to do
+  for (let step = 0; step < RULES.length; step++) {
+    const f = factsOf(tx, t, now, ctx);
+    let c: Change | null = null;
+    for (const r of RULES) if (r.from.includes(t.state) && (c = await r.apply(f))) break;
+    if (!c) break;
+    const [row] = await tx<FollowedTest[]>`
+      update discovery_tests set state = ${c.to}, state_reason = ${c.reason.slice(0, 500)},
+        campaign_meta_id = coalesce(${c.ids?.campaign ?? null}, campaign_meta_id), adset_meta_id = coalesce(${c.ids?.adset ?? null}, adset_meta_id),
+        ad_meta_id = coalesce(${c.ids?.ad ?? null}, ad_meta_id), schedule_item_id = coalesce(${c.ids?.item ?? null}::uuid, schedule_item_id),
+        started_at = coalesce(${c.startedAt ?? null}::timestamptz, started_at), paused_at = coalesce(${c.pausedAt ?? null}::timestamptz, paused_at),
+        decided_at = case when ${!!c.decided} then ${now}::timestamptz else decided_at end, updated_at = ${now}
+      where id = ${t.id} and state = ${t.state}
+      returning *`;
+    if (!row) break; // another call moved it first
+    if (c.candidate && t.candidate_id) {
+      await tx`update discovery_candidates set status = ${c.candidate.status}, blocked_reason = case when ${c.candidate.status} = 'blocked' then ${c.candidate.reason} else blocked_reason end
+        where id = ${t.candidate_id}`;
+    }
+    if (t.state === "unknown" && c.to === "failed") await closeFailedLaunch(tx, t);
+    changed.push({ testId: t.id, from: t.state, to: c.to, reason: c.reason });
+    t = row;
+  }
+  return changed;
+}
+
+/**
+ * An `unknown` launch that turned out not to have happened (nothing of it can spend): its money is no longer counted
+ * (the held reservation is released), its batch and the approval that was still open are failed, and the "check it in
+ * Ads Manager" alert of its plan action is resolved. Database only; each update is guarded by the status it changes.
+ */
+export const LAUNCH_NOT_ON_META = "The launch did not reach Meta";
+
+async function closeFailedLaunch(tx: Db, t: FollowedTest): Promise<void> {
+  if (!t.batch_id) return;
+  const [b] = await tx<{ proposal_id: string | null }[]>`select proposal_id from schedule_batches where id = ${t.batch_id}`;
+  if (b?.proposal_id) {
+    await settleReservation(tx, b.proposal_id, "released");
+    await tx`update proposals set status = 'failed', status_reason = 'Nothing of this test can spend on Meta' where id = ${b.proposal_id} and status in ('approved', 'executing')`;
+  }
+  await tx`update schedule_batches set status = 'failed', updated_at = now() where id = ${t.batch_id} and status not in ('failed', 'cancelled')`;
+  // the unconfirmed launch action is settled: it did not reach Meta (one a read-back already settled keeps its status)
+  await tx`update plan_actions set exec_status = 'failed', skip_reason = ${LAUNCH_NOT_ON_META}
+    where brand_id = ${t.brand_id} and kind = 'launch_test' and idempotency_key = ${t.idempotency_key} and exec_status = 'ambiguous'`;
+  const actions = await tx<{ id: string }[]>`select id from plan_actions where brand_id = ${t.brand_id} and kind = 'launch_test' and idempotency_key = ${t.idempotency_key}`;
+  for (const a of actions) await resolveAlert(tx, t.brand_id, `cycle_unconfirmed:${a.id}`);
 }
 
 /**

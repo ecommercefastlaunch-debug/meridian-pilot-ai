@@ -14,6 +14,7 @@ import { localDate, addDaysLocal } from "@/domain/slots";
 import { approvalSummary, approveFolderBatch, chooseCover, createFolderBatch, saveFolderSettings, saveItemCopy, setExcluded, rescanRemembered, type FolderSettings } from "@/launch/batch";
 import { setDriveDesktopForTests } from "@/launch/sources";
 import { putObject } from "@/media/storage";
+import { syncInsights, syncStructure } from "@/domain/sync";
 
 /**
  * Launch from folder against the simulated Drive and simulated Meta (APP_ENV=demo). No money moves:
@@ -249,6 +250,23 @@ describe("recovery", () => {
     expect(ads).toHaveLength(2);
   });
 
+  it("a lost answer while switching a folder launch on: the batch fails, its money is released as before, and the reason says it may be live", async () => {
+    const batchId = await newBatch(["https://drive.google.com/drive/folders/fld_launch"]);
+    await sys(async (tx) => saveFolderSettings(tx, ids.brands.masterclass, batchId, await settings(), operatorId));
+    const b = await batch(batchId);
+    await sys((tx) => approveFolderBatch(tx, ids.brands.masterclass, batchId, b.version, owner));
+    // the first switch-on reaches Meta, then its answer is lost
+    await DemoAdapter.injectFault(db(), "lost_switch_on", { type: "write_timeout_after_apply", op: "setStatus:ACTIVE", times: 1 });
+    await drain(undefined, 10, ["launch_batch_execute"]);
+    await db()`delete from demo_meta_state where kind = 'fault' and meta_id = 'lost_switch_on'`;
+    expect((await batch(batchId)).status).toBe("failed");
+    const rows = await items(batchId);
+    expect(rows.every((r) => r.status === "failed")).toBe(true);
+    expect(rows[0].status_reason).toBe("Meta did not confirm the switch-on. It may be live: check it in Ads Manager. The draft is kept; correct it and approve again.");
+    const res = await db()<{ status: string }[]>`select br.status from budget_reservations br join schedule_batches b on b.proposal_id = br.proposal_id where b.id = ${batchId}`;
+    expect(res.map((r) => r.status)).toEqual(["released"]);
+  });
+
   it("expired Meta sign-in: nothing is created, the batch fails with a reason and keeps its drafts", async () => {
     const batchId = await newBatch(["https://drive.google.com/drive/folders/fld_launch"]);
     await sys(async (tx) => saveFolderSettings(tx, ids.brands.masterclass, batchId, await settings(), operatorId));
@@ -311,7 +329,11 @@ describe("recovery", () => {
     const b = await batch(batchId);
     await sys((tx) => approveFolderBatch(tx, ids.brands.masterclass, batchId, b.version, owner));
     const adsBefore = (await demoObjs("ad")).length;
-    await db()`insert into sim_clock (id, offset_ms) values (1, ${3 * 86_400_000}) on conflict (id) do update set offset_ms = ${3 * 86_400_000}`;
+    // the Mac wakes 5 minutes after the approved start, while the approval (valid until a day after the start) still holds
+    const s0 = await settings();
+    const missedBy = new Date(`${s0.startDate}T${s0.startTime}:00+08:00`).getTime() - Date.now() + 5 * 60_000;
+    await db()`insert into sim_clock (id, offset_ms) values (1, ${missedBy}) on conflict (id) do update set offset_ms = ${missedBy}`;
+    await syncStructure(ids.brands.masterclass, "act_demo_ph"); await syncInsights(ids.brands.masterclass, "act_demo_ph");
     await drain(undefined, 10, ["launch_batch_execute"]);
     await db()`delete from sim_clock`;
     expect((await batch(batchId)).status).toBe("awaiting_approval");

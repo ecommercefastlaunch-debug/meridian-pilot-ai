@@ -3,7 +3,7 @@ import { money } from "./format";
 import { TEST_STATE_LABEL, type AutopilotTest } from "./autopilot-data";
 
 const TEST_TONE: Record<string, "ok" | "warn" | "stop" | "neutral"> = {
-  testing: "neutral", launching: "neutral", queued: "neutral", awaiting_attribution: "warn", ready_to_scale: "ok", scaling: "ok", inconclusive: "warn", stopped: "stop", failed: "stop", cancelled: "neutral",
+  testing: "neutral", launching: "neutral", scheduled: "neutral", unknown: "warn", queued: "neutral", awaiting_attribution: "warn", ready_to_scale: "ok", scaling: "ok", inconclusive: "warn", stopped: "stop", failed: "stop", cancelled: "neutral",
 };
 
 /** Purchases, CPP against the limit and ROAS for one test, from its stored evidence. */

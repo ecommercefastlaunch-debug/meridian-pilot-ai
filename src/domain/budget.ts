@@ -1,6 +1,9 @@
 import type { Db, Tx } from "@/lib/db";
+import { clockOf } from "@/lib/clock";
 import { bpOf, formatMoney, minorUnitDigits, UnknownCurrencyError } from "@/lib/money";
-import type { EffectivePolicy } from "./policy";
+import { activeAuthorization } from "@/cycle/authorization";
+import { effectivePolicy, type EffectivePolicy } from "./policy";
+import { localDate } from "./slots";
 
 /**
  * Spend authority. A positive-spend action must take a reservation before it calls Meta.
@@ -39,6 +42,16 @@ export interface ReservationRequest {
   window?: { start: Date; end: Date } | null;
   scheduleItemId?: string | null;
   scheduleVersion?: number | null;
+  /**
+   * A change that also moves the budget owner's end date (a promotion). The cash ceiling is then charged for the new budget
+   * through min(new end, the authorization's last day), less what the owner is already counted for while it can spend.
+   */
+  extension?: { nextDailyMinor: bigint; newEnd: Date } | null;
+  /**
+   * The budget increase the per-change limits judge, when it differs from dailyDeltaMinor: a budget change that revives an ad
+   * set past its end reserves its whole new budget, but it raises the budget only by the difference.
+   */
+  increaseMinor?: bigint;
 }
 
 export type ReservationResult =
@@ -80,7 +93,7 @@ interface OwnerRow {
  * Objects that can spend: budget owners that are active, or scheduled to start, in accounts of
  * the given currency within the tenant. Includes unmanaged (imported, monitor-only) objects.
  */
-async function liveOwners(tx: Db, tenantId: string, currency: string): Promise<OwnerRow[]> {
+async function liveOwners(tx: Db, tenantId: string, currency: string, now: Date): Promise<OwnerRow[]> {
   return tx<OwnerRow[]>`
     select o.id, o.brand_id, o.ad_account_meta_id, o.meta_id, o.campaign_meta_id, o.management, o.daily_budget_minor,
       o.lifetime_budget_minor, o.budget_remaining_minor, o.end_time, o.start_time, o.effective_status, o.status, a.currency
@@ -90,12 +103,13 @@ async function liveOwners(tx: Db, tenantId: string, currency: string): Promise<O
     where b.tenant_id = ${tenantId} and o.is_budget_owner and coalesce(a.currency, '') = ${currency}
       and coalesce(o.status, '') = 'ACTIVE'
       and coalesce(o.effective_status, '') not in ('DELETED','ARCHIVED','DISAPPROVED','CAMPAIGN_PAUSED')
-      and (o.end_time is null or o.end_time > now())
+      and (o.end_time is null or o.end_time > ${now})
       -- an ad set cannot spend while its campaign is off, whatever its own status says
       and not exists (select 1 from meta_objects c where c.meta_id = o.campaign_meta_id and c.meta_id <> o.meta_id and coalesce(c.status, '') <> 'ACTIVE')`;
 }
 
-export async function reserveBudget(tx: Tx, r: ReservationRequest, now = new Date()): Promise<ReservationResult> {
+export async function reserveBudget(tx: Tx, r: ReservationRequest, at?: Date): Promise<ReservationResult> {
+  const now = await clockOf(tx, at);
   try {
     minorUnitDigits(r.currency);
   } catch (e) {
@@ -125,6 +139,18 @@ export async function reserveBudget(tx: Tx, r: ReservationRequest, now = new Dat
     }
   }
 
+  // the authorization's hard cash ceiling, measured inside the same lock: worst case over the rest of the period
+  const cash = await cashCeiling(tx, r.brandId, r.adAccountId, now);
+  if (cash.blocked) return { ok: false, reason: cash.blocked, exposure };
+  if (cash.ceilingMinor !== null && cash.roomMinor !== null) {
+    const w = windowOf(r);
+    const days = w ? remainingDays({ startTime: w.start, endTime: w.end }, now, cash.expiresAt, cash.tz) : cash.daysToExpiry;
+    if (days === null) return { ok: false, reason: "The cash ceiling cannot be guaranteed: this change has no end date and the authorization has no last day", exposure };
+    const need = r.extension ? await extensionNeed(tx, r, r.extension, now, cash.expiresAt, cash.tz) : overdelivered(r.dailyDeltaMinor, days);
+    if (need === null) return { ok: false, reason: "The cash ceiling cannot be guaranteed: this change has no end date and the authorization has no last day", exposure };
+    if (need > cash.roomMinor) return { ok: false, reason: cashCeilingReason(need, cash.roomMinor, cash.ceilingMinor, r.currency), exposure };
+  }
+
   // (3) insert; the UNIQUE(proposal_id) makes a second reservation for the same proposal fail
   const [row] = await tx<{ id: string }[]>`
     insert into budget_reservations (brand_id, tenant_id, proposal_id, ad_account_meta_id, budget_owner_meta_id, currency, daily_delta_minor, account_date,
@@ -138,6 +164,168 @@ export async function reserveBudget(tx: Tx, r: ReservationRequest, now = new Dat
 
 const windowOf = (r: { window?: { start: Date; end: Date } | null }) => r.window ?? null;
 
+/**
+ * What a change that moves an owner's end date adds to the worst case: its new budget through min(new end, last day), less what
+ * the owner is already counted for (its current budget to its current end) when it can spend now. A paused or ended owner is
+ * counted for nothing, so the whole new budget is charged. Null when neither the new end nor the last day bounds it.
+ */
+async function extensionNeed(tx: Db, r: ReservationRequest, x: { nextDailyMinor: bigint; newEnd: Date }, now: Date, expiresAt: Date | null, tz: string): Promise<bigint | null> {
+  const owner = r.budgetOwnerMetaId ? (await liveOwners(tx, r.tenantId, r.currency, now)).find((o) => o.meta_id === r.budgetOwnerMetaId) ?? null : null;
+  const newDays = remainingDays({ startTime: owner?.start_time ?? null, endTime: x.newEnd }, now, expiresAt, tz);
+  if (newDays === null) return null;
+  let counted = 0n;
+  if (owner) {
+    const daily = dailyExposure(owner, now) ?? 0n;
+    const oldDays = remainingDays({ startTime: owner.start_time, endTime: owner.end_time }, now, expiresAt, tz) ?? 0;
+    counted = overdelivered(daily, oldDays);
+  }
+  const need = overdelivered(x.nextDailyMinor, newDays) - counted;
+  return need > 0n ? need : 0n;
+}
+
+// ---------------------------------------------------------------- the hard cash ceiling (finish-core decision 2)
+
+/**
+ * A Meta daily budget is an average: on any one day Meta may spend up to 175% of it (basis points of the daily budget).
+ * The stricter of the two figures Meta documents (75% over in the v24 changelog, 25% on the budgets page); Meta's
+ * weekly cap is not relied on. From documentation, not verified live. See docs/meta-capabilities.md.
+ */
+export const OVERDELIVERY_BP = 17_500n;
+
+/** The most `dailyMinor` a day can spend over `days` account days, at the overdelivery allowance. */
+export const overdelivered = (dailyMinor: bigint, days: number): bigint => (dailyMinor * OVERDELIVERY_BP * BigInt(days)) / 10_000n;
+
+/** The refusal when new spend does not fit under the authorization's total limit. */
+export function cashCeilingReason(needMinor: bigint, roomMinor: bigint, ceilingMinor: bigint | null, currency: string): string {
+  const room = formatMoney(roomMinor > 0n ? roomMinor : 0n, currency);
+  return `Cash ceiling: this could add up to ${formatMoney(needMinor, currency)}, and only ${room} of your ${ceilingMinor !== null ? `${formatMoney(ceilingMinor, currency)} ` : ""}limit is left`;
+}
+
+/** A budget owner that can still spend: its daily budget and its delivery window on Meta. */
+export interface LiabilityOwner { metaId: string; dailyBudgetMinor: bigint; startTime: Date | null; endTime: Date | null }
+
+const dayNumber = (date: string) => Date.UTC(Number(date.slice(0, 4)), Number(date.slice(5, 7)) - 1, Number(date.slice(8, 10))) / 86_400_000;
+
+/**
+ * Account-local days that can still spend: from today (or the start day, if later) through the day of
+ * min(endTime, expiresAt), inclusive. 0 when that moment has passed; null when neither bound exists.
+ */
+export function remainingDays(o: Pick<LiabilityOwner, "startTime" | "endTime">, now: Date, expiresAt: Date | null, tz: string): number | null {
+  const bounds = [o.endTime, expiresAt].filter((d): d is Date => d !== null);
+  if (bounds.length === 0) return null;
+  const last = bounds.reduce((a, b) => (b < a ? b : a));
+  if (last <= now) return 0;
+  const today = localDate(tz, now);
+  const startDay = o.startTime ? localDate(tz, o.startTime) : today;
+  const from = startDay > today ? startDay : today;
+  const to = localDate(tz, last);
+  return to < from ? 0 : dayNumber(to) - dayNumber(from) + 1;
+}
+
+/**
+ * The account days a new test can be charged for, without knowing its start: a test's schedule window runs from its start to
+ * the same time `testMaxDays` days later, so it touches `testMaxDays + 1` account days, never more than are left to the
+ * authorization's last day. This is never less than remainingDays() of that window, which is what reserveBudget charges it at the
+ * cutoff, so the noon plan never offers a test the cutoff then refuses for the cash ceiling.
+ */
+export function testWindowDays(testMaxDays: number, daysToExpiry: number): number {
+  return Math.min(testMaxDays + 1, daysToExpiry);
+}
+
+/**
+ * Worst-case liability for the rest of the authorization: spend already delivered, plus each budget owner once at 175% of its
+ * daily budget for each remaining day, plus in-flight reservations at 175% to the authorization's last day.
+ */
+export function worstCaseLiability(i: { spentMinor: bigint; owners: LiabilityOwner[]; heldDailyMinor: bigint; now: Date; expiresAt: Date | null; tz: string }):
+  { ok: true; liabilityMinor: bigint } | { ok: false; reason: string } {
+  let total = i.spentMinor;
+  const seen = new Set<string>();
+  for (const o of i.owners) {
+    if (seen.has(o.metaId)) continue;
+    seen.add(o.metaId);
+    const days = remainingDays(o, i.now, i.expiresAt, i.tz);
+    if (days === null) return { ok: false, reason: `The cash ceiling cannot be guaranteed: ${o.metaId} has no end date and the authorization has no last day` };
+    total += overdelivered(o.dailyBudgetMinor, days);
+  }
+  if (i.heldDailyMinor > 0n) {
+    const days = remainingDays({ startTime: null, endTime: null }, i.now, i.expiresAt, i.tz);
+    if (days === null) return { ok: false, reason: "The cash ceiling cannot be guaranteed: changes being sent to Meta have no end date and the authorization has no last day" };
+    total += overdelivered(i.heldDailyMinor, days);
+  }
+  return { ok: true, liabilityMinor: total };
+}
+
+export interface CashCeiling {
+  /** The authorization's total limit (the account policy version's lifetime_envelope_minor); null: none was authorized. */
+  ceilingMinor: bigint | null;
+  /** Worst-case liability; 0 when there is no ceiling (not measured). */
+  liabilityMinor: bigint;
+  /** Spend already delivered in the period by this brand's managed budget owners in the account; 0 when there is no ceiling (not measured). */
+  spentMinor: bigint;
+  /** ceiling - liability (negative when already over); null without a ceiling. */
+  roomMinor: bigint | null;
+  /** Account days from today through the authorization's last day; null when it has none. */
+  daysToExpiry: number | null;
+  /** Why no new spend can be guaranteed under the ceiling; null when it can, or when there is no ceiling. */
+  blocked: string | null;
+  /** The account's time zone the days were counted in, and the authorization's end. */
+  tz: string;
+  expiresAt: Date | null;
+}
+
+/**
+ * The authorization's hard cash ceiling for one ad account at `now`. Counts only the account's managed budget owners (never
+ * unmanaged campaigns): their spend since the authorization's first account-local day, and their worst case from today on.
+ * Reads only the database; the caller decides.
+ */
+export async function cashCeiling(tx: Db, brandId: string, adAccountId: string, now: Date): Promise<CashCeiling> {
+  const policy = await effectivePolicy(tx, brandId, adAccountId, null, now);
+  const rawCeiling = policy.account?.lifetime_envelope_minor ?? null;
+  // no total limit was authorized: nothing to measure (reserveBudget calls this inside its lock for every reservation).
+  // liabilityMinor and spentMinor are 0 here because they were not computed, not because nothing was spent.
+  if (rawCeiling === null) return { ceilingMinor: null, liabilityMinor: 0n, spentMinor: 0n, roomMinor: null, daysToExpiry: null, blocked: null, tz: "UTC", expiresAt: policy.account?.expires_at ?? null };
+  const ceilingMinor = BigInt(rawCeiling);
+  const auth = await activeAuthorization(tx, brandId, adAccountId, now);
+  const [acct] = await tx<{ currency: string | null; timezone_name: string | null; tenant_id: string }[]>`
+    select ma.currency, ma.timezone_name, b.tenant_id from asset_grants g join meta_assets ma on ma.id = g.asset_id join brands b on b.id = g.brand_id
+    where g.brand_id = ${brandId} and g.kind = 'ad_account' and g.meta_id = ${adAccountId}`;
+  const tz = acct?.timezone_name ?? null;
+  const expiresAt = auth?.expires_at ?? policy.account?.expires_at ?? null;
+  const unknown = (why: string, spentMinor = 0n): CashCeiling => ({ ceilingMinor, liabilityMinor: spentMinor, spentMinor, roomMinor: 0n, daysToExpiry: null, blocked: `The cash ceiling cannot be guaranteed: ${why}`, tz: tz ?? "UTC", expiresAt });
+  if (!acct || !tz || !acct.currency) return unknown("the ad account's currency and time zone are not known; sync it first");
+
+  // each saved authorization is a new period: the total counts from the day it was saved
+  const periodStart = auth?.created_at ?? policy.account?.created_at ?? now;
+  const from = localDate(tz, new Date(periodStart));
+  const today = localDate(tz, now);
+  // this brand's managed budget owners only, each at its own level, one figure per day whatever the attribution setting
+  const [{ spent: spentRaw }] = await tx<{ spent: bigint }[]>`
+    select coalesce(sum(d.spend), 0)::bigint as spent from (
+      select max(i.spend_minor) as spend from insights_daily i
+      where i.brand_id = ${brandId} and i.ad_account_meta_id = ${adAccountId} and i.date between ${from}::date and ${today}::date
+        and (i.level, i.object_meta_id) in (
+          select o.level, o.meta_id from meta_objects o
+          where o.brand_id = ${brandId} and o.ad_account_meta_id = ${adAccountId} and o.is_budget_owner and o.management = 'managed')
+      group by i.level, i.object_meta_id, i.date) d`;
+  const spentMinor = BigInt(spentRaw);
+
+  const owners: LiabilityOwner[] = [];
+  const mine = (await liveOwners(tx, acct.tenant_id, acct.currency, now)).filter((x) => x.brand_id === brandId && x.ad_account_meta_id === adAccountId && x.management === "managed");
+  for (const o of mine) {
+    const daily = dailyExposure(o, now);
+    if (daily === null) return unknown(`${o.meta_id} has a lifetime budget without a known end date or remaining amount`, spentMinor);
+    owners.push({ metaId: o.meta_id, dailyBudgetMinor: daily, startTime: o.start_time, endTime: o.end_time });
+  }
+  const [{ held }] = await tx<{ held: bigint }[]>`
+    select coalesce(sum(daily_delta_minor), 0)::bigint as held from budget_reservations
+    where brand_id = ${brandId} and ad_account_meta_id = ${adAccountId} and status = 'held'`;
+
+  const daysToExpiry = remainingDays({ startTime: null, endTime: null }, now, expiresAt, tz);
+  const w = worstCaseLiability({ spentMinor, owners, heldDailyMinor: BigInt(held), now, expiresAt, tz });
+  if (!w.ok) return { ...unknown("", spentMinor), daysToExpiry, blocked: w.reason };
+  return { ceilingMinor, liabilityMinor: w.liabilityMinor, spentMinor, roomMinor: ceilingMinor - w.liabilityMinor, daysToExpiry, blocked: null, tz, expiresAt };
+}
+
 /** What a headroom check needs: a reservation request without the money, the proposal and the dates. */
 export type HeadroomRequest = Omit<ReservationRequest, "proposalId" | "dailyDeltaMinor" | "accountDate"> & { dailyDeltaMinor?: bigint };
 
@@ -148,7 +336,8 @@ export interface LedgerCheck { scope: string; limit: bigint; used: bigint }
  * account and campaign envelopes, portfolio), each with what is already committed. Takes no lock and
  * writes nothing; a later reservation still decides. Used to re-price a plan before it runs.
  */
-export async function budgetHeadroom(tx: Db, r: HeadroomRequest, now = new Date()): Promise<{ ok: true; checks: LedgerCheck[] } | { ok: false; reason: string }> {
+export async function budgetHeadroom(tx: Db, r: HeadroomRequest, at?: Date): Promise<{ ok: true; checks: LedgerCheck[] } | { ok: false; reason: string }> {
+  const now = await clockOf(tx, at);
   try {
     minorUnitDigits(r.currency);
   } catch (e) {
@@ -173,13 +362,14 @@ async function ledgerChecks(tx: Db, r: HeadroomRequest, now: Date): Promise<{ ok
     const capAbs = p.brand?.max_increase_minor ?? null;
     const capPct = p.brand?.max_increase_pct_bp ?? null;
     if (capAbs === null && capPct === null) return { ok: false, reason: "No increase limit set: blank limits never grant spend authority" };
-    if (capAbs !== null && r.dailyDeltaMinor > capAbs) return { ok: false, reason: `Increase exceeds the absolute per-change limit` };
-    if (capPct !== null && base > 0n && r.dailyDeltaMinor > bpOf(base, capPct)) return { ok: false, reason: `Increase exceeds the ${capPct / 100}% per-change limit` };
+    const increase = r.increaseMinor ?? r.dailyDeltaMinor;
+    if (capAbs !== null && increase > capAbs) return { ok: false, reason: `Increase exceeds the absolute per-change limit` };
+    if (capPct !== null && base > 0n && increase > bpOf(base, capPct)) return { ok: false, reason: `Increase exceeds the ${capPct / 100}% per-change limit` };
   }
 
   const w = r.window ?? null;
   const overlaps = (start: Date | null, end: Date | null) => !w || ((start === null || start < w.end) && (end === null || end > w.start));
-  const owners = (await liveOwners(tx, r.tenantId, r.currency)).filter((o) => overlaps(o.start_time, o.end_time));
+  const owners = (await liveOwners(tx, r.tenantId, r.currency, now)).filter((o) => overlaps(o.start_time, o.end_time));
   for (const o of owners) {
     if (dailyExposure(o, now) === null && (o.ad_account_meta_id === r.adAccountId || o.brand_id === r.brandId)) {
       return { ok: false, reason: `Shared exposure unknown: ${o.meta_id} has a lifetime budget without a known end date or remaining amount. Increases are blocked until it is known.` };
@@ -257,5 +447,5 @@ async function ledgerChecks(tx: Db, r: HeadroomRequest, now: Date): Promise<{ ok
 }
 
 export async function settleReservation(db: Db, proposalId: string, outcome: "committed" | "released"): Promise<void> {
-  await db`update budget_reservations set status = ${outcome}, settled_at = now() where proposal_id = ${proposalId} and status = 'held'`;
+  await db`update budget_reservations set status = ${outcome}, settled_at = ${await clockOf(db)} where proposal_id = ${proposalId} and status = 'held'`;
 }

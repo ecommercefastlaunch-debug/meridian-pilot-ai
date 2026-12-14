@@ -7,7 +7,8 @@ import { loadPolicyVersion, savePolicyVersion, type PolicyInput } from "@/domain
 /**
  * What the owner agrees to once per ad account. The 10 PM run executes only inside it. Saving writes an
  * account-scope Autopilot version for the account and a brand-scope version that stays in approval mode
- * (effectivePolicy takes the stricter of the two), so nothing here reopens brand-wide Autopilot.
+ * (effectivePolicy takes the stricter of the two), so nothing here reopens brand-wide Autopilot. The per-test amount and
+ * the reserve belong to the account's authorization; the brand's autopilot_settings are neither read for them nor written.
  */
 export const CYCLE_ACTIONS = ["pause", "resume", "budget_decrease", "budget_increase", "launch_test", "schedule_test"] as const;
 export type CycleAction = (typeof CYCLE_ACTIONS)[number];
@@ -19,9 +20,16 @@ export interface CycleAuthorizationInput {
   dailyBudgetMinor: bigint;
   currency: string;
   testDailyMinor: bigint;
+  /** Kept unassigned each day on this account (0 allowed); less than the daily budget. */
+  reserveMinor: bigint;
   stopCppMinor: bigint | null;
   stopCppDays: number | null;
   stopRoasBp: number | null;
+  /**
+   * The most this account may spend in total until the last day: a hard cash ceiling (null: none authorized). Stored as the account
+   * policy version's lifetime_envelope_minor; new spend is refused when the worst case would not fit (cashCeiling in domain/budget).
+   */
+  lifetimeEnvelopeMinor: bigint | null;
   expiresAt: Date;
 }
 
@@ -33,6 +41,10 @@ export interface CycleAuthorization {
   campaign_ids: string[] | null;
   daily_budget_minor: bigint | null;
   currency: string | null;
+  /** Null: not confirmed for this account (no new test). */
+  test_daily_minor: bigint | null;
+  /** Null: not confirmed for this account (no budget increase, promotion or resume). */
+  reserve_minor: bigint | null;
   stop_cpp_minor: bigint | null;
   stop_cpp_days: number | null;
   stop_roas_bp: number | null;
@@ -74,7 +86,9 @@ export async function saveCycleAuthorization(tx: Db, brandId: string, i: CycleAu
   if (acct.currency && acct.currency !== i.currency) throw new UserError(`Use the account's currency (${acct.currency})`);
   if (i.dailyBudgetMinor <= 0n) throw new UserError("Enter a daily budget above zero");
   if (i.testDailyMinor <= 0n) throw new UserError("Enter a daily amount for each test above zero");
-  const [settings] = await tx<{ reserve_minor: bigint; scale_step_pct: number }[]>`select reserve_minor, scale_step_pct from autopilot_settings where brand_id = ${brandId}`;
+  if (i.reserveMinor < 0n || i.reserveMinor >= i.dailyBudgetMinor) throw new UserError("The reserve must be less than the daily budget");
+  if (i.lifetimeEnvelopeMinor !== null && i.lifetimeEnvelopeMinor <= 0n) throw new UserError("Enter a total above zero, or leave it empty for no total limit");
+  const [settings] = await tx<{ scale_step_pct: number }[]>`select scale_step_pct from autopilot_settings where brand_id = ${brandId}`;
   if (!settings) throw new UserError("Save your Autopilot limits first");
   const kinds = [...new Set(i.actions.flatMap((a) => POLICY_KINDS[a] ?? []))];
   if (kinds.length === 0) throw new UserError("Choose at least one action to allow");
@@ -83,26 +97,28 @@ export async function saveCycleAuthorization(tx: Db, brandId: string, i: CycleAu
   await tx`update cycle_authorizations set revoked_at = ${now} where brand_id = ${brandId} and ad_account_meta_id = ${i.adAccountId} and revoked_at is null`;
 
   const accountVersion = await savePolicyVersion(tx, brandId, "account", i.adAccountId, {
-    mode: "autopilot", autopilotActions: kinds, dailyEnvelopeMinor: i.dailyBudgetMinor, currency: i.currency, expiresAt: i.expiresAt,
+    mode: "autopilot", autopilotActions: kinds, dailyEnvelopeMinor: i.dailyBudgetMinor, reserveMinor: i.reserveMinor, currency: i.currency, expiresAt: i.expiresAt,
+    lifetimeEnvelopeMinor: i.lifetimeEnvelopeMinor,
     notes: "Daily cycle standing authorization",
   }, user.id);
 
   const [row] = await tx<{ id: string }[]>`
-    insert into cycle_authorizations (brand_id, ad_account_meta_id, actions, campaign_ids, daily_budget_minor, currency, stop_cpp_minor, stop_cpp_days,
-      stop_roas_bp, expires_at, policy_version_id, approved_by)
-    values (${brandId}, ${i.adAccountId}, ${i.actions}, ${i.campaignIds}, ${i.dailyBudgetMinor}, ${i.currency}, ${i.stopCppMinor}, ${i.stopCppDays},
-      ${i.stopRoasBp}, ${i.expiresAt}, ${accountVersion.id}, ${user.id})
+    insert into cycle_authorizations (brand_id, ad_account_meta_id, actions, campaign_ids, daily_budget_minor, currency, test_daily_minor, reserve_minor,
+      stop_cpp_minor, stop_cpp_days, stop_roas_bp, expires_at, policy_version_id, approved_by, created_at)
+    values (${brandId}, ${i.adAccountId}, ${i.actions}, ${i.campaignIds}, ${i.dailyBudgetMinor}, ${i.currency}, ${i.testDailyMinor}, ${i.reserveMinor},
+      ${i.stopCppMinor}, ${i.stopCppDays}, ${i.stopRoasBp}, ${i.expiresAt}, ${accountVersion.id}, ${user.id}, ${now})
     returning id`;
 
-  // the brand envelope is the sum over this brand's active authorizations in this currency (including the new one)
-  const [{ total }] = await tx<{ total: bigint }[]>`
-    select coalesce(sum(daily_budget_minor), 0)::bigint as total from cycle_authorizations
+  // the brand envelope and reserve are sums over this brand's active authorizations in this currency (including the new one),
+  // so each account's reserve is counted once
+  const [{ total, reserve }] = await tx<{ total: bigint; reserve: bigint }[]>`
+    select coalesce(sum(daily_budget_minor), 0)::bigint as total, coalesce(sum(reserve_minor), 0)::bigint as reserve from cycle_authorizations
     where brand_id = ${brandId} and currency = ${i.currency} and revoked_at is null and (expires_at is null or expires_at > ${now})`;
   const current = await loadPolicyVersion(tx, brandId, "brand");
   // keep every other brand limit the owner set; only the fields below change
   const brandInput: PolicyInput = {
     mode: "approval", autopilotActions: [], currency: i.currency,
-    dailyEnvelopeMinor: total > 0n ? total : null, reserveMinor: settings.reserve_minor, experimentAllocationMinor: (total * 20n) / 100n,
+    dailyEnvelopeMinor: total > 0n ? total : null, reserveMinor: BigInt(reserve), experimentAllocationMinor: (total * 20n) / 100n,
     outcomeMetric: current?.outcome_metric ?? null, targetCostMinor: current?.target_cost_minor ?? null, targetRoasBp: current?.target_roas_bp ?? null,
     lifetimeEnvelopeMinor: current?.lifetime_envelope_minor ?? null, maxIncreaseMinor: current?.max_increase_minor ?? null,
     maxIncreasePctBp: current?.max_increase_pct_bp ?? settings.scale_step_pct * 100,
@@ -117,11 +133,9 @@ export async function saveCycleAuthorization(tx: Db, brandId: string, i: CycleAu
   }
   await savePolicyVersion(tx, brandId, "brand", null, brandInput, user.id);
 
-  await tx`update autopilot_settings set test_daily_minor = ${i.testDailyMinor}, updated_at = now() where brand_id = ${brandId}`;
-
   await audit(tx, { brandId, actor: `user:${user.id}`, action: "cycle.authorization_saved", target: `account:${i.adAccountId}`, detail: {
     authorizationId: row.id, actions: i.actions, dailyBudgetMinor: String(i.dailyBudgetMinor), currency: i.currency, testDailyMinor: String(i.testDailyMinor),
-    expiresAt: i.expiresAt.toISOString(), policyVersionId: accountVersion.id } });
+    reserveMinor: String(i.reserveMinor), lifetimeEnvelopeMinor: i.lifetimeEnvelopeMinor === null ? null : String(i.lifetimeEnvelopeMinor), expiresAt: i.expiresAt.toISOString(), policyVersionId: accountVersion.id } });
   return { id: row.id, policyVersionId: accountVersion.id };
 }
 

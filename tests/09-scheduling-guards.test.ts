@@ -6,6 +6,7 @@ import { makeDemoVideo, uploadDemoVideo } from "@/demo/seed";
 import { editorDropsThreeHooks, setupSideHustle } from "@/demo/side-hustle";
 import { advanceSimClock, appNow, resetSimClock } from "@/lib/clock";
 import { enqueue } from "@/jobs/queue";
+import { syncInsights, syncStructure } from "@/domain/sync";
 import { DemoAdapter } from "@/meta/demo-adapter";
 import { adapterForConnection } from "@/meta";
 import { approveBatch, amendItem, cancelItem, createBatch, executeItem, getItems, listSlotsForTemplate, monitorSchedules, saveTemplate, type ItemRow } from "@/domain/schedule";
@@ -90,6 +91,7 @@ describe("changes after approval", () => {
     const now = await sys((tx) => appNow(tx));
     // simulated time passes B's start before the worker gets to it
     await advanceSimClock(db(), B.slot_start!.getTime() - now.getTime() + 5 * 60_000);
+    await syncStructure(ids.brands.sidehustle, "act_demo_ash"); await syncInsights(ids.brands.sidehustle, "act_demo_ash");
     await drain(undefined, 20, ["schedule_item_execute"]);
     B = await item(B.id);
     C = await item(C.id);
@@ -105,6 +107,7 @@ describe("people's decisions in Ads Manager win", () => {
     await DemoAdapter.humanEdit(db(), C.adset_meta_id!, { status: "PAUSED" });
     const now = await sys((tx) => appNow(tx));
     await advanceSimClock(db(), C.slot_start!.getTime() - now.getTime() + 60 * 60_000);
+    await syncStructure(ids.brands.sidehustle, "act_demo_ash"); await syncInsights(ids.brands.sidehustle, "act_demo_ash");
     await monitorSchedules(ids.brands.sidehustle);
     C = await item(C.id);
     expect(C.status).toBe("held");

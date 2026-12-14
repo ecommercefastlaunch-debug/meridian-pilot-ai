@@ -11,6 +11,11 @@ export async function appNow(db: Db): Promise<Date> {
   return new Date(Date.now() + Number(row?.offset_ms ?? 0));
 }
 
+/** The time an action runs at: the explicit `now` when the caller has one, else the application clock. */
+export async function clockOf(db: Db, now?: Date): Promise<Date> {
+  return now ?? appNow(db);
+}
+
 export async function simulatedOffsetMs(db: Db): Promise<number> {
   if (env().APP_ENV !== "demo") return 0;
   const [row] = await db<{ offset_ms: bigint }[]>`select offset_ms from sim_clock where id = 1`.catch(() => []);

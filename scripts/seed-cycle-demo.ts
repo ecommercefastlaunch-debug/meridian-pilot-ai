@@ -97,7 +97,7 @@ async function main() {
     if (!auth) {
       await saveCycleAuthorization(tx, B, {
         adAccountId: ACCOUNT, actions: ["pause", "resume", "budget_decrease", "budget_increase", "launch_test", "schedule_test"], campaignIds: null,
-        dailyBudgetMinor: 500_000n, currency: "PHP", testDailyMinor: 30_000n, stopCppMinor: null, stopCppDays: null, stopRoasBp: null,
+        dailyBudgetMinor: 500_000n, currency: "PHP", testDailyMinor: 30_000n, reserveMinor: 10_000n, stopCppMinor: null, stopCppDays: null, stopRoasBp: null, lifetimeEnvelopeMinor: null,
         expiresAt: at("23:59", addDaysLocal(date, 30)),
       }, owner);
       auth = (await activeAuthorization(tx, B, ACCOUNT, now))!;
@@ -146,7 +146,9 @@ async function seedPlan(tx: Tx, B: string, date: string, authId: string, policyV
       id: ids.raise, kind: "budget_increase", level: "adset", metaId: "lib_adset_main", campaign: "lib_campaign_evergreen", adset: "lib_adset_main", assetId: null,
       previous: { dailyBudgetMinor: mainBudget.toString() }, proposed: { dailyBudgetMinor: raised.toString() }, impact: raised - mainBudget, priority: 3,
       reason: "Broad PH (DEMO) made 9 purchases at PHP 410 each over the last 7 days, under the PHP 650 cost per purchase limit. Raise its daily budget by 20%.",
-      evidence: { rule: "marginal", verdict: "profitable", spendMinor: "369000", purchases: 9, cppMinor: "41000", maxCppMinor: "65000", minRoas: 1.6 },
+      // the shape moves.ts gives a scaling increase: the stored verdict of the last increase's review and its figures (DEMO)
+      evidence: { rule: "increase", increaseKind: "increase", verdict: "increase_allowed", assessmentVersion: 1, failed: [], extraSpendMinor: "90000", extraPurchases: 3, incrementalCppMinor: "30000",
+        incrementalContributionMinor: "105000", spendMinor: "369000", purchases: 9, cppMinor: "41000", maxCppMinor: "65000", minRoas: 1.6 },
       preconditions: pre(main),
     },
     {

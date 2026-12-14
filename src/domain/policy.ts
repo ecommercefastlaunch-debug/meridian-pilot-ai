@@ -1,4 +1,5 @@
 import type { Db } from "@/lib/db";
+import { clockOf } from "@/lib/clock";
 import { audit } from "./audit";
 
 export const ACTIONS = ["create_paused", "activate", "pause", "resume", "change_budget", "launch_test", "request_review", "emergency_pause", "schedule_delivery", "cancel_schedule"] as const;
@@ -68,7 +69,8 @@ export async function loadPolicyVersion(db: Db, brandId: string, scope: "brand" 
   return rows[0] ?? null;
 }
 
-export async function effectivePolicy(db: Db, brandId: string, adAccountId?: string | null, campaignId?: string | null, now = new Date()): Promise<EffectivePolicy> {
+export async function effectivePolicy(db: Db, brandId: string, adAccountId?: string | null, campaignId?: string | null, at?: Date): Promise<EffectivePolicy> {
+  const now = await clockOf(db, at);
   const brand = await loadPolicyVersion(db, brandId, "brand");
   const account = adAccountId ? await loadPolicyVersion(db, brandId, "account", adAccountId) : null;
   const campaign = campaignId ? await loadPolicyVersion(db, brandId, "campaign", campaignId) : null;

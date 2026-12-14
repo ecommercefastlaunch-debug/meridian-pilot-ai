@@ -175,8 +175,9 @@ export async function syncStructure(brandId: string, adAccountId: string, factor
       do {
         const page = await adapter.listObjects(adAccountId, level, cursor);
         await withSystem(async (tx) => {
+          const now = await appNow(tx);
           for (const s of page.items) {
-            const r = await applySnapshot(tx, brandId, s, { kind: "sync" });
+            const r = await applySnapshot(tx, brandId, s, { kind: "sync" }, now);
             objects += 1;
             if (r.external) external += 1;
           }
@@ -198,7 +199,7 @@ export async function syncStructure(brandId: string, adAccountId: string, factor
  * Pull daily insights for all levels. Recent days are always re-fetched because conversions
  * arrive late (attribution); older days stop changing after 28 days.
  */
-export async function syncInsights(brandId: string, adAccountId: string, opts: { refetchDays?: number; backfillDays?: number } = {}, factory: AdapterFactory = defaultFactory): Promise<{ rows: number }> {
+export async function syncInsights(brandId: string, adAccountId: string, opts: { refetchDays?: number; backfillDays?: number; skipHistory?: boolean } = {}, factory: AdapterFactory = defaultFactory): Promise<{ rows: number }> {
   const ctx = await withSystem((tx) => accountContext(tx, brandId, adAccountId));
   if (!ctx) throw new MetaApiError("permission", "Ad account is not mapped to this brand");
   if (!ctx.currency) throw new MetaApiError("invalid", "Account currency unknown; verify the account first");
@@ -211,15 +212,17 @@ export async function syncInsights(brandId: string, adAccountId: string, opts: {
     from sync_state s where s.brand_id = ${brandId} and s.ad_account_meta_id = ${adAccountId} and s.kind = 'insights'`);
   const since = addDays(today, -(state?.last_success_at ? (opts.refetchDays ?? 7) : (opts.backfillDays ?? 30)));
   // Older days are added one chunk per run, so a long range fills in over a few hours without a burst of calls.
-  const plan = historyPlan(today, since, state?.last_success_at ? (state.history_since ?? state.oldest ?? since) : null);
+  // skipHistory (the cutoff's bounded sync): recent days only; the chunk waits for the next regular refresh, historySince unchanged
+  const plan = opts.skipHistory ? { chunk: null, historySince: null } : historyPlan(today, since, state?.last_success_at ? (state.history_since ?? state.oldest ?? since) : null);
   let rows = 0;
   try {
     for (const [from, to] of [[since, today] as const, ...(plan.chunk ? [plan.chunk] : [])]) for (const level of ["account", "campaign", "adset", "ad"] as const) {
       const data = await adapter.getInsightsDaily(adAccountId, level, from, to);
       await withSystem(async (tx) => {
+        const fetchedAt = await appNow(tx);
         for (const r of data) {
           if (r.currency && r.currency !== ctx.currency) throw new MetaApiError("invalid", `Insights currency ${r.currency} differs from account currency ${ctx.currency}`);
-          await storeInsightRow(tx, brandId, adAccountId, ctx.currency!, r);
+          await storeInsightRow(tx, brandId, adAccountId, ctx.currency!, r, fetchedAt);
           rows += 1;
         }
       });
@@ -229,17 +232,20 @@ export async function syncInsights(brandId: string, adAccountId: string, opts: {
       for (const level of ["account", "campaign", "ad"] as const) {
         const reach = await adapter.getWindowReach(adAccountId, level, wSince, wUntil);
         await withSystem(async (tx) => {
+          const fetchedAt = await appNow(tx);
           for (const w of reach) {
             await tx`insert into insights_window (brand_id, ad_account_meta_id, level, object_meta_id, since, until, reach, frequency_milli, fetched_at)
-              values (${brandId}, ${adAccountId}, ${level}, ${w.objectMetaId}, ${wSince}, ${wUntil}, ${w.reach}, ${w.frequencyMilli}, now())
-              on conflict (ad_account_meta_id, level, object_meta_id, since, until) do update set reach = excluded.reach, frequency_milli = excluded.frequency_milli, fetched_at = now()`;
+              values (${brandId}, ${adAccountId}, ${level}, ${w.objectMetaId}, ${wSince}, ${wUntil}, ${w.reach}, ${w.frequencyMilli}, ${fetchedAt})
+              on conflict (ad_account_meta_id, level, object_meta_id, since, until) do update set reach = excluded.reach, frequency_milli = excluded.frequency_milli, fetched_at = excluded.fetched_at`;
           }
         });
       }
     }
     await markSuccess(brandId, adAccountId, "insights");
-    await withSystem((tx) => tx`update sync_state set cursor = coalesce(cursor, '{}'::jsonb) || ${tx.json({ historySince: plan.historySince })}
-      where brand_id = ${brandId} and ad_account_meta_id = ${adAccountId} and kind = 'insights'`);
+    if (!opts.skipHistory) {
+      await withSystem((tx) => tx`update sync_state set cursor = coalesce(cursor, '{}'::jsonb) || ${tx.json({ historySince: plan.historySince })}
+        where brand_id = ${brandId} and ad_account_meta_id = ${adAccountId} and kind = 'insights'`);
+    }
   } catch (err) {
     await markError(brandId, adAccountId, "insights", err);
     throw err;
@@ -248,18 +254,18 @@ export async function syncInsights(brandId: string, adAccountId: string, opts: {
 }
 
 /** Upsert one daily insights row (any level). Late attribution means recent days are written again. */
-export async function storeInsightRow(tx: Db, brandId: string, adAccountId: string, currency: string, r: InsightRow) {
+export async function storeInsightRow(tx: Db, brandId: string, adAccountId: string, currency: string, r: InsightRow, fetchedAt: Date) {
   await tx`insert into insights_daily (brand_id, ad_account_meta_id, level, object_meta_id, date, currency, spend_minor, impressions, reach, outbound_clicks,
       link_clicks, clicks, landing_page_views, video_3s_plays, video_thruplays, video_p25, video_p50, video_p75, video_p95, video_p100, actions, action_values, unavailable, fetched_at)
     values (${brandId}, ${adAccountId}, ${r.level}, ${r.objectMetaId}, ${r.date}, ${currency}, ${r.spendMinor}, ${r.impressions}, ${r.reach}, ${r.outboundClicks},
       ${r.linkClicks}, ${r.clicks ?? null}, ${r.landingPageViews}, ${r.video3sPlays}, ${r.videoThruplays}, ${r.videoP25}, ${r.videoP50}, ${r.videoP75}, ${r.videoP95}, ${r.videoP100},
-      ${tx.json(r.actions as never)}, ${tx.json(r.actionValuesMinor as never)}, ${r.unavailable}, now())
+      ${tx.json(r.actions as never)}, ${tx.json(r.actionValuesMinor as never)}, ${r.unavailable}, ${fetchedAt})
     on conflict (ad_account_meta_id, level, object_meta_id, date, attribution_setting) do update set
       spend_minor = excluded.spend_minor, impressions = excluded.impressions, reach = excluded.reach, outbound_clicks = excluded.outbound_clicks,
       link_clicks = excluded.link_clicks, clicks = excluded.clicks, landing_page_views = excluded.landing_page_views, video_3s_plays = excluded.video_3s_plays,
       video_thruplays = excluded.video_thruplays, video_p25 = excluded.video_p25, video_p50 = excluded.video_p50, video_p75 = excluded.video_p75,
       video_p95 = excluded.video_p95, video_p100 = excluded.video_p100, actions = excluded.actions, action_values = excluded.action_values,
-      unavailable = excluded.unavailable, fetched_at = now()`;
+      unavailable = excluded.unavailable, fetched_at = excluded.fetched_at`;
 }
 
 /** How far back daily insights are kept downloaded: 3 months plus the 3 months before them, for comparisons. */
@@ -297,12 +303,15 @@ export async function historyFrom(tx: Db, brandId: string, adAccountIds: string[
 }
 
 export async function markAttempt(brandId: string, adAccountId: string, kind: string) {
-  await withSystem((tx) => tx`insert into sync_state (brand_id, ad_account_meta_id, kind, last_attempt_at) values (${brandId}, ${adAccountId}, ${kind}, now())
-    on conflict (brand_id, ad_account_meta_id, kind) do update set last_attempt_at = now()`);
+  await withSystem(async (tx) => {
+    const now = await appNow(tx);
+    await tx`insert into sync_state (brand_id, ad_account_meta_id, kind, last_attempt_at) values (${brandId}, ${adAccountId}, ${kind}, ${now})
+      on conflict (brand_id, ad_account_meta_id, kind) do update set last_attempt_at = excluded.last_attempt_at`;
+  });
 }
 export async function markSuccess(brandId: string, adAccountId: string, kind: string) {
   await withSystem(async (tx) => {
-    await tx`update sync_state set last_success_at = now(), last_error = null where brand_id = ${brandId} and ad_account_meta_id = ${adAccountId} and kind = ${kind}`;
+    await tx`update sync_state set last_success_at = ${await appNow(tx)}, last_error = null where brand_id = ${brandId} and ad_account_meta_id = ${adAccountId} and kind = ${kind}`;
     await resolveAlert(tx, brandId, `sync:${adAccountId}:${kind}`);
   });
 }

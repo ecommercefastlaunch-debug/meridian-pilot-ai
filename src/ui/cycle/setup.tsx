@@ -54,8 +54,11 @@ function Authorization({ c, a, isOwner, hidden }: { c: CycleView; a: CycleView["
       </p>
       {au ? (
         <p className="mt-1 text-[13px] text-ink-soft">
-          Saved: up to {au.daily_budget_minor !== null ? perDay(au.daily_budget_minor, au.currency) : "no amount"}; {au.actions.map((x) => ACTION_LABEL[x]?.toLowerCase() ?? x).join(", ")};
-          {au.campaign_ids ? ` ${au.campaign_ids.length} chosen campaign(s)` : " only campaigns Autopilot manages"}{au.expires_at ? `; until ${dayLabel(manilaDate(au.expires_at))}` : ""}.
+          Saved: up to {au.daily_budget_minor !== null ? perDay(au.daily_budget_minor, au.currency) : "no amount"};
+          {" "}each test {au.test_daily_minor !== null ? perDay(au.test_daily_minor, au.currency) : "not set"}; keep unassigned {au.reserve_minor !== null ? perDay(au.reserve_minor, au.currency) : "not set"};
+          {" "}{au.actions.map((x) => ACTION_LABEL[x]?.toLowerCase() ?? x).join(", ")};
+          {au.campaign_ids ? ` ${au.campaign_ids.length} chosen campaign(s)` : " only campaigns Autopilot manages"}{au.expires_at ? `; until ${dayLabel(manilaDate(au.expires_at))}` : ""}
+          {a.cashCeilingMinor !== null ? `; at most ${money(a.cashCeilingMinor, au.currency ?? cur)} in total` : ""}.
         </p>
       ) : null}
       {a.manila && isOwner ? (
@@ -95,6 +98,11 @@ function Authorization({ c, a, isOwner, hidden }: { c: CycleView; a: CycleView["
                   <span className="font-medium">Each test, a day, in {cur}</span>
                   <input id={fid("test")} name="testDaily" inputMode="decimal" required autoComplete="off" className={`${inputCls} mt-1`} />
                 </label>
+                <label className="block text-sm" htmlFor={fid("reserve")}>
+                  <span className="font-medium">Keep unassigned, a day, in {cur}</span>
+                  <input id={fid("reserve")} name="reserve" inputMode="decimal" required autoComplete="off" className={`${inputCls} mt-1`} />
+                  <span className="mt-0.5 block text-xs text-ink-soft">Part of the daily budget no change may use. Enter 0 to keep nothing back.</span>
+                </label>
                 <label className="block text-sm" htmlFor={fid("cpp")}>
                   <span className="font-medium">Stop above cost per purchase, in {cur}</span>
                   <input id={fid("cpp")} name="stopCpp" inputMode="decimal" autoComplete="off" className={`${inputCls} mt-1`} />
@@ -110,10 +118,22 @@ function Authorization({ c, a, isOwner, hidden }: { c: CycleView; a: CycleView["
                   <input id={fid("roas")} name="stopRoas" inputMode="decimal" autoComplete="off" className={`${inputCls} mt-1`} />
                   <span className="mt-0.5 block text-xs text-ink-soft">Optional, like 1.5. On a breach tonight&rsquo;s plan offers only pauses.</span>
                 </label>
+                <label className="block text-sm" htmlFor={fid("cash")}>
+                  <span className="font-medium">Most it may spend in total from today until the last day, in {cur}</span>
+                  <input id={fid("cash")} name="cashCeiling" inputMode="decimal" autoComplete="off" className={`${inputCls} mt-1`} />
+                  <span className="mt-0.5 block text-xs text-ink-soft">Optional. Meta may spend up to 75% over a daily budget on one day, so nothing new is added unless that worst case still fits.</span>
+                  <span className="mt-0.5 block text-xs text-ink-soft">Counts only what Ads Pilot manages. Other campaigns in this account are outside it.</span>
+                  <span className="mt-0.5 block text-xs text-ink-soft">
+                    {a.cashCeilingMinor !== null && a.cashSpentMinor !== null
+                      ? `Saving again starts a new total. Spent so far under the current authorization: ${money(a.cashSpentMinor, cur)} of ${money(a.cashCeilingMinor, cur)}. Leave empty for no total limit.`
+                      : "Leave empty for no total limit."}
+                  </span>
+                </label>
                 <label className="block text-sm" htmlFor={fid("until")}>
                   <span className="font-medium">Last day it lasts</span>
                   <input id={fid("until")} name="expiresOn" type="date" required className={`${inputCls} mt-1`} />
                   <span className="mt-0.5 block text-xs text-ink-soft">The authorization&rsquo;s last day is when the 10 PM run stops.</span>
+                  <span className="mt-0.5 block text-xs text-ink-soft">Winners stop on the last day of the authorization they were promoted under. A new authorization does not restart them.</span>
                 </label>
               </div>
               <SubmitButton className={BTN.primary} pendingLabel="Saving">Save authorization</SubmitButton>
@@ -186,10 +206,6 @@ export function Setup({ c, v, ctx, offers, videos, tactics, hidden, canChangeGui
               <div className="grid grid-cols-2 gap-3 md:grid-cols-3">
                 <Field label="Currency"><input name="currency" defaultValue={s.currency ?? ""} className={inputCls} /></Field>
                 <Field label="Markets" hint="Country codes"><input name="markets" defaultValue={s.markets.join(", ")} placeholder="PH" className={inputCls} /></Field>
-                <Field label="Total a day"><input name="dailyBudget" inputMode="decimal" defaultValue={typed(s.dailyBudgetMinor, s.currency)} className={inputCls} /></Field>
-                <Field label="Reserve a day" hint="Never assigned"><input name="reserve" inputMode="decimal" defaultValue={typed(s.reserveMinor, s.currency)} className={inputCls} /></Field>
-                <Field label="Testing a day"><input name="testAllocation" inputMode="decimal" defaultValue={typed(s.testAllocationMinor, s.currency)} className={inputCls} /></Field>
-                <Field label="Per test a day"><input name="testDaily" inputMode="decimal" defaultValue={typed(s.testDailyMinor, s.currency)} className={inputCls} /></Field>
                 <Field label="Most one test spends"><input name="testMaxSpend" inputMode="decimal" defaultValue={typed(s.testMaxSpendMinor, s.currency)} className={inputCls} /></Field>
                 <Field label="Days per test"><input name="testMaxDays" type="number" min={2} max={30} defaultValue={s.testMaxDays} className={inputCls} /></Field>
                 <Field label="Purchases to scale"><input name="minPurchases" type="number" min={1} max={50} defaultValue={s.minPurchases} className={inputCls} /></Field>
@@ -200,7 +216,7 @@ export function Setup({ c, v, ctx, offers, videos, tactics, hidden, canChangeGui
               <label className="flex min-h-11 items-center gap-2 text-[14px]"><input type="checkbox" name="allowReverse" defaultChecked={s.allowReverse} /> Undo an increase that lost money (otherwise it only stops raising)</label>
             </fieldset>
             {isOwner ? <Button tone="quiet">Save limits</Button> : <p className="text-[13px] text-ink-soft">Only the owner can change spending limits.</p>}
-            <p className="text-[13px] text-ink-soft">The noon plan uses these. A plan already published keeps the amounts it was made with.</p>
+            <p className="text-[13px] text-ink-soft">The noon plan uses these. The daily budget, the test amount and the amount kept unassigned are set for each ad account in its authorization. A plan already published keeps the amounts it was made with.</p>
           </form>
         </Section>
 
