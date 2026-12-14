@@ -39,8 +39,8 @@ Repo rules:
 - Stage only the files the task names; never add `AGENTS.md`. Every commit message is a plain sentence and ends with `Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>`. Push and merge only when the controller says so.
 - Gate for every task: `npm run typecheck` and the task's vitest files pass. A7 runs the full gate.
 - One vitest process at a time per database. The test database is rebuilt from all migrations at the start of every vitest run (`tests/global-setup.ts`), so there is no manual migrate step.
-- **Builder A** works in the main checkout `/Users/rdmorales/.cache/meta-ads-autopilot-work` on branch `feat/finish-records`, test database `meta_ads_autopilot_test` (the default; no variable).
-- **Builder B** works in the second checkout `/Users/rdmorales/.cache/meta-ads-autopilot-trackb` on branch `feat/finish-records-b`, cut from the same commit as `feat/finish-records`, and prefixes every vitest command with `TEST_DATABASE_URL=postgres://localhost:5432/meta_ads_autopilot_b_test` (create it once with `createdb meta_ads_autopilot_b_test`). Builder B runs no browser test.
+- **Builder A** works in the main checkout `~/.cache/meta-ads-autopilot-work` on branch `feat/finish-records`, test database `meta_ads_autopilot_test` (the default; no variable).
+- **Builder B** works in the second checkout `~/.cache/meta-ads-autopilot-trackb` on branch `feat/finish-records-b`, cut from the same commit as `feat/finish-records`, and prefixes every vitest command with `TEST_DATABASE_URL=postgres://localhost:5432/meta_ads_autopilot_b_test` (create it once with `createdb meta_ads_autopilot_b_test`). Builder B runs no browser test.
 - When an assertion fails, fix the owning module or the test's seed data, never the rule.
 - `tests/41-cycle-day.test.ts`: the multi-day case stays the last case in the file.
 - Money is integer minor units (bigint). Round only for display.
@@ -118,7 +118,7 @@ Verdict: no path appears in both columns. Track A depends on Track B in two plac
 
 ### Task A1: Carried fixes from Part 2 (cooldown, lost-answer launches)
 
-**Builder:** A · **Checkout:** `/Users/rdmorales/.cache/meta-ads-autopilot-work` · **Branch:** `feat/finish-records` · **Test DB:** `meta_ads_autopilot_test`
+**Builder:** A · **Checkout:** `~/.cache/meta-ads-autopilot-work` · **Branch:** `feat/finish-records` · **Test DB:** `meta_ads_autopilot_test`
 
 **Covers:** C3 / D24, C4, C5, C6 (already fixed; named only).
 
@@ -408,7 +408,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 
 ### Task B1: The account activity log, read-only, with its simulated twin
 
-**Builder:** B · **Checkout:** `/Users/rdmorales/.cache/meta-ads-autopilot-trackb` · **Branch:** `feat/finish-records-b` · **Test DB:** `TEST_DATABASE_URL=postgres://localhost:5432/meta_ads_autopilot_b_test`
+**Builder:** B · **Checkout:** `~/.cache/meta-ads-autopilot-trackb` · **Branch:** `feat/finish-records-b` · **Test DB:** `TEST_DATABASE_URL=postgres://localhost:5432/meta_ads_autopilot_b_test`
 
 **Covers:** R1–R4 (storage and matching), R7, D9–D12, D23. Read `graph-contracts-activity.md` in the Part 2 workspace first.
 
@@ -820,7 +820,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 
 ### Task B2: Creatives shows what is next to test
 
-**Builder:** B · **Checkout:** `/Users/rdmorales/.cache/meta-ads-autopilot-trackb` · **Branch:** `feat/finish-records-b` (B1 merged into Track A already) · **Test DB:** `TEST_DATABASE_URL=postgres://localhost:5432/meta_ads_autopilot_b_test`
+**Builder:** B · **Checkout:** `~/.cache/meta-ads-autopilot-trackb` · **Branch:** `feat/finish-records-b` (B1 merged into Track A already) · **Test DB:** `TEST_DATABASE_URL=postgres://localhost:5432/meta_ads_autopilot_b_test`
 
 **Covers:** R8 (Creatives), R12 (label), R19, C1, C2, C11 (Creatives side), D7, D20.
 
@@ -1006,7 +1006,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 
 ### Task B3: Campaigns shows each managed line's last increase and its result
 
-**Builder:** B · **Checkout:** `/Users/rdmorales/.cache/meta-ads-autopilot-trackb` · **Branch:** `feat/finish-records-b`, rebased on a `feat/finish-records` that contains A2 · **Test DB:** `TEST_DATABASE_URL=postgres://localhost:5432/meta_ads_autopilot_b_test`
+**Builder:** B · **Checkout:** `~/.cache/meta-ads-autopilot-trackb` · **Branch:** `feat/finish-records-b`, rebased on a `feat/finish-records` that contains A2 · **Test DB:** `TEST_DATABASE_URL=postgres://localhost:5432/meta_ads_autopilot_b_test`
 
 **Covers:** R6 (Campaigns), R18, D19.
 
