@@ -106,13 +106,19 @@ const PAYMENT_FIELDS = [F.cod, F.codFallback, F.prepaid, F.prepaidFallback, F.co
 const ROUTE_ORDER: RouteKey[] = ["form", "chat", "manual", "marketplace", "unknown"];
 /** An order number as shops write them. Anything else is not shown: provider text never rides into the report. */
 const REF = /^[0-9A-Za-z_#-]{1,32}$/;
-const CURRENCY = /^[A-Za-z0-9_]{1,16}$/;
+/** A currency code shown with its text: three letters A–Z, or one of the provider's known encodings. Anything else: "(unknown)". */
+const CURRENCY = /^(?:[A-Z]{3}|PHP100|VND100)$/;
 const NO_REF = "(no order number)";
 const MANILA_TIME = new Intl.DateTimeFormat("en-US", { timeZone: "Asia/Manila", month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
 
+/**
+ * An order number fit to keep: order-number characters only, and nothing the untrusted-text cleaner would remove (so a number
+ * shaped like a phone number, such as 09171234567 or +639171234567, is never stored).
+ */
+const refOk = (s: string) => REF.test(s) && untrustedText(s, 64) === s;
 const refText = (v: unknown): string | null => {
   const s = typeof v === "string" ? v : typeof v === "number" && Number.isSafeInteger(v) ? String(v) : null;
-  return s !== null && REF.test(s) ? s : null;
+  return s !== null && refOk(s) ? s : null;
 };
 const subjectOf = (r: DiagRow) => r.detail ?? r.list;
 const refOf = (r: DiagRow) => refText(subjectOf(r)?.displayRef) ?? refText(r.displayRef) ?? NO_REF;
@@ -171,11 +177,16 @@ function classOf(r: DiagRow): Classed {
   return (r.decision && classOfDecision(r.decision)) ?? classOfEvidence(n);
 }
 
-/** Whether a row's list and detail views are the same order: same id, number, placing time and currency code. */
+/**
+ * Whether a row's list and detail views are the same order: the same id, and no number, placing time or currency code that
+ * BOTH carry with different values. A value the list leaves out is not a disagreement (a sparse list is expected; it shows
+ * in `listFields`).
+ */
 function agrees(r: DiagRow): boolean {
   const a = r.list, b = r.detail;
   if (!a || !b) return false;
-  return a.externalId === b.externalId && a.displayRef === b.displayRef && (a.placedAt?.getTime() ?? null) === (b.placedAt?.getTime() ?? null) && a.currencyRaw === b.currencyRaw;
+  const same = <T>(x: T | null, y: T | null) => x === null || y === null || x === y;
+  return a.externalId === b.externalId && same(a.displayRef, b.displayRef) && same(a.placedAt?.getTime() ?? null, b.placedAt?.getTime() ?? null) && same(a.currencyRaw, b.currencyRaw);
 }
 
 /**
@@ -260,7 +271,7 @@ export function buildDiagnostic(rows: DiagRow[], adNames: Map<string, string>, o
     const stage: Stage = n.removed ? "removed" : stageOf(n.statusCode);
     bump(stages, stage);
     if (n.statusCode !== null && stageOf(n.statusCode) === "unknown") unknownCodes.add(n.statusCode);
-    bump(currencies, n.currencyRaw === null ? "(none)" : CURRENCY.test(n.currencyRaw) ? n.currencyRaw : "(other)");
+    bump(currencies, n.currencyRaw === null ? "(none)" : CURRENCY.test(n.currencyRaw) ? n.currencyRaw : "(unknown)");
     if (n.moneyState === "unknown_currency") unknownCurrency++;
     if (n.moneyState === "bad_amount") badAmount++;
     for (const h of n.statusHistory) {
@@ -407,13 +418,17 @@ export async function runDiagnose(
   o: { kind?: "auto" | "manual"; refs?: string[] } = {},
 ): Promise<{ runId: string; contractOk: boolean; skipped?: string }> {
   const kind = o.kind ?? "auto";
-  const refs = o.refs === undefined ? undefined : [...new Set(o.refs.map((r) => String(r).trim().replace(/^#/, "")).filter((r) => REF.test(r)))].slice(0, MAX_REFS);
-  const skipped = await withSystem(async (tx) => {
+  // no numbers at all (undefined or an empty list) is the normal sample
+  const refs = o.refs === undefined || o.refs.length === 0 ? undefined : [...new Set(o.refs.map((r) => String(r).trim().replace(/^#/, "")).filter(refOk))].slice(0, MAX_REFS);
+  // T10-R1: an automatic run needs an active shop; the owner's "Run again" also runs on a shop that needs attention, and
+  // revives it when its sample proves the contract. Never a paused or disconnected shop.
+  const runnable = kind === "manual" ? ["active", "needs_attention"] : ["active"];
+  const pre = await withSystem(async (tx) => {
     const conn = await loadConnection(tx, connectionId);
-    if (!conn || !(await attributionOn(tx, conn.brandId))) return "off";
-    return conn.status === "active" ? null : "not active";
+    if (!conn || !(await attributionOn(tx, conn.brandId))) return { skipped: "off" };
+    return runnable.includes(conn.status) ? { skipped: null, status: conn.status } : { skipped: "not active" };
   });
-  if (skipped) return { runId: "", contractOk: false, skipped };
+  if (pre.skipped !== null) return { runId: "", contractOk: false, skipped: pre.skipped };
 
   const { adapter, conn, keyStamp: stamp } = await posAdapterFor(connectionId);
   const ctx = await withSystem((tx) => loadConnectionCtx(tx, connectionId));
@@ -436,9 +451,12 @@ export async function runDiagnose(
       select order_external_id, display_ref from pos_orders where connection_id = ${connectionId} and display_ref = any(${refs})
       order by display_ref, order_external_id`);
     for (const ref of refs) {
+      // at most MAX_REFS rows, so at most MAX_REFS detail reads, even when one number names several orders
+      if (reads.length >= MAX_REFS) break;
       const hits = found.filter((f) => f.display_ref === ref);
       if (hits.length === 0) reads.push({ list: null, detail: null, decision: null, raw: null, externalId: null, displayRef: ref, notImported: true });
       for (const h of hits) {
+        if (reads.length >= MAX_REFS) break;
         const r = await readDetail(h.order_external_id, null);
         reads.push(r.raw ? r : { ...r, displayRef: ref, removed: true });
       }
@@ -460,17 +478,19 @@ export async function runDiagnose(
   }
   const c = contractOf(reads);
   const contractOk = proven && c.idIsKey && c.listDetailAgree;
+  // re-reading typed numbers proves no list contract: on a shop that needs attention it reports, and applies nothing
+  const apply = contractOk && (pre.status === "active" || !refs);
 
   // 2 to 5, and the run row, in one transaction, only while the key read with is still the connection's key
   const out = await withSystem(async (tx) => {
-    const [live] = await tx`select id from pos_connections where id = ${connectionId} and status not in ('disconnected', 'paused')
+    const [live] = await tx`select id from pos_connections where id = ${connectionId} and status = any(${runnable})
       and key_saved_at is not distinct from ${stamp}::text::timestamptz for update`;
     if (!live) return null;
     const externalIds = reads.map((r) => r.externalId).filter((x): x is string => x !== null);
     const [h] = await tx<{ n: number }[]>`select count(*)::int as n from pos_order_refresh
       where connection_id = ${connectionId} and reason = 'hint' and order_external_id = any(${externalIds})`;
     let clashes = 0;
-    if (contractOk) {
+    if (apply) {
       // 2. through the ledger, in id order (the lock order every page transaction uses)
       const order = reads.map((r, i) => ({ r, i })).filter(({ r }) => r.externalId !== null).sort((a, b) => (a.r.externalId! < b.r.externalId! ? -1 : a.r.externalId! > b.r.externalId! ? 1 : 0));
       for (const { r } of order) {
@@ -508,6 +528,9 @@ export async function runDiagnose(
     const ref: ConnRef = { id: ctx.id, brandId: ctx.brandId, tenantId: ctx.tenantId };
     if (!contractOk) await setConnectionStatus(tx, connectionId, "needs_attention", "ids_not_as_documented");
     else if (!refs) {
+      // T10-R1: the owner's run proved the contract on a shop that needed attention: it reads again
+      if (pre.status !== "active") await setConnectionStatus(tx, connectionId, "active", null);
+      // an empty sample counts as clean: the sync's own proof checks the contract on its first page that carries orders
       // a listed sample proves the id contract on 30 orders, as the sync's own proof does on a page
       if (reads.some((r) => r.list !== null))
         await tx`update pos_connections set contract = contract || ${tx.json({ listDetailAgree: true, idField: "id" } as never)} where id = ${connectionId}`;

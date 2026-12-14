@@ -6,13 +6,14 @@ import { setNow } from "./cycle-helpers";
 import { ADSET_A, ADSET_B, AD_A, AD_B, CAMPAIGN_1, SHOP_A, SHOP_B, enableAttribution, seedAd, seedPosConnection, seedSpend } from "./pos-helpers";
 import { fixtureOrders, order } from "./pos-fixtures";
 import type { DemoIds } from "@/demo/seed";
-import { SimShop, type SimFault } from "@/pos/sim";
+import { SimPosAdapter, SimShop, type SimFault } from "@/pos/sim";
 import { enqueuePosJob, reconcileSlot } from "@/pos/keys";
-import { markDirty } from "@/pos/ledger";
+import { applyOrderSnapshot, loadConnectionCtx, markDirty } from "@/pos/ledger";
+import { PosApiError, type RawOrder } from "@/pos/types";
 import { loadConnection } from "@/pos/connect";
 import { HANDLERS } from "@/jobs/handlers";
 import type { JobRow } from "@/jobs/queue";
-import { UNKNOWN_AD_LABEL, buildDiagnostic, inspectFile, runDiagnose, type DiagnosticReport } from "@/pos/diagnostic";
+import { MAX_REFS, UNKNOWN_AD_LABEL, buildDiagnostic, contractOf, inspectFile, runDiagnose, type DiagnosticReport } from "@/pos/diagnostic";
 
 /**
  * Task 10 of the sales attribution plan: the 30-order diagnostic. Connecting a shop reads its 30 most recent orders (one list
@@ -356,5 +357,132 @@ describe("sales attribution: the 30-order diagnostic", () => {
     expect((await calls(cid, DETAIL)) - before).toBe(1);
     expect((await runRow(r.runId)).report.classes.wrong_shop).toEqual({ count: 1, orders: ["80002"] });
     expect((await db()<{ n: number }[]>`select count(*)::int as n from pos_orders where connection_id = ${cid}`)[0].n).toBe(1);
+  });
+
+  describe("fix round 1", () => {
+    const shopWith = async (shopId: string, status: string) => (await seedPosConnection(brand, { shopId, accounts: [ACCT], watermarkAt: CUTOFF, status })).id;
+    const stored = async (cid: string) => (await db()<{ n: number }[]>`select count(*)::int as n from pos_orders where connection_id = ${cid}`)[0].n;
+    const allJobs = async (cid: string) => (await db()<{ n: number }[]>`select count(*)::int as n from jobs where payload->>'connectionId' = ${cid}`)[0].n;
+    const runs = async (cid: string) => (await db()<{ n: number }[]>`select count(*)::int as n from pos_diagnostic_runs where connection_id = ${cid}`)[0].n;
+
+    it("a list that leaves fields out still agrees with its detail; two values that differ do not", async () => {
+      const cid = await shop("900401");
+      for (let i = 1; i <= 3; i++)
+        await sys((tx) => SimShop.put(tx, cid, order({ id: `940100000000000${i}`, display_id: String(91000 + i), shop_id: "900401", ad_id: AD_A, link: LINK }),
+          { listOmits: ["order_currency", "inserted_at", "display_id"] }));
+      const r = await runDiagnose(cid, NOW);
+      expect(r.contractOk).toBe(true);
+      expect(await jobKeys(cid, "pos_backfill")).toEqual([`pos_backfill:${cid}:start`]);
+      expect((await runRow(r.runId)).report.contract).toMatchObject({ idIsKey: true, listDetailAgree: true });
+      expect(await stored(cid)).toBe(3);
+
+      // both sides carry a value and the values differ: not the same order
+      const ctxA = { shopId: SHOP_A, kindRules: [], refundField: "refunds", prepaidVerified: false };
+      const { normalizeOrder } = await import("@/pos/pancake/normalize");
+      const n = (raw: RawOrder) => normalizeOrder(raw, ctxA) as Exclude<ReturnType<typeof normalizeOrder>, { refused: unknown }>;
+      const list = n(order({ id: "9401000000000009", display_id: "91009" }));
+      for (const detail of [
+        n(order({ id: "9401000000000009", display_id: "91010" })),
+        n(order({ id: "9401000000000009", display_id: "91009", inserted_at: "2026-12-01T05:00:00" })),
+        n(order({ id: "9401000000000009", display_id: "91009", order_currency: "VND" })),
+      ])
+        expect(contractOf([{ list, detail, decision: null }])).toMatchObject({ listDetailAgree: false });
+      // a list row without the value agrees
+      const thin = n(order({ id: "9401000000000009" }));
+      expect(contractOf([{ list: thin, detail: list, decision: null }])).toEqual({ idIsKey: true, listDetailAgree: true });
+    });
+
+    it("T10-R1 Run again works on a shop that needs attention and revives it; the automatic run does not", async () => {
+      const cid = await shopWith("900402", "needs_attention");
+      await db()`update pos_connections set status_code = 'ids_not_as_documented' where id = ${cid}`;
+      await put(cid, order({ id: "9402000000000001", display_id: "92001", shop_id: "900402", ad_id: AD_A, link: LINK }));
+      expect(await runDiagnose(cid, NOW)).toEqual({ runId: "", contractOk: false, skipped: "not active" });
+      expect(await calls(cid)).toBe(0);
+
+      const r = await runDiagnose(cid, NOW, { kind: "manual" });
+      expect(r.contractOk).toBe(true);
+      const c = (await loadConnection(db(), cid))!;
+      expect([c.status, c.statusCode]).toEqual(["active", null]);
+      expect(await jobKeys(cid, "pos_backfill")).toEqual([`pos_backfill:${cid}:start`]);
+      expect(await jobKeys(cid, "pos_reconcile")).toEqual([`pos_reconcile:${cid}:${reconcileSlot(NOW).toISOString()}`]);
+      expect(await stored(cid)).toBe(1);
+
+      // still broken: it stays needs_attention and starts nothing
+      const bad = await shopWith("900403", "needs_attention");
+      await put(bad, order({ id: "9403000000000001", display_id: "93001", shop_id: "900403", link: LINK }));
+      await fault(bad, { type: "detail_404", orderId: "9403000000000001" });
+      expect((await runDiagnose(bad, NOW, { kind: "manual" })).contractOk).toBe(false);
+      expect((await loadConnection(db(), bad))!.status).toBe("needs_attention");
+      expect(await jobKeys(bad, "pos_backfill")).toEqual([]);
+
+      // never a paused or disconnected shop
+      for (const status of ["paused", "disconnected"]) {
+        const p = await shopWith(status === "paused" ? "900404" : "900405", status);
+        expect((await runDiagnose(p, NOW, { kind: "manual" })).skipped).toBe("not active");
+        expect(await calls(p)).toBe(0);
+      }
+    });
+
+    it("an empty list of order numbers runs the normal sample", async () => {
+      const cid = await shop("900406");
+      await put(cid, order({ id: "9406000000000001", display_id: "94001", shop_id: "900406", link: LINK }));
+      await put(cid, order({ id: "9406000000000002", display_id: "94002", shop_id: "900406", link: LINK }));
+      const r = await runDiagnose(cid, NOW, { kind: "manual", refs: [] });
+      expect(await calls(cid, LIST)).toBe(1);
+      expect([(await runRow(r.runId)).kind, (await runRow(r.runId)).sample_size]).toEqual(["manual", 2]);
+    });
+
+    it("re-reading order numbers never makes more than 30 detail reads, even when a number names many orders", async () => {
+      const cid = await shop("900407");
+      const raws = Array.from({ length: MAX_REFS + 5 }, (_, i) =>
+        order({ id: `94070000000000${String(i + 1).padStart(2, "0")}`, display_id: "95555", shop_id: "900407", link: LINK }));
+      for (const raw of raws) await put(cid, raw);
+      await sys(async (tx) => {
+        const c = (await loadConnectionCtx(tx, cid))!;
+        for (const raw of raws) await applyOrderSnapshot(tx, c, raw, "detail", NOW);
+      });
+      const r = await runDiagnose(cid, NOW, { kind: "manual", refs: ["95555", "95556"] });
+      expect(await calls(cid, DETAIL)).toBe(MAX_REFS);
+      expect((await runRow(r.runId)).sample_size).toBeLessThanOrEqual(MAX_REFS);
+    });
+
+    it("an order number shaped like a phone number, and a currency code that is not one, are never stored", async () => {
+      const cid = await shop("900408");
+      await put(cid, order({ id: "9408000000000001", display_id: "09171234567", shop_id: "900408", link: LINK }));
+      await put(cid, order({ id: "9408000000000002", display_id: "+639171234567", shop_id: "900408", link: LINK }));
+      await put(cid, order({ id: "9408000000000003", display_id: "96003", shop_id: "900408", order_currency: "MARKER_NOTE", link: LINK }));
+      const r = await runDiagnose(cid, NOW);
+      const report = (await runRow(r.runId)).report;
+      const text = JSON.stringify(report);
+      expect(text).not.toContain("9171234567");
+      expect(text).not.toContain("MARKER_");
+      expect(report.money.currencies).toEqual({ PHP: 2, "(unknown)": 1 });
+      expect(report.money.unknownCurrency).toBe(1);
+      // a typed order number shaped like a phone number is not kept either
+      const m = await runDiagnose(cid, NOW, { kind: "manual", refs: ["0917 123 4567", "96003"] });
+      expect(JSON.stringify((await runRow(m.runId)).report)).not.toMatch(/0917|4567/);
+    });
+
+    it("a provider failure in the middle of the sample writes nothing", async () => {
+      const cid = await shop("900409");
+      for (let i = 1; i <= 20; i++)
+        await put(cid, order({ id: `94090000000000${String(i).padStart(2, "0")}`, display_id: String(97000 + i), shop_id: "900409", link: LINK }));
+      const real = SimPosAdapter.prototype.getOrder;
+      let n = 0;
+      const spy = vi.spyOn(SimPosAdapter.prototype, "getOrder").mockImplementation(async function (this: SimPosAdapter, id: string) {
+        if (++n === 15) throw new PosApiError({ status: 500, endpoint: "GET /shops/{shop}/orders/{order}", kind: "server" });
+        return real.call(this, id);
+      });
+      try {
+        await expect(runDiagnose(cid, NOW)).rejects.toBeInstanceOf(PosApiError);
+      } finally {
+        spy.mockRestore();
+      }
+      expect(n).toBe(15);
+      expect(await runs(cid)).toBe(0);
+      expect(await stored(cid)).toBe(0);
+      expect(await allJobs(cid)).toBe(0);
+      expect((await db()<{ n: number }[]>`select count(*)::int as n from pos_routes where connection_id = ${cid}`)[0].n).toBe(0);
+    });
   });
 });
