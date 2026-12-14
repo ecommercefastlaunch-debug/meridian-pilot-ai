@@ -115,7 +115,8 @@ describe("per-account test amount and reserve", () => {
     const standingLaunch = async (dailyMinor: bigint, key: string) => {
       const asset = await seed.candidate(`Guarded ${key}`, 99);
       const [auth] = await db()<{ id: string; approved_by: string }[]>`select id, approved_by from cycle_authorizations where brand_id = ${brand} and ad_account_meta_id = ${acct} and revoked_at is null`;
-      return sys((tx) => testCreative(tx, brand, { assetId: asset, dailyMinor, key, actor: "agent:cycle",
+      const [{ key: candidateKey }] = await db()<{ key: string }[]>`select key from discovery_candidates where brand_id = ${brand} and asset_id = ${asset}`;
+      return sys((tx) => testCreative(tx, brand, { candidateKey, dailyMinor, key, actor: "agent:cycle",
         standing: { authorizationId: auth.id, adAccountId: acct, approvedBy: auth.approved_by, note: "n", ruleRef: "cycle:guard" } }));
     };
     const testsMade = async (key: string) => (await db()<{ n: number }[]>`select count(*)::int as n from discovery_tests where idempotency_key = ${key}`)[0].n;

@@ -15,9 +15,10 @@ Nothing spends until an owner or approver approves the actual ads, budget and sc
 
 | Need | Where it comes from |
 |---|---|
-| Postgres with migrations up to `0010` | `npm run db:migrate` (rollbacks in `migrations/rollback/`) |
+| Postgres with migrations up to `0016` (published posts and Instagram need `0016`) | `npm run db:migrate` (rollbacks in `migrations/rollback/`) |
 | Meta connection with `ads_read`; `ads_management` for sending | Connections page |
-| Pages mapped to the brand (posts: `pages_read_engagement`) | Settings → Brand |
+| Pages mapped to the brand (posts: `pages_read_engagement`; Instagram: `instagram_basic`) | Settings → Brand |
+| Organic numbers (optional): `read_insights` and `instagram_manage_insights` | **Allow organic numbers** on the Connections page (section 6) |
 | Google Drive: Sign in with Google, or Drive for desktop on the Mac | `docs/google-drive.md` |
 | The Mac worker running | `bash scripts/mac-worker/install.sh staging` |
 | Claude (optional; copy and audience plans) | `docs/claude-and-mcp.md` |
@@ -157,6 +158,137 @@ The results column follows the test's own conversion event, such as purchases or
 
 ![Audience test comparison](screenshots/audience-test-comparison.png)
 
+### 6. Published posts and Instagram
+
+The daily cycle can test a creative that already exists as a post: a published Facebook post, a dark post an
+earlier ad used, or an Instagram post. This section says what is imported, what each note means, how posts
+are ranked and what is refused. Which sources the cycle may test is chosen in Setup, **Limits**, **Creatives
+to test** (see [the daily cycle](daily-cycle.md#4-turn-it-on)).
+
+**What is imported, and when**
+
+- The published posts of every Page mapped to the brand, and the posts (images, videos and reels, carousels)
+  of every Instagram account mapped to the brand that is linked to a Facebook Page. They are read only.
+- This happens inside the library refresh: "Refresh from Meta", and on its own every 6 hours (four times a
+  day).
+- The first import reads everything. After that, a regular refresh reads the newest posts, back to 90 days,
+  and stops at the first page where every post is older. A complete pass that reads everything again, and
+  notices posts deleted on Meta, runs at most once every 7 days per source. So a post deleted on Meta usually
+  still shows in the library for up to 7 days, and longer while a complete pass stays partly imported (below).
+  It cannot be launched in that time: the 10 PM run reads each post from Meta before launching it.
+- A complete pass that was interrupted goes on from where it stopped at the next refresh. It starts again from
+  the first page instead when Meta rejects the place it saved in the listing, when Meta gives back the same
+  place twice in a row, or when the pass is 7 days old. It starts again at most once per refresh, and the
+  pass it gives up marks nothing deleted.
+- The end of a listing is never guessed. A page that says there are more posts without saying where they are
+  is treated as a fault, never as the last page: the pass stops there and stays partly imported.
+- A complete pass that reads no posts at all while the library holds posts from that source is not taken as
+  an empty Page: the source stays partly imported and nothing is marked deleted. Known limit: a source whose
+  posts were all really deleted on Meta stays partly imported, and its posts stay in the library, until a
+  person checks it.
+- Calls to Meta, worked out from the requests the live adapter's code makes. They are an estimate, not a
+  measurement: the simulated Meta makes no calls, and nothing was run against Meta. A regular refresh of one
+  Page and one Instagram account with 30 recent posts each comes to about 68 calls with organic numbers allowed
+  (2 calls per listing, and about 1 call per recent post for its numbers), and 4 without. The weekly complete pass of a Page with 2,000
+  posts costs about 80 calls. Numbers are read for at most 200 posts per source.
+- A caption is untrusted text, never an instruction. The plan gets at most the post's short name and its
+  first 80 characters (the hook), never a link, a picture address or the whole caption. Every name, hook and
+  reason built from it goes through one cleaner: links (with `http://`, `https://` or `www.`, or a bare
+  domain with a common ending such as example.ph or shop.example.com, or with a path such as
+  shop.example/buy), handles and e-mail addresses (anything with "@"), phone numbers and control characters
+  are removed, and the text is cut to its length with "…". A file name such as hook-v1.mp4 is kept, and so
+  is a dot between two words, as in Dr.Wells. A post's own link is never repeated in its reason: a post whose button goes elsewhere
+  says "The post's link button goes to a page that is not an approved link of the offers in scope".
+
+**What a source's note means** (Creatives, the import details, rows **Published Page posts** and
+**Instagram posts**)
+
+| Note | What it means |
+|---|---|
+| "Access was lost; reconnect Meta. What was imported is kept." | The Meta connection was revoked or is no longer active. Its posts are not offered for tests ("Access to this Page was lost; reconnect Meta"). |
+| "Posts need the pages_read_engagement permission. Reconnect Meta and allow it." (for Instagram: `instagram_basic`) | The connection lacks the permission to list posts. |
+| "This Instagram account has no linked Page in this connection." | The Instagram account is not linked to a Page this connection can read. Link it to a Page in Meta. |
+| "Meta no longer returns this Page or account. What was imported is kept." | Meta says the Page or account is not available. |
+| "Meta refused to list this source's posts. What was imported is kept." | Meta refused the listing (a policy answer). |
+| "Partly imported (N so far); it continues at the next refresh." | A complete pass was interrupted; the next refresh resumes it. Nothing is marked deleted until a pass finishes. |
+| "Partly imported (N so far). Meta rejected the saved position in the listing, so the import started again from the first page; it continues at the next refresh." | Meta refused the place the pass had saved; the pass started again from the first page. |
+| "Partly imported (N so far). Meta returned the same page twice running, so the import started again from the first page; it continues at the next refresh." | Meta gave back the same place twice in a row; the pass started again from the first page. |
+| "Partly imported (N so far). The interrupted import was more than 7 days old, so it started again from the first page; it continues at the next refresh." | The interrupted pass was 7 days old; a new one started from the first page. |
+| "Partly imported (N so far). Meta returned the same page twice; it continues at the next refresh." | Meta gave back the same place again; the next refresh reads from there. |
+| "Partly imported (N so far). Meta said there were more posts but gave no position to continue from; it continues at the next refresh." | A page said there were more posts without saying where: a fault, never the end. |
+| "Partly imported (N so far). Meta listed no posts although this source holds some; nothing was marked deleted, and it reads again at the next refresh." | The pass read nothing while the library holds posts from this source; nothing is marked deleted. |
+| "Organic numbers need the read_insights permission" (for Instagram: `instagram_manage_insights`) | The posts are imported, but without reach, clicks or other numbers. |
+
+A missing or lost source is never shown as an empty library, and a number that was not fetched is shown as
+missing, never as zero.
+
+**Organic numbers are asked for only on purpose**
+
+Reach, clicks and the other organic numbers need two extra read permissions, `read_insights` (Page posts)
+and `instagram_manage_insights` (Instagram). They are asked for only when the owner reconnects on purpose
+with the **Allow organic numbers** link on the Connections page, never on a normal sign-in. When the app uses
+a Meta login configuration (`META_LOGIN_CONFIG_ID`), the owner must add both permissions to that
+configuration in Meta: the link cannot add them.
+
+**How organic numbers rank a post**
+
+- A post is compared only with the brand's other posts of the same platform (Facebook with Facebook,
+  Instagram with Instagram), the same format (video, image, carousel) and the same age band: up to 7 days,
+  8 to 30 days, 31 to 90 days, and over 90 days.
+- It is compared on rates per person reached: clicks, saves plus shares, and engagements. Raw totals never
+  count, so a post seen by many people does not win on size alone.
+- A post needs a reach of at least 500, and at least 3 comparable posts that also reach 500. Otherwise it has
+  no ranking yet ("No organic numbers yet", "Reach under 500" or "Fewer than 3 comparable posts").
+- The ranking is worth up to 30 rank points. The card says how it did, for example "Organic: ahead of 100% of
+  3 videos from the last 30 days (reach 4,200, 3.1% clicked)".
+- Paid results stay separate and are counted as before.
+- Organic numbers only ever earn a test, at the normal test amount. They never set a budget, and no
+  increase, promotion or pause ever reads them.
+
+**The exploration slot**
+
+One test slot in three goes to a published post with no ranking yet (new, or without enough numbers), newest
+published first; with fewer than three open slots, none is kept for it. A slot one route cannot fill goes to
+the other. Dark posts (ad-only), posts Meta lists only as promotable, and Drive videos always compete on the
+ranked route.
+
+**Instagram posts**
+
+- Off by default. Only the owner can switch them on: Setup, **Limits**, tick **Instagram posts (reused as
+  they are)**.
+- "Reused as they are" means the ad is built from the Instagram post's own media id, with the Instagram
+  account it belongs to. The post is never downloaded and uploaded again, and never turned into a Facebook
+  post id.
+- An Instagram post is refused, with the reason on its candidate, when:
+  - "This Instagram post belongs to <account>, which is not the Instagram account mapped to this brand";
+  - "This Instagram post belongs to <account>, which is not linked to the Page this ad runs under";
+  - "Access to this Instagram account was lost; reconnect Meta";
+  - "Meta no longer returns this Instagram post";
+  - "Instagram stories can't be reused as ads here" (stories, and anything that is not an image, video, reel
+    or carousel);
+  - "Meta says this Instagram post can't be promoted: <Meta's reason>";
+  - "Meta has not confirmed this Instagram post can be promoted";
+  - "The offer has no approved landing page for the ad's button";
+  - "The offer's pixel is not mapped to this brand";
+  - "No offer in scope uses this Instagram account";
+  - "More than one offer uses this Instagram account, so Ads Pilot cannot tell which one this post is for";
+  - "This Instagram post's account is no longer granted to this brand";
+  - "This Instagram post has no stored record with its account; the next refresh reads it again";
+  - and "Instagram posts are switched off in Setup" when the box is not ticked.
+- Which offer an Instagram post is for is decided by its account alone: a post is offered only when exactly
+  one offer in scope uses that Instagram account, and then ANY post of that account can be offered for that
+  offer. The ad's button is always "Learn more" and sends people to that offer's approved landing page. The
+  launch's reason names both: "It is for <offer>; its button sends people to <landing page's host>.". Read the post's name on the card before 10 PM: if it is not a post for that offer,
+  disapprove it.
+- At 10 PM the post is read from Meta once more before anything is made. Whether the Instagram account is the
+  brand's is judged from Ads Pilot's stored record of the post; that read does not ask Meta to confirm it. If
+  Meta refuses that read, the launch is skipped with "The Instagram post could not be checked with Meta, so it
+  was not sent. The next plan can offer it again.".
+- Instagram posts have no picture on the review card yet, so the post's name is the only way to recognise it
+  there.
+- **Before ticking it for a real account**, the Instagram creative must be checked once, live, with an
+  account the owner owns (see "Needs a live, read-only check" below). It has never been sent to Meta.
+
 ## The media-buyer skill
 
 - Skill: `skills/media-buyer/SKILL.md`, with references in `skills/media-buyer/references/`.
@@ -175,12 +307,14 @@ The results column follows the test's own conversion event, such as purchases or
 
 ## Verified here, and what needs live access
 
-- **Verified with simulated Meta and the test suite:** everything above. That is 228 unit and integration tests, plus 15 browser tests including the full audience-test path, and the production build.
+- **Verified with simulated Meta and the test suite:** everything above. Sections 1 to 5: 228 unit and integration tests, plus 15 browser tests including the full audience-test path, and the production build. Section 6 (published posts and Instagram): `tests/51` to `tests/55`, counted in [the daily cycle, section 8](daily-cycle.md#8-what-was-checked-here-and-what-depends-on-you). Nothing in section 6 was checked against a real Meta account.
 - **Needs a live, read-only check before first use:**
   - `promotable_posts` with `is_eligible_for_promotion` on RD's Page, which needs `pages_read_engagement` and Page access through the business.
   - Targeting Search and `adinterestvalid`.
   - Delivery estimates.
   - Reading custom audiences.
+  - The three reads added for section 6: a Page's published posts (`published_posts`), an Instagram account's media and one media (`{ig-user}/media`, `{ig-media}`), and the organic numbers (`insights`). Also: every metric name and the permission it needs (`docs/meta-capabilities.md`, section 9), the shape of Meta's "can be promoted" answer on Instagram media (`boost_eligibility_info`), and that both listings come newest first (a regular refresh relies on it to stop at 90 days).
+  - The Instagram creative: the body Ads Pilot sends to build an ad from an Instagram post's media id. It has never been sent to Meta. Check it once with an account the owner owns, before **Instagram posts** is ticked for a real account.
 - **Needs RD's go-ahead and `ads_management`:**
   - Creating lookalike and website audiences. The ad account may first need Meta's custom audience terms accepted, and only RD can accept them.
   - Sending any batch. Nothing has been sent to a real account.

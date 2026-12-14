@@ -1,20 +1,25 @@
 import type { Db } from "@/lib/db";
+import { untrustedText } from "@/lib/untrusted";
 import { UserError } from "@/lib/errors";
 import { formatMoney } from "@/lib/money";
 import { effectivePolicy } from "@/domain/policy";
 import { cashCeiling } from "@/domain/budget";
 import { addDaysLocal, localDate } from "@/domain/slots";
 import { adsetWindow, type Window } from "@/autopilot/loop";
-import { accountSlots, judge, offeredCandidate, OPEN_STATES, rankedCandidates, testEvidence, type TestEvidence, type TestRow, type Verdict } from "@/autopilot/discovery";
+import { accountSlots, candidateVersion, exploreCandidates, hypothesisFor, judge, offeredCandidate, sourceOff, OPEN_STATES, parseStoredOrganic, rankedCandidates, testAudienceName, testEvidence, type Candidate, type TestEvidence, type TestRow, type Verdict } from "@/autopilot/discovery";
 import { CurrencyError, currentEconomics, thresholds, type Thresholds } from "@/autopilot/economics";
 import { recentDecisions } from "@/autopilot/decisions";
 import { getSettings, type AutopilotSettings } from "@/autopilot/settings";
 import { loadPromotedMediaBuyerSkill } from "@/audience/skill";
 import { activeAuthorization, type CycleAction, type CycleAuthorization } from "./authorization";
-import { allowedMoves, envelopes, type AllowedMove, type CandidateLine, type Hold, type MovesInput, type ScalingLine, type StopInput, type TestLine } from "./moves";
+import { allowedMoves, envelopes, exploreOrder, type AllowedMove, type CandidateLine, type Hold, type MovesInput, type NextUp, type ScalingLine, type StopInput, type TestLine } from "./moves";
 import { manilaDate } from "./clock";
+import { organicSummary, type OrganicStanding } from "@/autopilot/organic-rank";
+import { neutralAssetName, ownAssetName } from "@/library/names";
+import { BROAD, nextAudience, secondAudienceAllowed, taken, type AudienceOption } from "./audiences";
 import { EVENT_ACTION_TYPE } from "@/domain/measurement";
 import { baselineWindow, latestIncrease, readBudgetMinor } from "./increases";
+import { landingHost } from "@/reuse/instagram";
 
 /**
  * The noon evidence bundle for one ad account: what Duet reads before it picks moves, and what
@@ -91,9 +96,22 @@ export interface DecisionEvidence {
   /** Complete account-local days, ending yesterday. sinceChange starts the day after the last change (or on the start day). */
   windows: Array<{ level: "adset"; metaId: string; name: string; role: "scaling" | "test"; yesterday: MoneyWindow; last3: MoneyWindow; last7: MoneyWindow; sinceChange: MoneyWindow; lastChangeAt: string | null; matured: boolean }>;
   tests: Array<{ id: string; name: string; state: string; adsetMetaId: string | null; startedAt: string | null; pausedAt: string | null; dailyBudgetMinor: string; dailyBudget: string;
-    spendMinor: string; spend: string; purchases: number; maxSpend: string; maxDays: number; hypothesis: string; verdict: Verdict | null }>;
+    spendMinor: string; spend: string; purchases: number; maxSpend: string; maxDays: number; hypothesis: string; verdict: Verdict | null;
+    /** The audience the test runs to ("broad" or "<strategy>:<key>") and its funnel. */
+    audienceRef: string; funnel: "prospecting" | "retargeting" }>;
+  /**
+   * The shown tests' results per funnel, never added into one number: prospecting (new buyers) and retargeting (people who
+   * already engaged) are read apart. Spend as in `tests` (the larger of the recorded and the insight spend).
+   */
+  funnels: Record<"prospecting" | "retargeting", { tests: number; spendMinor: string; purchases: number }>;
   ledger: { allocationMinor: string; allocation: string; committedMinor: string; committed: string; testDailyMinor: string | null; openSlots: number; unassignedMinor: string; unassigned: string };
-  candidates: Array<{ assetId: string | null; postId: string | null; name: string; rank: number; why: string }>;
+  /**
+   * route: "ranked" or "explore" (the slot route); organic: a post's score, reach (null when not fetched) and one sentence,
+   * never a caption beyond its hook, a link or a Meta address; null for Drive.
+   */
+  candidates: Array<{ key: string; sourceType: "drive" | "post" | "instagram"; assetId: string | null; postId: string | null; name: string; rank: number; why: string; route: "ranked" | "explore"; organic: CandidateLine["organic"] }>;
+  /** Ranked candidates beyond today's open test slots (at most 5), for tomorrow's earliest slot. Information only: never a move. */
+  nextUp: NextUp[];
   priorLessons: Array<{ kind: string; when: string; outcome: string; lesson: string }>;
   skill: { version: string; guidance: string };
   allowedMoves: EvidenceMove[];
@@ -107,12 +125,35 @@ const DECIDED_SHOWN_DAYS = 7;
 
 const iso = (d: Date | null | undefined) => (d ? new Date(d).toISOString() : null);
 const big = (v: bigint | string | number | null | undefined) => (v === null || v === undefined ? null : BigInt(v));
+/** The planner's candidate lines: at most this many, of which up to EXPLORE_LINES are kept for the exploration route. */
+const EVIDENCE_LINES = 20;
+const EXPLORE_LINES = 7;
+
+/** Bounds text the server built itself (guidance, a hypothesis made of cleaned parts). */
 const clip = (t: string, n: number) => (t.length <= n ? t : `${t.slice(0, n - 1)}…`);
-/** Free text (names, hooks, lessons) is copy, not customer data; still, drop anything shaped like a handle, address or phone number. */
-const clean = (t: string) => t.replace(/\S*@\S*/g, "[removed]").replace(/\+?\d{2,4}[\s-]\d{3,4}[\s-]\d{3,4}/g, "[removed]").replace(/\s+/g, " ").trim();
+/** Free text (names, hooks, reasons, lessons) is untrusted: cleaned by the one cleaner (lib/untrusted.ts), then bounded. */
+/** One untrusted part of a server sentence, cleaned and bounded on its own; null when nothing is left. */
+const part = (t: string | null | undefined, max: number): string | null => untrustedText(t, max) || null;
+const clean = (t: string) => untrustedText(t, Number.MAX_SAFE_INTEGER);
 
 interface AdsetRow { meta_id: string; campaign_meta_id: string | null; name: string; status: string | null; daily_budget_minor: bigint | null; management: string; end_time: Date | null }
 interface ChangeRow { id: string; target_meta_id: string; action: string; executed_at: Date }
+
+/**
+ * A candidate's slot route and the organic line the planner may read: its score, its reach (null when not fetched, never 0)
+ * and one sentence built from numbers only, plus its publish time (the exploration route tries the newest first). The stored
+ * value is parsed defensively (parseStoredOrganic): any other shape is ranked with none, as are Drive creatives, dark posts
+ * and rows stored before organic standings. A second-audience line (a candidate already testing) is always ranked: the
+ * exploration route is for content not yet tried.
+ */
+export function organicLine(c: Pick<Candidate, "source" | "organic" | "status">): Pick<CandidateLine, "route" | "organic" | "publishedAt"> {
+  const o = c.source === "drive" ? null : parseStoredOrganic(c.organic);
+  if (!o) return { route: "ranked", organic: null, publishedAt: null };
+  const st = o.standing;
+  const standing: OrganicStanding = st.route === "ranked" ? { ...st, reach: BigInt(st.reach) } : st;
+  const route = c.status === "testing" ? "ranked" : st.route;
+  return { route, organic: { score: st.route === "ranked" ? st.score : null, reach: o.signal?.reach ?? null, summary: organicSummary(o.signal?.format ?? "other", standing) }, publishedAt: o.publishedAt ?? null };
+}
 
 /** The deterministic inputs for allowedMoves, plus what the bundle shows around them. */
 async function collect(tx: Db, brandId: string, adAccountId: string, now: Date) {
@@ -302,7 +343,8 @@ async function collect(tx: Db, brandId: string, adAccountId: string, now: Date) 
     shownTests.push({
       id: t.id, name, state: t.state, adsetMetaId: t.adset_meta_id, startedAt: iso(t.started_at), pausedAt: iso(t.paused_at), dailyBudgetMinor: String(t.daily_budget_minor),
       dailyBudget: formatMoney(BigInt(t.daily_budget_minor), t.currency), spendMinor: spent.toString(), spend: formatMoney(spent, t.currency), purchases: ev.purchases,
-      maxSpend: formatMoney(BigInt(t.max_spend_minor), t.currency), maxDays: t.max_days, hypothesis: clip(clean(t.hypothesis), LESSON_MAX), verdict,
+      maxSpend: formatMoney(BigInt(t.max_spend_minor), t.currency), maxDays: t.max_days, hypothesis: clip(t.hypothesis, LESSON_MAX), verdict, // built by hypothesisFor from cleaned parts (its landing host kept)
+      audienceRef: t.audience_ref ?? "broad", funnel: t.funnel === "retargeting" ? "retargeting" : "prospecting",
     });
     if (!open || (t.adset_meta_id && scalingIds.has(t.adset_meta_id))) continue;
     // its budget still counts as committed (accountSlots sums the tests themselves); it is only left out of the moves
@@ -313,7 +355,8 @@ async function collect(tx: Db, brandId: string, adAccountId: string, now: Date) 
       ? await baselineFor(t.adset_meta_id, testChange ? localDate(tz, testChange.executed_at) : localDate(tz, t.started_at))
       : null;
     testLines.push({
-      testId: t.id, adsetMetaId: t.adset_meta_id, campaignMetaId: t.campaign_meta_id, name, state: t.state, startedAt: t.started_at ? new Date(t.started_at) : null,
+      testId: t.id, adsetMetaId: t.adset_meta_id, campaignMetaId: t.campaign_meta_id, name, state: t.state,
+      audienceName: t.audience_ref && t.audience_ref !== "broad" ? untrustedText(await testAudienceName(tx, t), 60) || null : null, startedAt: t.started_at ? new Date(t.started_at) : null,
       pausedAt: t.paused_at ? new Date(t.paused_at) : null, spendMinor: BigInt(t.spend_minor), dailyBudgetMinor: BigInt(t.daily_budget_minor), maxSpendMinor: BigInt(t.max_spend_minor),
       maxDays: t.max_days, evidence: ev, verdict, thresholds: await thFor(t.offer_id ?? null),
       adsetStatus: mirror?.status ?? null, endTime: mirror?.end_time ? new Date(mirror.end_time) : null, baseline,
@@ -326,13 +369,70 @@ async function collect(tx: Db, brandId: string, adAccountId: string, now: Date) 
   }
 
   // ---------------------------------------------------------------- candidates (best first; ties broken by key so the order never depends on the database)
-  const ranked = (await rankedCandidates(tx, brandId, 200)).filter(offeredCandidate)
-    .sort((a, b) => b.rank - a.rank || a.key.localeCompare(b.key)).slice(0, 20);
-  const assetNames = new Map((await tx<{ id: string; name: string }[]>`
-    select id, name from library_assets where id = any(${ranked.map((c) => c.asset_id).filter((x): x is string => !!x)})`).map((r) => [r.id, r.name]));
+  // only a candidate whose source is usable now has a version, and only such a candidate is offered (decision 2). Each line is one
+  // (candidate, audience) pair (decisions 13 and 14): an eligible candidate with the broad audience unless that pair is already
+  // tested or planned; a candidate testing to the broad audience in this account, with its one extra approved audience not taken,
+  // only when the account's authorization includes "test_audience" (the owner's opt-in; off by default: broad only, as before)
+  type Ranked = Candidate & { version: string; ref: string; audience: AudienceOption };
+  const ranked: Ranked[] = [];
+  // the exploration route's own candidates are read apart (newest first), so a large Page's ranked posts never push them out
+  // of the 200 read
+  const sources = (await getSettings(tx, brandId)).creativeSources;
+  const offeredNow = [...new Map([...(await rankedCandidates(tx, brandId, 200)), ...(await exploreCandidates(tx, brandId, 200))].map((c) => [c.id, c])).values()].filter(offeredCandidate)
+    // a source is offered only while the owner has it switched on (a row stored while it was on is never offered after)
+    .filter((c) => !sourceOff(c.source, sources));
+  const testingNow = (!secondAudienceAllowed(auth) ? [] : await tx<Candidate[]>`select id, key, source, asset_id, video_id, variant_id, post_id, offer_id, hook, rank::float as rank, reasons, status, blocked_reason, organic
+    from discovery_candidates c where brand_id = ${brandId} and status = 'testing'
+      and exists (select 1 from discovery_tests t where t.candidate_id = c.id and t.ad_account_meta_id = ${adAccountId} and t.audience_ref = 'broad' and t.state = any(${[...OPEN_STATES]}))`)
+    .filter((c) => !sourceOff(c.source, sources));
+  // the cut is made per slot route: up to EVIDENCE_LINES ranked-route lines by rank, and apart from them up to EXPLORE_LINES
+  // exploration-route lines, newest first. The list keeps the exploration lines and fills the rest of EVIDENCE_LINES with
+  // ranked lines (and more exploration lines when too few ranked ones exist), so popularity never pushes every new or
+  // low-reach post out of the evidence: the exploration slots can be filled whenever exploration candidates exist.
+  const byRank = (a: Candidate, b: Candidate) => b.rank - a.rank || a.key.localeCompare(b.key);
+  const all = [...offeredNow, ...testingNow].map((c) => ({ c, line: organicLine(c) }));
+  const lines = async (list: typeof all, max: number): Promise<Ranked[]> => {
+    const out: Ranked[] = [];
+    for (const { c } of list) {
+      if (out.length >= max) break;
+      const audience = c.status === "testing" ? await nextAudience(tx, brandId, adAccountId, c, OPEN_STATES, { today: manilaDate(now) }) : (await taken(tx, brandId, c, BROAD.ref, { today: manilaDate(now) })) ? null : BROAD;
+      if (!audience) continue;
+      const ref = c.source === "drive" ? c.video_id ?? c.asset_id : c.post_id;
+      const version = ref ? await candidateVersion(tx, brandId, c) : null;
+      if (ref && version) out.push({ ...c, version, ref, audience });
+    }
+    return out;
+  };
+  const rankedLines = await lines(all.filter((x) => x.line.route === "ranked").sort((a, b) => byRank(a.c, b.c)), EVIDENCE_LINES);
+  const exploreLines = await lines(all.filter((x) => x.line.route === "explore").sort((a, b) => exploreOrder({ publishedAt: a.line.publishedAt, key: a.c.key }, { publishedAt: b.line.publishedAt, key: b.c.key })), EVIDENCE_LINES);
+  const exploreTake = Math.min(exploreLines.length, Math.max(EXPLORE_LINES, EVIDENCE_LINES - rankedLines.length));
+  ranked.push(...[...exploreLines.slice(0, exploreTake), ...rankedLines.slice(0, EVIDENCE_LINES - exploreTake)].sort(byRank));
+  // a stored fallback name carrying Meta's id ("Video <id>", library/sync.ts) is never shown: the hook, else a neutral name
+  const assetRows = new Map((await tx<{ id: string; name: string | null; kind: string; at: Date | null }[]>`
+    select id, name, kind, coalesce(meta_created_at, created_at) as at from library_assets where id = any(${ranked.map((c) => c.asset_id).filter((x): x is string => !!x)})`).map((r) => [r.id, r]));
+  const assetNames = new Map([...assetRows].flatMap(([id, r]) => { const n = ownAssetName(r.name); return n ? [[id, n] as const] : []; }));
+  const neutral = (c: Candidate) => { const r = c.asset_id ? assetRows.get(c.asset_id) : undefined; return neutralAssetName(r?.kind ?? (c.source === "drive" ? null : c.source), r?.at ?? null); };
+  const offerRows = await tx<{ id: string; name: string; approved_urls: string[] }[]>`
+    select id, name, approved_urls from offers where brand_id = ${brandId} and id = any(${[...new Set(ranked.map((c) => c.offer_id).filter((x): x is string => !!x))]})`;
+  const offerNames = new Map(offerRows.map((r) => [r.id, r.name]));
+  // an Instagram post's button goes to its offer's first approved landing page (createTest): its host is named with the offer
+  const hosts = new Map(offerRows.map((r) => [r.id, landingHost(r.approved_urls[0])]));
   const candidates: CandidateLine[] = ranked.map((c, k) => ({
-    assetId: c.source === "drive" ? c.asset_id : null, postId: c.source === "post" ? c.post_id : null,
-    name: clip(clean((c.asset_id && assetNames.get(c.asset_id)) || c.hook || c.key), 120), rank: k + 1, why: clip(clean((c.reasons ?? []).join("; ")), LESSON_MAX),
+    key: c.key, sourceType: c.source, sourceRef: c.ref, assetVersion: c.version, offerId: c.offer_id,
+    assetId: c.source === "drive" ? c.asset_id : null, postId: c.source !== "drive" ? c.post_id : null,
+    // cleaned first, then the fallback: a name made only of what the cleaner removes (a link, a handle) is never shown empty
+    name: clip(clean((c.asset_id && assetNames.get(c.asset_id)) || "") || clean(c.hook ?? "") || clean(neutral(c)), 120), rank: k + 1, why: clip(clean((c.reasons ?? []).join("; ")), LESSON_MAX),
+    // the server's own sentence from the candidate's fields (createTest stores the same on the test), never the model's. It names
+    // the creative as its card does (the asset's name, else its hook), never by an internal id; each untrusted part is cleaned
+    // and bounded on its own, so the sanitizer never reads across the words the server writes around them
+    hypothesis: clip(hypothesisFor({
+      source: c.source, name: part(c.asset_id ? assetNames.get(c.asset_id) : null, 80) ?? part(c.hook, 80), hook: part(c.hook, 120),
+      offerName: part(c.offer_id ? offerNames.get(c.offer_id) ?? null : null, 80) ?? "the offer", audienceName: part(c.audience.name, 80) ?? "a broad audience",
+      landingHost: c.source === "instagram" && c.offer_id ? hosts.get(c.offer_id) ?? null : null,
+    }), LESSON_MAX),
+    destination: c.source === "instagram" && c.offer_id && hosts.get(c.offer_id) ? { offerName: part(offerNames.get(c.offer_id) ?? null, 80) ?? "the offer", host: hosts.get(c.offer_id)! } : null,
+    audienceRef: c.audience.ref, audienceName: c.audience.name, funnel: c.audience.funnel,
+    ...organicLine(c),
   }));
 
   // ---------------------------------------------------------------- authority
@@ -357,7 +457,11 @@ async function collect(tx: Db, brandId: string, adAccountId: string, now: Date) 
     currency, authorized, dailyBudgetMinor: auth?.daily_budget_minor != null ? BigInt(auth.daily_budget_minor) : 0n, reserveMinor: big(auth?.reserve_minor), testDailyMinor: big(auth?.test_daily_minor),
     scaling, tests: testLines, candidates: testsStopped ? [] : candidates, committedTestMinor: slots.committedMinor,
     otherScalingCommittedMinor: otherScaling, scalingExposureUnknown: exposureUnknown, scaleStepPct: s.scaleStepPct,
+    // the brand's per-change limits, as the 10 PM run enforces them (budgetHeadroom): no step is offered above them
+    maxIncreasePctBp: policy.brand?.max_increase_pct_bp ?? null, maxIncreaseMinor: big(policy.brand?.max_increase_minor),
     scaleCooldownHours: s.scaleCooldownHours, allowReverse: s.allowReverse, minPurchases: s.minPurchases, now, stop, cash, testMaxDays: s.testMaxDays,
+    // the brand's most per test, as createTest applies it: only when its settings are in this account's currency
+    conversionLagHours: s.conversionLagHours, testMaxSpendCapMinor: s.currency === currency ? s.testMaxSpendMinor : null,
     authorizationExpiresAt: auth?.expires_at ? new Date(auth.expires_at) : null,
   };
   return { acct: { id: adAccountId, name: acct.name, currency, timezone: tz }, s, auth, th, offerId, input, slots, holds, windows, shownTests, candidates, fmt };
@@ -472,16 +576,30 @@ export async function decisionEvidence(tx: Db, brandId: string, adAccountId: str
     settings: settingsOut(s, input, fmt),
     windows: c.windows,
     tests: c.shownTests,
+    funnels: funnelsOf(c.shownTests),
     ledger: {
       allocationMinor: allocation.toString(), allocation: fmt(allocation), committedMinor: input.committedTestMinor.toString(), committed: fmt(input.committedTestMinor),
       testDailyMinor: testDaily?.toString() ?? null, openSlots: open, unassignedMinor: unassigned.toString(), unassigned: fmt(unassigned),
     },
-    candidates: c.candidates.map((x) => ({ assetId: x.assetId, postId: x.postId, name: x.name, rank: x.rank, why: x.why })),
+    candidates: c.candidates.map((x) => ({ key: x.key, sourceType: x.sourceType, assetId: x.assetId, postId: x.postId, name: x.name, rank: x.rank, why: x.why, route: x.route, organic: x.organic })),
+    nextUp: r.nextUp,
     priorLessons,
     skill: { version: skill.version, guidance: clip(body, GUIDANCE_MAX) },
     allowedMoves: r.moves.map((m) => ({ ...m, spendImpactMinor: m.spendImpactMinor.toString(), spendImpact: fmt(m.spendImpactMinor) })),
     holds: [...c.holds, ...r.holds],
   };
+}
+
+/** Each funnel's shown tests, spend and purchases, summed apart (never one number for both). */
+function funnelsOf(tests: DecisionEvidence["tests"]): DecisionEvidence["funnels"] {
+  const out: DecisionEvidence["funnels"] = { prospecting: { tests: 0, spendMinor: "0", purchases: 0 }, retargeting: { tests: 0, spendMinor: "0", purchases: 0 } };
+  for (const t of tests) {
+    const f = out[t.funnel];
+    f.tests += 1;
+    f.spendMinor = (BigInt(f.spendMinor) + BigInt(t.spendMinor)).toString();
+    f.purchases += t.purchases;
+  }
+  return out;
 }
 
 function authorizationOut(a: CycleAuthorization): NonNullable<DecisionEvidence["authorization"]> {

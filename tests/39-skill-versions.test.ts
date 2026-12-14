@@ -7,7 +7,8 @@ import { decisionEvidence } from "@/cycle/evidence";
 import { loadMediaBuyerSkill, loadPromotedMediaBuyerSkill } from "@/audience/skill";
 import { CLAUDE_CLI_FLAGS, setClaudeCliExec } from "@/agents/runtime/claude-cli";
 import { proposeFromLessons } from "@/skills/propose";
-import { gateCheck, promote, promotedSkill, proposeSkill, rollback, seedSkillFromRepo, SYSTEM_GATE } from "@/skills/versions";
+import { gateCheck, loadDecisionScenarios, promote, promotedSkill, proposeSkill, rollback, seedSkillFromRepo, SYSTEM_GATE } from "@/skills/versions";
+import { allowedMoves } from "@/cycle/moves";
 
 /** Versioned media-buyer skills and the promotion gate. Demo data only; no model, no Meta. */
 const REF = "references/reporting.md";
@@ -118,6 +119,12 @@ describe("skill versions and the promotion gate", () => {
     expect(a.sha256).toBe(loadMediaBuyerSkill().sha256);
     const parent = await sys((tx) => promotedSkill(tx, SKILL));
     expect(gateCheck(parent, { ...parent.files, [REF]: `${parent.files[REF]}\nKeep it plain.\n` })).toEqual({ auto: true, reasons: [] });
+    // the launch scenario's real output, not allowedMoves compared with itself: five approved creatives and room for three
+    // tests give three launch moves and the other two as next-up lines
+    const launch = loadDecisionScenarios().find((x) => x.name === "launch-test: five approved creatives, room for three tests")!;
+    const r = allowedMoves(launch.input);
+    expect(r.moves.map((m) => m.kind)).toEqual(["launch_test", "launch_test", "launch_test"]);
+    expect(r.nextUp.map((n) => n.name)).toEqual(["Creative 4", "Creative 5"]);
   });
 
   it("--propose-skill: lessons go in as untrusted data, only references/*.md come back, nothing is written to the repo", async () => {

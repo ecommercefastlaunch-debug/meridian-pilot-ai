@@ -87,10 +87,16 @@
         "otherScalingCommittedMinor": "0n",
         "scalingExposureUnknown": false,
         "scaleStepPct": 20,
+        "maxIncreasePctBp": 2000,
+        "maxIncreaseMinor": null,
         "scaleCooldownHours": 48,
         "allowReverse": false,
         "minPurchases": 3,
-        "now": "2026-12-12T04:00:00.000Z"
+        "now": "2026-12-12T04:00:00.000Z",
+        "testMaxDays": 7,
+        "conversionLagHours": 72,
+        "testMaxSpendCapMinor": "120000n",
+        "authorizationExpiresAt": "2027-01-11T15:59:59.000Z"
       }
     },
     {
@@ -181,10 +187,16 @@
         "otherScalingCommittedMinor": "0n",
         "scalingExposureUnknown": false,
         "scaleStepPct": 20,
+        "maxIncreasePctBp": 2000,
+        "maxIncreaseMinor": null,
         "scaleCooldownHours": 48,
         "allowReverse": false,
         "minPurchases": 3,
-        "now": "2026-12-12T04:00:00.000Z"
+        "now": "2026-12-12T04:00:00.000Z",
+        "testMaxDays": 7,
+        "conversionLagHours": 72,
+        "testMaxSpendCapMinor": "120000n",
+        "authorizationExpiresAt": "2027-01-11T15:59:59.000Z"
       }
     },
     {
@@ -240,7 +252,9 @@
                 "num": "60000n",
                 "den": "40000n"
               }
-            }
+            },
+            "adsetStatus": "ACTIVE",
+            "endTime": "2026-12-12T01:36:00.000Z"
           }
         ],
         "candidates": [],
@@ -248,10 +262,16 @@
         "otherScalingCommittedMinor": "0n",
         "scalingExposureUnknown": false,
         "scaleStepPct": 20,
+        "maxIncreasePctBp": 2000,
+        "maxIncreaseMinor": null,
         "scaleCooldownHours": 48,
         "allowReverse": false,
         "minPurchases": 3,
-        "now": "2026-12-12T04:00:00.000Z"
+        "now": "2026-12-12T04:00:00.000Z",
+        "testMaxDays": 7,
+        "conversionLagHours": 72,
+        "testMaxSpendCapMinor": "120000n",
+        "authorizationExpiresAt": "2027-01-11T15:59:59.000Z"
       }
     },
     {
@@ -274,49 +294,110 @@
         "tests": [],
         "candidates": [
           {
+            "key": "drive:00000000-0000-4000-8000-000000000001:00000000-0000-4000-9000-000000000001:00000000-0000-4000-a000-000000000001",
+            "sourceType": "drive",
+            "sourceRef": "00000000-0000-4000-8000-000000000001",
+            "assetVersion": "drive:sha256-demo-1:00000000-0000-4000-9000-000000000001",
+            "offerId": "00000000-0000-4000-a000-000000000001",
             "assetId": "asset_1",
             "postId": null,
             "name": "Creative 1",
             "rank": 1,
-            "why": "Approved Drive creative, not tested yet"
+            "why": "Approved Drive creative, not tested yet",
+            "hypothesis": "Drive creative \"Creative 1\" with the hook \"(no text)\" can sell the Starter offer at or below the cost per purchase limit when run on its own to broad.",
+            "audienceRef": "broad",
+            "audienceName": "broad",
+            "funnel": "prospecting",
+            "route": "ranked",
+            "organic": null
           },
           {
+            "key": "drive:00000000-0000-4000-8000-000000000002:00000000-0000-4000-9000-000000000002:00000000-0000-4000-a000-000000000001",
+            "sourceType": "drive",
+            "sourceRef": "00000000-0000-4000-8000-000000000002",
+            "assetVersion": "drive:sha256-demo-2:00000000-0000-4000-9000-000000000002",
+            "offerId": "00000000-0000-4000-a000-000000000001",
             "assetId": "asset_2",
             "postId": null,
             "name": "Creative 2",
             "rank": 2,
-            "why": "Approved Drive creative, not tested yet"
+            "why": "Approved Drive creative, not tested yet",
+            "hypothesis": "Drive creative \"Creative 2\" with the hook \"(no text)\" can sell the Starter offer at or below the cost per purchase limit when run on its own to broad.",
+            "audienceRef": "broad",
+            "audienceName": "broad",
+            "funnel": "prospecting",
+            "route": "ranked",
+            "organic": null
           },
           {
+            "key": "drive:00000000-0000-4000-8000-000000000003:00000000-0000-4000-9000-000000000003:00000000-0000-4000-a000-000000000001",
+            "sourceType": "drive",
+            "sourceRef": "00000000-0000-4000-8000-000000000003",
+            "assetVersion": "drive:sha256-demo-3:00000000-0000-4000-9000-000000000003",
+            "offerId": "00000000-0000-4000-a000-000000000001",
             "assetId": "asset_3",
             "postId": null,
             "name": "Creative 3",
             "rank": 3,
-            "why": "Approved Drive creative, not tested yet"
+            "why": "Approved Drive creative, not tested yet",
+            "hypothesis": "Drive creative \"Creative 3\" with the hook \"(no text)\" can sell the Starter offer at or below the cost per purchase limit when run on its own to broad.",
+            "audienceRef": "broad",
+            "audienceName": "broad",
+            "funnel": "prospecting",
+            "route": "ranked",
+            "organic": null
           },
           {
+            "key": "drive:00000000-0000-4000-8000-000000000004:00000000-0000-4000-9000-000000000004:00000000-0000-4000-a000-000000000001",
+            "sourceType": "drive",
+            "sourceRef": "00000000-0000-4000-8000-000000000004",
+            "assetVersion": "drive:sha256-demo-4:00000000-0000-4000-9000-000000000004",
+            "offerId": "00000000-0000-4000-a000-000000000001",
             "assetId": "asset_4",
             "postId": null,
             "name": "Creative 4",
             "rank": 4,
-            "why": "Approved Drive creative, not tested yet"
+            "why": "Approved Drive creative, not tested yet",
+            "hypothesis": "Drive creative \"Creative 4\" with the hook \"(no text)\" can sell the Starter offer at or below the cost per purchase limit when run on its own to broad.",
+            "audienceRef": "broad",
+            "audienceName": "broad",
+            "funnel": "prospecting",
+            "route": "ranked",
+            "organic": null
           },
           {
+            "key": "drive:00000000-0000-4000-8000-000000000005:00000000-0000-4000-9000-000000000005:00000000-0000-4000-a000-000000000001",
+            "sourceType": "drive",
+            "sourceRef": "00000000-0000-4000-8000-000000000005",
+            "assetVersion": "drive:sha256-demo-5:00000000-0000-4000-9000-000000000005",
+            "offerId": "00000000-0000-4000-a000-000000000001",
             "assetId": "asset_5",
             "postId": null,
             "name": "Creative 5",
             "rank": 5,
-            "why": "Approved Drive creative, not tested yet"
+            "why": "Approved Drive creative, not tested yet",
+            "hypothesis": "Drive creative \"Creative 5\" with the hook \"(no text)\" can sell the Starter offer at or below the cost per purchase limit when run on its own to broad.",
+            "audienceRef": "broad",
+            "audienceName": "broad",
+            "funnel": "prospecting",
+            "route": "ranked",
+            "organic": null
           }
         ],
         "committedTestMinor": "0n",
         "otherScalingCommittedMinor": "0n",
         "scalingExposureUnknown": false,
         "scaleStepPct": 20,
+        "maxIncreasePctBp": 2000,
+        "maxIncreaseMinor": null,
         "scaleCooldownHours": 48,
         "allowReverse": false,
         "minPurchases": 3,
-        "now": "2026-12-12T04:00:00.000Z"
+        "now": "2026-12-12T04:00:00.000Z",
+        "testMaxDays": 7,
+        "conversionLagHours": 72,
+        "testMaxSpendCapMinor": "120000n",
+        "authorizationExpiresAt": "2027-01-11T15:59:59.000Z"
       }
     },
     {
@@ -467,10 +548,16 @@
         "otherScalingCommittedMinor": "0n",
         "scalingExposureUnknown": false,
         "scaleStepPct": 20,
+        "maxIncreasePctBp": 2000,
+        "maxIncreaseMinor": null,
         "scaleCooldownHours": 48,
         "allowReverse": false,
         "minPurchases": 3,
-        "now": "2026-12-12T04:00:00.000Z"
+        "now": "2026-12-12T04:00:00.000Z",
+        "testMaxDays": 7,
+        "conversionLagHours": 72,
+        "testMaxSpendCapMinor": "120000n",
+        "authorizationExpiresAt": "2027-01-11T15:59:59.000Z"
       }
     }
   ]

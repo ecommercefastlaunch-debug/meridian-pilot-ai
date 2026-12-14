@@ -1,12 +1,13 @@
 "use server";
 
+import { MIN_TEST_DAYS } from "@/cycle/calendar";
 import { withSystem } from "@/lib/db";
 import { UserError } from "@/lib/errors";
 import { parseDecimalToMinor } from "@/lib/money";
 import { appNow } from "@/lib/clock";
 import { field, runAction } from "@/server/action-runner";
 import { saveEconomics } from "@/autopilot/economics";
-import { liftTestSuppression, saveSettings, SettingsError, stopManagedDelivery, suppressTests, type SettingsPatch } from "@/autopilot/settings";
+import { liftTestSuppression, LIMITS_SAVED, saveSettings, SettingsError, stopManagedDelivery, suppressTests, type SettingsPatch } from "@/autopilot/settings";
 import { DiscoveryError } from "@/autopilot/discovery";
 import { linkNotion, unlinkNotion } from "@/autopilot/notion-sync";
 import { addStudyLinks, describeAdd, retryStudy } from "@/study/study";
@@ -37,6 +38,7 @@ function money(fd: FormData, k: string, currency: string, label: string, require
   return v;
 }
 
+
 function int(fd: FormData, k: string, label: string, min: number, max: number): number {
   const v = Number(field(fd, k));
   if (!Number.isInteger(v) || v < min || v > max) throw new UserError(`${label} must be a whole number from ${min} to ${max}`);
@@ -55,13 +57,13 @@ export async function saveAutopilotSettingsAction(fd: FormData) {
     // reads nor clears the brand columns (the retired loop's tests still read them)
     const patch: SettingsPatch = {
       accountIds: list(fd, "accountIds"), offerIds: list(fd, "offerIds"), creativeSources: list(fd, "creativeSources"), currency, markets,
-      testMaxSpendMinor: money(fd, "testMaxSpend", currency, "Most one test may spend"), testMaxDays: int(fd, "testMaxDays", "Days per test", 2, 30),
+      testMaxSpendMinor: money(fd, "testMaxSpend", currency, "Most one test may spend"), testMaxDays: int(fd, "testMaxDays", "Days per test", MIN_TEST_DAYS, 30),
       minPurchases: int(fd, "minPurchases", "Purchases needed to scale", 1, 50), conversionLagHours: int(fd, "lagHours", "Hours to wait for late purchases", 0, 168),
       scaleStepPct: int(fd, "scaleStep", "Increase per step", 5, 50), scaleCooldownHours: int(fd, "cooldown", "Hours between increases", 24, 168),
       allowReverse: field(fd, "allowReverse") === "on", // stop_at is no longer set here: the authorization's last day ends the 10 PM run
     };
     await withSystem((tx) => wrap(() => saveSettings(tx, brandId, patch, `user:${u.id}`)));
-    return "Limits saved. The next noon plan uses them. Tonight's plan keeps the amounts it was made with; disapprove anything you no longer want.";
+    return LIMITS_SAVED;
   });
 }
 

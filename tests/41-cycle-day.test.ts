@@ -426,7 +426,7 @@ describe("a Manila day", () => {
     expect(m.writes).toEqual([]);
   });
 
-  it("the midnight boundary: a 23:50 cutoff runs on today's account day, a 00:10 refresh on tomorrow's", async () => {
+  it("the midnight boundary: a 23:50 cutoff runs on today's account day, a 00:10 refresh on tomorrow's; the late launch is skipped, not moved", async () => {
     const m = countMeta();
     let launch = "";
     await noonPlan((e) => [PAUSE_TEST, PAUSE_LOSER, RAISE_READY, (launch = launchMoveOf(e))]);
@@ -439,8 +439,8 @@ describe("a Manila day", () => {
     await routine("23:50", "run_cutoff");
     const [plan] = await plans();
     expect(plan.status).toBe("done");
-    expect(plan.actions.map((a) => a.execStatus)).toEqual(["executed", "executed", "executed", "executed"]);
-    expectOneWriteEach(m.writes, plan.actions);
+    expect(plan.actions.map((a) => a.execStatus)).toEqual(["executed", "executed", "executed", "skipped"]);
+    expectOneWriteEach(m.writes, plan.actions.filter((a) => a.execStatus === "executed"));
     // the increase the 23:50 cutoff ran: reserved on the account day the cutoff ran in, executed at the cycle's clock
     const increase = byMove(plan.actions, RAISE_READY);
     const [reservation] = await db()<{ account_date: string }[]>`select account_date::text from budget_reservations where proposal_id = ${increase.proposalId}`;
@@ -449,13 +449,9 @@ describe("a Manila day", () => {
     expect(Math.abs(proposal.executed_at.getTime() - at(D, "23:50").getTime())).toBeLessThan(5 * 60_000);
     const [cutRun] = await db()<{ slot: Date; status: string }[]>`select slot, status from cycle_runs where brand_id = ${brand} and routine = 'cutoff'`;
     expect(cutRun).toEqual({ slot: at(D, "22:00"), status: "done" });
-    // the test starts 30 minutes later, 00:20 Manila on the 2nd (still the 1st in UTC): its money is reserved on the
-    // account-local date, the 2nd
-    const r = byMove(plan.actions, launch).receipt as { start: string; proposal_id: string };
-    expect(new Date(r.start) >= at(NEXT, "00:20") && new Date(r.start) < at(NEXT, "00:22")).toBe(true);
-    expect(r.start.slice(0, 10)).toBe(D);
-    const [res] = await db()<{ account_date: string }[]>`select account_date::text from budget_reservations where proposal_id = ${r.proposal_id}`;
-    expect(res.account_date).toBe(NEXT);
+    // the test's reviewed start (10:30 PM) passed before it could be sent: it is skipped, never moved past midnight
+    expect(byMove(plan.actions, launch)).toMatchObject({ execStatus: "skipped", skipReason: "Its start time passed before it could be sent" });
+    expect(m.writes.some((w) => w.startsWith("createCampaign:"))).toBe(false);
 
     // 00:10: the refresh belongs to tomorrow's midnight slot and syncs tomorrow's account day; the learning call still
     // belongs to last night's 11 PM slot
@@ -691,6 +687,76 @@ describe("several Manila days", () => {
     const [t] = await db()<{ state: string; adset_meta_id: string | null; started_at: Date | null }[]>`
       select state, adset_meta_id, started_at from discovery_tests where created_by = 'agent:cycle' and id = ${receipt.test_id}`;
     expect({ state: t.state, linked: t.adset_meta_id !== null, started: t.started_at !== null }).toEqual({ state: "testing", linked: true, started: true });
+  });
+
+  // Part 2 final I1: a five-day PHP 300 test with a PHP 1,200 maximum. The pause point is checked at the noon plan and the pause
+  // runs at 10 PM, so the test can pass its pause point by more than a day's spend; this bounds by how much, in the
+  // simulated Meta (docs/daily-cycle.md gives the range observed). The owner's
+  // "Purchases needed to scale" is raised for the run (and put back), so the creative is never judged ready or a loser: the
+  // only pause is the one for its maximum.
+  it("a five-day PHP 300 test with a PHP 1,200 maximum is paused at the first 10 PM run after the noon that sees PHP 1,200 spent", async () => {
+    countMeta();
+    const [{ min_purchases: minBefore }] = await db()<{ min_purchases: number }[]>`select min_purchases from autopilot_settings where brand_id = ${brand}`;
+    await setNow(at(PREV, "23:40"));
+    await sys((tx) => saveSettings(tx, brand, { minPurchases: 50 }, `user:${owner.id}`));
+    for (const id of [TEST, LOSER, READY]) await DemoAdapter.humanEdit(db(), id, { status: "PAUSED" });
+    try {
+      let adset = "";
+      let testId = "";
+      let pausedOn = "";
+      let spentAtNoon = 0n;
+      let noonBefore = 0n; // the spend the noon plan saw the day before the pause was offered
+      let offeredOn = "";
+      for (let n = 0; !pausedOn; n++) {
+        expect(n, "paused within its five days and one more").toBeLessThan(7);
+        const date = day(n);
+        for (const hhmm of ["00:00", "06:00", "12:00"]) { await db()`delete from meta_calls`; await routine(hhmm, "refresh_data", {}, date); }
+        const ev = await routine("12:05", "get_decision_evidence", { account: acct }, date);
+        const moves = ev.allowedMoves as Array<{ moveId: string; kind: string; metaId: string | null }>;
+        const pick = n === 0 ? [launchMoveOf(ev)] : moves.filter((x) => x.kind === "pause" && x.metaId === adset).map((x) => x.moveId);
+        if (n > 0) {
+          const line = (ev.tests as Array<{ adsetMetaId: string | null; spendMinor: string }>).find((x) => x.adsetMetaId === adset);
+          const seen = BigInt(line?.spendMinor ?? 0);
+          if (pick.length && !offeredOn) { offeredOn = date; spentAtNoon = seen; } else if (!offeredOn) noonBefore = seen;
+        }
+        await routine("12:10", "submit_plan", { account: acct, summary: "Follow the test.", actions: pick.map((x) => ({ move_id: x })) }, date);
+        await db()`delete from meta_calls`;
+        await routine("18:00", "refresh_data", {}, date);
+        await routine("20:00", "publish_evening_review", {}, date);
+        await routine("22:00", "run_cutoff", {}, date);
+        const [plan] = await plans(date);
+        const done = plan ? plan.actions.filter((a) => a.execStatus === "executed") : [];
+        if (n === 0) {
+          const r = done[0].receipt as { test_id: string; adset: string; ad: string };
+          ({ test_id: testId, adset } = r);
+          // it sells within the cost per purchase limit, so neither a win nor a loss ends it early
+          await DemoAdapter.setAdProfile(db(), r.ad, { cpmMinor: 10_000, ctrBp: 200, lpvRateBp: 10_000, purchaseRateBp: 650, purchaseValueMinor: 60_000 });
+        } else if (done.some((a) => a.kind === "pause" && a.metaId === adset)) pausedOn = date;
+      }
+      // the whole spend, read once the days have been fetched after the pause
+      await db()`delete from meta_calls`;
+      await routine("00:00", "refresh_data", {}, addDaysLocal(pausedOn, 1));
+      await db()`delete from meta_calls`;
+      await routine("06:00", "refresh_data", {}, addDaysLocal(pausedOn, 1));
+      const [{ spent }] = await db()<{ spent: bigint }[]>`select coalesce(sum(spend_minor), 0)::bigint as spent from insights_daily where level = 'adset' and object_meta_id = ${adset}`;
+      const [tt] = await db()<{ state: string; max_spend_minor: bigint; daily_budget_minor: bigint; started_at: Date }[]>`select state, max_spend_minor, daily_budget_minor, started_at from discovery_tests where id = ${testId}`;
+      expect([tt.max_spend_minor, tt.daily_budget_minor]).toEqual([PHP(1200), PHP(300)]);
+      // Only bounds that hold in every run: the simulated delivery depends on the ad ids a run produces, so the exact
+      // figures change with run order (this case alone vs the whole file) and are never pinned. The docs give the
+      // range observed (about PHP 1,240 to 1,340 at that noon, about PHP 1,530 to 1,620 in all).
+      // the pause was offered at the first noon that saw the pause point reached (the noon before saw less), and ran that night
+      expect(offeredOn).toBe(pausedOn);
+      expect(noonBefore).toBeLessThan(PHP(1200));
+      // at that noon: at least the pause point, below the planned spend plus one day's amount
+      expect(spentAtNoon).toBeGreaterThanOrEqual(PHP(1200));
+      expect(spentAtNoon).toBeLessThan(BigInt(tt.daily_budget_minor) * 5n + BigInt(tt.daily_budget_minor));
+      // after the 10 PM pause: above the pause point, never more than the pause point plus two days at the daily amount
+      expect(BigInt(spent)).toBeGreaterThanOrEqual(spentAtNoon);
+      expect(BigInt(spent)).toBeGreaterThan(PHP(1200));
+      expect(BigInt(spent)).toBeLessThanOrEqual(PHP(1200) + 2n * BigInt(tt.daily_budget_minor));
+    } finally {
+      await sys((tx) => saveSettings(tx, brand, { minPurchases: minBefore }, `user:${owner.id}`));
+    }
   });
 
   // Many simulated days, every routine of every day called twice through the connector, nobody reviewing. Never seeds a

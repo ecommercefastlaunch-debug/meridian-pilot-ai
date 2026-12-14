@@ -16,6 +16,8 @@ import { syncStructure } from "@/domain/sync";
 import { optInManagement } from "@/domain/workflow";
 import { jsonSafe } from "@/lib/json";
 
+export { launchMoveId } from "@/cycle/moves";
+
 const PHP = (n: number) => BigInt(n * 100);
 const WRITE = /^(set|create|update|upload|delete|cancel|archive|remove|add)/;
 
@@ -66,18 +68,18 @@ export async function cycleBrand(): Promise<{ brand: string; owner: { id: string
 
 /**
  * The owner's "Increase per step" saved through their own settings path, and the brand's per-change cap ("Largest single
- * increase") set to match. At the default 20% a PHP 300 test's step adds PHP 180 over the 3 review days, less than the
+ * increase") set to match, unless `capBp` says otherwise. At the default 20% a PHP 300 test's step adds PHP 180 over the 3 review days, less than the
  * PHP 400 max cost per purchase a review needs, so the planner holds every such step (final wave I2): files whose cases
- * promote the PHP 300 ready test use a step that can be measured.
+ * promote the PHP 300 ready test use a step that can be measured. `capBp` sets the cap apart from the step (basis points).
  */
-export async function measurableStep(brand: string, owner: { id: string }, pct = 50): Promise<void> {
+export async function measurableStep(brand: string, owner: { id: string }, pct = 50, capBp = pct * 100): Promise<void> {
   await sys(async (tx) => {
     await saveSettings(tx, brand, { scaleStepPct: pct }, `user:${owner.id}`);
     const cur = (await loadPolicyVersion(tx, brand, "brand"))!;
     await savePolicyVersion(tx, brand, "brand", null, {
       mode: cur.mode, autopilotActions: cur.autopilot_actions, currency: cur.currency, dailyEnvelopeMinor: cur.daily_envelope_minor, reserveMinor: cur.reserve_minor,
       experimentAllocationMinor: cur.experiment_allocation_minor, outcomeMetric: cur.outcome_metric, targetCostMinor: cur.target_cost_minor, targetRoasBp: cur.target_roas_bp,
-      lifetimeEnvelopeMinor: cur.lifetime_envelope_minor, maxIncreaseMinor: cur.max_increase_minor, maxIncreasePctBp: pct * 100, cooldownHours: cur.cooldown_hours,
+      lifetimeEnvelopeMinor: cur.lifetime_envelope_minor, maxIncreaseMinor: cur.max_increase_minor, maxIncreasePctBp: capBp, cooldownHours: cur.cooldown_hours,
       minSpendMinor: cur.min_spend_minor, minConversions: cur.min_conversions, attributionMaturityHours: cur.attribution_maturity_hours, maxDataAgeMinutes: cur.max_data_age_minutes,
       allowedOfferIds: cur.allowed_offer_ids, allowedPageIds: cur.allowed_page_ids, allowedIgIds: cur.allowed_ig_ids, allowedDestinations: cur.allowed_destinations, expiresAt: cur.expires_at,
     }, owner.id);
@@ -87,7 +89,7 @@ export async function measurableStep(brand: string, owner: { id: string }, pct =
 /** The standing authorization cycleBrand() saves: every action, PHP 5,000 a day, PHP 300 per test, PHP 100 kept unassigned, 30 days. */
 export function baseAuthorization(acct: string): CycleAuthorizationInput {
   return {
-    adAccountId: acct, actions: [...CYCLE_ACTIONS], campaignIds: null, dailyBudgetMinor: PHP(5000), currency: "PHP", testDailyMinor: PHP(300), reserveMinor: PHP(100),
+    adAccountId: acct, actions: CYCLE_ACTIONS.filter((a) => a !== "test_audience"), campaignIds: null, dailyBudgetMinor: PHP(5000), currency: "PHP", testDailyMinor: PHP(300), reserveMinor: PHP(100),
     stopCppMinor: null, stopCppDays: null, stopRoasBp: null, lifetimeEnvelopeMinor: null, expiresAt: new Date(Date.now() + 30 * 86_400_000),
   };
 }
@@ -146,12 +148,27 @@ export function cycleSeed(brand: string, acct: string, ids: DemoIds, fetchedAt: 
       values (${brand}, ${`cand:${a.id}`}, 'drive', ${a.id}, ${ids.offers.masterclass}, ${acct}, ${name}, ${rank}, ${db().json(["Strong hook"])}, 'eligible')`;
     return a.id;
   };
-  /** An existing Page post ranked for the next test (source 'post'): a library asset plus the candidate that points at both. Returns the library asset id. */
-  const postCandidate = async (name: string, rank: number, postId: string) => {
-    const [a] = await db()<{ id: string }[]>`insert into library_assets (brand_id, kind, source, name, ad_account_meta_id) values (${brand}, 'post', 'page_post', ${name}, ${acct}) returning id`;
+  /**
+   * An existing Page post ranked for the next test (source 'post'), as a sync leaves it: the library row with its Page and
+   * details, its story key, the candidate (key post:<post>:<offer>) and the post on the simulated Meta. `assetId` adds the
+   * post as a second story of an existing library row. Returns the library asset id.
+   */
+  const postCandidate = async (name: string, rank: number, postId: string, o: { assetId?: string; page?: string; ctaLink?: string; unavailable?: boolean } = {}) => {
+    const page = o.page ?? "demo_page_rd";
+    // a post candidate comes from the "Existing Page posts" source, so the brand has it ticked (Part 2 final I4: an unticked
+    // source's candidates are never offered)
+    await db()`update autopilot_settings set creative_sources = array_append(creative_sources, 'posts') where brand_id = ${brand} and not ('posts' = any(creative_sources))`;
+    const details = { page_id: page, cta_type: "LEARN_MORE", cta_link: o.ctaLink ?? "https://rdmorales.example/masterclass", media_type: "video", message: name, is_published: true };
+    const assetId = o.assetId ?? (await db()<{ id: string }[]>`insert into library_assets (brand_id, kind, source, name, ad_account_meta_id, page_meta_id, details)
+      values (${brand}, 'post', 'page_post', ${name}, ${acct}, ${page}, ${db().json(details)}) returning id`)[0].id;
+    await db()`insert into library_asset_keys (brand_id, ad_account_meta_id, key_kind, meta_key, asset_id) values (${brand}, ${page}, 'story', ${postId}, ${assetId})
+      on conflict do nothing`;
     await db()`insert into discovery_candidates (brand_id, key, source, asset_id, post_id, offer_id, ad_account_meta_id, hook, rank, reasons, status)
-      values (${brand}, ${`post:${postId}`}, 'post', ${a.id}, ${postId}, ${ids.offers.masterclass}, ${acct}, ${name}, ${rank}, ${db().json(["Strong hook"])}, 'eligible')`;
-    return a.id;
+      values (${brand}, ${`post:${postId}:${ids.offers.masterclass}`}, 'post', ${assetId}, ${postId}, ${ids.offers.masterclass}, ${acct}, ${name}, ${rank}, ${db().json(["Strong hook"])}, 'eligible')`;
+    const post = { id: postId, account: page, level: "post", name, ...details, created_time: fetchedAt.toISOString(), ...(o.unavailable ? { unavailable: true } : {}) };
+    await db()`insert into demo_meta_state (account_meta_id, kind, meta_id, data) values (${page}, 'post', ${postId}, ${db().json(post as never)})
+      on conflict (account_meta_id, kind, meta_id) do update set data = excluded.data`;
+    return assetId;
   };
   /**
    * A confirmed increase on an ad set: an executed change_budget proposal (previous -> next, read back) and its increase
@@ -217,4 +234,23 @@ export async function demoAdset(brand: string, acct: string, owner: { id: string
 export async function secondAccount(brand: string): Promise<"act_demo_ash"> {
   await db()`update asset_grants set brand_id = ${brand}, verification_status = 'verified' where kind = 'ad_account' and meta_id = 'act_demo_ash'`;
   return "act_demo_ash";
+}
+
+/**
+ * An audience a person approved and Meta created, as the audience-test flow leaves it (the smallest rows approvedAudiences
+ * reads): one audience_test batch the brand's owner requested, its mirrored ad set in `acct` (managed, with its campaign), and
+ * one created launch_audiences row (included, nothing unresolved, nothing left to create) with that ad set. Returns its row id.
+ */
+export async function approvedAudience(brand: string, acct: string, o: {
+  key: string; strategy: "interest" | "lookalike" | "retargeting"; funnel: "prospecting" | "retargeting"; name: string; targeting: Record<string, unknown>;
+}): Promise<string> {
+  const [own] = await db()<{ approved_by: string }[]>`select approved_by from cycle_authorizations where brand_id = ${brand} order by created_at desc limit 1`;
+  const [b] = await db()<{ id: string }[]>`insert into schedule_batches (brand_id, kind, source, requested_by, idempotency_key, name, status, purpose)
+    values (${brand}, 'reuse', 'dashboard', ${`user:${own.approved_by}`}, ${`seed-audience:${acct}:${o.strategy}:${o.key}:${Date.now()}:${Math.random()}`}, 'Audience test', 'scheduled', 'audience_test') returning id`;
+  const adset = `aud_adset_${o.strategy}_${o.key}_${b.id.slice(0, 8)}`;
+  await cycleSeed(brand, acct, { offers: {} } as DemoIds, new Date()).adset(adset, `aud_campaign_${b.id.slice(0, 8)}`, `Audience test ${o.key}`, 30_000n);
+  const [a] = await db()<{ id: string }[]>`insert into launch_audiences (brand_id, batch_id, key, strategy, funnel, included, name, targeting, reasoning, status, adset_meta_id, created_by)
+    values (${brand}, ${b.id}, ${o.key}, ${o.strategy}, ${o.funnel}, true, ${o.name}, ${db().json(o.targeting as never)}, 'Approved in an audience test', 'created', ${adset}, ${`user:${own.approved_by}`})
+    returning id`;
+  return a.id;
 }

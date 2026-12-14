@@ -9,6 +9,8 @@ import { localTime } from "@/domain/slots";
 import { activeAuthorization } from "./authorization";
 import { MANILA, manilaAt, manilaDate, reviewClose, slotFor } from "./clock";
 import { decisionEvidence, type DecisionEvidence, type EvidenceMove } from "./evidence";
+import { calendarFrom, earliestStart, launchReason, maxCommitment, withCalendarSentence } from "./calendar";
+import { getSettings } from "@/autopilot/settings";
 import { expireStalePlans } from "./expire";
 import { cycleLock } from "./invalidate";
 import type { Caller } from "./runs";
@@ -32,7 +34,7 @@ import type { Caller } from "./runs";
 export const PlanSubmission = z.object({
   account: z.string(),
   summary: z.string().min(1).max(400),
-  actions: z.array(z.object({ move_id: z.string().max(120), note: z.string().max(300).optional() })).max(12),
+  actions: z.array(z.object({ move_id: z.string().max(240), note: z.string().max(300).optional() })).max(12),
 });
 export type PlanSubmission = z.infer<typeof PlanSubmission>;
 
@@ -73,9 +75,20 @@ export interface PlanActionRow {
   adsetMetaId: string | null;
   assetId: string | null;
   postId: string | null;
+  /** A launch's exact candidate (discovery_candidates.key), its source type and id, and the creative version it was planned on. Null on other kinds and on launches stored before 0015. */
+  candidateKey: string | null;
+  sourceType: string | null;
+  sourceRef: string | null;
+  assetVersion: string | null;
   previous: Record<string, unknown> | null;
   proposed: Record<string, unknown> | null;
   startAt: Date | null;
+  /** A launch's calendar as the noon plan set it (and an owner edit re-dated it): its end, the most it can spend, when its first verdict can be made, its hypothesis and audience. Null on other kinds and on launches stored before 0015's calendar. */
+  endAt: Date | null;
+  maxCommitmentMinor: bigint | null;
+  nextCheckAt: Date | null;
+  hypothesis: string | null;
+  audienceRef: string | null;
   spendImpactMinor: bigint;
   fundedBy: string[];
   priority: number;
@@ -105,6 +118,7 @@ export const NOT_ALLOWED = "Not an allowed move today";
 export const FUNDING_MISSING = "Its funding action was not included";
 export const DISAPPROVED_TODAY = "You disapproved this today.";
 const ALREADY_SUBMITTED = "Today's plan for this account was already submitted.";
+export const START_TOO_EARLY = "A test cannot start before 10:30 PM, 30 minutes after tonight's 10:00 PM run";
 const NOT_OPEN = "This plan is no longer open for review";
 const SUPERSEDED = "A newer version of this plan exists; review that one.";
 const DEFAULT_DATA_AGE_MINUTES = 180;
@@ -127,7 +141,10 @@ export function toPlan(r: any): PlanRow {
 export function toAction(r: any): PlanActionRow {
   return {
     id: r.id, planId: r.plan_id, brandId: r.brand_id, adAccountMetaId: r.ad_account_meta_id, moveId: r.move_id, kind: r.kind, level: r.level, metaId: r.meta_id,
-    campaignMetaId: r.campaign_meta_id, adsetMetaId: r.adset_meta_id, assetId: r.asset_id, postId: r.post_id, previous: r.previous, proposed: r.proposed, startAt: r.start_at,
+    campaignMetaId: r.campaign_meta_id, adsetMetaId: r.adset_meta_id, assetId: r.asset_id, postId: r.post_id,
+    candidateKey: r.candidate_key ?? null, sourceType: r.source_type ?? null, sourceRef: r.source_ref ?? null, assetVersion: r.asset_version ?? null, previous: r.previous, proposed: r.proposed, startAt: r.start_at,
+    endAt: r.end_at ?? null, maxCommitmentMinor: r.max_commitment_minor == null ? null : BigInt(r.max_commitment_minor), nextCheckAt: r.next_check_at ?? null,
+    hypothesis: r.hypothesis ?? null, audienceRef: r.audience_ref ?? null,
     spendImpactMinor: BigInt(r.spend_impact_minor), fundedBy: [...(r.funded_by ?? [])], priority: r.priority, reason: r.reason, evidence: r.evidence, preconditions: r.preconditions,
     provenance: r.provenance, requestedAt: r.requested_at, expiresAt: r.expires_at, reviewStatus: r.review_status, invalidReason: r.invalid_reason, materialEdit: r.material_edit,
     carriedFrom: r.carried_from, execStatus: r.exec_status, skipReason: r.skip_reason, proposalId: r.proposal_id, idempotencyKey: r.idempotency_key, receipt: r.receipt, createdAt: r.created_at,
@@ -187,8 +204,7 @@ export async function submitPlan(tx: Db, brandId: string, input: PlanSubmission,
     const move = allowed.get(a.move_id);
     if (!move) { rejected.push({ move_id: a.move_id, reason: NOT_ALLOWED }); continue; }
     if (kept.has(a.move_id)) { rejected.push({ move_id: a.move_id, reason: "Listed twice" }); continue; }
-    const object = move.metaId ?? move.assetId ?? move.postId;
-    if (object && (await disapprovedToday(tx, brandId, acct, object, move.kind, cycleDate))) { rejected.push({ move_id: a.move_id, reason: DISAPPROVED_TODAY }); continue; }
+    if (await moveDisapprovedToday(tx, brandId, acct, move, cycleDate)) { rejected.push({ move_id: a.move_id, reason: DISAPPROVED_TODAY }); continue; }
     kept.set(a.move_id, { move, note: a.note ?? null });
   }
   // drop moves whose funding is missing, until nothing changes (a dropped funder can strand another move)
@@ -227,16 +243,23 @@ export async function submitPlan(tx: Db, brandId: string, input: PlanSubmission,
       : {};
     const provenance = {
       moveId: move.moveId, reason: move.reason, metrics: move.metrics, moveProposed: move.proposed, skillVersion: ev.skill.version, evidenceWindows: windowsFor(ev, move.metaId),
-      ...(move.kind === "launch_test" ? { candidate: { assetId: move.assetId, postId: move.postId } } : {}),
+      ...(move.kind === "launch_test" ? { candidate: { key: move.candidateKey, assetId: move.assetId, postId: move.postId, audienceRef: move.proposed.audienceRef ?? "broad" } } : {}),
       submittedBy: caller, note,
     };
     const level = move.level ?? null;
     const campaign = o?.campaign_meta_id ?? (level === "campaign" ? move.metaId : null);
     const adset = level === "adset" ? move.metaId : level === "ad" ? o?.parent_meta_id ?? null : null;
+    const src = move.kind === "launch_test" ? move.proposed : {};
+    const text = (v: unknown) => (typeof v === "string" ? v : null);
+    const instant = (v: unknown) => (typeof v === "string" && !Number.isNaN(Date.parse(v)) ? new Date(v) : null);
+    // a launch's calendar is the recomputed move's (the server derived it; the submission carries only move ids)
     await tx`
-      insert into plan_actions (id, plan_id, brand_id, ad_account_meta_id, move_id, kind, level, meta_id, campaign_meta_id, adset_meta_id, asset_id, post_id, previous, proposed,
+      insert into plan_actions (id, plan_id, brand_id, ad_account_meta_id, move_id, kind, level, meta_id, campaign_meta_id, adset_meta_id, asset_id, post_id,
+        candidate_key, source_type, source_ref, asset_version, start_at, end_at, max_commitment_minor, next_check_at, hypothesis, audience_ref, previous, proposed,
         spend_impact_minor, funded_by, priority, reason, evidence, preconditions, provenance, requested_at, expires_at, idempotency_key)
       values (${id}, ${plan.id}, ${brandId}, ${acct}, ${move.moveId}, ${move.kind}, ${level}, ${move.metaId}, ${campaign}, ${adset}, ${move.assetId}, ${move.postId},
+        ${move.candidateKey}, ${text(src.sourceType)}, ${text(src.sourceRef)}, ${text(src.assetVersion)},
+        ${instant(src.startAt)}, ${instant(src.endAt)}, ${minorOf(src.maxCommitmentMinor)}, ${instant(src.nextCheckAt)}, ${text(src.hypothesis)}, ${text(src.audienceRef)},
         ${tx.json(move.previous as never)}, ${tx.json(move.proposed as never)}, ${BigInt(move.spendImpactMinor)}, ${move.fundedBy.map((f) => ids.get(f)!)}, ${move.priority}, ${move.reason},
         ${tx.json(move.metrics as never)}, ${tx.json(preconditions as never)}, ${tx.json(provenance as never)}, ${times.requestedAt}, ${times.expiresAt}, ${`plan:${id}:v1`})`;
   }
@@ -418,16 +441,51 @@ export async function editAction(tx: Db, brandId: string, user: User, actionId: 
     proposed.dailyBudgetMinor = budget.toString();
     spendImpact = action.kind === "launch_test" ? budget : budget - (prev ?? 0n);
   }
+  // the launch's calendar: carried as stored, re-dated through the same rule the noon plan used when the start moves
+  let cal = { endAt: action.endAt, maxCommitmentMinor: action.maxCommitmentMinor, nextCheckAt: action.nextCheckAt };
+  const daily = minorOf(proposed.dailyBudgetMinor);
   if (change.startAt !== undefined) {
     if (action.kind !== "launch_test") throw new UserError("Only a new test can have a start time");
     if (change.startAt && change.startAt <= now) throw new UserError("Pick a start time in the future");
-    if (change.startAt) {
-      // a later start never stretches the owner's grant: the test must start while the authorization still lasts (M7)
-      const auth = await activeAuthorization(tx, brandId, plan.adAccountMetaId, now);
-      if (!auth) throw new UserError("This account has no standing authorization");
-      if (auth.expires_at && change.startAt > auth.expires_at) throw new UserError(`That start is after your standing authorization ends (${manilaDate(auth.expires_at)})`);
-    }
-    startAt = change.startAt;
+    // the plan's 10:00 PM run sends it at least MIN_START_LEAD_MINUTES before its start, at whatever minute it reaches it: the
+    // earliest start that run can reliably keep is the plan day's earliest slot, so nothing earlier is accepted
+    if (change.startAt && change.startAt < earliestStart(plan.cycleDate)) throw new UserError(START_TOO_EARLY);
+    const auth = await activeAuthorization(tx, brandId, plan.adAccountMetaId, now);
+    if (!auth) throw new UserError("This account has no standing authorization");
+    // a later start never stretches the owner's grant: the test must start while the authorization still lasts (M7)
+    if (change.startAt && auth.expires_at && change.startAt > auth.expires_at) throw new UserError(`That start is after your standing authorization ends (${manilaDate(auth.expires_at)})`);
+    // no start chosen: back to the earliest slot of the plan's day
+    const start = change.startAt ?? earliestStart(plan.cycleDate);
+    if (daily === null) throw new UserError("This test has no daily budget to schedule");
+    const s = await getSettings(tx, brandId);
+    const c = calendarFrom(start, {
+      dailyMinor: daily, testMaxDays: s.testMaxDays, maxSpendCapMinor: s.currency === plan.currency ? s.testMaxSpendMinor : null,
+      authorizationExpiresAt: auth.expires_at ? new Date(auth.expires_at) : null, conversionLagHours: s.conversionLagHours,
+    });
+    if ("blocked" in c) throw new UserError(c.blocked);
+    startAt = c.startAt;
+    cal = { endAt: c.endAt, maxCommitmentMinor: c.maxCommitmentMinor, nextCheckAt: c.nextCheckAt };
+  } else if (change.dailyBudgetMinor !== undefined && action.kind === "launch_test" && action.startAt && action.endAt && daily !== null) {
+    // a smaller daily amount over the same days: the most it can spend follows it, under the same per-test maximum
+    const s = await getSettings(tx, brandId);
+    const days = Math.ceil((action.endAt.getTime() - action.startAt.getTime()) / 86_400_000);
+    cal = { ...cal, maxCommitmentMinor: maxCommitment(daily, days, s.currency === plan.currency ? s.testMaxSpendMinor : null) };
+  }
+  let reason = action.reason;
+  if (action.kind === "launch_test" && cal.endAt && startAt && cal.maxCommitmentMinor !== null && daily !== null) {
+    // the reason the owner reviews is rebuilt whole by the noon move's own builder from the action's values (its daily amount
+    // and calendar), so it states the same figures as the card's line; one stored without the parts keeps its text up to the
+    // calendar sentence, which is rewritten
+    const ev = action.evidence ?? {};
+    const name = (action.proposed ?? {}).name;
+    const c = { startAt, endAt: cal.endAt, maxCommitmentMinor: cal.maxCommitmentMinor, dailyMinor: daily };
+    reason = typeof ev.why === "string" && typeof ev.rank === "number" && typeof name === "string"
+      ? launchReason({ name, dailyMinor: daily, rank: ev.rank, why: ev.why, audienceName: typeof ev.audienceName === "string" ? ev.audienceName : null, destination: destinationOf(ev.destination) }, c, plan.currency ?? "")
+      : withCalendarSentence(action.reason, c, plan.currency ?? "");
+  }
+  if (action.kind === "launch_test" && cal.endAt) {
+    // the action's own copy of what it was offered stays in step with its columns
+    Object.assign(proposed, { startAt: startAt?.toISOString() ?? null, endAt: cal.endAt.toISOString(), nextCheckAt: cal.nextCheckAt?.toISOString() ?? null, maxCommitmentMinor: cal.maxCommitmentMinor?.toString() ?? null });
   }
 
   const version = plan.version + 1;
@@ -448,12 +506,14 @@ export async function editAction(tx: Db, brandId: string, user: User, actionId: 
     const id = ids.get(a.id)!;
     const edited = a.id === action.id;
     await tx`
-      insert into plan_actions (id, plan_id, brand_id, ad_account_meta_id, move_id, kind, level, meta_id, campaign_meta_id, adset_meta_id, asset_id, post_id, previous, proposed,
+      insert into plan_actions (id, plan_id, brand_id, ad_account_meta_id, move_id, kind, level, meta_id, campaign_meta_id, adset_meta_id, asset_id, post_id,
+        candidate_key, source_type, source_ref, asset_version, end_at, max_commitment_minor, next_check_at, hypothesis, audience_ref, previous, proposed,
         start_at, spend_impact_minor, funded_by, priority, reason, evidence, preconditions, provenance, requested_at, expires_at, review_status, invalid_reason, material_edit,
         carried_from, exec_status, skip_reason, idempotency_key)
       values (${id}, ${next.id}, ${brandId}, ${a.adAccountMetaId}, ${a.moveId}, ${a.kind}, ${a.level}, ${a.metaId}, ${a.campaignMetaId}, ${a.adsetMetaId}, ${a.assetId}, ${a.postId},
-        ${jsonb(tx, a.previous)}, ${jsonb(tx, edited ? proposed : a.proposed)}, ${edited ? startAt : a.startAt}, ${edited ? spendImpact : a.spendImpactMinor},
-        ${a.fundedBy.map((f) => ids.get(f) ?? f)}, ${a.priority}, ${a.reason}, ${jsonb(tx, a.evidence)}, ${jsonb(tx, a.preconditions)}, ${jsonb(tx, a.provenance)},
+        ${a.candidateKey}, ${a.sourceType}, ${a.sourceRef}, ${a.assetVersion},
+        ${edited ? cal.endAt : a.endAt}, ${edited ? cal.maxCommitmentMinor : a.maxCommitmentMinor}, ${edited ? cal.nextCheckAt : a.nextCheckAt}, ${a.hypothesis}, ${a.audienceRef}, ${jsonb(tx, a.previous)}, ${jsonb(tx, edited ? proposed : a.proposed)}, ${edited ? startAt : a.startAt}, ${edited ? spendImpact : a.spendImpactMinor},
+        ${a.fundedBy.map((f) => ids.get(f) ?? f)}, ${a.priority}, ${edited ? reason : a.reason}, ${jsonb(tx, a.evidence)}, ${jsonb(tx, a.preconditions)}, ${jsonb(tx, a.provenance)},
         ${a.requestedAt}, ${a.expiresAt}, ${edited ? "pending" : a.reviewStatus}, ${a.invalidReason}, ${edited ? true : a.materialEdit},
         ${a.id}, ${a.execStatus}, ${a.skipReason}, ${`plan:${id}:v${version}`})`;
   }
@@ -503,7 +563,20 @@ const KIND_GROUP: Record<string, string[]> = {
 };
 
 /**
- * True when RD's latest choice on this object (an ad set or campaign id, or a creative's asset or post id) for
+ * True when RD disapproved this move's object today (disapprovedToday). A launch is refused when its own candidate key or
+ * the asset or post under it was disapproved: a sibling candidate (another copy variant or offer of the same creative) or
+ * an action stored under the old id form (launch_test:<asset or post>) cannot bring a disapproved creative back. The
+ * audience is not compared (controller ruling on A6): a veto of the creative to one audience blocks every launch of it, to
+ * any audience, for the rest of that cycle date; the next day's plan may offer it again to an approved audience not taken.
+ */
+export async function moveDisapprovedToday(tx: Db, brandId: string, account: string, move: Pick<EvidenceMove, "kind" | "metaId" | "candidateKey" | "assetId" | "postId">, cycleDate: string): Promise<boolean> {
+  const objects = move.kind === "launch_test" ? [move.candidateKey, move.assetId, move.postId] : [move.metaId];
+  for (const object of objects) if (object && (await disapprovedToday(tx, brandId, account, object, move.kind, cycleDate))) return true;
+  return false;
+}
+
+/**
+ * True when RD's latest choice on this object (an ad set or campaign id, a candidate key, or a creative's asset or post id) for
  * this kind of change is a disapproval (R13). The current version of today's plan for the account decides: if
  * it holds an action on the object and kind, only its review status counts (a reversal or an edit clears the
  * block). Only when the current version has no such action does a disapproval in any version today count.
@@ -520,8 +593,14 @@ export async function disapprovedToday(tx: Db, brandId: string, account: string,
     select (a.plan_id = (select id from cur)) as current, a.review_status
     from plan_actions a join daily_plans p on p.id = a.plan_id
     where p.brand_id = ${brandId} and p.ad_account_meta_id = ${account} and p.cycle_date = ${cycleDate}
-      and a.kind = any(${kinds}) and (a.meta_id = ${objectId} or a.asset_id::text = ${objectId} or a.post_id = ${objectId})`;
+      and a.kind = any(${kinds}) and (a.meta_id = ${objectId} or a.asset_id::text = ${objectId} or a.post_id = ${objectId} or a.candidate_key = ${objectId})`;
   const current = rows.filter((r) => r.current);
   if (current.length) return current.some((r) => r.review_status === "disapproved");
   return rows.some((r) => r.review_status === "disapproved");
+}
+
+/** An Instagram launch's stored destination (its move's metrics): the offer and landing page host, or null. */
+function destinationOf(v: unknown): { offerName: string; host: string } | null {
+  const d = v as { offerName?: unknown; host?: unknown } | null | undefined;
+  return d && typeof d.offerName === "string" && typeof d.host === "string" ? { offerName: d.offerName, host: d.host } : null;
 }

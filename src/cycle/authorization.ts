@@ -1,7 +1,11 @@
 import type { Db } from "@/lib/db";
+import { untrustedText } from "@/lib/untrusted";
 import { UserError } from "@/lib/errors";
-import { audit } from "@/domain/audit";
+import { audit, raiseAlert } from "@/domain/audit";
 import { appNow } from "@/lib/clock";
+import { formatMoney } from "@/lib/money";
+import { manilaStamp } from "./clock";
+import { ownAssetName } from "@/library/names";
 import { loadPolicyVersion, savePolicyVersion, type PolicyInput } from "@/domain/policy";
 
 /**
@@ -10,7 +14,7 @@ import { loadPolicyVersion, savePolicyVersion, type PolicyInput } from "@/domain
  * (effectivePolicy takes the stricter of the two), so nothing here reopens brand-wide Autopilot. The per-test amount and
  * the reserve belong to the account's authorization; the brand's autopilot_settings are neither read for them nor written.
  */
-export const CYCLE_ACTIONS = ["pause", "resume", "budget_decrease", "budget_increase", "launch_test", "schedule_test"] as const;
+export const CYCLE_ACTIONS = ["pause", "resume", "budget_decrease", "budget_increase", "launch_test", "schedule_test", "test_audience"] as const;
 export type CycleAction = (typeof CYCLE_ACTIONS)[number];
 
 export interface CycleAuthorizationInput {
@@ -56,6 +60,9 @@ export interface CycleAuthorization {
 }
 
 type User = { id: string; role: string };
+
+/** The cutoff's reason for every action of an account without an active authorization (revoked, expired or never given). */
+export const NO_STANDING_AUTHORIZATION = "This account has no standing authorization";
 const MANILA = "Asia/Manila";
 
 const POLICY_KINDS: Record<CycleAction, string[]> = {
@@ -65,6 +72,9 @@ const POLICY_KINDS: Record<CycleAction, string[]> = {
   budget_increase: ["change_budget"],
   launch_test: ["launch_test", "schedule_delivery"],
   schedule_test: ["launch_test", "schedule_delivery"],
+  // a switch on the launches above (a creative already testing to the broad audience may also run to one audience a person
+  // approved and Meta created): no policy kind of its own, and off unless the owner ticks it when saving the authorization
+  test_audience: [],
 };
 
 function requireOwner(user: User, what: string) {
@@ -94,7 +104,7 @@ export async function saveCycleAuthorization(tx: Db, brandId: string, i: CycleAu
   if (kinds.length === 0) throw new UserError("Choose at least one action to allow");
   const now = await appNow(tx);
 
-  await tx`update cycle_authorizations set revoked_at = ${now} where brand_id = ${brandId} and ad_account_meta_id = ${i.adAccountId} and revoked_at is null`;
+  const replaced = await tx<{ id: string }[]>`update cycle_authorizations set revoked_at = ${now} where brand_id = ${brandId} and ad_account_meta_id = ${i.adAccountId} and revoked_at is null returning id`;
 
   const accountVersion = await savePolicyVersion(tx, brandId, "account", i.adAccountId, {
     mode: "autopilot", autopilotActions: kinds, dailyEnvelopeMinor: i.dailyBudgetMinor, reserveMinor: i.reserveMinor, currency: i.currency, expiresAt: i.expiresAt,
@@ -136,7 +146,108 @@ export async function saveCycleAuthorization(tx: Db, brandId: string, i: CycleAu
   await audit(tx, { brandId, actor: `user:${user.id}`, action: "cycle.authorization_saved", target: `account:${i.adAccountId}`, detail: {
     authorizationId: row.id, actions: i.actions, dailyBudgetMinor: String(i.dailyBudgetMinor), currency: i.currency, testDailyMinor: String(i.testDailyMinor),
     reserveMinor: String(i.reserveMinor), lifetimeEnvelopeMinor: i.lifetimeEnvelopeMinor === null ? null : String(i.lifetimeEnvelopeMinor), expiresAt: i.expiresAt.toISOString(), policyVersionId: accountVersion.id } });
+
+  // a replaced authorization: tests already on Meta that the new one does not cover (no new tests allowed, or they end after
+  // its last day) still start on their own; the owner is told which, once (keyed by the new authorization)
+  if (replaced.length) {
+    const allowsTests = i.actions.includes("launch_test") || i.actions.includes("schedule_test");
+    const audiences = i.actions.includes("test_audience");
+    // not covered: no new tests allowed, a test ending after its last day, a second audience's test it no longer allows, or a
+    // test spending more a day than its test amount
+    const uncovered = (await scheduledCommitments(tx, brandId, i.adAccountId, now)).filter((c) => !allowsTests || c.endAt === null || c.endAt > i.expiresAt
+      || (c.audienceRef !== "broad" && !audiences) || c.dailyMinor > i.testDailyMinor);
+    if (uncovered.length) await alertStillScheduled(tx, brandId, i.adAccountId, row.id, uncovered, "replaced");
+  }
   return { id: row.id, policyVersionId: accountVersion.id };
+}
+
+/** A test already created on Meta and scheduled to start later: it starts on its own, whatever Ads Pilot does next. */
+export interface ScheduledCommitment {
+  testId: string; name: string; adsetMetaId: string | null; startAt: Date; endAt: Date | null; dailyMinor: bigint; currency: string;
+  /** The audience it runs to ("broad" or a second audience's ref). */
+  audienceRef: string;
+  /** Its launch answer was lost (state `unknown`): it may or may not be on Meta. */
+  mayBeOnMeta: boolean;
+}
+
+/**
+ * Said wherever the owner ends an authorization (Setup's hint, the action's message, the alert): with no authorization the
+ * cycle changes nothing on the account, pauses and lower budgets included.
+ */
+export const REVOKE_SPEND_NOTE = "Ads already running keep spending, and Ads Pilot no longer pauses losing ad sets. To stop spend, use Stop managed delivery.";
+export const NO_LONGER_MANAGED_TITLE = "This account is no longer managed";
+
+const NAME_MAX = 80;
+/** A test's name as text only (a creative or ad set name is untrusted), by the one cleaner; null when nothing is left. */
+const shownName = (t: string | null | undefined): string | null => untrustedText(t, NAME_MAX) || null;
+
+/**
+ * This account's tests in state `scheduled`, or `unknown` (the launch answer was lost, so it may be on Meta), whose schedule
+ * item (found through the test's batch, since an unknown test is not linked to it) starts after `now`, oldest start first. Read from our own tables only. Each is named by its creative (the library
+ * asset's name), else its ad set's name, else "a test starting <Manila time>".
+ */
+export async function scheduledCommitments(tx: Db, brandId: string, adAccountId: string, now: Date): Promise<ScheduledCommitment[]> {
+  const rows = await tx<{ id: string; state: string; audience_ref: string; asset_name: string | null; adset_name: string | null; adset_meta_id: string | null; slot_start: Date; slot_end: Date | null; daily_budget_minor: bigint; currency: string }[]>`
+    select t.id, t.state, t.audience_ref, la.name as asset_name, o.name as adset_name, coalesce(t.adset_meta_id, i.adset_meta_id) as adset_meta_id, i.slot_start, i.slot_end,
+      t.daily_budget_minor, t.currency
+    from discovery_tests t
+      -- through the test's batch: a test whose launch answer was lost (unknown) is never linked to its item, yet its item
+      -- holds the start; its own linked item first, else the batch's first (one item per cycle test's batch)
+      join lateral (select x.* from schedule_items x where x.brand_id = t.brand_id and (x.id = t.schedule_item_id or x.batch_id = t.batch_id)
+        order by (x.id = t.schedule_item_id) desc nulls last, x.created_at, x.id limit 1) i on true
+      left join discovery_candidates c on c.id = t.candidate_id and c.brand_id = t.brand_id
+      left join library_assets la on la.id = c.asset_id and la.brand_id = t.brand_id
+      left join meta_objects o on o.brand_id = t.brand_id and o.level = 'adset' and o.meta_id = coalesce(t.adset_meta_id, i.adset_meta_id)
+    where t.brand_id = ${brandId} and t.ad_account_meta_id = ${adAccountId} and t.state in ('scheduled', 'unknown') and i.slot_start > ${now}
+    order by i.slot_start, t.id`;
+  return rows.map((r) => ({
+    testId: r.id, name: shownName(ownAssetName(r.asset_name)) ?? shownName(r.adset_name) ?? `a test starting ${manilaStamp(new Date(r.slot_start))}`, adsetMetaId: r.adset_meta_id,
+    startAt: new Date(r.slot_start), endAt: r.slot_end ? new Date(r.slot_end) : null, dailyMinor: BigInt(r.daily_budget_minor), currency: r.currency,
+    audienceRef: r.audience_ref, mayBeOnMeta: r.state === "unknown",
+  }));
+}
+
+export const STILL_SCHEDULED_TITLE = "Tests still scheduled on Meta";
+
+/**
+ * One alert per authorization (its dedupe key). A revoke always raises it: naming the tests that will still start on their
+ * own when there are any, else saying the account is no longer managed; both say that running ads keep spending and nothing
+ * pauses them now. A replacement raises it only for tests the new authorization does not cover. Never calls Meta.
+ */
+async function alertStillScheduled(tx: Db, brandId: string, adAccountId: string, authorizationId: string, tests: ScheduledCommitment[], why: "revoked" | "replaced") {
+  const list = tests.map((c) => `${c.name} (${c.mayBeOnMeta ? "may be on Meta, " : ""}starts ${manilaStamp(c.startAt)}, ${formatMoney(c.dailyMinor, c.currency)} a day)`).join("; ");
+  const n = `${tests.length} test(s) already on Meta will still start on their own: ${list}.`;
+  const title = tests.length ? STILL_SCHEDULED_TITLE : NO_LONGER_MANAGED_TITLE;
+  const body = why === "replaced"
+    ? `You replaced the authorization for this account, and the new one does not cover these tests. ${n} Ads Pilot does not change them. To stop them, use Stop managed delivery in Setup.`
+    : tests.length
+      ? `You revoked the authorization for this account. ${n} Ads Pilot no longer changes this account. To stop them, use Stop managed delivery in Setup. ${REVOKE_SPEND_NOTE}`
+      : `You ended the authorization for this account. ${REVOKE_SPEND_NOTE}`;
+  await raiseAlert(tx, {
+    brandId, severity: "warning", kind: "cycle_revoked_scheduled", title, body, dedupeKey: `cycle_revoked:${authorizationId}`,
+    adAccountMetaId: adAccountId, link: "/autopilot", evidence: { authorizationId, why, tests: tests.map((c) => c.testId) },
+  });
+}
+
+/**
+ * Ends this account's standing authorization. Owner only, checked here. It never calls Meta and changes nothing there: tests
+ * already scheduled on Meta start on their own, ads already running keep spending and nothing pauses them any more; one
+ * alert says so on every revoke and names the scheduled tests (Stop managed delivery is the owner's separate way to stop them).
+ * From then on the account has no authorization: the noon plan offers nothing, the 18:00 re-check removes the
+ * plan's spend-adding actions, and the 10 PM run skips what was not sent (NO_STANDING_AUTHORIZATION). The saved limits are
+ * not reused: authorizing again is the normal Setup flow. Ending it again changes nothing (no second alert, no audit).
+ */
+export async function revokeCycleAuthorization(tx: Db, brandId: string, adAccountId: string, user: User, now: Date): Promise<{ authorizationId: string | null; stillScheduled: ScheduledCommitment[] }> {
+  requireOwner(user, "revoke spending authority");
+  await accountInfo(tx, brandId, adAccountId);
+  const [row] = await tx<{ id: string }[]>`update cycle_authorizations set revoked_at = ${now}
+    where brand_id = ${brandId} and ad_account_meta_id = ${adAccountId} and revoked_at is null returning id`;
+  const stillScheduled = await scheduledCommitments(tx, brandId, adAccountId, now);
+  if (!row) return { authorizationId: null, stillScheduled };
+  await audit(tx, { brandId, actor: `user:${user.id}`, action: "cycle.authorization_revoked", target: `account:${adAccountId}`,
+    detail: { authorizationId: row.id, stillScheduled: stillScheduled.map((c) => c.testId) } });
+  await alertStillScheduled(tx, brandId, adAccountId, row.id, stillScheduled, "revoked");
+  return { authorizationId: row.id, stillScheduled };
 }
 
 export async function activeAuthorization(tx: Db, brandId: string, adAccountId: string, now: Date): Promise<CycleAuthorization | null> {

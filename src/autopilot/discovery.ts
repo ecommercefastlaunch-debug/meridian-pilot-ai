@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+import { untrustedText } from "@/lib/untrusted";
 import type { Db, Tx } from "@/lib/db";
 import { log } from "@/lib/log";
 import { formatMoney } from "@/lib/money";
@@ -11,12 +13,19 @@ import { EVENT_ACTION_TYPE } from "@/domain/measurement";
 import { approvalSummary, approveDiscoveryBatch, approveStandingBatch, getFolderBatch, prepareItem, refreshReadiness, requireStandingOwner, saveFolderSettings, LaunchError, type StandingApproval } from "@/launch/batch";
 import { activeAuthorization, cycleState, type CycleAuthorization } from "@/cycle/authorization";
 import { CONFIRM_TEST_AMOUNT, TEST_ALLOCATION_PCT } from "@/cycle/moves";
-import { postSource } from "@/reuse/post";
+import { postSource, recheckPosts } from "@/reuse/post";
+import { checkInstagramEligibility, IG_MANY_OFFERS, IG_NO_OFFER, IG_NO_RECORD, IG_NOT_GRANTED, INSTAGRAM_OFF, instagramSource, landingHost, recheckInstagram } from "@/reuse/instagram";
+import { postMedia, type OrganicFormat, type OrganicPost, type PagePost, type PostGone } from "@/meta/types";
+import { ownAssetName } from "@/library/names";
+import { ageBand, NO_NUMBERS, organicPoints, organicStanding, organicSummary, type OrganicSignal, type OrganicStanding } from "./organic-rank";
 import { currentEconomics, performance, thresholds, type Thresholds } from "./economics";
 import { getSettings, type AutopilotSettings } from "./settings";
 import { proposeChange } from "./act";
 import { recordDecision } from "./decisions";
 import { batchFootprint } from "@/cycle/expire";
+import { MIN_START_LEAD_MINUTES, START_PASSED } from "@/cycle/calendar";
+import { manilaDate } from "@/cycle/clock";
+import { approvedAudiences, AUDIENCE_GONE, BROAD, broadTestOpen, otherAudienceUsed, secondAudienceAllowed, SECOND_AUDIENCE_OFF, taken, validRef, type AudienceOption } from "@/cycle/audiences";
 
 /**
  * Discovery tests: always looking for the next ad worth scaling.
@@ -35,6 +44,13 @@ import { batchFootprint } from "@/cycle/expire";
  * may be on Meta (an ambiguous write or a lost readback), so it is left as it is and the owner checks it; testing:
  * delivering. A failed, stopped, cancelled or inconclusive test frees its slot.
  */
+/** A creative Meta refused when the 10 PM run created it (M6): set aside until its source changes or 7 days have passed (C4). */
+export const creativeRefusedReason = (at: Date): string =>
+  `Meta refused this creative on ${new Intl.DateTimeFormat("en-US", { timeZone: "Asia/Manila", month: "short", day: "numeric", year: "numeric" }).format(at)}; it is not offered again until its source changes or 7 days have passed`;
+/** How long a refused creative is set aside when its source does not change (an unversioned post or file is never blocked for good). */
+const REFUSED_BLOCK_MS = 7 * 86_400_000;
+/** A post whose link button goes elsewhere: the post's own link is never echoed (it is untrusted text). */
+export const POST_LINK_NOT_APPROVED = "The post's link button goes to a page that is not an approved link of the offers in scope";
 export const OPEN_STATES = ["launching", "scheduled", "unknown", "testing", "awaiting_attribution", "ready_to_scale", "scaling"] as const;
 /** States whose daily budget still counts against the testing allocation. */
 export const FUNDED_STATES: string[] = ["launching", "scheduled", "unknown", "testing", "ready_to_scale"];
@@ -94,9 +110,11 @@ export async function accountSlots(tx: Db, brandId: string, adAccountId: string,
 export interface Candidate {
   id: string;
   key: string;
-  source: "drive" | "post";
+  source: "drive" | "post" | "instagram";
   asset_id: string | null;
   video_id: string | null;
+  /** The copy variant a Drive candidate's key names; null for posts. */
+  variant_id: string | null;
   post_id: string | null;
   offer_id: string | null;
   hook: string | null;
@@ -104,6 +122,109 @@ export interface Candidate {
   reasons: string[];
   status: string;
   blocked_reason: string | null;
+  /** A post's organic standing as refreshCandidates stored it (bigints as strings); null for Drive creatives and rows stored before it. */
+  organic?: StoredOrganic | null;
+}
+
+/**
+ * discovery_candidates.organic: the post's own organic numbers (null: no organic record), its standing among its peers, and
+ * when it was published (ISO; null when unknown): the exploration route tries the newest first.
+ */
+export interface StoredOrganic {
+  signal: { format: OrganicFormat; ageDays: number; reach: string | null; engagements: string | null; saves: string | null; shares: string | null; clicks: string | null } | null;
+  standing: { route: "ranked"; score: number; peers: number; band: string; reach: string; clickRateBp: number | null; keepRateBp: number | null; engageRateBp: number | null } | { route: "explore"; reason: string };
+  publishedAt?: string | null;
+}
+
+const FORMATS: readonly OrganicFormat[] = ["image", "video", "carousel", "other"];
+const count = (v: unknown) => v === null || (typeof v === "string" && /^\d+$/.test(v));
+const whole = (v: unknown) => typeof v === "number" && Number.isInteger(v) && v >= 0;
+const bpOrNull = (v: unknown) => v === null || v === undefined || whole(v);
+
+/**
+ * The stored `organic` column read defensively: a value of any other shape (an older or hand-edited row, a non-numeric
+ * reach, an unknown format or route) is no standing at all (null), so the candidate is ranked with no organic line and
+ * nothing else in the plan depends on it.
+ */
+export function parseStoredOrganic(v: unknown): StoredOrganic | null {
+  if (!v || typeof v !== "object" || Array.isArray(v)) return null;
+  const o = v as Record<string, unknown>;
+  const st = o.standing as Record<string, unknown> | undefined;
+  if (!st || typeof st !== "object") return null;
+  if (st.route === "ranked") {
+    if (!whole(st.score) || (st.score as number) > 100 || !whole(st.peers) || typeof st.band !== "string" || typeof st.reach !== "string" || !/^\d+$/.test(st.reach)) return null;
+    if (!bpOrNull(st.clickRateBp) || !bpOrNull(st.keepRateBp) || !bpOrNull(st.engageRateBp)) return null;
+  } else if (st.route !== "explore" || typeof st.reason !== "string") return null;
+  const sg = o.signal as Record<string, unknown> | null | undefined;
+  if (sg !== null && sg !== undefined) {
+    if (typeof sg !== "object" || !FORMATS.includes(sg.format as OrganicFormat) || !whole(sg.ageDays)) return null;
+    if (!["reach", "engagements", "saves", "shares", "clicks"].every((k) => count(sg[k] ?? null))) return null;
+  }
+  if (st.route === "ranked" && !sg) return null;
+  const at = typeof o.publishedAt === "string" && !Number.isNaN(Date.parse(o.publishedAt)) ? o.publishedAt : null;
+  return { signal: (sg ?? null) as StoredOrganic["signal"], standing: st as StoredOrganic["standing"], publishedAt: at };
+}
+
+/** A post whose organic source lost its access (revoked, or a permission removed). */
+export const ORGANIC_ACCESS_LOST = "Access to this Page was lost; reconnect Meta";
+/** A post the organic sync no longer finds on its Page (a complete pass marked it deleted). */
+export const ORGANIC_POST_DELETED = "The post is no longer on the Page";
+
+const DAY = 86_400_000;
+const big = (v: unknown): bigint | null => (v === null || v === undefined ? null : BigInt(v as string));
+const str = (v: bigint | null): string | null => (v === null ? null : v.toString());
+
+/** The brand's organic records of one platform, each with its signal and publish time (Instagram media are compared only with Instagram media). */
+async function organicRecords(db: Db, brandId: string, now: Date, platform: "facebook" | "instagram" = "facebook") {
+  const rows = await db<{ id: string; source_id: string; format: OrganicFormat; at: Date; published_at: Date | null; deleted_at: Date | null; access: string;
+    reach: bigint | null; engagements: bigint | null; saves: bigint | null; shares: bigint | null; clicks: bigint | null }[]>`
+    select p.id, p.source_id, p.format, coalesce(p.published_at, p.first_seen_at) as at, p.published_at, p.deleted_at, s.access,
+      n.reach, n.engagements, n.saves, n.shares, n.clicks
+    from organic_posts p join organic_sources s on s.id = p.source_row_id left join organic_numbers n on n.post_id = p.id
+    where p.brand_id = ${brandId} and p.platform = ${platform}`;
+  return rows.map((r) => ({
+    id: r.id, postId: r.source_id, deleted: r.deleted_at !== null, access: r.access, publishedAt: r.published_at ? new Date(r.published_at).toISOString() : null,
+    signal: { format: r.format, ageDays: Math.max(0, Math.floor((now.getTime() - new Date(r.at).getTime()) / DAY)), reach: big(r.reach), engagements: big(r.engagements), saves: big(r.saves), shares: big(r.shares), clicks: big(r.clicks) } as OrganicSignal,
+  }));
+}
+type OrganicRecord = Awaited<ReturnType<typeof organicRecords>>[number];
+
+/**
+ * Peers grouped once per refresh by format and age band (records not deleted): a post's standing reads only its own group,
+ * leaving itself out. organicStanding applies the same format, band and minimum-reach rules again.
+ */
+function peerGroups(records: OrganicRecord[]): (rec: OrganicRecord) => OrganicSignal[] {
+  const groups = new Map<string, OrganicRecord[]>();
+  for (const r of records) {
+    if (r.deleted) continue;
+    const k = `${r.signal.format}|${ageBand(r.signal.ageDays)}`;
+    groups.set(k, [...(groups.get(k) ?? []), r]);
+  }
+  return (rec) => (groups.get(`${rec.signal.format}|${ageBand(rec.signal.ageDays)}`) ?? []).filter((x) => x.id !== rec.id).map((x) => x.signal);
+}
+
+/** A record's organic column: its signal (bigints as strings), its standing and its publish time. */
+function storedOrganic(rec: OrganicRecord | null, standing: OrganicStanding, publishedAt: string | null): StoredOrganic {
+  return {
+    signal: rec ? { ...rec.signal, reach: str(rec.signal.reach), engagements: str(rec.signal.engagements), saves: str(rec.signal.saves), shares: str(rec.signal.shares), clicks: str(rec.signal.clicks) } : null,
+    standing: standing.route === "ranked" ? { ...standing, reach: standing.reach.toString() } : standing,
+    publishedAt,
+  };
+}
+
+/** Why a source the owner unticked in Limits ("Creatives to test") is not used (Part 2 final I4). */
+export const DRIVE_OFF = "\"Approved files from Drive\" is switched off in Limits";
+export const POSTS_OFF = "\"Existing Page posts\" is switched off in Limits";
+
+/**
+ * Why a candidate of this source is not used now because the owner switched its source off (null when it is on): a row stored
+ * while it was on stays listed with the reason and is never offered, re-checked or launched.
+ */
+export function sourceOff(source: string, creativeSources: string[]): string | null {
+  if (source === "drive") return creativeSources.includes("drive") ? null : DRIVE_OFF;
+  if (source === "post") return creativeSources.includes("posts") ? null : POSTS_OFF;
+  if (source === "instagram") return creativeSources.includes("instagram") ? null : INSTAGRAM_OFF;
+  return null;
 }
 
 const hookOf = (t: string | null | undefined) => (t ? t.replace(/\s+/g, " ").trim().slice(0, 80).toLowerCase() : null);
@@ -117,10 +238,12 @@ const norm = (u: string | null) => (u ? u.replace(/[?#].*$/, "").replace(/\/+$/,
 export async function refreshCandidates(db: Db, brandId: string, s?: AutopilotSettings): Promise<{ eligible: number; blocked: number }> {
   s = s ?? (await getSettings(db, brandId));
   if (!s.offerIds.length) return { eligible: 0, blocked: 0 };
-  const offers = await db<{ id: string; approved_urls: string[] }[]>`select id, approved_urls from offers where id = any(${s.offerIds}) and brand_id = ${brandId} and archived_at is null`;
+  const offers = (await db<{ id: string; approved_urls: string[]; default_page_meta_id: string | null; default_ig_meta_id: string | null }[]>`
+    select id, approved_urls, default_page_meta_id, default_ig_meta_id from offers where id = any(${s.offerIds}) and brand_id = ${brandId} and archived_at is null`)
+    .sort((a, b) => s!.offerIds.indexOf(a.id) - s!.offerIds.indexOf(b.id));
   const seen = new Set<string>();
   const hooks = new Map<string, number>();
-  const rows: Array<Omit<Candidate, "id" | "status"> & { status: "eligible" | "blocked" }> = [];
+  const rows: Array<Omit<Candidate, "id" | "status" | "organic"> & { status: "eligible" | "blocked"; organic: StoredOrganic | null }> = [];
 
   if (s.creativeSources.includes("drive")) {
     const drive = await db<{ video_id: string; variant_id: string; offer_id: string; primary_text: string | null; headline: string | null; asset_id: string | null; ads: number; created_at: Date }[]>`
@@ -144,13 +267,27 @@ export async function refreshCandidates(db: Db, brandId: string, s?: AutopilotSe
         hooks.set(hook, n + 1);
         if (n > 0) { rank -= 25; reasons.push("Same opening line as a higher-ranked creative"); } else { rank += 10; reasons.push("Distinct opening line"); }
       }
-      rows.push({ key, source: "drive", asset_id: d.asset_id, video_id: d.video_id, post_id: null, offer_id: d.offer_id, hook, rank, reasons, status: "eligible", blocked_reason: null });
+      rows.push({ key, source: "drive", asset_id: d.asset_id, video_id: d.video_id, variant_id: d.variant_id, post_id: null, offer_id: d.offer_id, hook, rank, reasons, status: "eligible", blocked_reason: null, organic: null });
     }
+  } else {
+    // switched off: rows stored while it was on stay listed, set aside with the reason, and are never offered
+    await db`update discovery_candidates set status = 'blocked', blocked_reason = ${DRIVE_OFF}, updated_at = now() where brand_id = ${brandId} and source = 'drive' and status = 'eligible'`;
   }
 
   if (s.creativeSources.includes("posts")) {
-    const posts = await db<{ asset_id: string; post_id: string; message: string | null; cta_link: string | null; page_id: string | null; purchases: number; spend: bigint | null }[]>`
+    // each post is looked up in the organic inventory: compared only with the brand's other Facebook posts of its format and
+    // age band, on rates per reach (organic-rank.ts). Organic signal earns a test (rank, and the exploration route), never a
+    // budget: the amount of a test is always the account's test amount. A source mid-import or incomplete blocks nothing:
+    // its posts without numbers go to the exploration route.
+    const records = await organicRecords(db, brandId, await appNow(db));
+    const byPost = new Map(records.map((r) => [r.postId, r]));
+    const peersOf = peerGroups(records);
+    // each Page's organic source: a post the organic listing has not stored (a dark or promotable-only post) follows its Page's access
+    const pageAccess = new Map((await db<{ owner_meta_id: string; access: string }[]>`
+      select owner_meta_id, access from organic_sources where brand_id = ${brandId} and platform = 'facebook'`).map((r) => [r.owner_meta_id, r.access]));
+    const posts = await db<{ asset_id: string; post_id: string; message: string | null; cta_link: string | null; page_id: string | null; published: boolean; created: Date | null; purchases: number; spend: bigint | null }[]>`
       select a.id as asset_id, k.meta_key as post_id, a.details->>'message' as message, a.details->>'cta_link' as cta_link, a.details->>'page_id' as page_id,
+        (a.details->>'is_published' = 'true' and coalesce(a.details->>'dark', '') <> 'true') as published, a.meta_created_at as created,
         coalesce((select sum(coalesce((d.actions->>'purchase')::numeric, 0)) from library_ads la join library_creatives lc on lc.creative_meta_id = la.creative_meta_id
           join insights_daily d on d.level = 'ad' and d.object_meta_id = la.ad_meta_id
           where lc.brand_id = ${brandId} and (lc.effective_object_story_id = k.meta_key or lc.object_story_id = k.meta_key)), 0)::int as purchases,
@@ -179,15 +316,108 @@ export async function refreshCandidates(db: Db, brandId: string, s?: AutopilotSe
         hooks.set(hook, n + 1);
         if (n > 0) { rank -= 25; reasons.push("Same opening line as a higher-ranked creative"); }
       }
-      const blocked = !offer ? (p.cta_link ? `The post links to ${p.cta_link}, which is not an approved link of the offers in scope` : "The post has no link button to send people to the offer") : null;
-      rows.push({ key, source: "post", asset_id: p.asset_id, video_id: null, post_id: p.post_id, offer_id: offer?.id ?? null, hook, rank, reasons, status: blocked ? "blocked" : "eligible", blocked_reason: blocked });
+      // the organic sentence stays apart from the paid one above
+      // the exploration route is only for content KNOWN to be published with no ranking yet: a dark or promotable-only post
+      // (made inside an ad, never on the Page), or one whose published state Meta did not say, carries no organic standing
+      // and competes by rank alone
+      const rec = byPost.get(p.post_id) ?? null;
+      let organic: StoredOrganic | null = null;
+      if (rec || p.published) {
+        const standing: OrganicStanding = rec && !rec.deleted ? organicStanding(rec.signal, peersOf(rec)) : { route: "explore", reason: NO_NUMBERS };
+        rank += organicPoints(standing);
+        reasons.push(organicSummary(rec?.signal.format ?? "other", standing));
+        organic = storedOrganic(rec, standing, rec?.publishedAt ?? (p.created ? new Date(p.created).toISOString() : null));
+      }
+      const access = rec?.access ?? (p.page_id ? pageAccess.get(p.page_id) : undefined);
+      const blocked = access === "revoked" || access === "missing_permission" ? ORGANIC_ACCESS_LOST
+        : rec?.deleted ? ORGANIC_POST_DELETED
+        : !offer ? (p.cta_link ? POST_LINK_NOT_APPROVED : "The post has no link button to send people to the offer") : null;
+      rows.push({ key, source: "post", asset_id: p.asset_id, video_id: null, variant_id: null, post_id: p.post_id, offer_id: offer?.id ?? null, hook, rank, reasons, status: blocked ? "blocked" : "eligible", blocked_reason: blocked, organic });
     }
+  } else {
+    // switched off: rows stored while it was on stay listed, set aside with the reason, and are never offered
+    await db`update discovery_candidates set status = 'blocked', blocked_reason = ${POSTS_OFF}, updated_at = now() where brand_id = ${brandId} and source = 'post' and status = 'eligible'`;
+  }
+
+  if (s.creativeSources.includes("instagram")) {
+    // the owner's opt-in (off by default): each media of an Instagram account granted to the brand, for the in-scope offer
+    // that uses that account. Ranked only against the brand's other Instagram media of its format and age (never Facebook
+    // posts, whose engagements are a different measure), and checked for identity, access, format, Meta's own answer,
+    // landing page and pixel: the first reason blocks it, and it stays listed with that reason
+    const records = await organicRecords(db, brandId, await appNow(db), "instagram");
+    const byMedia = new Map(records.map((r) => [r.postId, r]));
+    const peersOf = peerGroups(records);
+    const media = await db<{ source_id: string; owner_meta_id: string; caption: string | null }[]>`
+      select p.source_id, p.owner_meta_id, p.caption from organic_posts p
+      where p.brand_id = ${brandId} and p.platform = 'instagram'
+        and exists (select 1 from asset_grants g where g.brand_id = p.brand_id and g.kind = 'ig_account' and g.meta_id = p.owner_meta_id)
+      order by coalesce(p.published_at, p.first_seen_at) desc, p.source_id limit 200`;
+    for (const m of media) {
+      // paired by account alone (a post's content names no offer): only when exactly one in-scope offer uses the account
+      const users = offers.filter((o) => o.default_ig_meta_id === m.owner_meta_id);
+      const offer = users.length === 1 ? users[0] : undefined;
+      const key = `instagram:${m.source_id}:${offer?.id ?? "none"}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const hook = hookOf(m.caption);
+      const reasons: string[] = ["Existing Instagram post: the ad shows the post itself, with its likes and comments"];
+      let rank = 40;
+      if (hook) {
+        const n = hooks.get(hook) ?? 0;
+        hooks.set(hook, n + 1);
+        if (n > 0) { rank -= 25; reasons.push("Same opening line as a higher-ranked creative"); }
+      }
+      const rec = byMedia.get(m.source_id) ?? null;
+      const standing: OrganicStanding = rec && !rec.deleted ? organicStanding(rec.signal, peersOf(rec)) : { route: "explore", reason: NO_NUMBERS };
+      rank += organicPoints(standing);
+      reasons.push(organicSummary(rec?.signal.format ?? "other", standing));
+      const src = await instagramSource(db, brandId, m.source_id);
+      let blocked: string | null = users.length > 1 ? IG_MANY_OFFERS : !offer ? IG_NO_OFFER : !src ? IG_NO_RECORD : null;
+      if (offer && src) {
+        const e = await checkInstagramEligibility(db, brandId, src, { adAccountId: s.accountIds[0] ?? "", pageId: offer.default_page_meta_id ?? "", igId: offer.default_ig_meta_id, offerId: offer.id, destinationUrl: offer.approved_urls[0] ?? null }, null);
+        blocked = e.reasons[0] ?? null;
+      }
+      rows.push({ key, source: "instagram", asset_id: null, video_id: null, variant_id: null, post_id: m.source_id, offer_id: offer?.id ?? null, hook, rank, reasons,
+        status: blocked ? "blocked" : "eligible", blocked_reason: blocked, organic: storedOrganic(rec, standing, rec?.publishedAt ?? null) });
+    }
+    // an eligible row this refresh no longer produced: its account is no longer granted to the brand, or no offer in scope
+    // uses that account any more, or more than one does (the key names the offer). It stays listed, set aside with the reason,
+    // and is not offered
+    const igKeys = rows.filter((r) => r.source === "instagram").map((r) => r.key);
+    const shared = [...new Set(offers.map((o) => o.default_ig_meta_id).filter((x): x is string => !!x))].filter((ig) => offers.filter((o) => o.default_ig_meta_id === ig).length > 1);
+    await db`update discovery_candidates c set status = 'blocked', updated_at = now(), blocked_reason = case
+        when exists (select 1 from organic_posts p join asset_grants g on g.brand_id = p.brand_id and g.kind = 'ig_account' and g.meta_id = p.owner_meta_id
+          where p.brand_id = c.brand_id and p.platform = 'instagram' and p.source_id = c.post_id and p.owner_meta_id = any(${shared}::text[])) then ${IG_MANY_OFFERS}
+        when exists (select 1 from organic_posts p join asset_grants g on g.brand_id = p.brand_id and g.kind = 'ig_account' and g.meta_id = p.owner_meta_id
+          where p.brand_id = c.brand_id and p.platform = 'instagram' and p.source_id = c.post_id) then ${IG_NO_OFFER} else ${IG_NOT_GRANTED} end
+      where c.brand_id = ${brandId} and c.source = 'instagram' and c.status = 'eligible' and not (c.key = any(${igKeys}::text[]))`;
+  } else {
+    // switched off (or never on): rows stored while it was on stay listed, set aside with the reason, and are never offered
+    await db`update discovery_candidates set status = 'blocked', blocked_reason = ${INSTAGRAM_OFF}, updated_at = now() where brand_id = ${brandId} and source = 'instagram' and status = 'eligible'`;
+  }
+
+  // a creative Meta refused at the 10 PM run (marked on its failed launch's receipt) is not offered again while its source is
+  // the version that was refused; a new version (new copy, a changed post or media) is offered again (M6), and so is the same
+  // version 7 days after the refusal, by the application clock (C4)
+  const refusedNow = await appNow(db);
+  const refused = await db<{ key: string; version: string | null; at: Date }[]>`
+    select distinct on (candidate_key) candidate_key as key, asset_version as version, coalesce((receipt->>'at')::timestamptz, dispatched_at, created_at) as at from plan_actions
+    where brand_id = ${brandId} and kind = 'launch_test' and exec_status = 'failed' and candidate_key is not null and receipt->>'creativeRefused' = 'true'
+    order by candidate_key, coalesce((receipt->>'at')::timestamptz, dispatched_at, created_at) desc`;
+  for (const f of refused) {
+    const r = rows.find((x) => x.key === f.key);
+    if (!r || r.status !== "eligible" || !f.version) continue;
+    if (refusedNow.getTime() - new Date(f.at).getTime() >= REFUSED_BLOCK_MS) continue;
+    if ((await candidateVersion(db, brandId, r)) === f.version) { r.status = "blocked"; r.blocked_reason = creativeRefusedReason(f.at); }
   }
 
   for (const r of rows) {
-    await db`insert into discovery_candidates (brand_id, key, source, asset_id, video_id, post_id, offer_id, hook, rank, reasons, status, blocked_reason, updated_at)
-      values (${brandId}, ${r.key}, ${r.source}, ${r.asset_id}, ${r.video_id}, ${r.post_id}, ${r.offer_id}, ${r.hook}, ${r.rank}, ${db.json(r.reasons as never)}, ${r.status}, ${r.blocked_reason}, now())
-      on conflict (brand_id, key) do update set rank = excluded.rank, reasons = excluded.reasons, hook = excluded.hook, updated_at = now(),
+    await db`insert into discovery_candidates (brand_id, key, source, asset_id, video_id, variant_id, post_id, offer_id, hook, rank, reasons, status, blocked_reason, organic, updated_at)
+      values (${brandId}, ${r.key}, ${r.source}, ${r.asset_id}, ${r.video_id}, ${r.variant_id}, ${r.post_id}, ${r.offer_id}, ${r.hook}, ${r.rank}, ${db.json(r.reasons as never)}, ${r.status}, ${r.blocked_reason},
+        ${r.organic ? db.json(r.organic as never) : null}, now())
+      on conflict (brand_id, key) do update set rank = excluded.rank, reasons = excluded.reasons, hook = excluded.hook, organic = excluded.organic, updated_at = now(),
+        -- the key names the variant, so this only fills a row stored before the column existed
+        variant_id = coalesce(discovery_candidates.variant_id, excluded.variant_id),
         -- a candidate already being tested, tested or excluded keeps that status
         status = case when discovery_candidates.status in ('testing', 'tested', 'excluded') then discovery_candidates.status else excluded.status end,
         blocked_reason = case when discovery_candidates.status in ('testing', 'tested', 'excluded') then discovery_candidates.blocked_reason else excluded.blocked_reason end`;
@@ -199,8 +429,103 @@ export async function refreshCandidates(db: Db, brandId: string, s?: AutopilotSe
 export const offeredCandidate = (c: Pick<Candidate, "status">): boolean => c.status === "eligible";
 
 export async function rankedCandidates(db: Db, brandId: string, limit = 20): Promise<Candidate[]> {
-  return db<Candidate[]>`select id, key, source, asset_id, video_id, post_id, offer_id, hook, rank::float as rank, reasons, status, blocked_reason
+  return db<Candidate[]>`select id, key, source, asset_id, video_id, variant_id, post_id, offer_id, hook, rank::float as rank, reasons, status, blocked_reason, organic
     from discovery_candidates where brand_id = ${brandId} and status in ('eligible', 'blocked') order by (status = 'eligible') desc, rank desc, updated_at desc limit ${limit}`;
+}
+
+/** Offered candidates on the exploration route (as stored), newest first: read apart so ranked posts never crowd them out. */
+export async function exploreCandidates(db: Db, brandId: string, limit = 200): Promise<Candidate[]> {
+  return db<Candidate[]>`select id, key, source, asset_id, video_id, variant_id, post_id, offer_id, hook, rank::float as rank, reasons, status, blocked_reason, organic
+    from discovery_candidates where brand_id = ${brandId} and status = 'eligible' and organic->'standing'->>'route' = 'explore'
+    order by organic->>'publishedAt' desc nulls last, key limit ${limit}`;
+}
+
+/** The candidate row with this exact key (discovery_candidates.key), or null. */
+export async function candidateByKey(tx: Db, brandId: string, key: string): Promise<Candidate | null> {
+  const [c] = await tx<Candidate[]>`select id, key, source, asset_id, video_id, variant_id, post_id, offer_id, hook, rank::float as rank, reasons, status, blocked_reason, organic
+    from discovery_candidates where brand_id = ${brandId} and key = ${key}`;
+  return c ?? null;
+}
+
+/**
+ * A fingerprint of what a Page post shows and where it sends people: its button, link, media and text. Any change to
+ * one of them gives a different fingerprint, so an action planned on the post no longer matches it.
+ */
+export function postFingerprint(p: { ctaType: string | null; ctaLink: string | null; mediaType: string | null; videoId: string | null; message: string | null }): string {
+  return createHash("sha256").update(JSON.stringify([p.ctaType, norm(p.ctaLink), p.mediaType, p.videoId, (p.message ?? "").slice(0, 2000)])).digest("hex");
+}
+
+/**
+ * A Page post's version from its own organic record. The fields map as the 10 PM run's live read maps the post Meta shows
+ * (toPagePost): a video is "video" with its video id, a photo or an album is "image" with no video id, anything else
+ * "other"; the button, its link and the text as stored. So an unchanged post fingerprints the same on both sides.
+ */
+export function organicPostVersion(o: { format: OrganicFormat; media_ref: string | null; caption: string | null; cta_type: string | null; cta_link: string | null }): string {
+  const { mediaType, videoId } = postMedia(o.format, o.media_ref);
+  return `post:${postFingerprint({ ctaType: o.cta_type, ctaLink: o.cta_link, mediaType, videoId, message: o.caption })}`;
+}
+
+/** The prefix of a post's unversioned marker: its library row holds more than one post, so none has details of its own. */
+export const SHARED_POST = "post:shared:";
+
+/** Whether a version can show a change: false for none, and for a shared row's post (SHARED_POST). */
+export function versionComparable(v: string | null | undefined): boolean {
+  return !!v && !v.startsWith(SHARED_POST);
+}
+
+/**
+ * The version of the creative a candidate stands for, derived (no version is stored): for a Drive video its content hash
+ * plus the copy variant, for a Drive file without a video its library row's bytes (or id), for a Page post the
+ * fingerprint of the synced post. Null when the source is not usable now (the video is not ready, the variant was
+ * replaced or did not pass screening, the library row or the post is missing or unavailable): such a candidate is not offered.
+ * A Drive file without a video and without a content hash falls back to its library row id, which never changes, so such
+ * a version cannot show that the file was replaced.
+ * A post with its own organic record (organic_posts: one per post, whatever its library row holds) is versioned by that
+ * record's button, link, media and text, mapped exactly as the 10 PM run maps the post Meta shows (organicPostVersion and
+ * graph-adapter toPagePost): alone on its library row or sharing it alike. A record the organic sync marked deleted gives
+ * none. Without a record, a post alone on its row is versioned by the row's details; a post whose row holds more than one
+ * story key (an identical-bytes merge, an upload merge, a manual link) has no details of its own (the row keeps whichever
+ * post the sync wrote last) and gets the unversioned marker `post:shared:<row id>` (SHARED_POST), which never shows a
+ * change: revalidation and the 10 PM run then judge only whether the post is still there, usable and fits the offer.
+ */
+export async function candidateVersion(tx: Db, brandId: string, c: Pick<Candidate, "source" | "asset_id" | "video_id" | "variant_id" | "post_id">): Promise<string | null> {
+  if (c.source === "drive") {
+    if (c.video_id) {
+      if (!c.variant_id) return null;
+      const [v] = await tx<{ content_hash: string | null }[]>`
+        select v.content_hash from videos v join variants va on va.video_id = v.id
+        where v.id = ${c.video_id} and v.brand_id = ${brandId} and v.status = 'ready' and va.id = ${c.variant_id}
+          and va.superseded_by is null and va.internal_screening = 'passed'`;
+      return v?.content_hash ? `drive:${v.content_hash}:${c.variant_id}` : null;
+    }
+    if (!c.asset_id) return null;
+    const [a] = await tx<{ id: string; content_sha256: string | null }[]>`
+      select id, content_sha256 from library_assets where id = ${c.asset_id} and brand_id = ${brandId} and availability <> 'unavailable'`;
+    return a ? `asset:${a.content_sha256 ?? a.id}` : null;
+  }
+  if (!c.post_id) return null;
+  if (c.source === "instagram") {
+    // an Instagram media's version is its own organic record's fingerprint; none when deleted or its account's access is lost
+    const [o] = await tx<{ fingerprint: string; deleted_at: Date | null; access: string }[]>`
+      select p.fingerprint, p.deleted_at, s.access from organic_posts p join organic_sources s on s.id = p.source_row_id
+      where p.brand_id = ${brandId} and p.platform = 'instagram' and p.source_id = ${c.post_id} order by p.last_seen_at desc limit 1`;
+    return o && !o.deleted_at && o.access === "ok" ? `instagram:${o.fingerprint}` : null;
+  }
+  const [p] = await tx<{ id: string; details: Record<string, unknown>; availability: string; stories: number }[]>`
+    select a.id, a.details, a.availability,
+      (select count(distinct s.meta_key)::int from library_asset_keys s where s.brand_id = a.brand_id and s.asset_id = a.id and s.key_kind = 'story') as stories
+    from library_asset_keys k join library_assets a on a.id = k.asset_id
+    where k.brand_id = ${brandId} and k.key_kind = 'story' and k.meta_key = ${c.post_id}
+    order by (a.merged_into is null) desc, a.created_at limit 1`;
+  if (!p || p.availability === "unavailable") return null;
+  const [o] = await tx<{ format: OrganicFormat; media_ref: string | null; caption: string | null; cta_type: string | null; cta_link: string | null; deleted_at: Date | null }[]>`
+    select format, media_ref, caption, cta_type, cta_link, deleted_at from organic_posts
+    where brand_id = ${brandId} and platform = 'facebook' and source_id = ${c.post_id} order by last_seen_at desc limit 1`;
+  if (o) return o.deleted_at ? null : organicPostVersion(o);
+  if (p.stories > 1) return `${SHARED_POST}${p.id}`;
+  const d = p.details ?? {};
+  const s = (v: unknown) => (typeof v === "string" ? v : null);
+  return `post:${postFingerprint({ ctaType: s(d.cta_type), ctaLink: s(d.cta_link), mediaType: s(d.media_type), videoId: s(d.page_video_id), message: s(d.message) })}`;
 }
 
 // ------------------------------------------------------------------------------- starting tests
@@ -212,9 +537,13 @@ export interface TestRow {
   offer_id: string | null;
   ad_account_meta_id: string;
   currency: string;
-  source: "drive" | "post";
+  source: "drive" | "post" | "instagram";
   source_ref: string;
   hypothesis: string;
+  /** The audience it runs to: "broad", or "<strategy>:<key>" of an approved audience (cycle/audiences.ts). */
+  audience_ref: string;
+  /** Prospecting (new buyers) or retargeting (people who already engaged): never counted as one. */
+  funnel: "prospecting" | "retargeting";
   slot_reason: string;
   daily_budget_minor: bigint;
   max_spend_minor: bigint;
@@ -245,6 +574,13 @@ export interface StartResult {
 }
 
 export class DiscoveryError extends Error {}
+
+/** The planned candidate's copy variant was replaced or no longer passes the claims check. */
+export const CREATIVE_CHANGED = "The creative changed after the plan";
+/** The same creative was already tested, or is planned, with this audience: an identical duplicate is never launched. */
+export const ALREADY_WITH_AUDIENCE = "This creative is already tested or planned with this audience";
+/** A second audience is tried only beside the creative's broad test while that test runs (one variable at a time). */
+export const BROAD_NOT_RUNNING = "This creative's broad test is no longer running, so it is not tried with another audience";
 
 /**
  * Start up to `count` tests (null: fill every open slot). Must run inside a transaction: it takes a
@@ -335,14 +671,34 @@ export interface OneTestResult { test: TestRow; funded: boolean; constraint: str
  * budget has no room for it the test is queued with the reason, never funded beyond the allocation.
  */
 export async function testCreative(tx: Db, brandId: string, req: {
-  assetId: string; dailyMinor: bigint; key: string; actor: string;
-  /** A future start chosen in the plan; the ad set's start_time on Meta. Null: 30 minutes from now. */
+  /** The one candidate (discovery_candidates.key) the plan chose: never another candidate of the same asset. */
+  candidateKey: string; dailyMinor: bigint; key: string; actor: string;
+  /**
+   * A future start chosen in the plan; the ad set's start_time on Meta. Null: 30 minutes from now (only without `standing`).
+   * Under `standing` both startAt and endAt are the reviewed calendar and are required: they are saved exactly, never moved.
+   */
   startAt?: Date | null;
+  /** The reviewed end (the ad set's end_time on Meta); the test's days are ceil((endAt - startAt) / 24 h). */
+  endAt?: Date | null;
+  /** The reviewed most the test can spend (the plan action's max_commitment_minor): the test's max_spend_minor. */
+  maxSpendMinor?: bigint;
+  /** The reviewed hypothesis (the plan action's text, stored on the test as it is). */
+  hypothesis?: string;
   /**
    * The daily cycle's standing authorization (Ruling R16). The test runs in that account, is approved in the same
    * transaction or not created at all (no queueing, no waiting), and is approved by the owner who gave the authorization.
    */
   standing?: StandingApproval;
+  /** A post candidate's post as Meta returned it just before (the cutoff reads it once); a cycle post test is judged on it. */
+  livePost?: PagePost | PostGone;
+  /** An Instagram candidate's media as Meta returned it just before (the cutoff reads it once); a cycle Instagram test is judged on it. */
+  liveMedia?: OrganicPost | PostGone;
+  /**
+   * The audience the plan chose (default "broad"). Any other is an audience a person approved and Meta created in this
+   * account (approvedAudiences), checked again here; a creative already testing may run to it only beside its open broad
+   * test and only when that pair was never tested or planned. One campaign, one ad set, one ad, as every test.
+   */
+  audienceRef?: string;
 }): Promise<OneTestResult> {
   await tx`select pg_advisory_xact_lock(hashtextextended(${`autopilot:tests:${brandId}`}, 0))`;
   const s = await getSettings(tx, brandId);
@@ -367,23 +723,68 @@ export async function testCreative(tx: Db, brandId: string, req: {
     room = { ...(await slotView(tx, s)), currency: s.currency };
   }
   await refreshCandidates(tx, brandId, s);
-  const [c] = await tx<Candidate[]>`select id, key, source, asset_id, video_id, post_id, offer_id, hook, rank::float as rank, reasons, status, blocked_reason
-    from discovery_candidates where brand_id = ${brandId} and asset_id = ${req.assetId} order by (status = 'eligible') desc limit 1`;
+  const c = await candidateByKey(tx, brandId, req.candidateKey);
   if (!c) throw new DiscoveryError("This creative is not ready to test: it needs an approved file or post and copy for an offer Autopilot may advertise");
-  if (c.status === "testing") throw new DiscoveryError("This creative is already being tested");
+  const ref = req.audienceRef ?? "broad";
+  if (!validRef(ref)) throw new DiscoveryError(AUDIENCE_GONE);
+  const account = req.standing?.adAccountId ?? s.accountIds[0];
+  let audience: AudienceOption = BROAD;
+  if (ref === "broad") {
+    if (c.status === "testing") throw new DiscoveryError("This creative is already being tested");
+  } else if (c.status === "testing") {
+    if (!(await broadTestOpen(tx, brandId, account, c.id, OPEN_STATES))) throw new DiscoveryError(BROAD_NOT_RUNNING);
+  } else if (c.status !== "blocked" && c.status !== "excluded") throw new DiscoveryError(BROAD_NOT_RUNNING);
   if (c.status === "blocked") throw new DiscoveryError(c.blocked_reason ?? "This creative is blocked from testing");
   if (c.status === "excluded") throw new DiscoveryError("You excluded this creative from testing");
+  if (ref !== "broad") {
+    // the owner's opt-in on this account's authorization (off by default); without a standing authorization, never
+    if (!req.standing || !secondAudienceAllowed(auth)) throw new DiscoveryError(SECOND_AUDIENCE_OFF);
+    const opt = (await approvedAudiences(tx, brandId, account, c.offer_id)).find((o) => o.ref === ref);
+    if (!opt) throw new DiscoveryError(AUDIENCE_GONE);
+    if (await otherAudienceUsed(tx, brandId, c, { exceptKey: req.key, today: manilaDate(now) })) throw new DiscoveryError(ALREADY_WITH_AUDIENCE);
+    audience = opt;
+  }
+  // the daily cycle never launches an identical pair again: the action being run is left out (its own key)
+  if (req.standing && (await taken(tx, brandId, c, ref, { exceptKey: req.key, today: manilaDate(now) }))) throw new DiscoveryError(ALREADY_WITH_AUDIENCE);
   const fund = room.allocationMinor - room.committedMinor >= req.dailyMinor;
   if (req.standing && !fund) throw new DiscoveryError("Not enough room in today's budget");
-  const t = await createTest(tx, s, c, { key: req.key, actor: req.actor, launch: fund, policyKey: policy.versionKey, now, dailyMinor: req.dailyMinor, startAt: req.startAt ?? null, standing: req.standing });
+  const t = await createTest(tx, s, c, { key: req.key, actor: req.actor, launch: fund, policyKey: policy.versionKey, now, dailyMinor: req.dailyMinor, startAt: req.startAt ?? null, endAt: req.endAt ?? null,
+    maxSpendMinor: req.maxSpendMinor, hypothesis: req.hypothesis, standing: req.standing, livePost: req.livePost, liveMedia: req.liveMedia, audience });
   const constraint = fund ? null : `Queued: ${formatMoney(room.committedMinor, room.currency)} of the ${formatMoney(room.allocationMinor, room.currency)} testing budget is already committed, so it starts when a slot frees up`;
-  await audit(tx, { brandId, actor: req.actor, action: "autopilot.creative_test", target: t.id, detail: { asset: req.assetId, funded: fund, daily: req.dailyMinor.toString(), key: req.key } });
+  await audit(tx, { brandId, actor: req.actor, action: "autopilot.creative_test", target: t.id, detail: { candidate: c.key, asset: c.asset_id, post: c.post_id, audience: audience.ref, funded: fund, daily: req.dailyMinor.toString(), key: req.key } });
   return { test: t, funded: fund, constraint, duplicate: false };
 }
 
-interface LaunchOpts { startAt?: Date | null; standing?: StandingApproval }
+/** The brand's broad targeting, the audience every test runs to unless the plan chose an approved one (cycle/audiences.ts). */
+export const BROAD_AUDIENCE = { ref: BROAD.ref, name: BROAD.name } as const;
 
-async function createTest(tx: Db, s: AutopilotSettings, c: Candidate, o: { key: string; actor: string; launch: boolean; policyKey: string; now: Date; dailyMinor?: bigint } & LaunchOpts): Promise<TestRow> {
+/** Hooks and creative names are untrusted text, cleaned by the one cleaner (lib/untrusted.ts): a hook up to 120 characters, a name up to 80. */
+const hookText = (t: string | null) => untrustedText(t, 120);
+const nameText = (t: string | null) => untrustedText(t, 80);
+
+/**
+ * What a test of this candidate would show, in two plain sentences, built only from the candidate's own fields: the
+ * creative's name, its hook (never the post's text beyond it, never a link), the offer and the audience. Never an internal
+ * id (asset, video or post id): the owner and the planner read it. createTest stores it on the test; the noon plan shows
+ * it on the move.
+ */
+export function hypothesisFor(c: { source: Candidate["source"]; name: string | null; hook: string | null; offerName: string; audienceName: string; landingHost?: string | null }): string {
+  const hook = hookText(c.hook);
+  const name = nameText(c.name);
+  // an Instagram post is paired with its offer by account alone: the hypothesis names the offer and where its button sends people
+  if (c.source === "instagram") return `Instagram post ("${hook || "(no text)"}") can sell ${c.offerName}${c.landingHost ? `, its button sending people to ${c.landingHost},` : ""} at or below the cost per purchase limit when run on its own to ${c.audienceName}.`;
+  return c.source === "post"
+    ? `${name ? `Existing post "${name}"` : "An existing post"} ("${hook || "(no text)"}") can sell ${c.offerName} at or below the cost per purchase limit when run on its own to ${c.audienceName}.`
+    : `${name ? `Drive creative "${name}"` : "A Drive creative"} with the hook "${hook || "(no text)"}" can sell ${c.offerName} at or below the cost per purchase limit when run on its own to ${c.audienceName}.`;
+}
+
+interface LaunchOpts { startAt?: Date | null; endAt?: Date | null; standing?: StandingApproval; livePost?: PagePost | PostGone; liveMedia?: OrganicPost | PostGone; audience?: AudienceOption }
+
+const DAY_MS = 86_400_000;
+
+async function createTest(tx: Db, s: AutopilotSettings, c: Candidate, o: { key: string; actor: string; launch: boolean; policyKey: string; now: Date; dailyMinor?: bigint; maxSpendMinor?: bigint; hypothesis?: string } & LaunchOpts): Promise<TestRow> {
+  // a cycle test runs exactly the reviewed calendar: without one it is not created (the next plan offers it again)
+  if (o.standing && (!o.startAt || !o.endAt)) throw new DiscoveryError(START_PASSED);
   if (!c.offer_id) throw new DiscoveryError("No in-scope offer for this creative");
   const [offer] = await tx<{ id: string; name: string; approved_urls: string[]; markets: string[]; default_page_meta_id: string | null; default_ig_meta_id: string | null }[]>`
     select id, name, approved_urls, markets, default_page_meta_id, default_ig_meta_id from offers where id = ${c.offer_id}`;
@@ -395,17 +796,24 @@ async function createTest(tx: Db, s: AutopilotSettings, c: Candidate, o: { key: 
   let pageId = offer.default_page_meta_id;
   let destination: string | null = offer.approved_urls[0] ?? null;
   let sourceRef = c.video_id ?? "";
-  let hypothesis = "";
+  // never from a source the owner has switched off in Limits
+  const off = sourceOff(c.source, s.creativeSources);
+  if (off) throw new DiscoveryError(off);
   if (c.source === "post") {
-    const src = await postSource(tx, s.brandId, c.asset_id!);
+    const src = c.asset_id && c.post_id ? await postSource(tx, s.brandId, c.asset_id, c.post_id) : null;
     if (!src) throw new DiscoveryError("The post behind this creative can no longer be found");
     pageId = src.pageId;
     destination = offer.approved_urls.find((u) => norm(u) === norm(src.ctaLink)) ?? null;
     sourceRef = src.postId;
-    hypothesis = `Existing post ${src.postId} ("${(src.message ?? "").replace(/\s+/g, " ").slice(0, 60)}") can sell ${offer.name} at or below the cost per purchase limit when run on its own to a broad audience.`;
-  } else {
-    hypothesis = `Drive creative ${c.video_id} with the hook "${c.hook ?? "(no text)"}" can sell ${offer.name} at or below the cost per purchase limit when run on its own to a broad audience.`;
+  } else if (c.source === "instagram") {
+    // the media itself, under the offer's Page and Instagram account, sent to the offer's first approved landing page
+    const src = c.post_id ? await instagramSource(tx, s.brandId, c.post_id) : null;
+    if (!src) throw new DiscoveryError("The Instagram post behind this creative can no longer be found");
+    sourceRef = src.mediaId;
   }
+  // a stored fallback name carrying Meta's id is no name here (library/names.ts)
+  const assetName = c.asset_id ? ownAssetName((await tx<{ name: string }[]>`select name from library_assets where id = ${c.asset_id} and brand_id = ${s.brandId}`)[0]?.name) : null;
+  const hypothesis = (o.standing ? o.hypothesis : undefined) ?? hypothesisFor({ source: c.source, name: assetName, hook: c.hook, offerName: offer.name, audienceName: (o.audience ?? BROAD).name, landingHost: landingHost(destination) });
   if (!pageId) throw new DiscoveryError(`The offer "${offer.name}" has no default Facebook Page`);
   if (!destination) throw new DiscoveryError(`No approved landing page of "${offer.name}" matches this creative`);
   const markets = s.markets.length ? s.markets : offer.markets;
@@ -413,21 +821,27 @@ async function createTest(tx: Db, s: AutopilotSettings, c: Candidate, o: { key: 
 
   let daily = o.dailyMinor ?? s.testDailyMinor!;
   let maxSpend = s.testMaxSpendMinor!;
+  let maxDays = s.testMaxDays;
   if (o.standing) {
     if (o.dailyMinor === undefined) throw new DiscoveryError(CONFIRM_TEST_AMOUNT);
     daily = o.dailyMinor;
-    // the test's total: its days at its daily amount, lowered to the brand's max spend only when that is in this account's currency
-    maxSpend = daily * BigInt(s.testMaxDays);
-    if (s.currency === ctx.currency && s.testMaxSpendMinor && s.testMaxSpendMinor < maxSpend) maxSpend = s.testMaxSpendMinor;
+    // the reviewed calendar's days, and its reviewed most it can spend; never recomputed from today's settings
+    maxDays = Math.ceil((o.endAt!.getTime() - o.startAt!.getTime()) / DAY_MS);
+    if (o.maxSpendMinor !== undefined) maxSpend = o.maxSpendMinor;
+    else {
+      // the test's total: its days at its daily amount, lowered to the brand's max spend only when that is in this account's currency
+      maxSpend = daily * BigInt(maxDays);
+      if (s.currency === ctx.currency && s.testMaxSpendMinor && s.testMaxSpendMinor < maxSpend) maxSpend = s.testMaxSpendMinor;
+    }
   }
   const [t] = await tx<TestRow[]>`
-    insert into discovery_tests (brand_id, candidate_id, offer_id, ad_account_meta_id, currency, source, source_ref, hypothesis, slot_reason, daily_budget_minor, max_spend_minor, max_days,
+    insert into discovery_tests (brand_id, candidate_id, offer_id, ad_account_meta_id, currency, source, source_ref, hypothesis, audience_ref, funnel, slot_reason, daily_budget_minor, max_spend_minor, max_days,
       state, state_reason, idempotency_key, created_by)
-    values (${s.brandId}, ${c.id}, ${offer.id}, ${account}, ${ctx.currency}, ${c.source}, ${sourceRef}, ${hypothesis}, ${c.reasons.join("; ")}, ${daily}, ${maxSpend}, ${s.testMaxDays},
+    values (${s.brandId}, ${c.id}, ${offer.id}, ${account}, ${ctx.currency}, ${c.source}, ${sourceRef}, ${hypothesis}, ${(o.audience ?? BROAD).ref}, ${(o.audience ?? BROAD).funnel}, ${c.reasons.join("; ")}, ${daily}, ${maxSpend}, ${maxDays},
       ${o.launch ? "launching" : "queued"}, ${o.launch ? "Creating the campaign, ad set and ad (paused until scheduled)" : "Waiting for a free test slot"}, ${o.key}, ${o.actor})
     returning *`;
   await tx`update discovery_candidates set status = 'testing' where id = ${c.id}`;
-  if (o.launch) await launchTest(tx, s, t, { pageId, igId: offer.default_ig_meta_id, destination, markets, policyKey: o.policyKey, now: o.now, startAt: o.startAt, standing: o.standing });
+  if (o.launch) await launchTest(tx, s, t, { pageId, igId: offer.default_ig_meta_id, destination, markets, policyKey: o.policyKey, now: o.now, startAt: o.startAt, endAt: o.endAt, standing: o.standing, livePost: o.livePost, liveMedia: o.liveMedia, audience: o.audience });
   return (await tx<TestRow[]>`select * from discovery_tests where id = ${t.id}`)[0];
 }
 
@@ -438,21 +852,62 @@ async function launchTest(tx: Db, s: AutopilotSettings, t: TestRow, o: { pageId:
   const requestedBy = o.standing ? "agent:cycle" : "agent:autopilot";
   let batchId: string;
   if (t.source === "post") {
-    const src = await postSource(tx, s.brandId, cand.asset_id!);
+    // the candidate's own post: the ad shows that exact story, never another story of the same library row
+    const src = cand.asset_id && cand.post_id ? await postSource(tx, s.brandId, cand.asset_id, cand.post_id) : null;
+    if (!src) throw new DiscoveryError("The post behind this creative can no longer be found");
     const [b] = await tx<{ id: string }[]>`insert into schedule_batches (brand_id, kind, source, requested_by, idempotency_key, name, offer_id, status, source_asset_id, purpose)
       values (${s.brandId}, 'reuse', 'folder', ${requestedBy}, ${`discovery:${t.id}`}, ${label}, ${t.offer_id}, 'awaiting_approval', ${cand.asset_id}, 'discovery') returning id`;
     batchId = b.id;
-    await tx`insert into schedule_items (batch_id, brand_id, template_id, video_id, timezone, daily_budget_minor, currency, max_commitment_minor, status, status_reason, source_post_id, source_creative_id)
-      values (${b.id}, ${s.brandId}, null, null, 'UTC', 0, '', 0, 'draft', 'Checking the post', ${src!.postId}, ${src!.creatives.find((x) => x.adAccountId === t.ad_account_meta_id)?.creativeId ?? null})`;
+    const audienceRow = await audienceRowFor(tx, s.brandId, b.id, t, o.audience);
+    await tx`insert into schedule_items (batch_id, brand_id, template_id, video_id, timezone, daily_budget_minor, currency, max_commitment_minor, status, status_reason, source_post_id, source_creative_id, audience_row_id)
+      values (${b.id}, ${s.brandId}, null, null, 'UTC', 0, '', 0, 'draft', 'Checking the post', ${src.postId}, ${src.creatives.find((x) => x.adAccountId === t.ad_account_meta_id)?.creativeId ?? null}, ${audienceRow})`;
+  } else if (t.source === "instagram") {
+    // the candidate's own Instagram media: the ad is made from that media id, never from another post or an upload
+    const src = cand.post_id ? await instagramSource(tx, s.brandId, cand.post_id) : null;
+    if (!src) throw new DiscoveryError("The Instagram post behind this creative can no longer be found");
+    const [b] = await tx<{ id: string }[]>`insert into schedule_batches (brand_id, kind, source, requested_by, idempotency_key, name, offer_id, status, purpose)
+      values (${s.brandId}, 'reuse', 'folder', ${requestedBy}, ${`discovery:${t.id}`}, ${label}, ${t.offer_id}, 'awaiting_approval', 'discovery') returning id`;
+    batchId = b.id;
+    const audienceRow = await audienceRowFor(tx, s.brandId, b.id, t, o.audience);
+    await tx`insert into schedule_items (batch_id, brand_id, template_id, video_id, timezone, daily_budget_minor, currency, max_commitment_minor, status, status_reason, source_ig_media_id, audience_row_id)
+      values (${b.id}, ${s.brandId}, null, null, 'UTC', 0, '', 0, 'draft', 'Checking the Instagram post', ${src.mediaId}, ${audienceRow})`;
   } else {
     const [b] = await tx<{ id: string }[]>`insert into schedule_batches (brand_id, kind, template_id, template_version, source, requested_by, idempotency_key, name, offer_id, status, purpose)
       values (${s.brandId}, 'folder', null, null, 'folder', ${requestedBy}, ${`discovery:${t.id}`}, ${label}, ${t.offer_id}, 'awaiting_approval', 'discovery') returning id`;
     batchId = b.id;
-    await prepareItem(tx, b.id, cand.video_id!, "Autopilot discovery test");
+    // the candidate's own copy variant: checked first, so a changed one never sends the launch to the copywriter. Copy the
+    // claims check now gives to a person is pinned as it is: the approval refuses it with that more precise reason
+    if (cand.variant_id) {
+      const [v] = await tx<{ id: string }[]>`select id from variants where id = ${cand.variant_id} and video_id = ${cand.video_id} and superseded_by is null
+        and internal_screening in ('passed', 'needs_review')`;
+      if (!v) throw new DiscoveryError(CREATIVE_CHANGED);
+    }
+    const itemId = await prepareItem(tx, b.id, cand.video_id!, "Autopilot discovery test");
+    if (cand.variant_id && itemId) {
+      await tx`update schedule_items set variant_id = ${cand.variant_id} where id = ${itemId}`;
+      await refreshReadiness(tx, itemId);
+    }
+    const audienceRow = await audienceRowFor(tx, s.brandId, b.id, t, o.audience);
+    if (audienceRow) {
+      if (!itemId) throw new DiscoveryError("This creative is not ready to test");
+      await tx`update schedule_items set audience_row_id = ${audienceRow} where id = ${itemId}`;
+    }
   }
   await tx`update discovery_tests set batch_id = ${batchId}, updated_at = now() where id = ${t.id}`;
   await saveTestSettings(tx, s, t, batchId, { ...o, approvedBy: o.standing?.approvedBy });
-  const r = await tryApprove(tx, s, t.id, o.policyKey, { standing: o.standing, startAt: o.startAt });
+  if (o.standing && t.source === "post") {
+    // a cycle test is approved in this transaction, so the post is judged now on what Meta returned just before (a read)
+    if (!o.livePost) throw new DiscoveryError("The post could not be checked with Meta");
+    const live = o.livePost;
+    await recheckPosts(tx, s.brandId, batchId, { getPost: async () => live });
+  }
+  if (o.standing && t.source === "instagram") {
+    // the same for an Instagram post: judged on the media as Meta returned it just before (exists, can be promoted, its account)
+    if (!o.liveMedia) throw new DiscoveryError("The Instagram post could not be checked with Meta");
+    const live = o.liveMedia;
+    await recheckInstagram(tx, s.brandId, batchId, { getInstagramMedia: async () => live });
+  }
+  const r = await tryApprove(tx, s, t.id, o.policyKey, { standing: o.standing, startAt: o.startAt, endAt: o.endAt });
   if (o.standing && r !== "approved") {
     // a cycle test is approved now or not at all: the caller's transaction rolls back and nothing is kept
     const [x] = await tx<{ state_reason: string | null }[]>`select state_reason from discovery_tests where id = ${t.id}`;
@@ -460,20 +915,58 @@ async function launchTest(tx: Db, s: AutopilotSettings, t: TestRow, o: { pageId:
   }
 }
 
-/** o.approvedBy: under a standing authorization, the owner who gave it saves the settings (never nobody). */
-async function saveTestSettings(tx: Db, s: AutopilotSettings, t: TestRow, batchId: string, o: { pageId: string; igId: string | null; destination: string; markets: string[]; now: Date; startAt?: Date | null; approvedBy?: string }) {
+/**
+ * An approved audience for this test, copied into the test's own batch as its one ad set's audience (before the settings are
+ * saved, so the item's ad set gets its targeting and the test's daily amount): proposed, by the cycle, with the approved row's
+ * stored targeting, resolutions and expansion, and nothing left to create. Null for the broad audience. An audience no longer
+ * approved for this account is refused, and nothing is made.
+ */
+async function audienceRowFor(tx: Db, brandId: string, batchId: string, t: TestRow, audience: AudienceOption | undefined): Promise<string | null> {
+  if (!audience || audience.ref === "broad") return null;
+  const still = (await approvedAudiences(tx, brandId, t.ad_account_meta_id, t.offer_id)).find((x) => x.ref === audience.ref);
+  if (!still?.sourceRowId) throw new DiscoveryError(AUDIENCE_GONE);
+  const [row] = await tx<{ id: string }[]>`
+    insert into launch_audiences (brand_id, batch_id, key, strategy, funnel, included, name, targeting, targeting_before, resolved, unresolved, requires, reasoning, expansion, controls,
+      budget_minor, status, created_by)
+    select a.brand_id, ${batchId}, a.key, a.strategy, a.funnel, true, ${still.name}, a.targeting, a.targeting_before, a.resolved, '[]'::jsonb, '[]'::jsonb, a.reasoning, a.expansion, a.controls,
+      ${t.daily_budget_minor}, 'proposed', 'agent:cycle'
+    from launch_audiences a where a.id = ${still.sourceRowId} and a.brand_id = ${brandId}
+    returning id`;
+  if (!row) throw new DiscoveryError(AUDIENCE_GONE);
+  return row.id;
+}
+
+/**
+ * o.approvedBy: under a standing authorization, the owner who gave it saves the settings (never nobody). Under `standing` the
+ * reviewed start and end are saved exactly (a start less than MIN_START_LEAD_MINUTES away is START_PASSED, never moved, and a
+ * calendar the account's clock cannot hold to the minute is refused); otherwise the start is 30 minutes from now or the
+ * planned start if later, and the test runs for its max days.
+ */
+async function saveTestSettings(tx: Db, s: AutopilotSettings, t: TestRow, batchId: string, o: { pageId: string; igId: string | null; destination: string; markets: string[]; now: Date; startAt?: Date | null; endAt?: Date | null; standing?: StandingApproval; approvedBy?: string }) {
   const ctx = await accountContext(tx, s.brandId, t.ad_account_meta_id);
   const tz = ctx!.timezone!;
-  // start 30 minutes from now (account-local), so Meta can review the ad, or at the planned start if that is later; run for the test's max days
-  const soonest = new Date(o.now.getTime() + 30 * 60_000);
-  const start = o.startAt && o.startAt > soonest ? o.startAt : soonest;
+  let start: Date;
+  let end: { date: string; time: string } | null = null;
+  if (o.standing) {
+    if (!o.startAt || !o.endAt || o.startAt.getTime() < o.now.getTime() + MIN_START_LEAD_MINUTES * 60_000) throw new DiscoveryError(START_PASSED);
+    start = o.startAt;
+    end = { date: localDate(tz, o.endAt), time: localTime(tz, o.endAt) };
+  } else {
+    const soonest = new Date(o.now.getTime() + 30 * 60_000);
+    start = o.startAt && o.startAt > soonest ? o.startAt : soonest;
+  }
   const startDate = localDate(tz, start);
   const startTime = localTime(tz, start);
-  await saveFolderSettings(tx, s.brandId, batchId, {
+  const { templateId } = await saveFolderSettings(tx, s.brandId, batchId, {
     adAccountId: t.ad_account_meta_id, pageId: o.pageId, igId: o.igId, destinationUrl: o.destination, countries: o.markets, ageMin: 18, ageMax: 65, placements: "advantage",
-    budgetBasis: "daily", budgetMinor: BigInt(t.daily_budget_minor), startDate, startTime, endDate: addDaysLocal(startDate, t.max_days), endTime: startTime,
+    budgetBasis: "daily", budgetMinor: BigInt(t.daily_budget_minor), startDate, startTime, endDate: end?.date ?? addDaysLocal(startDate, t.max_days), endTime: end?.time ?? startTime,
     campaignMode: "new", namingPattern: `{offer} · Discovery ${t.id.slice(0, 8)} · {date}`,
   }, o.approvedBy ?? (await ownerId(tx, s))!, { system: true });
+  if (o.standing) {
+    // the instants saved must be the reviewed ones exactly (the settings hold account-local minutes)
+    const [saved] = await tx<{ start_at: Date; end_at: Date }[]>`select start_at, end_at from launch_templates where id = ${templateId}`;
+    if (saved.start_at.getTime() !== o.startAt!.getTime() || saved.end_at.getTime() !== o.endAt!.getTime()) throw new DiscoveryError("The test's reviewed start or end cannot be set exactly in this account's time zone");
+  }
 }
 
 async function ownerId(tx: Db, s: AutopilotSettings): Promise<string | null> {
@@ -491,17 +984,21 @@ export async function tryApprove(tx: Db, s: AutopilotSettings, testId: string, p
   for (const it of items) await refreshReadiness(tx, it.id);
   const sum = await approvalSummary(tx, t.batch_id);
   if (sum.blockers.some((x) => x.startsWith("The start time is too close"))) {
+    // a cycle test never moves its reviewed start: it is not sent, and the next plan offers the creative again
+    if (opts.standing) throw new DiscoveryError(START_PASSED);
     // the row took longer to get ready than the start allowed: move the start, then try again next tick
     const [offer] = await tx<{ default_page_meta_id: string | null; default_ig_meta_id: string | null; markets: string[] }[]>`select default_page_meta_id, default_ig_meta_id, markets from offers where id = ${t.offer_id}`;
     const [tmpl] = await tx<{ page_meta_id: string; ig_meta_id: string | null; destination_url: string; countries: string[] }[]>`select page_meta_id, ig_meta_id, destination_url, countries from launch_templates where id = ${b.template_id}`;
-    await saveTestSettings(tx, s, t, t.batch_id, { pageId: tmpl?.page_meta_id ?? offer.default_page_meta_id!, igId: tmpl?.ig_meta_id ?? offer.default_ig_meta_id, destination: tmpl.destination_url, markets: tmpl.countries, now: await appNow(tx), startAt: opts.startAt, approvedBy: opts.standing?.approvedBy });
+    await saveTestSettings(tx, s, t, t.batch_id, { pageId: tmpl?.page_meta_id ?? offer.default_page_meta_id!, igId: tmpl?.ig_meta_id ?? offer.default_ig_meta_id, destination: tmpl.destination_url, markets: tmpl.countries, now: await appNow(tx), startAt: opts.startAt });
     return "waiting";
   }
   if (sum.blockers.length) {
     const hard = items.find((i) => i.status === "draft" && /can't be used|failed the claims|not eligible|no longer/i.test(i.status_reason ?? ""));
     if (hard) {
-      await tx`update discovery_tests set state = 'failed', state_reason = ${hard.status_reason}, updated_at = now() where id = ${t.id}`;
-      await tx`update discovery_candidates set status = 'blocked', blocked_reason = ${hard.status_reason} where id = ${t.candidate_id}`;
+      await tx`update discovery_tests set state = 'failed', state_reason = ${await testReason(tx, t, hard.status_reason)}, updated_at = now() where id = ${t.id}`;
+      // a second audience's failure is its own: the creative's status follows its broad test only
+      if (t.audience_ref === "broad") await tx`update discovery_candidates set status = 'blocked', blocked_reason = ${hard.status_reason} where id = ${t.candidate_id}`;
+      else await releaseAfterSecondAudience(tx, t);
       return "failed";
     }
     await tx`update discovery_tests set state_reason = ${`Waiting: ${sum.blockers[0]}`}, updated_at = now() where id = ${t.id}`;
@@ -829,24 +1326,59 @@ async function followTest(tx: Db, first: FollowedTest, now: Date, ctx: () => Pro
     let c: Change | null = null;
     for (const r of RULES) if (r.from.includes(t.state) && (c = await r.apply(f))) break;
     if (!c) break;
+    // a move to unknown is stamped when it is made (after the launch call returned or threw), never with the caller's
+    // clock, which the cutoff read at its claim before any launch write: rule 10 then counts only a structure sync that
+    // started after the last launch write ended, so a sync that listed the objects before their switch-on is no proof
+    const stamp = c.to === "unknown" ? await appNow(tx) : now;
+    // a second audience's test that closes says so, naming its audience (its copied row's cleaned name), not the creative
+    if (c.candidate && t.audience_ref !== "broad") c = { ...c, reason: await testReason(tx, t, c.reason) };
     const [row] = await tx<FollowedTest[]>`
       update discovery_tests set state = ${c.to}, state_reason = ${c.reason.slice(0, 500)},
         campaign_meta_id = coalesce(${c.ids?.campaign ?? null}, campaign_meta_id), adset_meta_id = coalesce(${c.ids?.adset ?? null}, adset_meta_id),
         ad_meta_id = coalesce(${c.ids?.ad ?? null}, ad_meta_id), schedule_item_id = coalesce(${c.ids?.item ?? null}::uuid, schedule_item_id),
         started_at = coalesce(${c.startedAt ?? null}::timestamptz, started_at), paused_at = coalesce(${c.pausedAt ?? null}::timestamptz, paused_at),
-        decided_at = case when ${!!c.decided} then ${now}::timestamptz else decided_at end, updated_at = ${now}
+        decided_at = case when ${!!c.decided} then ${now}::timestamptz else decided_at end, updated_at = ${stamp}
       where id = ${t.id} and state = ${t.state}
       returning *`;
     if (!row) break; // another call moved it first
-    if (c.candidate && t.candidate_id) {
+    // the creative's status follows its broad test only: a second audience's test that fails, stops or is judged changes its
+    // own row (its reason names the audience), never the creative, whose broad test may still be running
+    if (c.candidate && t.candidate_id && t.audience_ref === "broad") {
       await tx`update discovery_candidates set status = ${c.candidate.status}, blocked_reason = case when ${c.candidate.status} = 'blocked' then ${c.candidate.reason} else blocked_reason end
         where id = ${t.candidate_id}`;
-    }
+    } else if (!(OPEN_STATES as readonly string[]).includes(c.to)) await releaseAfterSecondAudience(tx, t);
     if (t.state === "unknown" && c.to === "failed") await closeFailedLaunch(tx, t);
     changed.push({ testId: t.id, from: t.state, to: c.to, reason: c.reason });
     t = row;
   }
   return changed;
+}
+
+/** The audience of a second-audience test, as its batch's copied row names it (cleaned and bounded when copied). */
+export async function testAudienceName(tx: Db, t: Pick<TestRow, "batch_id" | "brand_id">): Promise<string> {
+  const [r] = t.batch_id ? await tx<{ name: string }[]>`select a.name from schedule_items i join launch_audiences a on a.id = i.audience_row_id
+    where i.batch_id = ${t.batch_id} and a.brand_id = ${t.brand_id} order by i.created_at, i.id limit 1` : [];
+  return r?.name ?? "its second audience";
+}
+
+/**
+ * The reason a test's own row stores when it closes or stops: a second audience's test names its audience ("The test to
+ * <audience>: <reason>"), on every path that writes one, so the owner never reads it as the creative's own result.
+ */
+export async function testReason<R extends string | null>(tx: Db, t: Pick<TestRow, "audience_ref" | "batch_id" | "brand_id">, reason: R): Promise<R> {
+  if (reason === null || t.audience_ref === "broad") return reason;
+  return `The test to ${await testAudienceName(tx, t)}: ${reason}`.slice(0, 500) as R;
+}
+
+/**
+ * A second audience's test closed. The creative's status follows its broad test only, but a broad test that was cancelled
+ * while this one still ran (Stop all testing, a withdrawn launch) left the creative `testing`: once no test of it is open,
+ * it is free to test again, as the broad close would have left it. Never touches a creative that is not `testing`.
+ */
+export async function releaseAfterSecondAudience(tx: Db, t: Pick<TestRow, "id" | "candidate_id" | "audience_ref">): Promise<void> {
+  if (!t.candidate_id || t.audience_ref === "broad") return;
+  await tx`update discovery_candidates set status = 'eligible' where id = ${t.candidate_id} and status = 'testing'
+    and not exists (select 1 from discovery_tests x where x.candidate_id = ${t.candidate_id} and x.id <> ${t.id} and x.state = any(${[...OPEN_STATES]}))`;
 }
 
 /**
@@ -887,11 +1419,14 @@ export async function advanceTests(tx: Db, brandId: string): Promise<{ approved:
   for (const t of tests) {
     // "stop all testing until ...": tests in flight stop spending now; late purchases are still counted
     if (suppressed && (t.state === "testing" || (t.state === "launching" && !t.proposal_id))) {
-      const why = `Testing stopped by the owner until ${s.suppressTestsUntil!.toISOString()}${s.suppressReason ? ` (${s.suppressReason})` : ""}`;
+      const why = await testReason(tx, t, `Testing stopped by the owner until ${s.suppressTestsUntil!.toISOString()}${s.suppressReason ? ` (${s.suppressReason})` : ""}`);
       if (t.state === "launching") {
         await tx`update discovery_tests set state = 'cancelled', state_reason = ${why}, updated_at = now() where id = ${t.id}`;
         if (t.batch_id) await tx`update schedule_batches set status = 'cancelled', updated_at = now() where id = ${t.batch_id} and status = 'awaiting_approval'`;
-        await tx`update discovery_candidates set status = 'eligible' where id = ${t.candidate_id} and status = 'testing'`;
+        // the creative is free to test again only when this was its broad test and no other test of it still runs
+        if (t.audience_ref === "broad") await tx`update discovery_candidates set status = 'eligible' where id = ${t.candidate_id} and status = 'testing'
+          and not exists (select 1 from discovery_tests x where x.candidate_id = ${t.candidate_id} and x.id <> ${t.id} and x.state = any(${[...OPEN_STATES]}))`;
+        else await releaseAfterSecondAudience(tx, t);
       } else if (t.adset_meta_id) {
         await proposeChange(tx, { brandId, action: "pause", level: "adset", metaId: t.adset_meta_id, adAccountId: t.ad_account_meta_id, params: { test_id: t.id }, rationale: why, evidence: { test: t.id }, spendAtRiskMinor: 0n, currency: t.currency, ruleRef: "autopilot.tests_suppressed" });
         await tx`update discovery_tests set state = 'awaiting_attribution', state_reason = ${why}, paused_at = now(), next_review_at = ${new Date(now.getTime() + s.conversionLagHours * 3_600_000)}, updated_at = now() where id = ${t.id}`;
@@ -907,7 +1442,8 @@ export async function advanceTests(tx: Db, brandId: string): Promise<{ approved:
         await tx`update discovery_tests set campaign_meta_id = ${it.campaign_meta_id}, adset_meta_id = ${it.adset_meta_id}, ad_meta_id = ${it.ad_meta_id}, state = 'testing',
           state_reason = ${`On Meta: campaign ${it.campaign_meta_id}, ad set ${it.adset_meta_id}, ad ${it.ad_meta_id}`}, started_at = ${it.slot_start ?? now}, next_review_at = ${new Date(now.getTime() + 3_600_000)}, updated_at = now() where id = ${t.id}`;
       } else if (it && ["failed", "cancelled", "missed"].includes(it.status)) {
-        await tx`update discovery_tests set state = 'failed', state_reason = ${it.status_reason}, updated_at = now() where id = ${t.id}`;
+        await tx`update discovery_tests set state = 'failed', state_reason = ${await testReason(tx, t, it.status_reason)}, updated_at = now() where id = ${t.id}`;
+        await releaseAfterSecondAudience(tx, t);
       }
       continue;
     }
@@ -927,10 +1463,13 @@ export async function advanceTests(tx: Db, brandId: string): Promise<{ approved:
       await proposeChange(tx, { brandId, action: "pause", level: "adset", metaId: t.adset_meta_id, adAccountId: t.ad_account_meta_id, params: { test_id: t.id }, rationale: v.reason, evidence: { test: t.id, ...ev, spendMinor: ev.spendMinor.toString(), valueMinor: ev.valueMinor.toString() }, spendAtRiskMinor: 0n, currency: t.currency, ruleRef: "autopilot.test_limit" });
       paused++;
     }
-    await tx`update discovery_tests set state = ${v.state}, state_reason = ${v.reason}, paused_at = case when ${v.pause} then now() else paused_at end,
+    await tx`update discovery_tests set state = ${v.state}, state_reason = ${await testReason(tx, t, v.reason)}, paused_at = case when ${v.pause} then now() else paused_at end,
       decided_at = case when ${["ready_to_scale", "inconclusive", "stopped"].includes(v.state)} then now() else decided_at end,
       next_review_at = ${new Date(now.getTime() + (v.state === "awaiting_attribution" ? s.conversionLagHours : 6) * 3_600_000)}, updated_at = now() where id = ${t.id}`;
-    if (["inconclusive", "stopped"].includes(v.state)) await tx`update discovery_candidates set status = 'tested' where id = ${t.candidate_id}`;
+    if (["inconclusive", "stopped"].includes(v.state)) {
+      if (t.audience_ref === "broad") await tx`update discovery_candidates set status = 'tested' where id = ${t.candidate_id}`;
+      else await releaseAfterSecondAudience(tx, t);
+    }
     await recordDecision(tx, {
       brandId, key: `test:${t.id}:${v.state}`, kind: v.state === "stopped" ? "stop_test" : v.state === "ready_to_scale" ? "promote" : v.pause ? "pause" : "continue",
       adAccountId: t.ad_account_meta_id, campaignMetaId: t.campaign_meta_id, adsetMetaId: t.adset_meta_id, adMetaId: t.ad_meta_id, postId: t.source === "post" ? t.source_ref : null, testId: t.id,
@@ -949,11 +1488,14 @@ export async function advanceTests(tx: Db, brandId: string): Promise<{ approved:
       try {
         let pageId = offer.default_page_meta_id!;
         let dest = offer.approved_urls[0];
+        const off = sourceOff(q.source, s.creativeSources);
+        if (off) throw new DiscoveryError(off);
         if (q.source === "post") {
           const [cand] = await tx<Candidate[]>`select * from discovery_candidates where id = ${q.candidate_id}`;
-          const src = await postSource(tx, brandId, cand.asset_id!);
-          pageId = src!.pageId;
-          dest = offer.approved_urls.find((u) => norm(u) === norm(src!.ctaLink)) ?? dest;
+          const src = await postSource(tx, brandId, cand.asset_id!, cand.post_id);
+          if (!src) throw new DiscoveryError("The post behind this creative can no longer be found");
+          pageId = src.pageId;
+          dest = offer.approved_urls.find((u) => norm(u) === norm(src.ctaLink)) ?? dest;
         }
         await launchTest(tx, s, { ...q, state: "launching" }, { pageId, igId: offer.default_ig_meta_id, destination: dest, markets: s.markets.length ? s.markets : offer.markets, policyKey: policy.versionKey, now });
         filled++;

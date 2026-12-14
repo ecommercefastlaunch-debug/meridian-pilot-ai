@@ -17,6 +17,7 @@ import { applySnapshot } from "@/domain/objects";
 import { authorize, effectivePolicy } from "@/domain/policy";
 import { currentInputHash, hasValidApproval, type ProposalRow } from "@/domain/proposals";
 import { localDate } from "@/domain/slots";
+import { activeAuthorization, cycleState } from "@/cycle/authorization";
 
 /**
  * Launch from folder, step 5: publish one approved batch as ONE ad set with N ads.
@@ -35,21 +36,49 @@ export interface FolderPlan extends LaunchPlan {
   budget_basis: "daily" | "lifetime";
   lifetime_budget_minor: string | null;
   existing_adset_meta_id: string | null;
-  /** one entry per row: its copy and media, or the existing post it reuses; adset is the ad set key */
-  ads: Array<{ item_id: string; variant_id: string | null; video_id: string | null; kind: "video" | "image" | "post"; cover_key: string | null; name: string;
-    post_id?: string | null; reuse_creative_id?: string | null; adset: string }>;
+  /** one entry per row: its copy and media, the existing post it reuses, or the Instagram media it reuses; adset is the ad set key */
+  ads: Array<{ item_id: string; variant_id: string | null; video_id: string | null; kind: "video" | "image" | "post" | "instagram"; cover_key: string | null; name: string;
+    post_id?: string | null; reuse_creative_id?: string | null; ig_media_id?: string | null; adset: string }>;
   /** ad sets to create: "shared" uses the batch settings; an audience test has one per approved audience */
   adsets: Array<{ key: string; name: string; targeting: Record<string, unknown> | null; daily_budget_minor: string | null; lifetime_budget_minor: string | null; audience_row_id: string | null }>;
 }
 
-/** `ambiguous`: the failure was a lost answer (MetaApiError class ambiguous), so the last write may have applied. */
-type Outcome = { status: string; detail: string; ambiguous?: boolean };
+/**
+ * `ambiguous`: the failure was a lost answer (MetaApiError class ambiguous), or pausing back a launch that was switched on
+ * failed, so something may be live. `stillOn` names the objects a failed pause-back may have left on.
+ */
+type Outcome = { status: string; detail: string; ambiguous?: boolean; stillOn?: string[]; owner?: string; creativeRefused?: boolean };
+
+/**
+ * Errors Meta returned when asked to create a creative that say Meta will not accept THIS creative (class invalid or
+ * policy): the daily cycle sets that version of it aside for a while (M6, C4). An account-level or access problem (sign-in,
+ * permission, the account disabled or unsettled, a wait, an outage, a lost answer) never does: the launch fails or waits,
+ * and the creative can be offered again.
+ */
+const refusedCreatives = new WeakSet<object>();
+const creativeRefusal = (e: unknown): never => {
+  if (e instanceof MetaApiError && (e.errorClass === "invalid" || e.errorClass === "policy")) refusedCreatives.add(e);
+  throw e;
+};
+
+/**
+ * Fixed sentences the daily cycle shows the owner when a failure's detail carries Meta's own words (Part 2 final M5); the
+ * detail itself goes to the receipt.
+ */
+export const LAUNCH_CHECKS_FAILED = "The pre-launch checks did not pass, so nothing was sent to Meta. The receipt says which.";
+export const LAUNCH_AD_REFUSED = "Meta did not accept the ad, so nothing was switched on. Meta's answer is in the receipt.";
+export const LAUNCH_PART_REFUSED = "Not everything was created on Meta as approved, so nothing was switched on. Meta's answer is in the receipt.";
+export const LAUNCH_STEP_REFUSED = "Meta refused a step of this launch, so nothing was switched on. Meta's answer is in the receipt.";
+export const LAUNCH_SWITCH_REFUSED = "Meta refused a step of the switch-on, so everything was paused again. Meta's answer is in the receipt.";
+/** A daily-cycle launch whose start came within 10 minutes before it reached Meta: never "choose a new start time" (the plan set it). */
+export const CYCLE_MISSED_START = "Its start time was less than 10 minutes away when it was about to be sent, so nothing was sent. The next plan can offer it again.";
+const owned = (o: Outcome, owner: string): Outcome => ({ ...o, owner });
 
 /** Why a launch that is not the daily cycle's failed when Meta's answer to switching it on was lost. */
 export const LOST_SWITCH_ON = "Meta did not confirm the switch-on. It may be live: check it in Ads Manager.";
 
 interface BatchCtx {
-  batch: { id: string; brand_id: string; name: string | null; version: number; template_id: string; proposal_id: string; offer_id: string; purpose: string | null; requested_by: string | null };
+  batch: { id: string; brand_id: string; name: string | null; version: number; template_id: string; proposal_id: string; offer_id: string; purpose: string | null; requested_by: string | null; approved_by: string | null };
   t: { id: string; version: number; ad_account_meta_id: string; page_meta_id: string; ig_meta_id: string | null; dataset_meta_id: string | null; conversion_event: string; destination_url: string;
     objective: string; optimization_goal: string; custom_event_type: string; countries: string[]; age_min: number; age_max: number; placements: LaunchPlan["placements"]; naming_pattern: string;
     test_daily_budget_minor: bigint; lifetime_budget_minor: bigint | null; budget_basis: "daily" | "lifetime"; currency: string; timezone: string; start_at: Date; end_at: Date;
@@ -57,12 +86,33 @@ interface BatchCtx {
   p: ProposalRow;
   launchId: string;
   connectionId: string;
-  items: Array<{ id: string; version: number; variant_id: string | null; video_id: string | null; cover_key: string | null; source_post_id: string | null; source_creative_id: string | null;
+  items: Array<{ id: string; version: number; variant_id: string | null; video_id: string | null; cover_key: string | null; source_post_id: string | null; source_creative_id: string | null; source_ig_media_id: string | null;
     audience_row_id: string | null; daily_budget_minor: bigint }>;
   audiences: Array<{ id: string; version: number; name: string; targeting: Record<string, unknown>; budget_minor: bigint | null }>;
 }
 
-export async function executeFolderBatch(batchId: string, version: number, factory: AdapterFactory = defaultFactory): Promise<Outcome> {
+/**
+ * Why a launch must not be switched on now, read immediately before the switch-on (after the creates): automation stopped
+ * for the brand, and for a batch the daily cycle prepared, the cycle paused or no longer live, or the account's standing
+ * authorization changed or ended (`authorizationId`: the one the cutoff used). Null when it may go ahead.
+ */
+export async function switchOnStop(brandId: string, account: string, cycle: { requestedBy: string | null; approvedBy: string | null; authorizationId?: string }): Promise<string | null> {
+  return withSystem(async (tx) => {
+    const [ctl] = await tx<{ automation_stopped: boolean }[]>`select automation_stopped from automation_controls where brand_id = ${brandId}`;
+    if (cycle.requestedBy !== "agent:cycle") return ctl?.automation_stopped ? "Automation is stopped for this brand" : null;
+    if (ctl?.automation_stopped) return "Automation stopped";
+    const now = await appNow(tx);
+    const state = await cycleState(tx, brandId, now);
+    if (!state.enabled) return "The daily cycle is paused";
+    if (!state.live) return "Automation stopped";
+    const auth = await activeAuthorization(tx, brandId, account, now);
+    if (!auth || (cycle.authorizationId ? auth.id !== cycle.authorizationId : auth.approved_by !== cycle.approvedBy)) return "This account's standing authorization changed or ended";
+    return null;
+  });
+}
+
+/** opts.authorizationId: the standing authorization the daily cycle's cutoff sends this batch under (read again before the switch-on). */
+export async function executeFolderBatch(batchId: string, version: number, factory: AdapterFactory = defaultFactory, opts: { authorizationId?: string } = {}): Promise<Outcome> {
   const prep = await withSystem(async (tx): Promise<{ done: Outcome } | BatchCtx> => {
     const [batch] = await tx<(BatchCtx["batch"] & { status: string; kind: string; template_version: number })[]>`select * from schedule_batches where id = ${batchId} for update`;
     if (!batch || !["folder", "reuse"].includes(batch.kind)) return { done: { status: "stale", detail: "Batch not found" } };
@@ -70,7 +120,7 @@ export async function executeFolderBatch(batchId: string, version: number, facto
     if (batch.version !== version) return { done: { status: "stale", detail: `Batch changed (v${batch.version}); this job was for v${version}` } };
     if (!["approved", "scheduling"].includes(batch.status)) return { done: { status: "stale", detail: `Batch is ${batch.status}` } };
     const [t] = await tx<BatchCtx["t"][]>`select * from launch_templates where id = ${batch.template_id}`;
-    const items = await tx<BatchCtx["items"]>`select id, version, variant_id, video_id, cover_key, source_post_id, source_creative_id, audience_row_id, daily_budget_minor
+    const items = await tx<BatchCtx["items"]>`select id, version, variant_id, video_id, cover_key, source_post_id, source_creative_id, source_ig_media_id, audience_row_id, daily_budget_minor
       from schedule_items where batch_id = ${batchId} and status = 'queued' order by created_at`;
     const audiences = await tx<BatchCtx["audiences"]>`select id, version, name, targeting, budget_minor from launch_audiences where batch_id = ${batchId} and included and status <> 'removed' order by created_at`;
     const block = async (reason: string): Promise<{ done: Outcome }> => {
@@ -113,7 +163,9 @@ export async function executeFolderBatch(batchId: string, version: number, facto
 
     // never activate late: a start that passed while the Mac was offline asks for a new time
     if (t.start_at.getTime() - now.getTime() < 10 * 60_000 && p.status === "approved") {
-      const reason = `The start time (${t.start_at.toISOString()}) passed before the ads reached Meta, for example while the Mac was asleep. Nothing was sent. Choose a new start time and approve again.`;
+      // a daily-cycle launch's start is the reviewed one (never chosen again here): the next plan offers the creative again
+      const reason = batch.requested_by === "agent:cycle" ? CYCLE_MISSED_START
+        : `The start time (${t.start_at.toISOString()}) passed before the ads reached Meta, for example while the Mac was asleep. Nothing was sent. Choose a new start time and approve again.`;
       for (const it of items) await itemTo(tx, it.id, batch.brand_id, "review_pending", reason);
       await tx`update proposals set status = 'cancelled', status_reason = 'Missed start' where id = ${p.id}`;
       await tx`update schedule_batches set status = 'awaiting_approval', proposal_id = null, version = version + 1, updated_at = now() where id = ${batchId}`;
@@ -139,23 +191,38 @@ export async function executeFolderBatch(batchId: string, version: number, facto
   if ("done" in prep) return prep.done;
   const { batch, t, p, launchId, items } = prep;
   let switchingOn = false; // the creates are done and the launch has started switching things on
+  let created: SharedResult | undefined; // what createSharedLaunch made, for a pause-back after a failed switch-on
+  let adapter: MetaAdapter | undefined;
 
   try {
     // one cheap read first: an expired sign-in must show as such, not as a failed pre-launch check
-    const adapter = await factory(prep.connectionId, "write");
+    adapter = await factory(prep.connectionId, "write");
     await adapter.getAccount(t.ad_account_meta_id);
     const checked = await prepareLaunch(launchId, factory);
     if (checked.status !== "ready") {
       const why = checked.missing ?? checked.checks.filter((c) => !c.ok).map((c) => c.detail).join("; ");
-      return await failBatch(batch, p, items, `Pre-launch checks failed: ${why}`, false);
+      return owned(await failBatch(batch, p, items, `Pre-launch checks failed: ${why}`, false), LAUNCH_CHECKS_FAILED);
     }
     const res = await createSharedLaunch(launchId, adapter);
+    created = res;
     const okAds = Object.entries(res.ads).filter(([, r]) => r.ok);
-    if (!okAds.length) return await failBatch(batch, p, items, `Meta accepted none of the ads: ${Object.values(res.ads).map((r) => r.error).filter(Boolean).join("; ") || res.problems.join("; ")}`, false, res, adapter);
+    const creativeRefused = Object.values(res.ads).some((r) => r.creativeRefused) ? { creativeRefused: true } : {};
+    if (!okAds.length) return { ...owned(await failBatch(batch, p, items, `Meta accepted none of the ads: ${Object.values(res.ads).map((r) => r.error).filter(Boolean).join("; ") || res.problems.join("; ")}`, false, res, adapter), LAUNCH_AD_REFUSED), ...creativeRefused };
 
     let activated = false;
     const problems = [...res.problems];
+    // part of the batch was not created, or the paused read-back (budget, start, end, status, targeting) did not match what was
+    // approved: nothing is switched on, and the batch fails saying which, never reported as scheduled (the drafts stay paused)
+    if (activationEnabled() && problems.length) {
+      const out = await failBatch(batch, p, items, `${notSwitchedOn(problems, res)} Nothing was switched on.`, false, res, adapter);
+      // Meta's own words (a refused ad or ad set) go to the receipt; a read-back difference is our own sentence and is shown
+      const metaWords = problems.some((x) => x.startsWith(NOT_CREATED)) || Object.values(res.ads).some((r) => !r.ok && r.error);
+      return { ...(metaWords ? owned(out, LAUNCH_PART_REFUSED) : out), ...creativeRefused };
+    }
     if (activationEnabled() && problems.length === 0) {
+      // a stop pressed while the launch was being created wins: everything stays paused and the batch fails saying why (I2)
+      const stop = await switchOnStop(batch.brand_id, t.ad_account_meta_id, { requestedBy: batch.requested_by, approvedBy: batch.approved_by, authorizationId: opts.authorizationId });
+      if (stop) return await failBatch(batch, p, items, `${stop}: the launch was created paused on Meta and was not switched on, so nothing can spend.`, false, res, adapter);
       switchingOn = true;
       // ads first, then the ad set and campaign we created. Meta holds delivery until the start time.
       for (const [, r] of okAds) await adapter.setStatus("ad", r.adId!, "ACTIVE");
@@ -176,10 +243,10 @@ export async function executeFolderBatch(batchId: string, version: number, facto
         await withSystem((tx) => applySnapshot(tx, batch.brand_id, snap, { kind: "own_write", proposalId: p.id }));
       }
       if (problems.length) {
-        // read-back mismatch: switch everything we turned on back off, keep the drafts for correction
-        for (const [, r] of okAds) await adapter.setStatus("ad", r.adId!, "PAUSED").catch(() => undefined);
-        if (!t.existing_adset_meta_id) for (const id of Object.values(res.adsets)) await adapter.setStatus("adset", id, "PAUSED").catch(() => undefined);
-        return await failBatch(batch, p, items, `Read-back after switching on did not match: ${problems.join(", ")}. Everything was paused again.`, false, res, adapter);
+        // read-back mismatch: switch everything we turned on back off (ads, ad sets, the campaign), keep the drafts for correction
+        const stillOn = await pauseBack(adapter, res, t.existing_adset_meta_id);
+        const said = `Read-back after switching on did not match: ${problems.join(", ")}.`;
+        return await pausedBackFail(batch, p, items, said, stillOn, launchId);
       }
       activated = true;
     }
@@ -225,16 +292,33 @@ export async function executeFolderBatch(batchId: string, version: number, facto
         await tx`update meta_connections set status = 'expired', status_detail = ${err.message.slice(0, 300)} where id = ${prep.connectionId}`;
         await raiseAlert(tx, { brandId: batch.brand_id, severity: "critical", kind: "reconnect", title: "Meta access expired or was revoked", body: "Writes are blocked until you reconnect in Connections.", dedupeKey: "reconnect", suggestedAction: "Open Connections and reconnect." });
       });
+      if (switchingOn && created) {
+        // the sign-in ended during the switch-on calls: part of the launch may already be on and nothing can be paused without
+        // a token, so this is treated like a lost answer (C1): the money stays counted, everything it may have switched on is
+        // named, and a daily-cycle batch gets the ambiguous outcome, so its test becomes unknown and is followed
+        const mayBeOn = switchedObjects(created, t.existing_adset_meta_id);
+        const message = `Meta sign-in expired or was revoked while the launch was being switched on, so it could not be paused again: ${mayBeOn.join(", ")} may be on. Reconnect Meta in Connections and check Ads Manager now.`;
+        const followed = batch.requested_by === "agent:cycle";
+        return failBatch(batch, p, items, message, false, undefined, undefined, followed ? { ambiguous: true, launchId } : undefined, mayBeOn);
+      }
       return failBatch(batch, p, items, "Meta sign-in expired or was revoked, so nothing was sent. Reconnect Meta in Connections.", false);
     }
     const ambiguous = err instanceof MetaApiError && err.errorClass === "ambiguous";
+    if (switchingOn && !ambiguous && created && adapter) {
+      // Meta refused a step of the switch-on (or its read-back): what was already switched on is paused again, and only
+      // what Meta confirms paused is reported so
+      const stillOn = await pauseBack(adapter, created, t.existing_adset_meta_id);
+      const out = await pausedBackFail(batch, p, items, `Switching on failed: ${(err as Error).message.slice(0, 300)}.`, stillOn, launchId);
+      return stillOn.length ? out : owned(out, LAUNCH_SWITCH_REFUSED);
+    }
     // a lost answer keeps the money counted only where something follows it up: a launch made by the daily cycle
     // (followUnknownLaunches / reconcileTests). Any other launch fails and releases it, saying what may have happened.
     const followed = ambiguous && batch.requested_by === "agent:cycle";
     const message = ambiguous && !followed && switchingOn
       ? LOST_SWITCH_ON
       : `${(err as Error).message}${ambiguous ? ". The outcome of the last step is unknown: check Ads Manager before launching again." : ""}`;
-    return failBatch(batch, p, items, message, !ambiguous, undefined, undefined, followed ? { ambiguous: true, launchId } : undefined);
+    const out = await failBatch(batch, p, items, message, !ambiguous, undefined, undefined, followed ? { ambiguous: true, launchId } : undefined);
+    return err instanceof MetaApiError && !ambiguous ? owned(out, LAUNCH_STEP_REFUSED) : out;
   }
 }
 
@@ -262,13 +346,55 @@ async function itemTo(tx: Db, itemId: string, brandId: string, to: string, reaso
 }
 
 /**
+ * Pauses back what a switch-on turned on: every ad, the ad sets it created and the campaign it created. Returns the ids
+ * whose pause call failed (they may still be on). Joining an existing ad set never changes that ad set.
+ */
+async function pauseBack(adapter: MetaAdapter, res: SharedResult, existingAdset: string | null): Promise<string[]> {
+  const failed: string[] = [];
+  for (const o of switchable(res, existingAdset)) {
+    try {
+      await adapter.setStatus(o.level, o.id, "PAUSED");
+    } catch {
+      failed.push(label(o));
+    }
+  }
+  return failed;
+}
+
+/** What a switch-on turns on, in order: every created ad, the ad sets it created and the campaign it created. */
+function switchable(res: SharedResult, existingAdset: string | null): Array<{ level: "ad" | "adset" | "campaign"; id: string }> {
+  const out: Array<{ level: "ad" | "adset" | "campaign"; id: string }> = [];
+  for (const r of Object.values(res.ads)) if (r.ok && r.adId) out.push({ level: "ad", id: r.adId });
+  if (!existingAdset) for (const id of Object.values(res.adsets)) out.push({ level: "adset", id });
+  if (res.createdCampaign) out.push({ level: "campaign", id: res.campaignId });
+  return out;
+}
+const label = (o: { level: "ad" | "adset" | "campaign"; id: string }) => `${o.level === "adset" ? "ad set" : o.level} ${o.id}`;
+/** Everything a switch-on may have turned on, named as a failed pause-back names it. */
+const switchedObjects = (res: SharedResult, existingAdset: string | null) => switchable(res, existingAdset).map(label);
+
+/**
+ * Fails a batch after a pause-back. Everything paused again: said so, and the money is released. A pause that failed: the
+ * objects that may still be on are named, the money stays counted, the alert is critical, and a batch the daily cycle sent
+ * returns the ambiguous outcome so its test becomes unknown and is followed.
+ */
+async function pausedBackFail(batch: BatchCtx["batch"], p: ProposalRow, items: BatchCtx["items"], said: string, stillOn: string[], launchId: string): Promise<Outcome> {
+  if (!stillOn.length) return failBatch(batch, p, items, `${said} Everything was paused again.`, false);
+  const message = `${said} Pausing it again failed for ${stillOn.join(", ")}, which may still be on: check Ads Manager now.`;
+  const followed = batch.requested_by === "agent:cycle";
+  const out = await failBatch(batch, p, items, message, false, undefined, undefined, followed ? { ambiguous: true, launchId } : undefined, stillOn);
+  return { ...out, stillOn };
+}
+
+/**
  * With `lost.ambiguous` the last write's answer was lost (it may have applied): once the launch created anything that can
  * spend, its reservation stays held, so that money stays counted until a later read-back settles it (the daily cycle's
  * followUnknownLaunches, or reconcileTests when nothing of it can spend).
  */
 async function failBatch(batch: BatchCtx["batch"], p: ProposalRow, items: BatchCtx["items"], message: string, pauseBack: boolean, res?: SharedResult, adapter?: MetaAdapter,
-  lost?: { ambiguous: true; launchId: string }): Promise<Outcome> {
-  let pausedBack = true;
+  lost?: { ambiguous: true; launchId: string }, stillOn: string[] = []): Promise<Outcome> {
+  // a failed pause-back (stillOn) keeps the money counted and is raised as critical
+  let pausedBack = !stillOn.length;
   if (pauseBack && res && adapter) {
     for (const r of Object.values(res.ads)) if (r.adId) await adapter.setStatus("ad", r.adId, "PAUSED").catch(() => (pausedBack = false));
   }
@@ -281,6 +407,23 @@ async function failBatch(batch: BatchCtx["batch"], p: ProposalRow, items: BatchC
     await raiseAlert(tx, { brandId: batch.brand_id, severity: pausedBack ? "warning" : "critical", kind: "launch_failed", title: "Meta did not accept a launch batch", body: message, dedupeKey: `launch_failed:${batch.id}:${batch.version}`, link: `/b/${batch.brand_id}/creatives/launch/${batch.id}` });
   });
   return lost ? { status: "failed", detail: message, ambiguous: true } : { status: "failed", detail: message };
+}
+
+const NOT_CREATED = "an ad set was not created";
+
+/**
+ * Why a batch is not switched on, in true words: what Meta did not create (with each refused ad's own error) is named apart
+ * from what was created but read back differently, the first real problem first.
+ */
+function notSwitchedOn(problems: string[], res: SharedResult): string {
+  const created = problems.filter((x) => x.startsWith(NOT_CREATED));
+  const readBack = problems.filter((x) => !x.startsWith(NOT_CREATED));
+  const adErrors = Object.values(res.ads).filter((r) => !r.ok && r.error).map((r) => r.error!);
+  const parts: string[] = [];
+  if (created.length) parts.push(`Not everything was created on Meta: ${created.join(", ")}`);
+  if (adErrors.length) parts.push(`Meta did not accept ${adErrors.length} ad(s): ${adErrors.join("; ")}`);
+  if (readBack.length) parts.push(`Read-back before switching on did not match: ${readBack.join(", ")}`);
+  return parts.map((x) => (/[.!?]$/.test(x) ? x : `${x}.`)).join(" ");
 }
 
 /** New daily spend this batch adds: one budget per new ad set (rows in the same ad set share it). */
@@ -305,6 +448,10 @@ async function ensureLaunchRow(tx: Db, batch: BatchCtx["batch"], t: BatchCtx["t"
     existing_adset_meta_id: t.existing_adset_meta_id,
     ads: items.map((i) => {
       const aud = audiences.find((a) => a.id === i.audience_row_id);
+      if (i.source_ig_media_id) {
+        return { item_id: i.id, variant_id: null, video_id: null, kind: "instagram" as const, cover_key: null, ig_media_id: i.source_ig_media_id,
+          adset: i.audience_row_id ?? "shared", name: `${name.slice(0, 80)} · ${aud ? aud.name.slice(0, 40) : "Instagram post"}` };
+      }
       if (i.source_post_id) {
         return { item_id: i.id, variant_id: null, video_id: null, kind: "post" as const, cover_key: null, post_id: i.source_post_id, reuse_creative_id: i.source_creative_id,
           adset: i.audience_row_id ?? "shared", name: `${name.slice(0, 80)} · ${aud ? aud.name.slice(0, 40) : "existing post"}` };
@@ -339,7 +486,7 @@ export interface SharedResult {
   /** ad set key ("shared" or an audience row id) -> Meta id */
   adsets: Record<string, string>;
   /** keyed by schedule item id */
-  ads: Record<string, { ok: boolean; adId?: string; creativeId?: string; coverHash?: string | null; postId?: string | null; adsetId?: string; error?: string }>;
+  ads: Record<string, { ok: boolean; adId?: string; creativeId?: string; coverHash?: string | null; postId?: string | null; adsetId?: string; error?: string; creativeRefused?: boolean }>;
   problems: string[];
 }
 
@@ -491,6 +638,9 @@ export async function createSharedLaunch(launchId: string, adapter: MetaAdapter)
       if (a.kind === "post") {
         creativeId = postCreatives.get(a.post_id!) ?? (await postCreative(l, adapter, a));
         postCreatives.set(a.post_id!, creativeId);
+      } else if (a.kind === "instagram") {
+        creativeId = postCreatives.get(`ig:${a.ig_media_id}`) ?? (await instagramCreative(l, adapter, a));
+        postCreatives.set(`ig:${a.ig_media_id}`, creativeId);
       } else {
         const v = variants.find((x) => x.id === a.variant_id)!;
         const m = media.find((x) => x.id === a.video_id)!;
@@ -502,7 +652,7 @@ export async function createSharedLaunch(launchId: string, adapter: MetaAdapter)
         } else imageHash = await ensureImage(l, adapter, `image:${a.video_id}`, m.storage_key, m.original_filename);
         const hash = imageHash;
         creativeId = await runStep(l, adapter, `creative:${a.variant_id}`, "creative", (ref) =>
-          adapter.createCreative(account, { name: a.name, pageId: l.page_meta_id!, instagramUserId: l.ig_meta_id, videoId: videoMetaId, imageHash: hash, primaryText: v.primary_text, headline: v.headline, description: v.description, ctaType: v.cta_type, linkUrl: l.destination_url!, urlTags: plan.url_tags, clientRef: ref }).then((r) => r.id));
+          adapter.createCreative(account, { name: a.name, pageId: l.page_meta_id!, instagramUserId: l.ig_meta_id, videoId: videoMetaId, imageHash: hash, primaryText: v.primary_text, headline: v.headline, description: v.description, ctaType: v.cta_type, linkUrl: l.destination_url!, urlTags: plan.url_tags, clientRef: ref }).then((r) => r.id, creativeRefusal));
         // the cover (or image) Meta stored must be the one that was approved; never silently replaced
         const info = await adapter.getCreative(account, creativeId);
         const stored = a.kind === "video" ? (info.coverHash ?? null) : info.imageHash;
@@ -523,7 +673,7 @@ export async function createSharedLaunch(launchId: string, adapter: MetaAdapter)
     } catch (err) {
       // waits and outages retry the whole batch later (finished steps are reused); a refusal fails only this ad
       if (err instanceof LaneDeferred || err instanceof VideoNotReadyError || (err instanceof MetaApiError && (err.errorClass === "throttled" || err.errorClass === "transient" || err.errorClass === "ambiguous"))) throw err;
-      ads[a.item_id] = { ok: false, error: (err as Error).message.slice(0, 300), adsetId };
+      ads[a.item_id] = { ok: false, error: (err as Error).message.slice(0, 300), adsetId, ...(refusedCreatives.has(err as object) ? { creativeRefused: true } : {}) };
     }
   }
 
@@ -593,9 +743,28 @@ async function postCreative(l: LaunchRow, adapter: MetaAdapter, a: FolderPlan["a
     if (info && (info.effectiveObjectStoryId === a.post_id || info.objectStoryId === a.post_id)) return a.reuse_creative_id;
   }
   const creativeId = await runStep(l, adapter, `creative:post:${a.post_id}`, "creative", (ref) =>
-    adapter.createCreative(account, { name: a.name, pageId: l.page_meta_id!, instagramUserId: l.ig_meta_id, objectStoryId: a.post_id, primaryText: "", headline: "", description: "", ctaType: "LEARN_MORE", linkUrl: l.destination_url!, clientRef: ref }).then((r) => r.id));
+    adapter.createCreative(account, { name: a.name, pageId: l.page_meta_id!, instagramUserId: l.ig_meta_id, objectStoryId: a.post_id, primaryText: "", headline: "", description: "", ctaType: "LEARN_MORE", linkUrl: l.destination_url!, clientRef: ref }).then((r) => r.id, creativeRefusal));
   const info = await adapter.getCreative(account, creativeId);
   const story = info.effectiveObjectStoryId ?? info.objectStoryId;
   if (story !== a.post_id) throw new MetaApiError("invalid", `Meta's creative points at ${story ?? "no post"}, not the chosen post ${a.post_id}`);
+  return creativeId;
+}
+
+/**
+ * The creative for an Instagram post: the media must still exist and Meta must say it can be promoted right now (read
+ * again here), then one creative names the media and its account (never a Facebook post id, never an upload), and it is read
+ * back: a creative that does not reuse the chosen media fails the row.
+ */
+async function instagramCreative(l: LaunchRow, adapter: MetaAdapter, a: FolderPlan["ads"][number]): Promise<string> {
+  const igId = l.ig_meta_id;
+  if (!igId) throw new MetaApiError("invalid", "An Instagram post needs the Instagram account it belongs to");
+  const media = await adapter.getInstagramMedia(igId, l.page_meta_id!, a.ig_media_id!);
+  if ("missing" in media) throw new MetaApiError("invalid", "The Instagram post no longer exists on Meta (deleted or removed); nothing was created for it");
+  if (media.eligibleForPromotion !== true) throw new MetaApiError("invalid", "Meta does not confirm this Instagram post can be promoted right now; nothing was created for it");
+  const account = l.ad_account_meta_id!;
+  const creativeId = await runStep(l, adapter, `creative:ig:${a.ig_media_id}`, "creative", (ref) =>
+    adapter.createCreative(account, { name: a.name, pageId: l.page_meta_id!, instagramUserId: igId, sourceInstagramMediaId: a.ig_media_id, ctaType: "LEARN_MORE", linkUrl: l.destination_url!, primaryText: "", headline: "", description: "", clientRef: ref }).then((r) => r.id, creativeRefusal));
+  const info = await adapter.getCreative(account, creativeId);
+  if (info.sourceInstagramMediaId !== a.ig_media_id) throw new MetaApiError("invalid", "Meta's creative does not reuse the chosen Instagram post");
   return creativeId;
 }

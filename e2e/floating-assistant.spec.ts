@@ -142,10 +142,10 @@ test.describe("floating Ask Ads Pilot", () => {
     expect(box.y + box.height).toBeLessThanOrEqual(844);
     await page.getByLabel("Message").fill("Ano ang i-test ko next?");
     await expect(page.getByLabel("Message")).toHaveValue("Ano ang i-test ko next?");
-    // the keyboard shrinks the visual viewport: the panel follows it (simulated by resizing)
+    // the keyboard shrinks the visual viewport: the panel follows it (simulated by resizing). The page hears the
+    // resize a frame or two after setViewportSize returns, so wait for the panel to follow instead of reading it once
     await page.setViewportSize({ width: 390, height: 480 });
-    const small = (await panel(page).boundingBox())!;
-    expect(small.y + small.height).toBeLessThanOrEqual(480);
+    await expect.poll(async () => { const small = (await panel(page).boundingBox())!; return small.y + small.height; }).toBeLessThanOrEqual(480);
     await expect(page.getByLabel("Message")).toBeInViewport();
     await ctx.close();
   });

@@ -11,6 +11,7 @@ import { accountContext } from "@/domain/guards";
 import { applySnapshot } from "@/domain/objects";
 import { accountLocalDate, type AdapterFactory } from "@/domain/executor";
 import { markAttempt, markError, markSuccess, storeInsightRow } from "@/domain/sync";
+import { startOrganicSync } from "@/library/organic";
 
 /**
  * Creative library import from Meta (read only). Each page of each source is its own job carrying
@@ -19,7 +20,8 @@ import { markAttempt, markError, markSuccess, storeInsightRow } from "@/domain/s
  *
  * Order per ad account: creatives, ads (every status), images, videos; then the account is finalised
  * (files Meta no longer lists, ads seen only in insights), older history is fetched window by window,
- * and thumbnails are cached. Page posts run per Page granted to the brand.
+ * and thumbnails are cached. Page posts run per Page granted to the brand, and (without an account filter) the
+ * organic inventory: published Page posts and Instagram media, each source page by page (src/library/organic.ts).
  */
 
 const defaultFactory: AdapterFactory = (id, p) => adapterForConnection(id, p);
@@ -355,7 +357,7 @@ export interface StartResult {
 
 /**
  * Start a full import (or refresh) for a brand: every granted ad account whose Meta connection is
- * active, and every granted Page. At most one run per brand at a time.
+ * active, every granted Page, and the organic sources. At most one run per brand at a time.
  */
 export async function startLibrarySync(tx: Db, brandId: string, opts: { reason: "manual" | "scheduled"; accounts?: string[] } = { reason: "manual" }): Promise<StartResult> {
   const [busy] = await tx<{ n: number }[]>`select count(*)::int as n from jobs where brand_id = ${brandId} and kind in ('library_sync','library_history') and status in ('queued','running')`;
@@ -383,7 +385,8 @@ export async function startLibrarySync(tx: Db, brandId: string, opts: { reason: 
       await enqueue(tx, { kind: "library_sync", lane: laneForConnection(g.connection_id), brandId, tenantId: g.tenant_id, priority: priority + 5, payload: { brandId, pageId: g.meta_id, connectionId: g.connection_id, source: "posts", cursor: null, run, startedAt }, idempotencyKey: `library:${brandId}:${g.meta_id}:${run}:posts:start` });
     }
   }
-  await audit(tx, { brandId, actor: "system:library", action: "library.sync_started", target: brandId, detail: { reason: opts.reason, accounts, pages } });
+  const organic = opts.accounts ? 0 : (await startOrganicSync(tx, brandId, run, new Date(startedAt), priority)).sources;
+  await audit(tx, { brandId, actor: "system:library", action: "library.sync_started", target: brandId, detail: { reason: opts.reason, accounts, pages, organic } });
   return { status: "started", accounts, pages };
 }
 
@@ -399,7 +402,7 @@ export interface SyncPayload {
 }
 
 /** Refusals that will not change by asking again: record them, keep what was imported, go on. */
-const isRefusal = (err: unknown) => err instanceof MetaApiError && ["auth", "permission", "not_found", "policy"].includes(err.errorClass);
+export const isRefusal = (err: unknown) => err instanceof MetaApiError && ["auth", "permission", "not_found", "policy"].includes(err.errorClass);
 
 export async function librarySyncPage(p: SyncPayload, factory: AdapterFactory = defaultFactory): Promise<{ stored: number; next: string | null; note?: string }> {
   const key = p.source === "posts" ? p.pageId! : p.adAccountId!;

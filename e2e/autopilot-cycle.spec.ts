@@ -52,7 +52,8 @@ async function signIn(page: Page, who: "owner" | "operator" | "approver" | "view
 const card = (page: Page, name: RegExp): Locator => page.getByRole("article", { name });
 const RAISE = /Raise the daily budget/;
 const PAUSE = /Pause/;
-const TEST = /Launch a test/;
+// every launch now carries the start the noon plan set (10:30 PM), so its card reads "Schedule a test of …"
+const TEST = /Schedule a test of/;
 
 test("approve, disapprove and approve all update the chips", async ({ page }) => {
   const s = seedPlan();

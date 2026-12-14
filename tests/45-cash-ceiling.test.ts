@@ -8,6 +8,7 @@ import { effectivePolicy } from "@/domain/policy";
 import { movesInputFor } from "@/cycle/evidence";
 import { allowedMoves } from "@/cycle/moves";
 import { loadCycle } from "@/ui/autopilot-data";
+import { revokeCycleAuthorization } from "@/cycle/authorization";
 import type { DemoIds } from "@/demo/seed";
 
 /**
@@ -44,9 +45,10 @@ describe("cashCeiling (database)", () => {
   let brand: string;
   let acct: string;
   let ids: DemoIds;
+  let owner: { id: string; role: "owner" };
 
   beforeAll(async () => {
-    ({ brand, acct, ids } = await cycleBrand());
+    ({ brand, acct, ids, owner } = await cycleBrand());
     // the authorization began two days before `now`, so its period covers the insight below
     await db()`update cycle_authorizations set created_at = ${at("2026-12-10", "09:00")} where brand_id = ${brand} and ad_account_meta_id = ${acct}`;
     const seed = cycleSeed(brand, acct, ids, at("2026-12-12", "06:00"));
@@ -105,6 +107,27 @@ describe("cashCeiling (database)", () => {
     } finally { await setCeiling(null); }
   });
 
+  it("after the owner ends the authorization, the form still shows spent so far, so a new save's fresh total is no surprise", async () => {
+    const view = async () => (await sys((tx) => loadCycle(tx, brand, now))).accounts.find((a) => a.id === acct)!;
+    const id = (await db()<{ id: string }[]>`select id from cycle_authorizations where brand_id = ${brand} and ad_account_meta_id = ${acct} and revoked_at is null`)[0].id;
+    await setCeiling(5_000_000n);
+    try {
+      expect(await view()).toMatchObject({ cashCeilingMinor: 5_000_000n, cashEnded: false });
+      const cc = await sys((tx) => cashCeiling(tx, brand, acct, now));
+      await sys((tx) => revokeCycleAuthorization(tx, brand, acct, owner, now));
+      expect(await view()).toMatchObject({ authorization: null, cashCeilingMinor: 5_000_000n, cashSpentMinor: cc.spentMinor, cashEnded: true });
+      // spend after the day it ended is not "under" it: two days later the figure is the same
+      await db()`insert into insights_daily (brand_id, ad_account_meta_id, level, object_meta_id, date, currency, spend_minor, impressions, link_clicks, actions, action_values, fetched_at)
+        values (${brand}, ${acct}, 'adset', 'cc_adset', '2026-12-14', 'PHP', 70000, 1000, 20, '{}', '{}', ${now})`;
+      const later = new Date(now.getTime() + 2 * 86_400_000);
+      expect((await sys((tx) => loadCycle(tx, brand, later))).accounts.find((a) => a.id === acct)).toMatchObject({ cashSpentMinor: cc.spentMinor, cashEnded: true });
+    } finally {
+      await db()`delete from insights_daily where object_meta_id = 'cc_adset' and date = '2026-12-14'`;
+      await db()`update cycle_authorizations set revoked_at = null where id = ${id}`;
+      await setCeiling(null);
+    }
+  });
+
   it("a null ceiling is not a block", async () => {
     expect(await sys((tx) => cashCeiling(tx, brand, acct, now))).toMatchObject({ ceilingMinor: null, roomMinor: null, blocked: null });
   });
@@ -122,7 +145,7 @@ describe("cashCeiling (database)", () => {
     const need = overdelivered(TEST_DAILY, days);
     const noon = async () => {
       const input = await sys((tx) => movesInputFor(tx, brand, acct, now));
-      return allowedMoves({ ...input, committedTestMinor: 0n, candidates: [{ assetId: "cc_asset", postId: null, name: "Cash test", rank: 1, why: "Approved" }] });
+      return allowedMoves({ ...input, committedTestMinor: 0n, candidates: [{ key: "k1", sourceType: "drive", sourceRef: "v1", assetVersion: "asset:1", offerId: null, assetId: "cc_asset", postId: null, name: "Cash test", rank: 1, why: "Approved", hypothesis: "h", audienceRef: "broad", audienceName: "a broad audience", funnel: "prospecting", route: "ranked", organic: null }] });
     };
     const reserve = (proposalId: string) => sys(async (tx) => reserveBudget(tx, {
       tenantId: ids.tenantId, brandId: brand, proposalId, adAccountId: acct, budgetOwnerMetaId: null, currency: "PHP", dailyDeltaMinor: TEST_DAILY,

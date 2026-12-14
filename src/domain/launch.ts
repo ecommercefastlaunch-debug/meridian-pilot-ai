@@ -85,7 +85,7 @@ export function firstMissingInput(l: LaunchRow): string | null {
   if (!l.conversion_event) return "Choose the conversion event to optimise for.";
   if (!l.dataset_meta_id && l.plan.optimization_goal !== "LEAD_GENERATION") return "Choose the dataset (pixel) that records the conversion event.";
   if (!l.daily_budget_minor || l.daily_budget_minor <= 0n) return "Set the daily test budget for this launch.";
-  if (!l.variant_ids.length && !((l.plan as { ads?: Array<{ kind: string }> }).ads ?? []).some((a) => a.kind === "post")) return "Add at least one ad variant (video + approved copy).";
+  if (!l.variant_ids.length && !((l.plan as { ads?: Array<{ kind: string }> }).ads ?? []).some((a) => a.kind === "post" || a.kind === "instagram")) return "Add at least one ad variant (video + approved copy).";
   if (!l.plan.countries?.length) return "Choose the market (country) to target.";
   return null;
 }
@@ -142,7 +142,7 @@ export async function prepareLaunch(launchId: string, factory: AdapterFactory = 
   const down = tracking.filter((t) => t.status === "down" || t.status === "degraded");
   add("tracking", down.length === 0, down.length ? `Tracking problem: ${down.map((t) => `${t.signal} ${t.status}`).join(", ")}` : "Tracking healthy");
   add("screening", variants.length === l.variant_ids.length && variants.every((v) => v.internal_screening === "passed"), variants.filter((v) => v.internal_screening !== "passed").map((v) => `${v.label}: ${v.internal_screening}`).join("; ") || "All variants passed internal screening");
-  const postAds = ((l.plan as { ads?: Array<{ kind: string }> }).ads ?? []).filter((a) => a.kind === "post").length;
+  const postAds = ((l.plan as { ads?: Array<{ kind: string }> }).ads ?? []).filter((a) => a.kind === "post" || a.kind === "instagram").length;
   add("media", (videos.length > 0 || postAds > 0) && videos.every((v) => v.status === "ready"), videos.filter((v) => v.status !== "ready").map((v) => `${v.original_filename}: ${v.status}`).join("; ") || "All videos processed");
 
   if (ctx && ctx.connectionStatus === "active") {

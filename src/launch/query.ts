@@ -78,7 +78,7 @@ export async function launchView(tx: Db, brandId: string, batchId: string): Prom
   const [{ n }] = await tx<{ n: number }[]>`select count(*)::int as n from jobs where kind in ('launch_scan','launch_import','launch_batch_execute','reuse_check','audience_propose') and status in ('queued','running') and payload->>'batchId' = ${batchId}`;
   const post = batch.source_asset_id ? await postSource(tx, brandId, batch.source_asset_id) : null;
   const postRows = (await tx<{ id: string; status: string; status_reason: string | null; eligibility: Eligibility | null; result: LaunchView["postRows"][number]["result"]; audience_row_id: string | null }[]>`
-    select id, status, status_reason, eligibility, result, audience_row_id from schedule_items where batch_id = ${batchId} and source_post_id is not null order by created_at`)
+    select id, status, status_reason, eligibility, result, audience_row_id from schedule_items where batch_id = ${batchId} and (source_post_id is not null or source_ig_media_id is not null) order by created_at`)
     .map((r) => ({ id: r.id, status: r.status, reason: r.status_reason, eligibility: r.eligibility, result: r.result, audienceRowId: r.audience_row_id }));
   const audiences = await tx<AudienceView[]>`select * from launch_audiences where batch_id = ${batchId} and status <> 'removed' order by (funnel = 'retargeting'), created_at`;
   const [plan] = batch.plan_id ? await tx<NonNullable<LaunchView["plan"]>[]>`select id, skill_version, skill_sha256, source, created_at, approval_state, validation, plan from media_plans where id = ${batch.plan_id}` : [];

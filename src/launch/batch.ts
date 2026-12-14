@@ -153,18 +153,20 @@ async function draftCopy(tx: Db, itemId: string, b: FolderBatchRow, videoId: str
 /** A row is ready when its media is processed, its copy passed (or needs a person's look) and it has a cover. */
 export async function refreshReadiness(tx: Db, itemId: string, note: string | null = null): Promise<string> {
   const [r] = await tx<{ status: string; variant_id: string | null; cover_key: string | null; media_status: string | null; media_kind: string | null; screening: string | null; reason: string | null;
-    source_post_id: string | null; eligibility: { ok: boolean; reasons: string[]; live: unknown } | null; template_id: string | null }[]>`
-    select i.status, i.variant_id, i.cover_key, v.status as media_status, v.media_kind, va.internal_screening as screening, i.status_reason as reason, i.source_post_id, i.eligibility, i.template_id
+    source_post_id: string | null; source_ig_media_id: string | null; eligibility: { ok: boolean; reasons: string[]; live: unknown } | null; template_id: string | null }[]>`
+    select i.status, i.variant_id, i.cover_key, v.status as media_status, v.media_kind, va.internal_screening as screening, i.status_reason as reason, i.source_post_id, i.source_ig_media_id, i.eligibility, i.template_id
     from schedule_items i left join videos v on v.id = i.video_id left join variants va on va.id = i.variant_id where i.id = ${itemId}`;
   if (!["draft", "review_pending"].includes(r.status)) return r.status;
   let missing: string | null = null;
-  if (r.source_post_id) {
-    // an existing post: no copy or cover to write; it must pass the eligibility check for these settings
+  if (r.source_post_id || r.source_ig_media_id) {
+    // an existing post (a Page post, or an Instagram post from its own media id): no copy or cover to write; it must pass
+    // the eligibility check for these settings
+    const what = r.source_ig_media_id ? "This Instagram post" : "This post";
     if (!r.template_id || !r.eligibility) missing = "Fill in the settings; the post is checked against them";
-    else if (!r.eligibility.ok) missing = `This post can't be used with these settings: ${r.eligibility.reasons.join(" ")}`;
+    else if (!r.eligibility.ok) missing = `${what} can't be used with these settings: ${r.eligibility.reasons.join(" ")}`;
     else if (!r.eligibility.live) missing = "Checking the post with Meta…";
     const to = missing ? "draft" : "review_pending";
-    const reason = missing ?? (r.reason?.startsWith("Not sent:") ? r.reason : "Ready: the existing post is used as it is, with its likes and comments");
+    const reason = missing ?? (r.reason?.startsWith("Not sent:") ? r.reason : r.source_ig_media_id ? "Ready: the Instagram post is used as it is, from its own media id" : "Ready: the existing post is used as it is, with its likes and comments");
     if (to !== r.status || reason !== r.reason) await tx`update schedule_items set status = ${to}, status_reason = ${reason}, updated_at = now() where id = ${itemId}`;
     return to;
   }
@@ -447,9 +449,9 @@ export interface ApprovalSummary {
 
 export async function approvalSummary(tx: Db, batchId: string): Promise<ApprovalSummary> {
   const b = await getFolderBatch(tx, batchId);
-  const items = await tx<{ id: string; version: number; status: string; variant_id: string | null; video_id: string | null; cover_key: string | null; source_post_id: string | null; audience_row_id: string | null; daily_budget_minor: bigint }[]>`
-    select id, version, status, variant_id, video_id, cover_key, source_post_id, audience_row_id, daily_budget_minor from schedule_items where batch_id = ${batchId} order by created_at`;
-  const ready = items.filter((i) => i.status === "review_pending" && (i.variant_id || i.source_post_id)).map((i) => ({ id: i.id, version: i.version, variant_id: i.variant_id, video_id: i.video_id, cover_key: i.cover_key, audience_row_id: i.audience_row_id, daily_budget_minor: BigInt(i.daily_budget_minor) }));
+  const items = await tx<{ id: string; version: number; status: string; variant_id: string | null; video_id: string | null; cover_key: string | null; source_post_id: string | null; source_ig_media_id: string | null; audience_row_id: string | null; daily_budget_minor: bigint }[]>`
+    select id, version, status, variant_id, video_id, cover_key, source_post_id, source_ig_media_id, audience_row_id, daily_budget_minor from schedule_items where batch_id = ${batchId} order by created_at`;
+  const ready = items.filter((i) => i.status === "review_pending" && (i.variant_id || i.source_post_id || i.source_ig_media_id)).map((i) => ({ id: i.id, version: i.version, variant_id: i.variant_id, video_id: i.video_id, cover_key: i.cover_key, audience_row_id: i.audience_row_id, daily_budget_minor: BigInt(i.daily_budget_minor) }));
   const audiences = await tx<{ id: string; version: number; name: string; budget_minor: bigint | null; included: boolean; unresolved: unknown[]; status: string }[]>`
     select id, version, name, budget_minor, included, unresolved, status from launch_audiences where batch_id = ${batchId} and status <> 'removed' order by created_at`;
   const blockers: string[] = [];
@@ -556,6 +558,8 @@ export interface StandingApproval {
 export async function approveStandingBatch(tx: Db, brandId: string, batchId: string, seenVersion: number, standing: StandingApproval): Promise<{ proposalId: string; ads: number }> {
   return approveFolderBatchAs(tx, brandId, batchId, seenVersion, { kind: "standing", standing }, standing.note, { enqueue: false });
 }
+/** Why the daily cycle does not approve copy the claims check sent to a person (also revalidation's reason for such a launch). */
+export const CLAIMS_REVIEW_CYCLE = "The claims check asked a person to read this copy; the daily cycle does not approve it";
 export const STANDING_OTHER_ACCOUNT = "This test is not in the account the standing authorization covers";
 export const STANDING_AUTH_ENDED = "This account's standing authorization changed or ended";
 
@@ -588,14 +592,14 @@ async function approveFolderBatchAs(tx: Db, brandId: string, batchId: string, se
   if (sum.blockers.length) throw new LaunchError(sum.blockers.join(". "));
   if (who.kind !== "user") {
     const flagged = await tx`select 1 from schedule_items i join variants v on v.id = i.variant_id where i.batch_id = ${batchId} and v.internal_screening = 'needs_review'`;
-    if (flagged.length) throw new LaunchError(who.kind === "standing" ? "The claims check asked a person to read this copy; the daily cycle does not approve it" : "The claims check asked a person to read this copy; Autopilot does not approve it");
+    if (flagged.length) throw new LaunchError(who.kind === "standing" ? CLAIMS_REVIEW_CYCLE : "The claims check asked a person to read this copy; Autopilot does not approve it");
   }
   const actor = who.kind === "user" ? `user:${who.user.id}` : who.kind === "standing" ? "agent:cycle" : "agent:autopilot";
   const [t] = await tx<{ id: string; version: number; ad_account_meta_id: string; currency: string; timezone: string; start_at: Date; end_at: Date; budget_basis: string; test_daily_budget_minor: bigint; lifetime_budget_minor: bigint | null; existing_adset_meta_id: string | null; parent_campaign_meta_id: string | null }[]>`
     select * from launch_templates where id = ${locked.template_id}`;
   const audSets = sum.audiences.filter((a) => sum.ready.some((r) => r.audience_row_id === a.id));
   const budgetText = audSets.length
-    ? `${audSets.length} new ad sets, one per audience: ${audSets.map((a) => `${a.name} ${formatMoney(a.budget_minor ?? t.test_daily_budget_minor, t.currency)}/day`).join("; ")}. Each ad set owns its own budget.`
+    ? `${audSets.length === 1 ? "1 new ad set, for one audience" : `${audSets.length} new ad sets, one per audience`}: ${audSets.map((a) => `${a.name} ${formatMoney(a.budget_minor ?? t.test_daily_budget_minor, t.currency)}/day`).join("; ")}. ${audSets.length === 1 ? "The ad set owns" : "Each ad set owns"} its own budget.`
     : t.existing_adset_meta_id
     ? `No new budget: the ads join existing ad set ${t.existing_adset_meta_id} and share its budget, which is not changed.`
     : t.budget_basis === "lifetime"

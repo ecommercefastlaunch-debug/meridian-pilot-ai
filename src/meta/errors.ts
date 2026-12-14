@@ -75,3 +75,22 @@ export function classifyGraphError(
   if (httpStatus >= 500 || e.is_transient || code === 1 || code === 2) return new MetaApiError("transient", msg, info);
   return new MetaApiError("invalid", msg, info);
 }
+
+/**
+ * A listing page that says there is a next page (`paging.next`) but gives no cursor to ask for it. The end of a listing
+ * is never inferred: this is a fault of the read (class `invalid`, never retried as is), not the last page.
+ */
+export class PagingFault extends MetaApiError {
+  constructor() {
+    super("invalid", "Meta said the listing has a next page but gave no position to continue from");
+    this.name = "PagingFault";
+  }
+}
+
+/** The cursor of the next page, or null when Meta says there is none. A `next` without a cursor throws a PagingFault. */
+export function nextAfter(paging: { cursors?: { after?: string }; next?: string } | undefined): string | null {
+  if (!paging?.next) return null;
+  const after = paging.cursors?.after;
+  if (typeof after !== "string" || after === "") throw new PagingFault();
+  return after;
+}

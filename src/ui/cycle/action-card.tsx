@@ -4,7 +4,7 @@ import { SubmitButton } from "@/ui/submit-button";
 import type { CycleActionView, CyclePlanView } from "@/ui/autopilot-data";
 import { approveAction, approveAll, cancelAction, disapproveAction, disapproveAll, editPlanAction, runApprovedNowAction } from "@/app/b/[brandId]/autopilot/actions";
 import { verdictWords, type BusinessVerdict } from "@/autopilot/economics";
-import { amount, change, chip, clock, effect, endDateLine, headline, isReviewState, notionUrl, ranNotice, settledReason, undispatched, when } from "./labels";
+import { amount, calendarLine, change, chip, clock, effect, endDateLine, headline, isReviewState, notionUrl, ranNotice, settledReason, undispatched, when } from "./labels";
 
 const LEVEL = { campaign: "Campaign", adset: "Ad set", ad: "Ad" } as const;
 
@@ -49,6 +49,7 @@ export function ActionCard({ a, plan, state, role, today, now, hidden, thumbSrc 
   const path = [a.names.campaign, a.names.adset, a.names.ad].filter(Boolean) as string[];
   const before = change(a, cur);
   const endDate = endDateLine(a.previous, a.proposed);
+  const calendar = calendarLine(a, cur);
   const figures = metrics(a.evidence, cur);
   const id = `act-${a.id}`;
   const open = isReviewState(state);
@@ -81,6 +82,7 @@ export function ActionCard({ a, plan, state, role, today, now, hidden, thumbSrc 
         {/* on phones the body uses the full card width, so the buttons sit side by side */}
         <div className="col-span-2 min-w-0 sm:col-span-1 sm:col-start-2">
           {before ? <p className="mt-2 text-[15px] font-medium tabular-nums">{before}</p> : null}
+          {calendar ? <p className="mt-0.5 text-[14px] tabular-nums">{calendar}</p> : null}
           {endDate ? <p className="mt-0.5 text-[14px] tabular-nums">{endDate}</p> : null}
           {a.reason ? <p className="mt-1 text-[14px]">{a.reason}</p> : null}
           {figures.length ? (

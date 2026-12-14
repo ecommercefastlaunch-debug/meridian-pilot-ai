@@ -1,13 +1,17 @@
 import { describe, expect, it } from "vitest";
 import { assessIncrease, thresholds, type Economics, type IncreaseAssessment, type Thresholds } from "@/autopilot/economics";
-import { allowedMoves, CONFIRM_RESERVE, NEEDS_BASELINE, type BaselineWindow, type CandidateLine, type MovesInput, type ScalingLine, type TestLine } from "@/cycle/moves";
+import { allowedMoves, CONFIRM_RESERVE, launchMoveId, NEEDS_BASELINE, type BaselineWindow, type CandidateLine, type MovesInput, type ScalingLine, type TestLine } from "@/cycle/moves";
 import type { IncreaseStatus } from "@/cycle/increases";
 import type { CycleAction } from "@/cycle/authorization";
 import { endDateLine } from "@/ui/cycle/labels";
+import { calendarFrom, earliestStart } from "@/cycle/calendar";
+import { manilaDate } from "@/cycle/clock";
 
 /** Major units (PHP, USD) to minor units. */
 const m = (n: number) => BigInt(n) * 100n;
 const NOW = new Date("2026-12-12T04:00:00Z"); // noon Manila
+/** The earliest start of a test planned today: 30 minutes after tonight's 10 PM run. */
+const START = earliestStart(manilaDate(NOW));
 const daysAgo = (d: number) => new Date(NOW.getTime() - d * 24 * 3_600_000);
 const ALL: CycleAction[] = ["pause", "resume", "budget_decrease", "budget_increase", "launch_test", "schedule_test"];
 
@@ -65,6 +69,7 @@ function input(o: {
   currency?: string; revenue?: number; desired?: number; before?: W; after?: W; matured?: boolean; scaling?: ScalingLine[]; tests?: TestLine[]; candidates?: CandidateLine[];
   authorized?: CycleAction[]; dailyBudget?: number; reserve?: number | null; testDaily?: number | null; committed?: number; allowReverse?: boolean; minPurchases?: number;
   otherScaling?: number; exposureUnknown?: boolean; cash?: MovesInput["cash"]; authorizationExpiresAt?: Date | null; step?: number;
+  maxIncreasePctBp?: number | null; maxIncreaseMinor?: bigint | null;
 } = {}): MovesInput {
   const currency = o.currency ?? "PHP";
   const revenue = o.revenue ?? 600;
@@ -74,15 +79,17 @@ function input(o: {
     scaling: o.scaling ?? (o.before || o.after || o.matured !== undefined
       ? [reviewed({ before: o.before, after: o.after, matured: o.matured, revenue, allowReverse: o.allowReverse, thresholds: th600(revenue, o.desired ?? 200, currency) })] : []),
     tests: o.tests ?? [], candidates: o.candidates ?? [], committedTestMinor: m(o.committed ?? 0), otherScalingCommittedMinor: m(o.otherScaling ?? 0), scalingExposureUnknown: o.exposureUnknown ?? false, scaleStepPct: o.step ?? 20, scaleCooldownHours: 48,
+    maxIncreasePctBp: o.maxIncreasePctBp === undefined ? (o.step ?? 20) * 100 : o.maxIncreasePctBp, maxIncreaseMinor: o.maxIncreaseMinor ?? null,
     allowReverse: o.allowReverse ?? false, minPurchases: o.minPurchases ?? 3, now: NOW, cash: o.cash ?? null,
     authorizationExpiresAt: o.authorizationExpiresAt === undefined ? new Date("2027-01-12T15:59:59Z") : o.authorizationExpiresAt,
+    testMaxDays: 5, conversionLagHours: 72, testMaxSpendCapMinor: m(1200),
   };
 }
 
 /** The hold that explains scaling room left over (shown whenever some of the scaling budget is unused). */
 const UNUSED = expect.objectContaining({ subject: "Scaling budget", category: "capacity" });
 
-const cands = (n: number): CandidateLine[] => Array.from({ length: n }, (_, k) => ({ assetId: `asset_${k + 1}`, postId: null, name: `Creative ${k + 1}`, rank: k + 1, why: "Approved Drive creative, not tested yet" }));
+const cands = (n: number): CandidateLine[] => Array.from({ length: n }, (_, k) => ({ key: `k${k + 1}`, sourceType: "drive", sourceRef: `v${k + 1}`, assetVersion: "asset:1", offerId: null, assetId: `asset_${k + 1}`, postId: null, name: `Creative ${k + 1}`, rank: k + 1, why: "Approved Drive creative, not tested yet", hypothesis: "h", audienceRef: "broad", audienceName: "a broad audience", funnel: "prospecting", route: "ranked", organic: null }));
 
 function test(o: Partial<TestLine> = {}): TestLine {
   return {
@@ -127,11 +134,101 @@ describe("allowed moves and the profit rule", () => {
     const launches = r.moves.filter((x) => x.kind === "launch_test");
     expect(launches).toHaveLength(3);
     expect(launches.map((x) => x.assetId)).toEqual(["asset_1", "asset_2", "asset_3"]);
-    expect(launches.map((x) => x.moveId)).toEqual(["launch_test:asset_1", "launch_test:asset_2", "launch_test:asset_3"]);
+    expect(launches.map((x) => x.moveId)).toEqual(["launch_test:k1", "launch_test:k2", "launch_test:k3"]);
     expect(launches.map((x) => x.priority)).toEqual([41, 42, 43]);
     expect(launches.every((x) => x.spendImpactMinor === m(300))).toBe(true);
     expect(BigInt(launches[0].metrics.unassignedMinor as string)).toBe(10000n);
     expect(BigInt(launches[0].metrics.allocationMinor as string)).toBe(m(1000));
+  });
+
+  it("a test ends on the authorization's last day; too close to it, or with no last day, none is offered", () => {
+    const ok = allowedMoves(input({ candidates: cands(1), authorizationExpiresAt: new Date(START.getTime() + 4 * 86_400_000) }));
+    expect(ok.moves[0].proposed).toMatchObject({ endAt: new Date(START.getTime() + 4 * 86_400_000).toISOString(), maxCommitmentMinor: "120000" });
+    const close = allowedMoves(input({ candidates: cands(1), authorizationExpiresAt: new Date(START.getTime() + 2 * 86_400_000) }));
+    expect(close.moves).toEqual([]);
+    expect(close.holds).toContainEqual({ subject: "Testing", category: "authority", reason: "Too close to the last day of your authorization to finish a test" });
+    const none = allowedMoves(input({ candidates: cands(1), authorizationExpiresAt: null }));
+    expect(none.holds).toContainEqual({ subject: "Testing", category: "authority", reason: "A new test needs the last day of your authorization, so it ends on time. Set one in Setup" });
+    // no launch, nothing listed for tomorrow (the same block applies), and no hold says a test is offered
+    const many = allowedMoves(input({ candidates: cands(5), authorizationExpiresAt: null }));
+    for (const r of [none, many]) {
+      expect(r.moves).toEqual([]);
+      expect(r.nextUp).toEqual([]);
+      expect(r.holds.some((h) => /new test\(s\) are offered/.test(h.reason))).toBe(false);
+    }
+  });
+
+  it("a last day saved to the second (as Setup saves 11:59:59 PM) caps the end at that whole minute, inside the authorization", () => {
+    const last = new Date(START.getTime() + 4 * 86_400_000 + 89 * 60_000 + 59_000);
+    const floored = new Date(START.getTime() + 4 * 86_400_000 + 89 * 60_000);
+    const cal = calendarFrom(START, { dailyMinor: m(300), testMaxDays: 5, maxSpendCapMinor: m(1200), authorizationExpiresAt: last, conversionLagHours: 72 });
+    expect("blocked" in cal ? null : [cal.endAt, cal.days]).toEqual([floored, 5]);
+    const r = allowedMoves(input({ candidates: cands(1), authorizationExpiresAt: last }));
+    expect(r.moves[0].proposed.endAt).toBe(floored.toISOString());
+    // an end the test's own days give is left as it is
+    const full = calendarFrom(START, { dailyMinor: m(300), testMaxDays: 5, maxSpendCapMinor: null, authorizationExpiresAt: new Date(START.getTime() + 30 * 86_400_000 + 1_000), conversionLagHours: 72 });
+    expect("blocked" in full ? null : full.endAt).toEqual(new Date(START.getTime() + 5 * 86_400_000));
+  });
+
+  it("with no slot open today, a blocked calendar still lists nothing for tomorrow and says why", () => {
+    for (const exp of [null, new Date(START.getTime() + 2 * 86_400_000)]) {
+      const r = allowedMoves(input({ candidates: cands(3), committed: 1000, authorizationExpiresAt: exp }));
+      expect(r.moves).toEqual([]);
+      expect(r.nextUp).toEqual([]);
+      expect(r.holds.some((h) => h.subject === "Testing" && h.category === "authority")).toBe(true);
+    }
+    // the same with a last day far enough away lists them
+    expect(allowedMoves(input({ candidates: cands(3), committed: 1000 })).nextUp.map((n) => n.rank)).toEqual([1, 2, 3]);
+  });
+
+  it("an approved audience is its own launch move; a pair whose id is not plain or too long is held, never cut", () => {
+    const aud = (k: Partial<CandidateLine>): CandidateLine => ({ ...cands(1)[0], audienceRef: "interest:interest_ab12", audienceName: "Interest: Finance", funnel: "prospecting", ...k });
+    const r = allowedMoves(input({ candidates: [aud({})] }));
+    expect(r.moves.map((x) => x.moveId)).toEqual(["launch_test:k1@interest:interest_ab12"]);
+    expect(launchMoveId("k1")).toBe("launch_test:k1");
+    expect(r.moves[0].proposed).toMatchObject({ audienceRef: "interest:interest_ab12", audienceName: "Interest: Finance", funnel: "prospecting" });
+    expect(r.moves[0].reason).toMatch(/^Test Creative 1 to Interest: Finance at PHP 300\.00 a day/);
+    // only the broad lines are listed for tomorrow
+    expect(allowedMoves(input({ candidates: [aud({})], committed: 1000 })).nextUp).toEqual([]);
+    for (const bad of [aud({ key: "k@1" }), aud({ audienceRef: "interest:a@b" }), aud({ audienceRef: "interest:a b" }), aud({ key: "k".repeat(230) })]) {
+      const h = allowedMoves(input({ candidates: [bad] }));
+      expect(h.moves).toEqual([]);
+      expect(h.holds).toContainEqual(expect.objectContaining({ subject: "Creative 1", category: "authority", reason: expect.stringContaining("its identifier cannot be used safely") }));
+    }
+  });
+
+  it("with three slots, two go to ranked candidates and one to an unseen post", () => {
+    const lines = [...cands(3), { ...cands(4)[3], key: "post:new:o1", route: "explore" as const, rank: 9 }];
+    expect(allowedMoves(input({ candidates: lines })).moves.map((m) => m.moveId)).toEqual(["launch_test:k1", "launch_test:k2", "launch_test:post:new:o1"]);
+  });
+
+  it("exploration never takes more than one slot in three; a slot either route cannot fill goes to the other, at the test amount", () => {
+    const explore = (n: number): CandidateLine[] => cands(n).map((c, k) => ({ ...c, key: `post:e${k + 1}:o1`, route: "explore" as const, rank: 10 + k,
+      organic: { score: null, reach: null, summary: "Organic: no numbers yet, so it is tried on the exploration route" } }));
+    const ids = (c: CandidateLine[], o: Parameters<typeof input>[0] = {}) => allowedMoves(input({ candidates: c, ...o })).moves.map((m) => m.moveId);
+    // two slots: none kept for exploration, so the ranked lines take both
+    expect(ids([...cands(3), ...explore(2)], { testDaily: 500 })).toEqual(["launch_test:k1", "launch_test:k2"]);
+    // only explore lines: they fill every slot; only ranked lines: the same
+    expect(ids(explore(4))).toEqual(["launch_test:post:e1:o1", "launch_test:post:e2:o1", "launch_test:post:e3:o1"]);
+    expect(ids(cands(4))).toEqual(["launch_test:k1", "launch_test:k2", "launch_test:k3"]);
+    // one ranked line: the other two slots go to explore lines
+    expect(ids([...cands(1), ...explore(3)])).toEqual(["launch_test:k1", "launch_test:post:e1:o1", "launch_test:post:e2:o1"]);
+    // the move carries the route and the organic line; its amount is the account's test amount whatever the route
+    const r = allowedMoves(input({ candidates: [...cands(2), ...explore(1)] }));
+    expect(r.moves.map((m) => [m.metrics.route, m.proposed.dailyBudgetMinor])).toEqual([["ranked", "30000"], ["ranked", "30000"], ["explore", "30000"]]);
+    expect(r.moves[2].metrics.organic).toEqual({ score: null, reach: null, summary: "Organic: no numbers yet, so it is tried on the exploration route" });
+    // the explore line left out today is listed next up, never a move
+    expect(allowedMoves(input({ candidates: [...cands(3), ...explore(2)] })).nextUp.map((n) => n.candidateKey)).toEqual(["k3", "post:e2:o1"]);
+  });
+
+  it("organic numbers never reach scaling, promotion or an increase", () => {
+    // the same scaling and test lines with and without a strongly ranked organic candidate: every non-launch move is identical
+    const base = { tests: [test({ state: "ready_to_scale", verdict: null })] };
+    const strong: CandidateLine = { ...cands(1)[0], key: "post:p1:o1", sourceType: "post", assetId: null, postId: "p1", route: "ranked", organic: { score: 100, reach: "4200", summary: "Organic: ahead of 100% of 3 videos from the last 30 days (reach 4,200, 3.1% clicked)" } };
+    const without = allowedMoves(input({ ...base, candidates: [] })).moves;
+    const withIt = allowedMoves(input({ ...base, candidates: [strong] })).moves.filter((m) => m.kind !== "launch_test");
+    expect(withIt).toEqual(without);
+    for (const m of withIt) expect(JSON.stringify(m)).not.toMatch(/organic|Organic/);
   });
 
   it("wrong currency gives no tests", () => {
@@ -206,6 +303,22 @@ describe("fix round 1: paused winners, purchase volume, over-committed scaling",
   });
   // PHP 4,000 scaling envelope; an ad set in cooldown holds PHP 3,640, leaving exactly PHP 360 = PHP 300 + 20%
   const full = (budget: number) => line({ id: "as_full", budget, lastChange: daysAgo(1) });
+
+  it("with no standing authorization (revoked, expired or never given) nothing is offered: no launch, increase, promotion, resume or pause (A7)", () => {
+    // each world offers its move with every action authorized, and nothing with none: missing authority is zero new exposure,
+    // and the plan offers no pause or decrease either (the owner's own Stop managed delivery is the way to stop spend)
+    const breach = { cppMinor: m(400), cppDays: 2, roasBp: null, days: [{ date: "2026-12-08", spendMinor: m(900), purchases: 2 }, { date: "2026-12-09", spendMinor: m(500), purchases: 0 }], window: null };
+    const worlds: Array<[string, MovesInput]> = [
+      ["resume", input({ scaling: [full(3640)], tests: [pausedWinner()] })],
+      ["budget_increase", input({ before: { spend: 3000, purchases: 10 }, after: { spend: 4000, purchases: 15 } })],
+      ["launch_test", input({ candidates: cands(2) })],
+      ["pause", { ...input({ before: { spend: 3000, purchases: 10 }, after: { spend: 4000, purchases: 20 }, tests: [test({ testId: "t_run", adsetMetaId: "as_run", name: "Running test" })] }), stop: breach }],
+    ];
+    for (const [kind, w] of worlds) {
+      expect(allowedMoves(w).moves.some((x) => x.kind === kind)).toBe(true);
+      expect(allowedMoves({ ...w, authorized: [] }).moves).toEqual([]);
+    }
+  });
 
   it("a paused winner with room is only resumed that night, at its test budget with its end date; the envelope is charged once (C2)", () => {
     const r = allowedMoves(input({ scaling: [full(3640)], tests: [pausedWinner()] }));
@@ -288,6 +401,14 @@ describe("task 7 fix round 1: scaling money outside the lines", () => {
     expect(r.holds.find((h) => h.subject === "Ready test")?.reason).toMatch(/^Ready to scale, but/);
   });
 
+  it("a second audience's winner is promoted naming its audience, so it is never read as the creative's broad test", () => {
+    const r = allowedMoves(input({ step: 50, before: { spend: 3000, purchases: 10 }, after: { spend: 4000, purchases: 15 }, tests: [{ ...winner, audienceName: "Interest: Personal finance" }] }));
+    const m = r.moves.find((x) => x.moveId === "budget_increase:as_ready")!;
+    expect(m.reason).toMatch(/^Promote Ready test \(its test to Interest: Personal finance\) to scaling and raise it from /);
+    const broad = allowedMoves(input({ step: 50, before: { spend: 3000, purchases: 10 }, after: { spend: 4000, purchases: 15 }, tests: [winner] }));
+    expect(broad.moves.find((x) => x.moveId === "budget_increase:as_ready")!.reason).toMatch(/^Promote Ready test to scaling/);
+  });
+
   it("unknown spending on a managed ad set holds every increase and promotion, but not protective pauses", () => {
     const loser = line({ id: "as_lose", budget: 500, recent: { spend: 3000, purchases: 0 } });
     const r = allowedMoves(input({ scaling: [loser, line()], tests: [winner], exposureUnknown: true }));
@@ -333,11 +454,11 @@ describe("the standing authorization's stop conditions (I5)", () => {
     ...input({ before: { spend: 3000, purchases: 10 }, after: { spend: 4000, purchases: 20 }, tests: [test({ testId: "t_run", adsetMetaId: "as_run", name: "Running test" }), test({ testId: "t_off", adsetMetaId: "as_off", name: "Paused test", pausedAt: daysAgo(1), adsetStatus: "PAUSED" })], candidates: cands(2) }),
     stop,
   });
-  const kinds = (r: ReturnType<typeof allowedMoves>) => r.moves.map((x) => `${x.kind}:${x.metaId ?? x.assetId}`).sort();
+  const kinds = (r: ReturnType<typeof allowedMoves>) => r.moves.map((x) => x.moveId).sort();
 
   it("without a breach the account plans as usual", () => {
     const r = allowedMoves(world({ cppMinor: m(400), cppDays: 2, roasBp: null, days: [day("2026-12-08", 800, 4), day("2026-12-09", 900, 1)], window: null }));
-    expect(kinds(r)).toEqual(["budget_increase:as_win", "launch_test:asset_1", "launch_test:asset_2"]);
+    expect(kinds(r)).toEqual(["budget_increase:as_win", "launch_test:k1", "launch_test:k2"]);
   });
 
   it("cost per purchase above the stop for the set number of days: pauses only, and the reason says why", () => {
@@ -490,7 +611,7 @@ describe("a step too small to be measured (final wave I2)", () => {
     const r = allowedMoves(input({ tests: [test(ready)] }));
     expect(r.moves.filter((x) => x.kind === "budget_increase" || x.kind === "resume")).toEqual([]);
     expect(r.holds.find((h) => h.subject === "Test 1")).toEqual({ subject: "Test 1", category: "capacity",
-      reason: "A 20% step on PHP 300.00 adds PHP 180.00 over the 3 review days, less than the PHP 400.00 needed to judge it. Raise Increase per step or the budget." });
+      reason: "A 20% step on PHP 300.00 adds PHP 180.00 over the 3 review days, less than the PHP 400.00 needed to judge it. Raise Increase per step and Largest single increase in Settings, Automation together, or use a larger test amount." });
     // the owner's 50% step can be measured (PHP 450), and is offered
     expect(allowedMoves(input({ step: 50, tests: [test(ready)] })).moves.map((x) => x.kind)).toEqual(["budget_increase"]);
   });
@@ -500,9 +621,20 @@ describe("a step too small to be measured (final wave I2)", () => {
     const r = allowedMoves(input({ scaling: [small] }));
     expect(r.moves).toEqual([]);
     expect(r.holds.find((h) => h.subject === "Ad set as_win")).toMatchObject({ category: "capacity",
-      reason: "A 20% step on PHP 600.00 adds PHP 360.00 over the 3 review days, less than the PHP 400.00 needed to judge it. Raise Increase per step or the budget." });
+      reason: "A 20% step on PHP 600.00 adds PHP 360.00 over the 3 review days, less than the PHP 400.00 needed to judge it. Raise Increase per step and Largest single increase in Settings, Automation together, or use a larger test amount." });
     const winner = test({ ...ready, adsetStatus: "PAUSED", pausedAt: daysAgo(1) });
     expect(allowedMoves(input({ tests: [winner] })).moves.map((x) => x.kind)).toEqual(["resume"]);
+  });
+
+  it("the step is never more than the executor allows, and a hold names both settings", () => {
+    const capped = allowedMoves(input({ step: 50, maxIncreasePctBp: 2000, scaling: [line({ budget: 1200 })] }));
+    expect(capped.moves[0]).toMatchObject({ kind: "budget_increase", proposed: { dailyBudgetMinor: "144000" }, spendImpactMinor: 24000n, metrics: { stepMinor: "24000", cappedBy: "policy_pct" } });
+    expect(capped.moves[0].reason).toContain("Increase per step is 50%, but Largest single increase in Settings, Automation is 20%");
+    const small = allowedMoves(input({ step: 50, maxIncreasePctBp: 2000, scaling: [line({ budget: 300, baseline: { spend: 900, purchases: 9 } })] }));
+    expect(small.moves).toEqual([]);
+    expect(small.holds.find((h) => h.subject === "Ad set as_win")!.reason).toBe("Increase per step is 50%, but Largest single increase in Settings, Automation is 20%, so the step on PHP 300.00 adds PHP 180.00 over the 3 review days, less than the PHP 400.00 needed to judge it. Raise both, or use a larger test amount.");
+    const none = allowedMoves(input({ step: 50, maxIncreasePctBp: null, scaling: [line({ budget: 1200 })] }));
+    expect(none.holds.find((h) => h.subject === "Ad set as_win")).toMatchObject({ category: "authority", reason: "No Largest single increase is set in Settings, Automation, so no increase can be sent" });
   });
 
   it("the unused scaling room says when steps were too small to measure (after waiting, before every step taken or none passed)", () => {

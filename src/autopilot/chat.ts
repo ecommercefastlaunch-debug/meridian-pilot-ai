@@ -3,6 +3,8 @@ import type { Db } from "@/lib/db";
 import { withSystem } from "@/lib/db";
 import { appNow } from "@/lib/clock";
 import { env } from "@/lib/env";
+import { neutralAssetName, ownAssetName } from "@/library/names";
+import { untrustedText } from "@/lib/untrusted";
 import { UserError } from "@/lib/errors";
 import { log } from "@/lib/log";
 import { formatMoney, parseDecimalToMinor } from "@/lib/money";
@@ -1002,9 +1004,15 @@ async function buildCards(tx: Db, brandId: string, show: "candidates" | "activit
   if (show === "candidates") {
     try { await refreshCandidates(tx, brandId, s); } catch { /* the stored ranking is still shown */ }
     const rows = (await rankedCandidates(tx, brandId, 12)).filter((c) => c.status === "eligible").slice(0, 5);
-    const names = rows.length ? await tx<{ id: string; name: string | null }[]>`select id, name from library_assets where id = any(${rows.map((r) => r.asset_id).filter(Boolean) as string[]}::uuid[])` : [];
-    const nm = new Map(names.map((n) => [n.id, n.name]));
-    return { kind: "candidates", items: rows.map((c) => ({ assetId: c.asset_id, name: (c.asset_id && nm.get(c.asset_id)) || c.hook || c.key, source: c.source === "post" ? "Existing post" : "From Drive", hook: c.hook, rank: Math.round(c.rank), evidence: c.reasons, href: c.asset_id ? `${base}/creatives?open=${c.asset_id}` : `${base}/creatives` })) };
+    const names = rows.length ? await tx<{ id: string; name: string | null; kind: string; at: Date | null }[]>`select id, name, kind, coalesce(meta_created_at, created_at) as at from library_assets where id = any(${rows.map((r) => r.asset_id).filter(Boolean) as string[]}::uuid[])` : [];
+    const nm = new Map(names.map((n) => [n.id, n]));
+    // the asset's own name, else the hook, else a neutral name (as the noon evidence does): never the candidate key or a Meta id
+    const cardName = (c: (typeof rows)[number]) => {
+      const r = c.asset_id ? nm.get(c.asset_id) : undefined;
+      // cleaned first, then the fallback: a name or hook made only of a link or a handle never leaves the card unnamed
+      return untrustedText(ownAssetName(r?.name), 120) || untrustedText(c.hook, 120) || neutralAssetName(r?.kind ?? (c.source === "drive" ? null : c.source), r?.at ?? null);
+    };
+    return { kind: "candidates", items: rows.map((c) => ({ assetId: c.asset_id, name: cardName(c), source: c.source === "post" ? "Existing post" : c.source === "instagram" ? "Instagram post" : "From Drive", hook: c.hook, rank: Math.round(c.rank), evidence: c.reasons, href: c.asset_id ? `${base}/creatives?open=${c.asset_id}` : `${base}/creatives` })) };
   }
   if (show === "routines") {
     return { kind: "routines", items: (await listRoutines(tx, brandId)).map((r) => routineCard(r, s.currency, s.testDailyMinor)) };

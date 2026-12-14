@@ -1,6 +1,7 @@
 import type { Db } from "@/lib/db";
 import { minorUnitDigits } from "@/lib/money";
 import { PHP_PER_UNIT, REPORTING_CURRENCY, rateLabel } from "@/ui/fx";
+import { organicSourceStates } from "@/library/organic";
 
 /**
  * Read side of the creative library: one row per creative (videos, images, Page posts and multi-asset
@@ -376,8 +377,19 @@ export async function libraryCoverage(tx: Db, brandId: string): Promise<{ rows: 
     select ad_account_meta_id, kind, last_success_at, last_attempt_at, last_error, cursor from sync_state where brand_id = ${brandId} and kind like 'library_%' order by ad_account_meta_id, kind`;
   const [j] = await tx<{ n: number }[]>`select count(*)::int as n from jobs where brand_id = ${brandId} and kind in ('library_sync','library_history','library_thumbs') and status in ('queued','running')`;
   const done = rows.filter((r) => r.kind === "library_creatives" && r.last_success_at).map((r) => r.last_success_at!.getTime());
+  // one row per organic source (published Page posts, Instagram media): what it holds and what it is missing.
+  // Lost access is the row's error (it needs attention, never reads as healthy); "Complete" dates from the last
+  // COMPLETE pass, never from an incremental one that only checked the newest posts.
+  const organic: CoverageRow[] = (await organicSourceStates(tx, brandId)).map((s) => {
+    const lost = s.access !== "ok";
+    return {
+      key: s.ownerId, kind: `organic_${s.platform}`, lastSuccessAt: s.lastCompleteAt, lastAttemptAt: null, lastError: lost ? s.note : null,
+      pages: 0, items: s.posts, read: s.posts, total: s.posts, complete: s.completeness === "complete" && !!s.lastCompleteAt, note: lost ? null : s.note,
+      historySince: null, floor: null,
+    };
+  });
   return {
-    rows: rows.map((r) => ({
+    rows: [...rows.map((r) => ({
       key: r.ad_account_meta_id,
       kind: r.kind,
       lastSuccessAt: r.last_success_at,
@@ -391,7 +403,7 @@ export async function libraryCoverage(tx: Db, brandId: string): Promise<{ rows: 
       note: (r.cursor?.note as string | null) ?? null,
       historySince: (r.cursor?.historySince as string | null) ?? null,
       floor: (r.cursor?.floor as string | null) ?? null,
-    })),
+    })), ...organic],
     running: j.n > 0,
     queued: j.n,
     lastRefresh: done.length ? new Date(Math.min(...done)) : null,

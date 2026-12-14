@@ -91,6 +91,9 @@ export type SettingsPatch = Partial<Pick<AutopilotSettings,
 
 export class SettingsError extends Error {}
 
+/** The creative sources an owner can switch on; "instagram" starts off (task J2). */
+export const CREATIVE_SOURCES = ["drive", "posts", "instagram"] as const;
+
 /** Which patch fields change spending authority (they need the owner's confirmation and a new policy version). */
 export const AUTHORITY_FIELDS: Array<keyof SettingsPatch> = ["accountIds", "campaignIds", "offerIds", "currency", "dailyBudgetMinor", "reserveMinor", "testDailyMinor", "testAllocationMinor", "testMaxSpendMinor", "testMaxDays", "scaleStepPct", "allowReverse", "markets", "stopAt"];
 
@@ -115,6 +118,8 @@ export function validate(s: AutopilotSettings): string[] {
 export async function saveSettings(db: Db, brandId: string, patch: SettingsPatch, actor: string): Promise<AutopilotSettings> {
   const cur = await getSettings(db, brandId);
   const next = { ...cur, ...patch };
+  // only known sources are stored; Instagram is never on unless the patch names it (the default stays Drive and posts)
+  if (patch.creativeSources) next.creativeSources = [...new Set(patch.creativeSources)].filter((x) => (CREATIVE_SOURCES as readonly string[]).includes(x));
   const touchesAuthority = AUTHORITY_FIELDS.some((f) => f in patch && JSON.stringify(String(patch[f])) !== JSON.stringify(String(cur[f])));
   // when the daily cycle owns the brand (turned on, or an account authorization exists) limits take effect at the next
   // noon plan, so saving them must not mark Autopilot paused while the cycle keeps running (I8)
@@ -179,3 +184,9 @@ export async function resumeDiscovery(db: Db, brandId: string, actor: string): P
   await db`update autopilot_settings set discovery_stopped = false, discovery_stopped_reason = null, updated_at = now() where brand_id = ${brandId}`;
   await audit(db, { brandId, actor, action: "autopilot.discovery_resumed" });
 }
+
+/**
+ * What saving Limits does to tonight's plan: its amounts stay as made, except that a planned test is removed at the next
+ * re-check when "Days per test" changed or "Most one test spends" was lowered below its pause point (revalidate.ts).
+ */
+export const LIMITS_SAVED = "Limits saved. The next noon plan uses them. Tonight's plan keeps the amounts it was made with, except that a planned test is removed at the next re-check if you changed Days per test or lowered Most one test spends; disapprove anything else you no longer want.";

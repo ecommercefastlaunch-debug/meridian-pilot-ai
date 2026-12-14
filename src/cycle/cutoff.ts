@@ -11,7 +11,7 @@ import { applySnapshot, getStoredObject, stateHash } from "@/domain/objects";
 import { effectivePolicy, type Action } from "@/domain/policy";
 import { ApprovalError, createProposal, decideProposal, getProposal, type ProposalRow } from "@/domain/proposals";
 import { localTime } from "@/domain/slots";
-import { DiscoveryError, reconcileTests, testCreative } from "@/autopilot/discovery";
+import { candidateByKey, DiscoveryError, offeredCandidate, postFingerprint, reconcileTests, testCreative, versionComparable } from "@/autopilot/discovery";
 import { recordDecision, type DecisionInput } from "@/autopilot/decisions";
 import { getSettings } from "@/autopilot/settings";
 import { LaunchError, requireStandingOwner, type StandingApproval } from "@/launch/batch";
@@ -19,8 +19,9 @@ import { executeFolderBatch } from "@/launch/publish";
 import { adapterForConnection } from "@/meta";
 import { MetaApiError } from "@/meta/errors";
 import { LaneDeferred } from "@/meta/lanes";
-import type { ObjectLevel } from "@/meta/types";
-import { activeAuthorization, cycleState, type CycleAuthorization } from "./authorization";
+import type { ObjectLevel, OrganicPost, PagePost, PostGone } from "@/meta/types";
+import { postSource } from "@/reuse/post";
+import { activeAuthorization, cycleState, NO_STANDING_AUTHORIZATION, type CycleAuthorization } from "./authorization";
 import { MANILA, manilaAt, nextPlanLabel, slotFor } from "./clock";
 import { batchFootprint, expiredReason, FUNDING_DID_NOT_RUN, NOT_RUN_BY_CUTOFF, recoverDispatched, UNCONFIRMED_TITLE, withdrawAction, type ActionRef } from "./expire";
 import { finishedOutcome, NOTHING_SENT } from "./outcome";
@@ -28,8 +29,30 @@ import { cycleLock } from "./invalidate";
 import { currentPlans, toAction, toPlan, type PlanActionRow, type PlanRow } from "./plans";
 import { CUTOFF_SYNC_BUDGET_MS, ensureFresh, type Freshness } from "./freshness";
 import { recordAfterExecuted } from "./record-after";
-import { recheckPlans, revalidatePlans } from "./revalidate";
+import { IG_NOT_CHECKED, igMediaReasons, instagramSource, said } from "@/reuse/instagram";
+import { organicFingerprint } from "@/library/organic";
+import { POST_GONE, recheckPlans, revalidatePlans, SOURCE_CHANGED, sourceCheck } from "./revalidate";
 import { beginRun, finishRun, type Caller } from "./runs";
+import { calendarFrom, earliestStart, maxCommitment, MIN_START_LEAD_MINUTES, START_PASSED } from "./calendar";
+
+/** Meta could not be asked about the post (not a throttle): the owner reads this; Meta's own text stays in the receipt. */
+export const POST_NOT_CHECKED = "The post could not be checked with Meta, so it was not sent. The next plan can offer it again.";
+/** Meta asked to wait, or was briefly unavailable (a throttle or a transient answer): the action is deferred; Meta's text stays in the receipt. */
+export const META_WAIT = "Meta asked Ads Pilot to wait, or was briefly unavailable, so this was not sent yet. A later run before 11:59 PM can still send it.";
+/** The object a change was planned on could not be read on Meta (not a throttle): nothing is sent; Meta's text stays in the receipt. */
+export const NOT_READ = "This could not be read on Meta, so nothing was sent. The next plan can offer it again.";
+/** A Meta error ended a claimed action before any write was sent; Meta's text stays in the receipt. */
+export const META_REFUSED = "Meta refused a step of this action before anything was changed, so it was not sent. Meta's answer is in the receipt.";
+/** A Meta error after a write may have started: the change may have applied; Meta's text stays in the receipt. */
+export const META_UNCONFIRMED = "Meta did not confirm this change. It may have applied, so it will not be sent again. Check it in Ads Manager.";
+/** Meta's answer kept for the receipt: bounded, control characters removed (said). */
+const metaReceipt = (e: unknown, outcome: string, now: Date) => ({ outcome, detail: said(e instanceof Error ? e.message : String(e)), at: now.toISOString() });
+/** A wait (throttle, transient answer or our own lane) that defers an action. */
+const isWait = (e: unknown) => e instanceof LaneDeferred || (e instanceof MetaApiError && (e.errorClass === "throttled" || e.errorClass === "transient"));
+/** Deferred with the fixed sentence when Meta asked to wait (its words in the receipt); our own lane's message is ours and shown as is. */
+const deferredBy = (e: unknown, now: Date): Finish => e instanceof MetaApiError
+  ? { status: "deferred", reason: META_WAIT, receipt: metaReceipt(e, "deferred", now) }
+  : { status: "deferred", reason: (e as Error).message };
 
 export { expireStalePlans } from "./expire";
 
@@ -48,20 +71,23 @@ export { expireStalePlans } from "./expire";
  * - It is the only sender (Ruling R17): no worker job is queued for what it approves, and whatever it prepared
  *   for an action that does not run (a proposal, a test and its batch) is withdrawn.
  * - The per-brand cycle lock is held only for short bookkeeping, never during a Meta call (stopAutomation takes
- *   its rows first and the cycle lock last). The stop state is read again right before every Meta call.
+ *   its rows first and the cycle lock last). The stop state is read again right before each action's first Meta write,
+ *   and for a launch once more right before its switch-on (switchOnStop): a stop that lands while a launch is being created
+ *   leaves it paused. A stop that lands between two writes of one change, or during the switch-on itself, does not undo them.
  */
 
 export const AUTOMATION_STOPPED = "Automation stopped";
 export const CYCLE_PAUSED = "The daily cycle is paused";
 export const DISAPPROVED = "You disapproved this";
 export const EDITED_NOT_APPROVED = "Edited after publication and not approved";
-export const NO_AUTHORIZATION = "This account has no standing authorization";
+export const NO_AUTHORIZATION = NO_STANDING_AUTHORIZATION;
 export const OUTSIDE_AUTHORIZATION = "Outside your standing authorization";
 export const LIMITS_CHANGED = "Your limits changed after this plan was published";
 export const TESTS_STOPPED = "New tests are stopped";
 export { FUNDING_DID_NOT_RUN };
 export const NO_ROOM = "Not enough room in today's budget";
 export const CHANGED_ON_META = "Changed on Meta since the plan was made";
+export const LEGACY_ACTION = "This plan was made before creatives were tracked one by one; it will be offered again in the next plan";
 const AUTH_CHANGED = "This account's standing authorization changed or ended";
 
 const RUNNABLE = ["not_dispatched", "deferred"];
@@ -211,6 +237,9 @@ async function stopReason(brandId: string, account: string, authId: string, now:
     const state = await cycleState(tx, brandId, now);
     if (!state.enabled) return CYCLE_PAUSED;
     if (!state.live) return AUTOMATION_STOPPED;
+    // read in its own transaction, before the action's Meta write: a revoke that commits between this read and that write
+    // still lets that one launch be sent. Accepted as mid-dispatch (the action was already claimed); every later action reads
+    // the authorization again here and stops with AUTH_CHANGED.
     const auth = await activeAuthorization(tx, brandId, account, now);
     if (auth?.id !== authId) return AUTH_CHANGED;
     return null;
@@ -236,7 +265,24 @@ async function settle(a: PlanActionRow, f: Finish): Promise<void> {
       where id = ${a.id} and exec_status = 'dispatched'
       returning ${tx.unsafe(REF_COLS)}`;
     if (row && NOT_RUN.includes(f.status)) await withdrawAction(tx, row, f.reason ?? f.status);
+    // a launch that failed before anything reached Meta (an error of ours on a retry, say) is withdrawn the same way, so no
+    // later sender can launch its prepared test without a live plan action. Anything on Meta, or unknown: Part 1's rule
+    // (the money stays held and the test is followed)
+    else if (row && f.status === "failed" && row.kind === "launch_test" && (await nothingSent(tx, row))) await withdrawAction(tx, row, f.reason ?? f.status);
   });
+}
+
+/** A cycle test prepared for this action that is still waiting to be sent, with nothing of it on Meta (or no test at all). */
+async function nothingSent(tx: Db, a: ActionRef): Promise<boolean> {
+  if (!a.idempotency_key) return false;
+  const [t] = await tx<{ state: string; batch_id: string | null; batch_status: string | null }[]>`
+    select t.state, t.batch_id, b.status as batch_status from discovery_tests t left join schedule_batches b on b.id = t.batch_id
+    where t.brand_id = ${a.brand_id} and t.idempotency_key = ${a.idempotency_key} and t.created_by = 'agent:cycle'`;
+  if (!t || t.state !== "launching") return false;
+  if (!t.batch_id) return true;
+  if (!["awaiting_approval", "approved"].includes(t.batch_status ?? "")) return false;
+  const made = await batchFootprint(tx, t.batch_id);
+  return made.ids.length === 0 && made.unsure.length === 0;
 }
 
 /** Records an action that was never claimed as not run (skipped, cancelled or expired), and withdraws what was prepared for it. */
@@ -335,8 +381,12 @@ async function runActionAt(run: RunCtx, a: PlanActionRow): Promise<void> {
   } catch (e) {
     const msg = e instanceof Error ? e.message : String(e);
     if (e instanceof LaneDeferred) return settle(action, { status: "deferred", reason: msg });
-    // after a write may have started, the outcome is unknown: never send it again
-    const f: Finish = sent ? { status: "ambiguous", reason: `Outcome unknown: ${msg}` } : { status: "failed", reason: msg };
+    // after a write may have started, the outcome is unknown: never send it again. Meta's own words stay in the receipt; an
+    // error of ours is shown as it is (no Meta text in it)
+    const meta = e instanceof MetaApiError;
+    const f: Finish = sent
+      ? { status: "ambiguous", reason: meta ? META_UNCONFIRMED : `Outcome unknown: ${msg}`, ...(meta ? { receipt: metaReceipt(e, "ambiguous", c.now) } : {}) }
+      : { status: "failed", reason: meta ? META_REFUSED : msg, ...(meta ? { receipt: metaReceipt(e, "failed", c.now) } : {}) };
     await settle(action, f);
     if (action.kind === "launch_test" && action.idempotencyKey) await follow(c.brandId, c.now, { key: action.idempotencyKey }, f.status);
   }
@@ -369,7 +419,9 @@ async function liveCheck(c: RunCtx, a: PlanActionRow): Promise<Finish | null> {
     live = await adapter.getObject(stored.level as ObjectLevel, stored.meta_id);
   } catch (e) {
     if (e instanceof MetaApiError && e.errorClass === "not_found") return { status: "skipped", reason: gone(a.level), invalidate: true };
-    if (e instanceof LaneDeferred || (e instanceof MetaApiError && (e.errorClass === "throttled" || e.errorClass === "transient"))) return { status: "deferred", reason: (e as Error).message };
+    if (isWait(e)) return deferredBy(e, c.now);
+    // Meta's own words stay in the receipt's bounded detail, never in the reason the owner reads
+    if (e instanceof MetaApiError) return { status: "skipped", reason: NOT_READ, receipt: metaReceipt(e, "skipped", c.now) };
     return { status: "skipped", reason: (e as Error).message };
   }
   if (live.status === "ARCHIVED" || live.status === "DELETED") {
@@ -438,14 +490,150 @@ function receiptOf(c: RunCtx, a: PlanActionRow, p: ProposalRow, outcome: string,
   return { proposal_id: p.id, outcome, detail, meta_id: a.metaId, level: a.level, readback: p.result ?? null, at: c.now.toISOString() };
 }
 
+/**
+ * The candidate a launch action runs: its stored key, or for an action stored before keys existed, the key of the only
+ * candidate row of its post (a post) or asset (a Drive creative), when that row is offered. Anything else is null: an
+ * ambiguous action never picks "a candidate of that asset". Legacy rows carry no offer, so uniqueness is by asset or post alone.
+ */
+export async function resolveCandidateKey(tx: Db, a: Pick<PlanActionRow, "brandId" | "candidateKey" | "assetId" | "postId" | "proposed">): Promise<string | null> {
+  if (a.candidateKey) return a.candidateKey;
+  const p = a.proposed ?? {};
+  const postId = a.postId ?? (typeof p.postId === "string" ? p.postId : null);
+  const assetId = a.assetId ?? (typeof p.assetId === "string" ? p.assetId : null);
+  const rows = postId
+    ? await tx<{ key: string; status: string }[]>`select key, status from discovery_candidates where brand_id = ${a.brandId} and source = 'post' and post_id = ${postId}`
+    : assetId
+      ? await tx<{ key: string; status: string }[]>`select key, status from discovery_candidates where brand_id = ${a.brandId} and source = 'drive' and asset_id = ${assetId}`
+      : [];
+  return rows.length === 1 && offeredCandidate(rows[0]) ? rows[0].key : null;
+}
+
+/**
+ * The reviewed calendar a launch sends (decisions 10 and 11): its stored start and end and most it can spend. An action stored
+ * before calendars has its end derived from its start with today's authorization and settings; blocked, it is not sent.
+ */
+async function launchCalendar(c: RunCtx, a: PlanActionRow, start: Date, daily: bigint): Promise<{ endAt: Date; maxSpendMinor: bigint } | { blocked: string }> {
+  if (a.endAt && a.maxCommitmentMinor !== null) return { endAt: a.endAt, maxSpendMinor: a.maxCommitmentMinor };
+  const s = await withSystem((tx) => getSettings(tx, c.brandId));
+  const cap = s.currency === c.plan.currency ? s.testMaxSpendMinor : null;
+  if (a.endAt) return { endAt: a.endAt, maxSpendMinor: maxCommitment(daily, Math.ceil((a.endAt.getTime() - start.getTime()) / 86_400_000), cap) };
+  const cal = calendarFrom(start, { dailyMinor: daily, testMaxDays: s.testMaxDays, maxSpendCapMinor: cap, authorizationExpiresAt: c.auth.expires_at ?? null, conversionLagHours: s.conversionLagHours });
+  return "blocked" in cal ? cal : { endAt: cal.endAt, maxSpendMinor: cal.maxCommitmentMinor };
+}
+
 async function runLaunch(c: RunCtx, a: PlanActionRow, markSent: () => void): Promise<void> {
-  const assetId = a.assetId ?? ((a.proposed ?? {}).assetId as string | undefined) ?? null;
   const daily = minor((a.proposed ?? {}).dailyBudgetMinor) ?? a.spendImpactMinor;
-  if (!assetId) return settle(a, { status: "skipped", reason: "This creative is not ready to test" });
+  // the reviewed start is never moved: one too close (or passed) is not sent, nothing is made, and the candidate stays
+  // offered for the next plan. A prepared test of an earlier, deferred attempt is withdrawn (settle).
+  const start = a.startAt ?? earliestStart(c.plan.cycleDate);
+  if (start.getTime() < c.now.getTime() + MIN_START_LEAD_MINUTES * 60_000) return settle(a, { status: "skipped", reason: START_PASSED });
+  const cal = await launchCalendar(c, a, start, daily);
+  if ("blocked" in cal) return settle(a, { status: "skipped", reason: cal.blocked });
+  const key = await withSystem((tx) => resolveCandidateKey(tx, a));
+  if (!key) return settle(a, { status: "skipped", reason: LEGACY_ACTION });
+  const testKey = a.idempotencyKey ?? `plan:${a.id}:v${c.plan.version}`;
+  // before anything reaches Meta, the candidate must still be the creative planned (our own tables): a source gone or
+  // changed since noon skips the launch (its prepared test, if an earlier attempt was deferred, is withdrawn) and nothing
+  // takes its place. Once any part of the test may be on Meta, it is not judged again here.
+  const pre = await withSystem(async (tx) => {
+    const cand = await candidateByKey(tx, c.brandId, key);
+    const [made] = await tx<{ batch_id: string | null; status: string | null }[]>`select t.batch_id, b.status from discovery_tests t left join schedule_batches b on b.id = t.batch_id
+      where t.brand_id = ${c.brandId} and t.idempotency_key = ${testKey}`;
+    let sent = false;
+    let footprint: { ids: string[]; unsure: string[] } | null = null;
+    if (made) {
+      const f = made.batch_id && ["awaiting_approval", "approved"].includes(made.status ?? "") ? await batchFootprint(tx, made.batch_id) : null;
+      sent = !f || f.ids.length > 0 || f.unsure.length > 0;
+      footprint = f ?? (made.batch_id ? await batchFootprint(tx, made.batch_id) : null);
+    }
+    const why = cand && !sent ? await sourceCheck(tx, c.brandId, cand, a.assetVersion) : null;
+    return { cand, sent, why, footprint };
+  });
+  /**
+   * Meta refused the 10 PM read (not a throttle). Nothing of the test on Meta: skipped with the fixed sentence. Part of it already
+   * on Meta (an earlier attempt): never "skipped"; settled as unconfirmed (the ambiguous outcome), so the test is followed and
+   * its money stays held (M11). Meta's own words stay in the receipt.
+   */
+  const readRefused = async (e: MetaApiError, what: string, fixed: string) => {
+    if (!pre.sent) return settle(a, { status: "skipped", reason: fixed, receipt: metaReceipt(e, "skipped", c.now) });
+    const named = pre.footprint ? [...pre.footprint.ids, ...pre.footprint.unsure.map((k) => `${k} (unknown)`)].join(", ") : "";
+    const reason = `${what} could not be checked with Meta after part of this test was created${named ? ` (${named})` : ""}; it will not be sent again. Check it in Ads Manager.`;
+    await settle(a, { status: "ambiguous", reason, receipt: metaReceipt(e, "ambiguous", c.now) });
+    await follow(c.brandId, c.now, { key: testKey }, "ambiguous");
+    await withSystem((tx) => raiseAlert(tx, {
+      brandId: c.brandId, severity: "warning", kind: "cycle_unconfirmed", title: UNCONFIRMED_TITLE,
+      body: `Tonight's test launch was not finished: ${what.toLowerCase()} could not be checked with Meta after part of the test was created. Ads Pilot will not send it again or remove it. Check it in Ads Manager.`,
+      dedupeKey: `cycle_unconfirmed:${a.id}`, adAccountMetaId: c.plan.adAccountMetaId, link: "/autopilot", evidence: { planId: c.plan.id, actionId: a.id, created: pre.footprint?.ids ?? [], unsure: pre.footprint?.unsure ?? [] },
+    }));
+  };
+  if (pre.why) return settle(a, { status: "skipped", reason: pre.why });
+  // a post is read once with Meta before anything is made (a read, never a write), and the test is judged on that answer
+  let livePost: PagePost | PostGone | undefined;
+  const src = await withSystem(async (tx) => {
+    const cand = pre.cand;
+    if (cand?.source !== "post" || !cand.asset_id || !cand.post_id) return null;
+    const post = await postSource(tx, c.brandId, cand.asset_id, cand.post_id);
+    const ctx = await accountContext(tx, c.brandId, c.plan.adAccountMetaId);
+    return post && ctx ? { pageId: post.pageId, postId: post.postId, connectionId: ctx.connectionId } : null;
+  });
+  if (src) {
+    try {
+      const adapter = await c.factory(src.connectionId, "read");
+      livePost = await adapter.getPost(src.pageId, src.postId);
+    } catch (e) {
+      if (isWait(e)) return settle(a, deferredBy(e, c.now));
+      // Meta's own words stay in the receipt's bounded detail, never in the reason the owner reads
+      if (e instanceof MetaApiError) return readRefused(e, "The post", POST_NOT_CHECKED);
+      throw e; // not Meta's answer: a fault of ours, surfaced as one
+    }
+    if (!pre.sent) {
+      // Meta's own words (for example "no role on this Page") stay in the receipt, never in the reason the owner reads
+      if ("missing" in livePost) return settle(a, { status: "skipped", reason: POST_GONE, receipt: { outcome: "skipped", missing: livePost.missing, detail: livePost.detail.slice(0, 300), at: c.now.toISOString() } });
+      // the post as Meta shows it now must be the post planned. A post with its own organic record was versioned from it with
+      // the same mapping (organicPostVersion), alone on its library row or sharing it. An action stored before versions
+      // existed, or planned on a post sharing its row with no organic record (SHARED_POST), has no version to compare:
+      // only its existence and fit are judged
+      const now = `post:${postFingerprint({ ctaType: livePost.ctaType ?? null, ctaLink: livePost.ctaLink ?? null, mediaType: livePost.mediaType, videoId: livePost.videoId, message: livePost.message })}`;
+      if (versionComparable(a.assetVersion) && now !== a.assetVersion) return settle(a, { status: "skipped", reason: SOURCE_CHANGED });
+    }
+  }
+  // an Instagram post is read the same way, once, with its own media read: gone, changed, a story, or not promotable now
+  // skips the launch with the reason (nothing is made); a throttled or unavailable read defers it
+  let liveMedia: OrganicPost | PostGone | undefined;
+  const ig = await withSystem(async (tx) => {
+    const cand = pre.cand;
+    if (cand?.source !== "instagram" || !cand.post_id) return null;
+    const media = await instagramSource(tx, c.brandId, cand.post_id);
+    const ctx = await accountContext(tx, c.brandId, c.plan.adAccountMetaId);
+    return media && ctx && media.pageId ? { media, connectionId: ctx.connectionId } : null;
+  });
+  if (pre.cand?.source === "instagram" && !ig && !pre.sent) return settle(a, { status: "skipped", reason: POST_GONE });
+  if (ig) {
+    try {
+      const adapter = await c.factory(ig.connectionId, "read");
+      liveMedia = await adapter.getInstagramMedia(ig.media.igUserId, ig.media.pageId, ig.media.mediaId);
+    } catch (e) {
+      if (isWait(e)) return settle(a, deferredBy(e, c.now));
+      if (e instanceof MetaApiError) return readRefused(e, "The Instagram post", IG_NOT_CHECKED);
+      throw e;
+    }
+    if (!pre.sent) {
+      if ("missing" in liveMedia) return settle(a, { status: "skipped", reason: POST_GONE, receipt: { outcome: "skipped", missing: liveMedia.missing, detail: liveMedia.detail.slice(0, 300), at: c.now.toISOString() } });
+      const now = `instagram:${organicFingerprint(liveMedia)}`;
+      if (versionComparable(a.assetVersion) && now !== a.assetVersion) return settle(a, { status: "skipped", reason: SOURCE_CHANGED });
+      // the same media checks as the noon check (igMediaReasons), the first that applies
+      const [no] = igMediaReasons({ format: liveMedia.format, productType: liveMedia.productType, eligible: liveMedia.eligibleForPromotion, ineligibleReason: liveMedia.ineligibleReason });
+      if (no) return settle(a, { status: "skipped", reason: no });
+    }
+  }
   const standing: StandingApproval = { authorizationId: c.auth.id, adAccountId: c.plan.adAccountMetaId, approvedBy: c.auth.approved_by!, note: c.note, ruleRef: `cycle:${a.id}` };
   let made;
   try {
-    made = await withSystem((tx) => testCreative(tx, c.brandId, { assetId, dailyMinor: daily, key: a.idempotencyKey ?? `plan:${a.id}:v${c.plan.version}`, actor: "agent:cycle", startAt: a.startAt, standing }));
+    made = await withSystem((tx) => testCreative(tx, c.brandId, {
+      candidateKey: key, dailyMinor: daily, key: testKey, actor: "agent:cycle", startAt: start, endAt: cal.endAt, maxSpendMinor: cal.maxSpendMinor, hypothesis: a.hypothesis ?? undefined, standing, livePost, liveMedia,
+      // the reviewed audience (an action stored before audiences is broad); re-checked there as still approved and not taken
+      audienceRef: a.audienceRef ?? "broad",
+    }));
   } catch (e) {
     if (e instanceof DiscoveryError || e instanceof UserError) return settle(a, { status: "skipped", reason: e.message });
     throw e;
@@ -454,10 +642,10 @@ async function runLaunch(c: RunCtx, a: PlanActionRow, markSent: () => void): Pro
   const [b] = t.batch_id ? await withSystem((tx) => tx<{ id: string; version: number; status: string; proposal_id: string | null }[]>`select id, version, status, proposal_id from schedule_batches where id = ${t.batch_id}`) : [];
   if (!b) return settle(a, { status: "failed", reason: "The test has no launch batch" });
   const receipt = async (outcome: string, detail: string) => {
-    const [it] = await withSystem((tx) => tx<{ campaign_meta_id: string | null; adset_meta_id: string | null; ad_meta_id: string | null; status: string; slot_start: Date | null }[]>`
-      select campaign_meta_id, adset_meta_id, ad_meta_id, status, slot_start from schedule_items where batch_id = ${b.id} order by created_at limit 1`);
+    const [it] = await withSystem((tx) => tx<{ campaign_meta_id: string | null; adset_meta_id: string | null; ad_meta_id: string | null; status: string; slot_start: Date | null; slot_end: Date | null }[]>`
+      select campaign_meta_id, adset_meta_id, ad_meta_id, status, slot_start, slot_end from schedule_items where batch_id = ${b.id} order by created_at limit 1`);
     return { proposal_id: b.proposal_id, test_id: t.id, batch_id: b.id, campaign: it?.campaign_meta_id ?? null, adset: it?.adset_meta_id ?? null, ad: it?.ad_meta_id ?? null,
-      item_status: it?.status ?? null, start: it?.slot_start?.toISOString() ?? null, outcome, detail, at: c.now.toISOString() };
+      item_status: it?.status ?? null, start: it?.slot_start?.toISOString() ?? null, end: it?.slot_end?.toISOString() ?? null, outcome, detail, at: c.now.toISOString() };
   };
   /** Settles the launch; a verified result (executed, failed or ambiguous) moves the test on at once (reconcileTests). */
   const settleLaunch = async (f: Finish) => {
@@ -471,9 +659,11 @@ async function runLaunch(c: RunCtx, a: PlanActionRow, markSent: () => void): Pro
   if (stop) return settle(a, { status: "cancelled", reason: stop, proposalId: b.proposal_id }); // settle withdraws the test
   markSent();
   /** Part of the test is already on Meta (it may even be active): never sent again, never withdrawn; the owner checks it (C1). */
-  const unconfirmed = async (made: { ids: string[]; unsure: string[] }, detail: string) => {
+  const unconfirmed = async (made: { ids: string[]; unsure: string[] }, detail: string, stillOn?: string[]) => {
     const named = [...made.ids, ...made.unsure.map((k) => `${k} (unknown)`)].join(", ");
-    const reason = `Meta stopped answering after part of this test was created (${named}); it will not be sent again. Check it in Ads Manager.`;
+    const reason = stillOn?.length
+      ? `This test was switched on, did not read back as approved, and pausing it again failed for ${stillOn.join(", ")}; it may be live and will not be sent again. Check it in Ads Manager.`
+      : `Meta stopped answering after part of this test was created (${named}); it will not be sent again. Check it in Ads Manager.`;
     await settleLaunch({ status: "ambiguous", reason, proposalId: b.proposal_id, receipt: await receipt("ambiguous", detail) });
     await withSystem((tx) => raiseAlert(tx, {
       brandId: c.brandId, severity: "warning", kind: "cycle_unconfirmed", title: UNCONFIRMED_TITLE,
@@ -483,14 +673,14 @@ async function runLaunch(c: RunCtx, a: PlanActionRow, markSent: () => void): Pro
   };
   let out;
   try {
-    out = await executeFolderBatch(b.id, b.version, c.factory);
+    out = await executeFolderBatch(b.id, b.version, c.factory, { authorizationId: c.auth.id });
   } catch (e) {
     if (e instanceof LaneDeferred || (e instanceof MetaApiError && (e.errorClass === "throttled" || e.errorClass === "transient"))) {
       const made = await withSystem((tx) => batchFootprint(tx, b.id));
       if (made.ids.length || made.unsure.length) return unconfirmed(made, (e as Error).message);
       // nothing reached Meta: executeFolderBatch put the batch back to approved. No job sends it: only a later cutoff
       // call, under the same key, before 11:59 PM; at expiry the test and its batch are withdrawn.
-      return settle(a, { status: "deferred", reason: (e as Error).message, proposalId: b.proposal_id });
+      return settle(a, { ...deferredBy(e, c.now), proposalId: b.proposal_id });
     }
     throw e;
   }
@@ -502,9 +692,11 @@ async function runLaunch(c: RunCtx, a: PlanActionRow, markSent: () => void): Pro
   if (out.status === "failed" && out.ambiguous) {
     // the last write's answer was lost (a timeout or a 5xx on the switch-on): it may have applied, so the test may be live
     const made = await withSystem((tx) => batchFootprint(tx, b.id));
-    if (made.ids.length) return unconfirmed(made, out.detail);
+    if (made.ids.length) return unconfirmed(made, out.detail, out.stillOn);
   }
-  if (out.status === "failed") return settleLaunch({ status: "failed", reason: out.detail, proposalId: b.proposal_id, receipt: await receipt(out.status, out.detail) });
+  // the owner reads a fixed sentence when the failure carries Meta's own words (out.owner); the full detail is in the receipt
+  // a creative Meta refused is marked on the receipt: the next candidate refresh sets that version of it aside (M6)
+  if (out.status === "failed") return settleLaunch({ status: "failed", reason: out.owner ?? out.detail, proposalId: b.proposal_id, receipt: { ...(await receipt(out.status, out.detail)), ...(out.creativeRefused ? { creativeRefused: true } : {}) } });
   // held, stale or missed: nothing reached Meta; settle withdraws the test so nothing else sends it later
   return settle(a, { status: "skipped", reason: out.detail, proposalId: b.proposal_id });
 }
@@ -687,6 +879,12 @@ async function afterImminentClose(plans: PlanRow[], now: Date): Promise<Date> {
  */
 export const CUTOFF_DEADLINE_MS = 250_000;
 
+/**
+ * The time before the limit the cutoff's own refresh never uses: kept for sending, so a slow read (a long wait for review
+ * to close, a second account) cannot leave no time for the pauses and decreases, which run whether or not the data is fresh.
+ */
+export const CUTOFF_DISPATCH_RESERVE_MS = 60_000;
+
 export interface CutoffOptions {
   caller: Caller;
   factory?: AdapterFactory;
@@ -699,6 +897,8 @@ export interface CutoffOptions {
   deadlineMs?: number;
   /** How long the cutoff's own refresh of stale data may take, per plan. Defaults to CUTOFF_SYNC_BUDGET_MS. */
   syncBudgetMs?: number;
+  /** The time kept for sending, for tests. Defaults to CUTOFF_DISPATCH_RESERVE_MS. */
+  dispatchReserveMs?: number;
 }
 
 const stoppedText = (n: number) =>
@@ -738,10 +938,12 @@ export async function runCutoff(brandId: string, calledAt: Date, opts: CutoffOpt
         result = ["published", "review_closed", "executing"].includes(p.status) ? "Not started before the time limit" : await withSystem((tx) => terminalResult(tx, p));
       } else {
         // once review has closed and something that adds spend is still to send: stale data is refreshed first, read-only and
-        // bounded (never past the run's own time limit). What it could not make fresh holds back added exposure (step 6).
+        // bounded (never past the run's own time limit less the time kept for sending: with less left than that, no refresh
+        // starts). What it could not make fresh holds back added exposure (step 6); pauses and decreases still run.
         let staleReason: string | null = null;
         if (await needsFreshData(brandId, p.id, now)) {
-          const budget = Math.min(opts.syncBudgetMs ?? CUTOFF_SYNC_BUDGET_MS, limit - (wallNow() - startedAt));
+          const reserve = opts.dispatchReserveMs ?? CUTOFF_DISPATCH_RESERVE_MS;
+          const budget = Math.max(0, Math.min(opts.syncBudgetMs ?? CUTOFF_SYNC_BUDGET_MS, limit - (wallNow() - startedAt) - reserve));
           const f = await ensureFresh(brandId, p.adAccountMetaId, now, { factory, planId: p.id, budgetMs: budget });
           if (!f.fresh) staleReason = staleData(f, now);
         }

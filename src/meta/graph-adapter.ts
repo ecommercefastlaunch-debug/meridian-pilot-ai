@@ -1,6 +1,6 @@
 import { env } from "@/lib/env";
 import { parseDecimalToMinor, toBig } from "@/lib/money";
-import { MetaApiError } from "./errors";
+import { MetaApiError, nextAfter } from "./errors";
 import { GraphClient, type GraphClientHooks } from "./graph-client";
 import type {
   AccountInfo,
@@ -26,7 +26,9 @@ import type {
   VideoUploadInput,
   WindowReach,
   CustomAudienceInfo, DeliveryEstimate, InterestResult, LookalikeSpec, PostGone, WebsiteAudienceSpec,
+  OrganicFormat, OrganicNumbers, OrganicPlatform, OrganicPost,
 } from "./types";
+import { askedFigures, attachmentFormat, FB_POST_METRICS, IG_MEDIA_METRICS, ORGANIC_FIGURES, postMedia } from "./types";
 
 type Paged<T> = { data: T[]; paging?: { cursors?: { after?: string }; next?: string }; summary?: { total_count?: number } };
 const totalOf = (r: { summary?: { total_count?: number } }) => (typeof r.summary?.total_count === "number" ? r.summary.total_count : null);
@@ -352,7 +354,14 @@ export class GraphAdapter implements MetaAdapter {
   async createCreative(adAccountId: string, spec: CreativeSpec) {
     const cta = { type: spec.ctaType, value: { link: spec.linkUrl } };
     let body: Record<string, unknown>;
-    if (spec.objectStoryId) {
+    if (spec.sourceInstagramMediaId) {
+      // an Instagram post as it is, from its own media id with the account it belongs to (UNVERIFIED body: see
+      // docs/meta-capabilities.md). Never with a Facebook story, a video or an image: nothing is derived or uploaded
+      if (spec.objectStoryId || spec.videoId || spec.imageHash) throw new MetaApiError("invalid", "An Instagram post is reused as it is: no Facebook post, video or image goes with it");
+      if (!spec.instagramUserId) throw new MetaApiError("invalid", "An Instagram post needs the Instagram account it belongs to");
+      requireMetaIds(spec.pageId, spec.instagramUserId, spec.sourceInstagramMediaId);
+      body = { object_id: spec.pageId, instagram_user_id: spec.instagramUserId, source_instagram_media_id: spec.sourceInstagramMediaId, call_to_action: cta };
+    } else if (spec.objectStoryId) {
       // reuse an existing post as-is: Meta keeps its id, copy and eligible engagement
       body = { object_story_id: spec.objectStoryId };
     } else if (spec.videoId) {
@@ -538,7 +547,18 @@ export class GraphAdapter implements MetaAdapter {
   }
 
   async getPost(pageId: string, postId: string): Promise<PagePost | PostGone> {
-    const tok = await this.client.get<{ access_token?: string }>(pageId, { fields: "access_token" }).catch(() => ({ access_token: undefined }));
+    // only Meta's refusal of the Page (no role on it, or the Page is gone for this user) makes the post inaccessible; a throttle,
+    // an outage or an expired token stays the error it is, so the caller defers or reports it instead of calling the post gone.
+    // Meta's own words go in `detail` (bounded; GraphClient messages never carry a token), never in an owner-facing reason
+    let tok: { access_token?: string };
+    try {
+      tok = await this.client.get<{ access_token?: string }>(pageId, { fields: "access_token" });
+    } catch (err) {
+      if (err instanceof MetaApiError && (err.errorClass === "permission" || err.errorClass === "not_found")) {
+        return { missing: "inaccessible", detail: `No Page access: the connected Meta user needs a role on this Page (Meta: ${err.message.slice(0, 200)})` };
+      }
+      throw err;
+    }
     if (!tok.access_token) return { missing: "inaccessible", detail: "No Page access: the connected Meta user needs a role on this Page" };
     const pageClient = new GraphClient({ accessToken: tok.access_token, appSecret: env().META_APP_SECRET, hooks: this.hooks, fetchImpl: this.fetchImpl });
     try {
@@ -548,6 +568,72 @@ export class GraphAdapter implements MetaAdapter {
       if (err instanceof MetaApiError && err.errorClass === "permission") return { missing: "inaccessible", detail: err.message };
       throw err;
     }
+  }
+
+  // ----------------------------------------------------------------------------- organic inventory (read only)
+
+  /** A client holding the Page's own token, fetched here and kept in memory for this call only. */
+  /** Page clients of this adapter: one adapter serves one job, so a Page's token is asked for once per job, held in memory only. */
+  private pageClients = new Map<string, Promise<GraphClient>>();
+  private pageClient(pageId: string): Promise<GraphClient> {
+    let pc = this.pageClients.get(pageId);
+    if (!pc) {
+      pc = (async () => {
+        const tok = await this.client.get<{ access_token?: string }>(pageId, { fields: "access_token" });
+        if (!tok.access_token) throw new MetaApiError("permission", "No Page access: the connected Meta user needs a role on this Page with pages_read_engagement");
+        return new GraphClient({ accessToken: tok.access_token, appSecret: env().META_APP_SECRET, hooks: this.hooks, fetchImpl: this.fetchImpl });
+      })();
+      this.pageClients.set(pageId, pc);
+      pc.catch(() => this.pageClients.delete(pageId)); // a failed token read is never kept
+    }
+    return pc;
+  }
+
+  async listPublishedPosts(pageId: string, cursor: string | null): Promise<HistoryPage<OrganicPost>> {
+    requireMetaIds(pageId);
+    const pc = await this.pageClient(pageId);
+    const r = await pc.get<Paged<Record<string, unknown>>>(`${pageId}/published_posts`, { fields: PUBLISHED_POST_FIELDS, limit: 50, after: cursor ?? undefined });
+    // the end of the listing is never inferred: a next page without a cursor is a fault, not the last page
+    return { items: r.data.map((p) => toPublishedPost(p, pageId)), nextCursor: nextAfter(r.paging), read: r.data.length };
+  }
+
+  async listInstagramMedia(igUserId: string, pageId: string, cursor: string | null): Promise<HistoryPage<OrganicPost>> {
+    requireMetaIds(igUserId, pageId);
+    const pc = await this.pageClient(pageId);
+    const r = await pc.get<Paged<Record<string, unknown>>>(`${igUserId}/media`, { fields: IG_MEDIA_FIELDS, limit: 50, after: cursor ?? undefined });
+    // the end of the listing is never inferred: a next page without a cursor is a fault, not the last page
+    return { items: r.data.map((m) => toIgMedia(m, igUserId)), nextCursor: nextAfter(r.paging), read: r.data.length };
+  }
+
+  async getInstagramMedia(igUserId: string, pageId: string, mediaId: string): Promise<OrganicPost | PostGone> {
+    requireMetaIds(igUserId, pageId, mediaId);
+    const pc = await this.pageClient(pageId);
+    try {
+      return toIgMedia(await pc.get<Record<string, unknown>>(mediaId, { fields: IG_MEDIA_FIELDS }), igUserId);
+    } catch (err) {
+      // a missing permission stays an error (it is stored as the source's state, never as a gone post)
+      if (err instanceof MetaApiError && err.errorClass === "not_found") return { missing: "deleted", detail: "Meta no longer returns this media (deleted, or removed by Meta)" };
+      throw err;
+    }
+  }
+
+  async getOrganicNumbers(platform: OrganicPlatform, ownerId: string, pageId: string, sourceId: string, format: OrganicFormat): Promise<OrganicNumbers> {
+    requireMetaIds(ownerId, pageId, sourceId);
+    const map = platform === "facebook" ? FB_POST_METRICS : IG_MEDIA_METRICS;
+    // views exist only for videos; asking for a metric a media type lacks fails the whole call
+    const wanted = askedFigures(platform, format);
+    const pc = await this.pageClient(pageId);
+    const r = await pc.get<{ data?: Array<{ name?: string; values?: Array<{ value?: unknown }>; total_value?: { value?: unknown } }> }>(`${sourceId}/insights`, {
+      metric: wanted.map((k) => map[k]).join(","),
+    });
+    const byName = new Map((r.data ?? []).map((d) => [String(d.name), metricValue(d.values?.[0]?.value ?? d.total_value?.value)]));
+    const out: OrganicNumbers = { sourceId, reach: null, views: null, engagements: null, saves: null, shares: null, clicks: null, unavailable: [] };
+    for (const k of ORGANIC_FIGURES) {
+      const v = wanted.includes(k) ? (byName.get(map[k]!) ?? null) : null;
+      if (v === null) out.unavailable.push(k);
+      else out[k] = v;
+    }
+    return out;
   }
 
   async listCustomAudiences(adAccountId: string, cursor: string | null): Promise<Page<CustomAudienceInfo>> {
@@ -712,19 +798,85 @@ const AD_HISTORY_STATUSES = ["ACTIVE", "PAUSED", "PENDING_REVIEW", "DISAPPROVED"
 const POST_FIELDS = "id,message,created_time,full_picture,permalink_url,is_published,is_hidden,is_eligible_for_promotion,promotable_id,call_to_action,attachments{media_type,target{id}}";
 const AUDIENCE_FIELDS = "id,name,subtype,approximate_count_lower_bound,approximate_count_upper_bound,delivery_status,operation_status,lookalike_spec,retention_days,rule,customer_file_source,data_source";
 
+// Organic inventory. Field names are from Meta's SDK field lists (attachments is the field expansion listPagePosts
+// already uses); the insights metric names and the shape of boost_eligibility_info are NOT verified against v27.0
+// (docs/meta-capabilities.md §9).
+export const PUBLISHED_POST_FIELDS = "id,message,created_time,updated_time,permalink_url,full_picture,is_published,is_eligible_for_promotion,call_to_action,from,attachments{media_type,target{id}}";
+export const IG_MEDIA_FIELDS = "id,caption,media_type,media_product_type,permalink,thumbnail_url,media_url,timestamp,username,children{id,media_type},boost_eligibility_info";
+export { FB_POST_METRICS, IG_MEDIA_METRICS };
+/** Meta's object ids are digits, and a Page post id is "<page id>_<post id>". Anything else never reaches a Graph path. */
+const META_ID = /^\d+(_\d+)?$/;
+function requireMetaIds(...ids: string[]) {
+  if (!ids.every((id) => typeof id === "string" && META_ID.test(id))) throw new MetaApiError("invalid", "Refused a Meta id that is not a numeric Graph id");
+}
+
+/** A whole count, or the sum of a breakdown (reactions by type); null when Meta gave nothing usable. */
+export function metricValue(v: unknown): bigint | null {
+  if (typeof v === "number" && Number.isFinite(v) && v >= 0) return BigInt(Math.trunc(v));
+  if (typeof v === "string" && /^\d+$/.test(v)) return BigInt(v);
+  if (v && typeof v === "object" && !Array.isArray(v)) {
+    // an empty breakdown is a real zero (no reactions of any type)
+    const parts = Object.values(v as Record<string, unknown>).map(metricValue);
+    return parts.every((x) => x !== null) ? parts.reduce((a, b) => a! + b!, 0n) : null;
+  }
+  return null;
+}
+
+/** Media addresses Meta returns carry no token; refuse one that does rather than pass it on. */
+const safeUrl = (u: unknown): string | null => (typeof u === "string" && u && !/access_token|appsecret_proof/i.test(u) ? u : null);
+/** Meta's time, or null when there is none or it does not parse (one bad item never fails its whole page with an Invalid Date). */
+const when = (t: unknown): Date | null => {
+  if (t === undefined || t === null || t === "") return null;
+  const d = new Date(typeof t === "number" ? t * 1000 : String(t));
+  return Number.isNaN(d.getTime()) ? null : d;
+};
+
+function igFormat(t: unknown): OrganicFormat {
+  return t === "VIDEO" ? "video" : t === "IMAGE" ? "image" : t === "CAROUSEL_ALBUM" ? "carousel" : "other";
+}
+
+function toPublishedPost(p: Record<string, unknown>, pageId: string): OrganicPost {
+  const att = ((p.attachments as { data?: Array<{ media_type?: string; target?: { id?: string } }> } | undefined)?.data ?? [])[0];
+  const format: OrganicFormat = attachmentFormat(att?.media_type);
+  const cta = p.call_to_action as { type?: string; value?: { link?: string } } | undefined;
+  const from = p.from as { id?: string; name?: string } | undefined;
+  return {
+    platform: "facebook", sourceId: String(p.id), ownerId: pageId, ownerName: from?.id === undefined || from.id === pageId ? (from?.name ?? null) : null,
+    format, productType: null, caption: (p.message as string | undefined) ?? null, permalink: safeUrl(p.permalink_url), thumbnailUrl: safeUrl(p.full_picture),
+    mediaRef: format === "video" || format === "image" ? (att?.target?.id ?? null) : null, children: [],
+    publishedAt: when(p.created_time), updatedAt: when(p.updated_time), isPublished: (p.is_published as boolean | undefined) ?? null,
+    ctaType: cta?.type ?? null, ctaLink: cta?.value?.link ?? null,
+    eligibleForPromotion: (p.is_eligible_for_promotion as boolean | undefined) ?? null, ineligibleReason: null,
+  };
+}
+
+function toIgMedia(m: Record<string, unknown>, igUserId: string): OrganicPost {
+  const format = igFormat(m.media_type);
+  const boost = m.boost_eligibility_info as { eligible_to_boost?: boolean; boost_ineligible_reason?: string } | undefined;
+  const children = ((m.children as { data?: Array<{ id?: string; media_type?: string }> } | undefined)?.data ?? [])
+    .filter((c) => c.id).map((c) => ({ id: String(c.id), format: (c.media_type === "VIDEO" ? "video" : "image") as "image" | "video" }));
+  return {
+    platform: "instagram", sourceId: String(m.id), ownerId: igUserId, ownerName: (m.username as string | undefined) ?? null,
+    format, productType: (m.media_product_type as string | undefined) ?? null, caption: (m.caption as string | undefined) ?? null,
+    permalink: safeUrl(m.permalink), thumbnailUrl: safeUrl(format === "video" ? m.thumbnail_url : (m.media_url ?? m.thumbnail_url)), mediaRef: null, children,
+    publishedAt: when(m.timestamp), updatedAt: null, isPublished: true, ctaType: null, ctaLink: null,
+    eligibleForPromotion: typeof boost?.eligible_to_boost === "boolean" ? boost.eligible_to_boost : null, ineligibleReason: boost?.boost_ineligible_reason ?? null,
+  };
+}
+
 function toPagePost(p: Record<string, unknown>, pageId: string): PagePost {
   const att = ((p.attachments as { data?: Array<{ media_type?: string; target?: { id?: string } }> } | undefined)?.data ?? [])[0];
-  const type = att?.media_type === "video" ? "video" : att?.media_type === "photo" || att?.media_type === "album" ? "image" : "other";
+  const { mediaType, videoId } = postMedia(attachmentFormat(att?.media_type), att?.target?.id ?? null);
   const cta = p.call_to_action as { type?: string; value?: { link?: string } } | undefined;
   const created = p.created_time;
   return {
     id: String(p.id),
     pageMetaId: pageId,
     message: (p.message as string | undefined) ?? null,
-    createdTime: created ? new Date(typeof created === "number" ? created * 1000 : String(created)) : null,
+    createdTime: when(created),
     pictureUrl: (p.full_picture as string | undefined) ?? null,
-    mediaType: type,
-    videoId: type === "video" ? (att?.target?.id ?? null) : null,
+    mediaType,
+    videoId,
     permalink: (p.permalink_url as string | undefined) ?? null,
     isPublished: (p.is_published as boolean | undefined) ?? null,
     isHidden: (p.is_hidden as boolean | undefined) ?? null,
@@ -754,7 +906,7 @@ function toAudience(a: Record<string, unknown>): CustomAudienceInfo {
 
 const CREATIVE_FIELDS = [
   "id", "name", "status", "object_type", "body", "title", "call_to_action_type", "link_url", "image_hash", "video_id", "thumbnail_url",
-  "object_story_id", "effective_object_story_id",
+  "object_story_id", "effective_object_story_id", "source_instagram_media_id", "instagram_user_id",
   "object_story_spec{link_data{message,name,description,link,image_hash,call_to_action,child_attachments{image_hash,video_id,link,name}},video_data{video_id,image_hash,message,title,call_to_action}}",
   "asset_feed_spec{images{hash},videos{video_id},bodies{text},titles{text},link_urls{website_url},call_to_action_types}",
 ].join(",");
@@ -796,6 +948,7 @@ export function toCreativeInfo(accountId: string, c: Record<string, unknown>): C
     linkUrl: (ctaLink ?? link.link ?? c.link_url ?? feed?.link_urls?.[0]?.website_url ?? null) as string | null,
     objectStoryId: (c.object_story_id as string | undefined) ?? null,
     effectiveObjectStoryId: (c.effective_object_story_id as string | undefined) ?? null,
+    sourceInstagramMediaId: (c.source_instagram_media_id as string | undefined) ?? null,
     videoId,
     imageHash,
     coverHash: (video.image_hash as string | undefined) ?? null,

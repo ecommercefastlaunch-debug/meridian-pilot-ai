@@ -75,6 +75,14 @@ export function reviewClose(publishedAt: Date, cycleDate: string): Date {
   return full > floor ? full : floor;
 }
 
+const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+
+/** An instant as Manila shows it: "Dec 12, 10:30 PM". */
+export function manilaStamp(d: Date): string {
+  const [, m, day] = manilaDate(d).split("-").map(Number);
+  return `${MONTHS[m - 1]} ${day}, ${label(localTime(MANILA, d))}`;
+}
+
 /** When the next noon plan is made: "12:00 PM on <the next Manila date>". */
 export function nextPlanLabel(now: Date): string {
   return `${label(WINDOWS.plan.start)} on ${addDaysLocal(manilaDate(now), 1)}`;

@@ -8,13 +8,16 @@ import type { BrandContext } from "@/ui/data";
 import {
   addStudyLinksAction, linkNotionAction, retryStudyAction, saveAutopilotSettingsAction, saveEconomicsAction, stopManagedDeliveryAction, suppressTestsAction, unlinkNotionAction,
 } from "@/app/actions-autopilot";
-import { promoteSkillAction, saveAuthorizationAction } from "@/app/b/[brandId]/autopilot/actions";
+import { promoteSkillAction, revokeAuthorizationAction, saveAuthorizationAction } from "@/app/b/[brandId]/autopilot/actions";
 import { dayLabel, perDay } from "./labels";
+import { REVOKE_SPEND_NOTE } from "@/cycle/authorization";
 
 const ACTION_LABEL: Record<string, string> = {
   pause: "Pause ad sets that lose money", resume: "Resume paused winners", budget_decrease: "Lower budgets", budget_increase: "Raise budgets of winners",
-  launch_test: "Launch new tests", schedule_test: "Schedule tests for a later start",
+  launch_test: "Launch new tests", schedule_test: "Schedule tests for a later start", test_audience: "Test a second audience you already approved",
 };
+/** A helper line under an action's tick box. */
+const ACTION_HINT: Record<string, string> = { test_audience: "Off: tests use a broad audience only." };
 
 /** A saved minor amount as the owner typed it ("5000", "5000.5"); empty when nothing is saved. Never a suggested value. */
 function typed(v: bigint | null | undefined, currency: string | null): string {
@@ -61,6 +64,19 @@ function Authorization({ c, a, isOwner, hidden }: { c: CycleView; a: CycleView["
           {a.cashCeilingMinor !== null ? `; at most ${money(a.cashCeilingMinor, au.currency ?? cur)} in total` : ""}.
         </p>
       ) : null}
+      {au && isOwner ? (
+        <details className="mt-2">
+          <summary className="inline-flex min-h-11 cursor-pointer items-center text-[14px] text-steel">End this authorization</summary>
+          <form action={revokeAuthorizationAction} className="mt-2 space-y-2">
+            {hidden}
+            <input type="hidden" name="adAccountId" value={a.id} />
+            <Field label="Type END to confirm" hint={`Nothing new is scheduled or sent on this account from now on. Tests already on Meta still start on their own; to stop them, use Stop managed delivery. ${REVOKE_SPEND_NOTE} To authorize again, fill in the form below.`}>
+              <input name="confirm" autoComplete="off" className={inputCls} />
+            </Field>
+            <Button tone="quiet">End this authorization</Button>
+          </form>
+        </details>
+      ) : null}
       {a.manila && isOwner ? (
         <details className="mt-2" open={!au}>
           <summary className="inline-flex min-h-11 cursor-pointer items-center text-[14px] text-steel">{au ? "Change this authorization" : "Authorize this account"}</summary>
@@ -71,9 +87,12 @@ function Authorization({ c, a, isOwner, hidden }: { c: CycleView; a: CycleView["
               <fieldset>
                 <legend className="text-sm font-medium">What the 10 PM run may do</legend>
                 {Object.entries(ACTION_LABEL).map(([k, label]) => (
-                  <label key={k} className="mt-1 flex min-h-11 items-center gap-2 text-[14px]">
-                    <input type="checkbox" name="actions" value={k} /> {label}
-                  </label>
+                  <div key={k}>
+                    <label className="mt-1 flex min-h-11 items-center gap-2 text-[14px]">
+                      <input type="checkbox" name="actions" value={k} /> {label}
+                    </label>
+                    {ACTION_HINT[k] ? <p className="-mt-2 pl-6 text-xs text-ink-soft">{ACTION_HINT[k]}</p> : null}
+                  </div>
                 ))}
               </fieldset>
               {campaigns.length ? (
@@ -125,7 +144,7 @@ function Authorization({ c, a, isOwner, hidden }: { c: CycleView; a: CycleView["
                   <span className="mt-0.5 block text-xs text-ink-soft">Counts only what Ads Pilot manages. Other campaigns in this account are outside it.</span>
                   <span className="mt-0.5 block text-xs text-ink-soft">
                     {a.cashCeilingMinor !== null && a.cashSpentMinor !== null
-                      ? `Saving again starts a new total. Spent so far under the current authorization: ${money(a.cashSpentMinor, cur)} of ${money(a.cashCeilingMinor, cur)}. Leave empty for no total limit.`
+                      ? `Saving again starts a new total. Spent so far under the ${a.cashEnded ? "authorization you ended" : "current authorization"}: ${money(a.cashSpentMinor, cur)} of ${money(a.cashCeilingMinor, cur)}. Leave empty for no total limit.`
                       : "Leave empty for no total limit."}
                   </span>
                 </label>
@@ -202,12 +221,14 @@ export function Setup({ c, v, ctx, offers, videos, tactics, hidden, canChangeGui
                 <legend className="text-sm font-medium">Creatives to test</legend>
                 <label className="mt-1 flex min-h-11 items-center gap-2 text-[14px]"><input type="checkbox" name="creativeSources" value="drive" defaultChecked={s.creativeSources.includes("drive")} /> Approved files from Drive</label>
                 <label className="flex min-h-11 items-center gap-2 text-[14px]"><input type="checkbox" name="creativeSources" value="posts" defaultChecked={s.creativeSources.includes("posts")} /> Existing Page posts</label>
+                {/* off until the owner ticks it: an Instagram post runs as it is, from its own media id, after Meta confirms it can be promoted */}
+                <label className="flex min-h-11 items-center gap-2 text-[14px]"><input type="checkbox" name="creativeSources" value="instagram" defaultChecked={s.creativeSources.includes("instagram")} /> Instagram posts (reused as they are)</label>
               </fieldset>
               <div className="grid grid-cols-2 gap-3 md:grid-cols-3">
                 <Field label="Currency"><input name="currency" defaultValue={s.currency ?? ""} className={inputCls} /></Field>
                 <Field label="Markets" hint="Country codes"><input name="markets" defaultValue={s.markets.join(", ")} placeholder="PH" className={inputCls} /></Field>
                 <Field label="Most one test spends"><input name="testMaxSpend" inputMode="decimal" defaultValue={typed(s.testMaxSpendMinor, s.currency)} className={inputCls} /></Field>
-                <Field label="Days per test"><input name="testMaxDays" type="number" min={2} max={30} defaultValue={s.testMaxDays} className={inputCls} /></Field>
+                <Field label="Days per test"><input name="testMaxDays" type="number" min={3} max={30} defaultValue={s.testMaxDays} className={inputCls} /></Field>
                 <Field label="Purchases to scale"><input name="minPurchases" type="number" min={1} max={50} defaultValue={s.minPurchases} className={inputCls} /></Field>
                 <Field label="Wait for late purchases" hint="Hours"><input name="lagHours" type="number" min={0} max={168} defaultValue={s.conversionLagHours} className={inputCls} /></Field>
                 <Field label="Increase per step" hint="%"><input name="scaleStep" type="number" min={5} max={50} defaultValue={s.scaleStepPct} className={inputCls} /></Field>
