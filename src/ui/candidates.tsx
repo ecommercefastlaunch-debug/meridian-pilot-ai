@@ -1,11 +1,12 @@
-import { EXPLORE_NOTE, NEXT_TO_TEST, NO_PREVIEW, noNewTest, REVIEW_CANDIDATE, SOURCE_LABEL, STATUS, thumbAttrs, type CandidateRow } from "@/ui/candidates-data";
+import { EXPLORE_NOTE, NEXT_TO_TEST, NO_PREVIEW, noNewTest, REVIEW_CANDIDATE, SOURCE_LABEL, STATUS, type CandidateRow } from "@/ui/candidates-data";
+import { ThumbImg } from "@/ui/thumb-img";
 
 /**
  * "Next to test" (decision D20): the stored candidates in the noon plan's order, read only. One row each: its picture, then
  * label and value pairs stacked on a phone and side by side from 640 px. "Review candidate" opens the details in place
  * (no request, no change). No ids are shown. The picture is a plain image with no referrer in a fixed box; "No preview"
- * sits behind it, so it shows when there is no picture or the picture fails to load (an image with an empty alt draws
- * nothing when broken), with no script and no copy of the picture kept by us.
+ * shows when there is no picture, and replaces the picture when it fails to load (Chrome draws a broken-image icon for a
+ * failed image even with an empty alt, so the image is taken away on its error), with no copy of the picture kept by us.
  */
 export function NextToTest({ rows, source, hold, notSetUp }: { rows: CandidateRow[]; source?: string; hold?: string | null; notSetUp?: string | null }) {
   return (
@@ -66,11 +67,11 @@ const statusTone = (s: string) => (s === STATUS.eligible ? "font-medium text-led
 function Thumb({ thumb }: { thumb: CandidateRow["thumb"] }) {
   return (
     <span className="relative block h-24 w-24 shrink-0 overflow-hidden rounded-[8px] border border-rule bg-paper">
-      <span aria-hidden className="absolute inset-0 flex items-center justify-center px-1 text-center text-[11px] leading-tight text-ink-soft">{NO_PREVIEW}</span>
       {thumb ? (
-        // eslint-disable-next-line @next/next/no-img-element
-        <img {...thumbAttrs(thumb.src)} decoding="async" className="absolute inset-0 h-full w-full object-cover" />
-      ) : null}
+        <span aria-hidden className="absolute inset-0"><ThumbImg src={thumb.src} fallback={NO_PREVIEW} /></span>
+      ) : (
+        <span aria-hidden className="absolute inset-0 flex items-center justify-center px-1 text-center text-[11px] leading-tight text-ink-soft">{NO_PREVIEW}</span>
+      )}
     </span>
   );
 }
