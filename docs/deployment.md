@@ -150,10 +150,17 @@ decision records, the owner's numbers and the screens need no migration.
 **Rollback:** roll back the web app and the worker together first (the previous deployment and the previous
 commit). To remove the schema too, run the rollbacks newest first: `migrations/rollback/0017_down.sql`, then
 `0016_down.sql`, then `0015_down.sql`, then `0014_down.sql`. Each refuses, and changes nothing, while history it
-would remove exists: `0017` an outside edit that held something (or an increase record that says how its edits
-were checked), `0016` Instagram tests, `0015` plan actions with a candidate key or calendar, and `0014` any
-increase record or any test that is scheduled or unknown. Each file runs once: `0014_down.sql` cannot run twice
+would remove exists: `0017` any activity-log entry that has been dealt with (acted on or set aside) or any
+increase record that says how its edits were checked (every review judged on its figures records this), `0016`
+Instagram tests, `0015` plan actions with a candidate key or calendar, and `0014` any increase record or any test
+that is scheduled or unknown. Once the system has been used, none of the four rollbacks runs: rolling back means
+the previous build with the schema left in place. Each file runs once: `0014_down.sql` cannot run twice
 (its first step reads columns it removes, so a second run stops with an error and changes nothing). Details: [daily cycle, section 7](daily-cycle.md#7-rollback).
+
+0017 gained columns during development. It has only run on disposable test databases, but `db:migrate` goes by
+file name, so a database that ran an earlier 0017 would not get them. Before deploying anywhere it may have run,
+check that this returns one row:
+`select column_name from information_schema.columns where table_name = 'autopilot_settings' and column_name = 'use_activity_log'`.
 
 ## Monitoring
 

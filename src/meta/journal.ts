@@ -211,26 +211,38 @@ export function journaled(adapter: MetaAdapter, requestsSent: () => number, scop
       if (typeof prop !== "string" || (ADAPTER_METHODS as Record<string, string>)[prop] !== "write") return value;
       return async (...args: unknown[]) => {
         const describe = Object.prototype.hasOwnProperty.call(WRITE_JOURNAL, prop) ? WRITE_JOURNAL[prop] : null;
-        if (!describe) throw new JournalUnavailable(prop, false);
+        if (!describe) {
+          log.warn("journal: a write is not sent without its journal row", { method: prop, cause: "no-kind" });
+          throw new JournalUnavailable(prop, false);
+        }
         const d = describe(args);
         const pause = onlyStopsSpend(prop, args);
         let id: string | null = null;
         let sentAt: Date | null = null;
         let owner: { brandId: string; account: string } | null = null;
+        // the log names a fixed cause word (m-5), never an error's text: the object could not be placed, or the database failed
+        let cause: "unplaced" | "database" = "database";
         try {
           owner = await ownerOf(d);
           // not a pause: one guarded read of the object to place it before refusing (a pause never waits on Meta for this)
-          if (!owner && !pause) owner = await placeByReading(target, d);
-          if (!owner) throw new Error("no brand or ad account for the object");
+          if (!owner && !pause) {
+            cause = "unplaced";
+            owner = await placeByReading(target, d);
+            cause = "database";
+          }
+          if (!owner) {
+            cause = "unplaced";
+            throw new Error("no brand or ad account for the object");
+          }
           sentAt = await withSystem((tx) => appNow(tx));
           id = await insertRow(owner, prop, d, sentAt, "unknown", null);
         } catch (err) {
           if (!pause) {
-            log.warn("journal: a write is not sent without its journal row", { method: prop, level: d.level, error: err instanceof Error ? err.name : "unknown" });
+            log.warn("journal: a write is not sent without its journal row", { method: prop, level: d.level, cause });
             throw new JournalUnavailable(prop, missingTable(err));
           }
           // a pause only stops spend: it is sent anyway, and journaled after the call if that is possible by then
-          log.warn("journal: a pause is sent without its journal row", { method: prop, level: d.level, objectId: d.objectId, error: err instanceof Error ? err.name : "unknown" });
+          log.warn("journal: a pause is sent without its journal row", { method: prop, level: d.level, objectId: d.objectId, cause });
         }
         const before = requestsSent();
         const settle = async (outcome: JournalOutcome, objectId: string | null) => {

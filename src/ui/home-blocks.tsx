@@ -26,7 +26,7 @@ function Line({ label, children }: { label: string; children: React.ReactNode })
 function Estimate({ n, setupHref }: { n: OwnerNumbers; setupHref: string }) {
   const e = n.est;
   if (e.kind === "estimate" && e.minor !== null) {
-    return <><span className="font-semibold tabular-nums">{amount(e.minor, n.currency)}</span> <span className="text-[13px] text-ink-soft">{EST_NOTE}{n.estFrom ? ` ${n.estFrom}` : ""}</span></>;
+    return <><span className="font-semibold tabular-nums">{amount(e.minor, n.currency)}</span> <span className="text-[13px] text-ink-soft">{EST_NOTE}</span>{n.estFrom ? <> <span className="text-[13px] text-ink-soft">{n.estFrom}</span></> : null}</>;
   }
   const text = e.kind === "missing" ? e.text : PROFIT_UNVERIFIED;
   return text.startsWith("Profit unverified") ? <Link href={setupHref} className="text-steel underline">{text}</Link> : <span className="text-ink-soft">{text}</span>;

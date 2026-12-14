@@ -1,6 +1,6 @@
 import { readFile } from "node:fs/promises";
 import path from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { db, DemoAdapter, drain, sys } from "./helpers";
 import { at, countingFactory, cycleBrand, demoAdset, setNow, stampSync } from "./cycle-helpers";
 import { journal, journalRow, journalStart, logEntry, useActivityLog } from "./activity-helpers";
@@ -13,6 +13,7 @@ import { checkPost, JOURNAL_NOT_INSTALLED, JOURNAL_NOT_SENT, journalSeam, Journa
 import { ADAPTER_METHODS, WRITE_METHODS } from "@/meta/methods";
 import { GraphClient } from "@/meta/graph-client";
 import { withBrandScope } from "@/lib/db";
+import { log } from "@/lib/log";
 import { createProposal } from "@/domain/proposals";
 import { executeProposal } from "@/domain/executor";
 import { runEmergencyPause, startEmergencyPause } from "@/domain/emergency";
@@ -729,6 +730,33 @@ describe("the journal itself", () => {
       WRITE_JOURNAL.setDailyBudget = saved;
     }
     expect((await db()<{ data: { daily_budget: string } }[]>`select data from demo_meta_state where meta_id = ${SCALE}`)[0].data.daily_budget).toBe("100000");
+  });
+
+  it("m-5: the log line of a write not sent, or a pause sent without its row, carries a fixed cause word and no raw text", async () => {
+    const warn = vi.spyOn(log, "warn").mockImplementation(() => undefined);
+    const causes = () => warn.mock.calls.filter(([m]) => /^journal: a (write is not sent|pause is sent) without its journal row$/.test(m)).map(([, f]) => f as Record<string, unknown>);
+    const w = await writer();
+    const saved = WRITE_JOURNAL.setDailyBudget;
+    try {
+      // a write method with no journal kind
+      delete WRITE_JOURNAL.setDailyBudget;
+      await expect(w.setDailyBudget("adset", SCALE, 1n)).rejects.toBeInstanceOf(JournalUnavailable);
+      WRITE_JOURNAL.setDailyBudget = saved;
+      // the database refuses the row (its own words never reach the log)
+      journalSeam.beforeInsert = async () => { throw new Error("database unavailable: password authentication failed for user mab"); };
+      await expect(w.setDailyBudget("adset", SCALE, 150_000n)).rejects.toBeInstanceOf(JournalUnavailable);
+      await w.setStatus("adset", SCALE, "PAUSED"); // a pause is sent anyway
+      journalSeam.beforeInsert = null;
+      // an object neither the mirror nor the journal knows, and Meta cannot place either
+      await expect(w.setDailyBudget("adset", "act57_nowhere_adset", 150_000n)).rejects.toBeInstanceOf(JournalUnavailable);
+      expect(causes().map((f) => f.cause)).toEqual(["no-kind", "database", "database", "unplaced"]);
+      for (const f of causes()) expect(Object.keys(f)).not.toContain("error");
+      expect(JSON.stringify(causes())).not.toMatch(/password|mab|unavailable/);
+    } finally {
+      WRITE_JOURNAL.setDailyBudget = saved;
+      journalSeam.beforeInsert = null;
+      warn.mockRestore();
+    }
   });
 
   it("a journal row survives a rolled-back caller transaction", async () => {
