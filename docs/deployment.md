@@ -167,6 +167,7 @@ check that this returns one row:
 - **Health:** `/api/healthz` (web, checks the database) and the worker's `/healthz` (database plus a loop heartbeat, and the commit it runs as `version`; `install.sh` waits for the old worker to exit and only reports success when the new commit answers). Point an uptime monitor at both.
 - **Logs:** JSON lines on stdout in both services. Tokens, signed URLs, emails, phones and raw lead details are redacted before logging.
 - **In the app:** each brand shows stale-data and disconnected banners, tracking health and open alerts. Failed jobs and refused changes appear in **Decisions** and **History**.
+- **Expired leases:** the worker reclaims jobs left `running` past their 15-minute lease (for example after it was restarted mid-job) at start-up and then about once a minute: reads are queued again, writes become `blocked` for reconciliation and are never sent again. It enqueues nothing new.
 - Watch for: jobs stuck in `queued` (worker down), repeated `throttled` lanes (Meta rate limits), `evidence_incomplete` decisions (tracking).
 
 ## Backup and restore

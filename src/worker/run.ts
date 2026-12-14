@@ -2,7 +2,7 @@ import { withSystem } from "@/lib/db";
 import { log } from "@/lib/log";
 import type { AdapterFactory } from "@/domain/executor";
 import { runJob } from "@/jobs/handlers";
-import { claim, complete, fail, type JobRow } from "@/jobs/queue";
+import { claim, complete, fail, reapExpired, type JobRow } from "@/jobs/queue";
 
 /**
  * Claim and run up to `limit` jobs. Each job runs on its own; a throttled lane only delays jobs
@@ -26,6 +26,33 @@ export async function runOnce(workerId: string, limit: number, factory?: Adapter
     }),
   );
   return { ran: jobs.length, results };
+}
+
+/** How often the worker reclaims jobs whose lease expired (once at start-up, then about once a minute). */
+export const REAP_EVERY_MS = 60_000;
+
+/**
+ * The worker's lease reaper: the first call reaps, later calls reap only when `everyMs` has passed since the
+ * last reap. Same rule as `reapExpired`: reads are requeued, writes become `blocked` for reconciliation and
+ * are never re-sent. It enqueues nothing new.
+ */
+export function createReaper(everyMs = REAP_EVERY_MS): (nowMs: number) => Promise<number> {
+  let last: number | null = null;
+  return async (nowMs) => {
+    if (last !== null && nowMs - last < everyMs) return 0;
+    last = nowMs;
+    return withSystem((tx) => reapExpired(tx));
+  };
+}
+
+/**
+ * One pass of the worker's loop: reclaim expired leases when due, then claim and run jobs. The loop is
+ * sequential, so when it reaps, every job this worker claimed earlier has already finished.
+ */
+export async function workerStep(workerId: string, limit: number, reapIfDue: (nowMs: number) => Promise<number>, nowMs: number, factory?: AdapterFactory): Promise<{ reaped: number; ran: number; results: Array<{ id: string; kind: string; outcome: string }> }> {
+  const reaped = await reapIfDue(nowMs);
+  const r = await runOnce(workerId, limit, factory);
+  return { reaped, ...r };
 }
 
 /** Run until the queue has nothing due (tests and the demo script). */
