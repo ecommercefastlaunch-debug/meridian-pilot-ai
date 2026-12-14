@@ -69,7 +69,7 @@ beforeEach(async () => {
 });
 
 describe("existing posts", () => {
-  it("imports promotable posts, dark and hidden ones included; a post Meta no longer returns is not listed", async () => {
+  it("imports Page posts (published_posts, then ads_posts), dark and hidden ones included; a post Meta no longer returns is not listed", async () => {
     const posts = await db()<{ meta_key: string; details: Record<string, unknown> }[]>`select k.meta_key, a.details from library_asset_keys k join library_assets a on a.id = k.asset_id where k.key_kind = 'story' and a.kind = 'post'`;
     const by = new Map(posts.map((p) => [p.meta_key, p.details]));
     expect(by.get(DARK)?.dark).toBe(true);

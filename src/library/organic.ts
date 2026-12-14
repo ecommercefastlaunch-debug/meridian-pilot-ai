@@ -31,7 +31,7 @@ export async function ensureOrganicSource(tx: Db, brandId: string, s: { platform
   return row.id;
 }
 
-/** The library's name for a story, as the promotable listing derives it. */
+/** The library's name for a story, as the library's Page posts listing derives it. */
 function storyName(p: OrganicPost) {
   return p.caption ? p.caption.replace(/\s+/g, " ").slice(0, 80) : `Page post ${p.publishedAt?.toISOString().slice(0, 10) ?? p.sourceId}`;
 }
@@ -39,8 +39,8 @@ function storyName(p: OrganicPost) {
 /**
  * Store one page of a source's listing: insert new posts, refresh known ones, and mark each as seen now (a post seen
  * again is no longer deleted). A Facebook post is also the story's library row; its details are merged without nulls,
- * so this listing never erases what the promotable listing stored, and eligibility and dark/hidden state stay the
- * promotable listing's. An Instagram media gets no library row (it has no Facebook story id).
+ * so this listing never erases what the library's Page posts listing stored, and eligibility and dark/hidden state stay the
+ * library's Page posts listing's. An Instagram media gets no library row (it has no Facebook story id).
  */
 export async function storeOrganicPosts(tx: Db, brandId: string, sourceRowId: string, items: OrganicPost[], seenAt: Date): Promise<{ inserted: number; updated: number }> {
   const [src] = await tx<{ platform: OrganicPlatform; owner_meta_id: string }[]>`select platform, owner_meta_id from organic_sources where id = ${sourceRowId} and brand_id = ${brandId}`;
@@ -52,18 +52,18 @@ export async function storeOrganicPosts(tx: Db, brandId: string, sourceRowId: st
   for (const p of items) {
     let assetId: string | null = null;
     if (p.platform === "facebook") {
-      // not `listed`: the promotable listing owns the row's name and preview; this only names a row it creates and
-      // fills a missing preview (Meta's own CDN URL, cached by library_thumbs like the promotable listing's)
+      // not `listed`: the library's Page posts listing owns the row's name and preview; this only names a row it creates and
+      // fills a missing preview (Meta's own CDN URL, cached by library_thumbs like the library's Page posts listing's)
       assetId = await ensureAsset(tx, brandId, p.ownerId, "story", p.sourceId, {
         kind: "post", source: "page_post", name: storyName(p), thumbnailUrl: p.thumbnailUrl, createdAt: p.publishedAt,
       });
       const details = {
         permalink: p.permalink, page_id: p.ownerId, message: p.caption?.slice(0, 2000) ?? null,
-        // the promotable listing's vocabulary has no carousel: leave its value as it is
+        // the library's Page posts listing's vocabulary has no carousel: leave its value as it is
         media_type: p.format === "carousel" ? null : p.format, page_video_id: p.format === "video" ? p.mediaRef : null,
         cta_type: p.ctaType, cta_link: p.ctaLink,
       };
-      // only keys the row does not have yet: the promotable listing stays authoritative, so the two never flip-flop a value
+      // only keys the row does not have yet: the library's Page posts listing stays authoritative, so the two never flip-flop a value
       await tx`update library_assets set details = jsonb_strip_nulls(${tx.json(details as never)}::jsonb) || details, updated_at = now()
         where id = ${assetId} and brand_id = ${brandId}`;
     }
@@ -98,7 +98,7 @@ const POST_GONE = "Meta no longer lists this post on the Page; its preview and d
 /**
  * After a COMPLETE pass over a source (every page read without error): the source's posts that pass did not see
  * (last seen before it started) are gone on Meta. Their rows stay. A Facebook post's library row stays too, shown
- * as unavailable, unless the promotable listing has listed it since the pass started (it is still on Meta then).
+ * as unavailable, unless the library's Page posts listing has listed it since the pass started (it is still on Meta then).
  */
 export async function markOrganicDeleted(tx: Db, brandId: string, sourceRowId: string, runStartedAt: Date, now: Date): Promise<number> {
   const rows = await tx<{ id: string }[]>`update organic_posts set deleted_at = ${now}
@@ -389,7 +389,7 @@ export async function organicSyncPage(p: OrganicPayload, factory: AdapterFactory
     const queueNext = (payload: OrganicPayload) => enqueue(tx, { ...base, kind: "organic_sync", priority: PAGE_PRIORITY, payload: payload as never, idempotencyKey: jobKey(payload) });
     const finish = async () => {
       // the numbers for the posts that can matter, then the previews of the library rows this pass touched (Facebook
-      // posts only: Instagram media have no library row). Meta's CDN URLs are cached exactly as the promotable listing's.
+      // posts only: Instagram media have no library row). Meta's CDN URLs are cached exactly as the library's Page posts listing's.
       await queueNext({ ...p, mode, step: "numbers", cursor: null });
       if (src.platform === "facebook" && (checkpoint.items ?? 0) > 0) {
         await enqueue(tx, { ...base, lane: "media", priority: 85, kind: "library_thumbs", payload: { brandId: p.brandId }, idempotencyKey: `libthumbs:${p.brandId}:${p.run}:organic:${p.sourceRowId}` });

@@ -72,7 +72,7 @@ export async function postSource(tx: Db, brandId: string, assetId: string, wante
     order by creative_meta_id, ad_account_meta_id`.catch(() => []);
   const [{ n }] = await tx<{ n: number }[]>`select count(*)::int as n from library_ads la join library_creatives lc on lc.creative_meta_id = la.creative_meta_id
     where lc.brand_id = ${brandId} and (lc.effective_object_story_id = ${postId} or lc.object_story_id = ${postId})`.catch(() => [{ n: 0 }]);
-  // the post's own library row (from promotable_posts) knows its Page, link button and dark/hidden state
+  // the post's own library row (from the Page posts listing: published_posts and ads_posts) knows its Page, link button and dark/hidden state
   // (a creative that shows the post can also have a row keyed by the same story id under its ad account)
   const [own] = await tx<typeof a[]>`select a.id, a.kind, a.page_meta_id, a.details, a.thumbnail_url, a.thumbnail_key, a.name from library_assets a
     join library_asset_keys k on k.asset_id = a.id where a.brand_id = ${brandId} and k.key_kind = 'story' and k.meta_key = ${postId} and a.details ? 'page_id'

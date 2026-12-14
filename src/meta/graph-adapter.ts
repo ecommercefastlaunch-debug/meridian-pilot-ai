@@ -1,6 +1,7 @@
 import { env } from "@/lib/env";
 import { parseDecimalToMinor, toBig } from "@/lib/money";
 import { MetaApiError, nextAfter, PagingFault } from "./errors";
+import { ADS_POSTS_NOT_ACCEPTED, ADS_POSTS_NOT_LISTED, isInvalidRequest, nextPagePostsCursor, readPagePostsCursor } from "./page-posts";
 import { GraphClient, type GraphClientHooks } from "./graph-client";
 import type {
   AccountActivity,
@@ -539,18 +540,35 @@ export class GraphAdapter implements MetaAdapter {
   }
 
   async listPagePosts(pageId: string, cursor: string | null): Promise<HistoryPage<PagePost>> {
+    // One listing over two edges (promotable_posts no longer exists): the Page's published posts, then the unpublished
+    // posts made for ads (dark posts and the posts created inside ads). The cursor says which edge and Meta's own cursor.
     // Page posts are read with the Page's own token, fetched here and kept in memory for this call only.
+    const { edge, after } = readPagePostsCursor(cursor);
     const tok = await this.client.get<{ access_token?: string }>(pageId, { fields: "access_token" });
     if (!tok.access_token) throw new MetaApiError("permission", "No Page access: the connected Meta user needs a role on this Page with pages_read_engagement");
     const pageClient = new GraphClient({ accessToken: tok.access_token, appSecret: env().META_APP_SECRET, hooks: this.hooks, fetchImpl: this.fetchImpl });
-    // promotable_posts with include_inline=true also returns posts created inside ads (dark posts)
-    const r = await pageClient.get<Paged<Record<string, unknown>>>(`${pageId}/promotable_posts`, {
-      fields: POST_FIELDS,
-      include_inline: "true",
-      limit: 50,
-      after: cursor ?? undefined,
-    });
-    return { items: r.data.map((p) => toPagePost(p, pageId)), nextCursor: nextAfter(r.paging) };
+    if (edge === "published_posts") {
+      const r = await pageClient.get<Paged<Record<string, unknown>>>(`${pageId}/published_posts`, { fields: POST_FIELDS, limit: 50, after: after ?? undefined });
+      // a next page without a cursor is a fault, never the end of this edge
+      return { items: r.data.map((p) => toPagePost(p, pageId)), nextCursor: nextPagePostsCursor("published_posts", nextAfter(r.paging)) };
+    }
+    let r: Paged<Record<string, unknown>>;
+    try {
+      r = await pageClient.get<Paged<Record<string, unknown>>>(`${pageId}/ads_posts`, { fields: POST_FIELDS, include_inline_create: "true", exclude_dynamic_ads: "true", limit: 50, after: after ?? undefined });
+    } catch (err) {
+      // Meta lists ads posts only for a connection allowed to manage campaigns (pages_manage_ads, ads_management): without
+      // it the published posts already listed are kept and the listing ends with a plain reason. Meta's invalid-request
+      // refusal (#100, for example a field this edge does not accept) ends it the same way with its own reason (on this edge
+      // only; a paging fault is not one). Any other error (a throttle, an outage, an expired sign-in) stays the error it is.
+      if (err instanceof MetaApiError && err.errorClass === "permission") return { items: [], nextCursor: null, attention: ADS_POSTS_NOT_LISTED };
+      if (isInvalidRequest(err)) return { items: [], nextCursor: null, attention: ADS_POSTS_NOT_ACCEPTED };
+      throw err;
+    }
+    // every post on this edge is unpublished unless Meta says otherwise (a post on both edges keeps Meta's own answer)
+    return {
+      items: r.data.map((p) => ({ ...toPagePost(p, pageId), isPublished: typeof p.is_published === "boolean" ? p.is_published : false })),
+      nextCursor: nextPagePostsCursor("ads_posts", nextAfter(r.paging)),
+    };
   }
 
   async getPost(pageId: string, postId: string): Promise<PagePost | PostGone> {
@@ -849,11 +867,12 @@ function toSnapshot(level: ObjectLevel, accountId: string, o: Record<string, unk
 
 const AD_HISTORY_STATUSES = ["ACTIVE", "PAUSED", "PENDING_REVIEW", "DISAPPROVED", "PREAPPROVED", "PENDING_BILLING_INFO", "CAMPAIGN_PAUSED", "ADSET_PAUSED", "ARCHIVED", "IN_PROCESS", "WITH_ISSUES"];
 
+/** A Page post as the library lists it (published_posts and ads_posts) and as the single post read asks for it. */
 const POST_FIELDS = "id,message,created_time,full_picture,permalink_url,is_published,is_hidden,is_eligible_for_promotion,promotable_id,call_to_action,attachments{media_type,target{id}}";
 const AUDIENCE_FIELDS = "id,name,subtype,approximate_count_lower_bound,approximate_count_upper_bound,delivery_status,operation_status,lookalike_spec,retention_days,rule,customer_file_source,data_source";
 
 // Organic inventory. Field names are from Meta's SDK field lists (attachments is the field expansion listPagePosts
-// already uses); the insights metric names and the shape of boost_eligibility_info are NOT verified against v27.0
+// also uses); the insights metric names and the shape of boost_eligibility_info are NOT verified against v27.0
 // (docs/meta-capabilities.md §9).
 export const PUBLISHED_POST_FIELDS = "id,message,created_time,updated_time,permalink_url,full_picture,is_published,is_eligible_for_promotion,call_to_action,from,attachments{media_type,target{id}}";
 export const IG_MEDIA_FIELDS = "id,caption,media_type,media_product_type,permalink,thumbnail_url,media_url,timestamp,username,children{id,media_type},boost_eligibility_info";

@@ -64,6 +64,7 @@ With no Mac worker running, queued jobs wait and a banner says so. To run them b
 **Creatives → Library** lists one row per unique video, image or post, with spend and weighted ratios for the chosen dates.
 
 - "Refresh from Meta" imports history read-only: archived, paused and deleted ads where Meta still returns them, unused media and Page posts.
+- Page posts come from two Meta lists, read one after the other: the Page's published posts (`published_posts`), then the posts made for ads, which are never published on the Page (`ads_posts`, dark posts and posts created inside ads). Meta lists the posts made for ads only to a connection allowed to manage campaigns (`pages_manage_ads` and `ads_management`). On a read-only connection, if Meta answers with a permission error (expected, not yet checked live), the published posts are still imported, the import still completes, and the Page posts row in the import details reads "Posts made inside ads are not listed: Meta needs campaign management allowed for that." If Meta instead refuses the request for the posts made for ads as invalid (its error #100, for example a field it does not accept there), the import completes the same way and the row reads "Posts made inside ads are not listed: Meta did not accept the request for them." Either counts among the sources that "need attention", not as a failed import. Any other answer to the posts made for ads (for example a limit or an outage) is an error of the import, as before. A post on both lists is one row.
 - Open any row to see its ads, its copy versions and where it ran.
 
 ### 2. Launch from folder
@@ -249,7 +250,7 @@ configuration in Meta: the link cannot add them.
 
 One test slot in three goes to a published post with no ranking yet (new, or without enough numbers), newest
 published first; with fewer than three open slots, none is kept for it. A slot one route cannot fill goes to
-the other. Dark posts (ad-only), posts Meta lists only as promotable, and Drive videos always compete on the
+the other. Dark posts (ad-only, listed only among the posts made for ads), and Drive videos always compete on the
 ranked route.
 
 **Instagram posts**
@@ -336,7 +337,7 @@ with no broken-image icon (the same on the Autopilot action card).
 
 - **Verified with simulated Meta and the test suite:** everything above. Sections 1 to 5: 228 unit and integration tests, plus 15 browser tests including the full audience-test path, and the production build. Section 6 (published posts and Instagram): `tests/51` to `tests/55`, counted in [the daily cycle, section 8](daily-cycle.md#8-what-was-checked-here-and-what-depends-on-you). Nothing in section 6 was checked against a real Meta account.
 - **Needs a live, read-only check before first use:**
-  - `promotable_posts` with `is_eligible_for_promotion` on RD's Page, which needs `pages_read_engagement` and Page access through the business.
+  - The library's Page posts listing on RD's Page: `published_posts` (needs `pages_read_engagement` and Page access through the business), then `ads_posts` with `include_inline_create=true` and `exclude_dynamic_ads=true` (Meta's reference: `pages_manage_ads`, `pages_show_list`, `ads_management` and the ADVERTISE task on the Page, so a read-only connection should get the first reason above instead). It replaced `promotable_posts`, which Meta deprecated in Graph API v3.3 and no longer has (Meta answered `(#100) Tried accessing nonexisting field (promotable_posts)` on staging). Not verified live: the fields both edges accept (in particular `is_eligible_for_promotion`, `promotable_id`, `call_to_action` and the `attachments{media_type,target{id}}` expansion), that `ads_posts` pages with cursors, that Meta accepts `exclude_dynamic_ads=true` on `ads_posts`, which error Meta gives a connection without campaign management on `ads_posts` (a permission error reads as the first reason above, Meta's #100 as the second; any other error fails the posts import), and Meta's note that `published_posts` returns about 600 ranked posts a year.
   - Targeting Search and `adinterestvalid`.
   - Delivery estimates.
   - Reading custom audiences.

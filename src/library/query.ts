@@ -368,8 +368,15 @@ export interface CoverageRow {
   total: number | null;
   complete: boolean;
   note: string | null;
+  /** A plain reason the owner can act on (the import itself succeeded): counted with the sources that need attention. */
+  attention: string | null;
   historySince: string | null;
   floor: string | null;
+}
+
+/** The import sources to show as needing attention: a failed read, or a completed one the owner can make whole. */
+export function sourcesNeedingAttention<R extends Pick<CoverageRow, "lastError" | "attention">>(rows: R[]): R[] {
+  return rows.filter((r) => r.lastError || r.attention);
 }
 
 export async function libraryCoverage(tx: Db, brandId: string): Promise<{ rows: CoverageRow[]; running: boolean; queued: number; lastRefresh: Date | null }> {
@@ -384,7 +391,7 @@ export async function libraryCoverage(tx: Db, brandId: string): Promise<{ rows: 
     const lost = s.access !== "ok";
     return {
       key: s.ownerId, kind: `organic_${s.platform}`, lastSuccessAt: s.lastCompleteAt, lastAttemptAt: null, lastError: lost ? s.note : null,
-      pages: 0, items: s.posts, read: s.posts, total: s.posts, complete: s.completeness === "complete" && !!s.lastCompleteAt, note: lost ? null : s.note,
+      pages: 0, items: s.posts, read: s.posts, total: s.posts, complete: s.completeness === "complete" && !!s.lastCompleteAt, note: lost ? null : s.note, attention: null,
       historySince: null, floor: null,
     };
   });
@@ -401,6 +408,7 @@ export async function libraryCoverage(tx: Db, brandId: string): Promise<{ rows: 
       total: typeof r.cursor?.total === "number" ? (r.cursor.total as number) : null,
       complete: Boolean(r.cursor?.complete ?? r.last_success_at),
       note: (r.cursor?.note as string | null) ?? null,
+      attention: typeof r.cursor?.attention === "string" ? (r.cursor.attention as string) : null,
       historySince: (r.cursor?.historySince as string | null) ?? null,
       floor: (r.cursor?.floor as string | null) ?? null,
     })), ...organic],

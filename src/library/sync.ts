@@ -337,6 +337,8 @@ export interface Coverage {
   total?: number | null;
   complete?: boolean;
   note?: string | null;
+  /** A plain reason the owner can act on, recorded on a successful read (the Page posts' ads_posts refused for lack of permission). */
+  attention?: string | null;
   /** library_history only */
   historySince?: string;
   floor?: string;
@@ -381,7 +383,7 @@ export async function startLibrarySync(tx: Db, brandId: string, opts: { reason: 
       await enqueue(tx, { kind: "library_sync", lane: laneForAccount(g.meta_id), brandId, tenantId: g.tenant_id, priority, payload: { brandId, adAccountId: g.meta_id, source: "creatives", cursor: null, run, startedAt }, idempotencyKey: `library:${brandId}:${g.meta_id}:${run}:creatives:start` });
     } else if (!opts.accounts) {
       pages.push(g.meta_id);
-      await setCoverage(tx, brandId, g.meta_id, SOURCE_KIND.posts, { run, startedAt, pages: 0, items: 0, read: 0, total: null, complete: false, note: null });
+      await setCoverage(tx, brandId, g.meta_id, SOURCE_KIND.posts, { run, startedAt, pages: 0, items: 0, read: 0, total: null, complete: false, note: null, attention: null });
       await enqueue(tx, { kind: "library_sync", lane: laneForConnection(g.connection_id), brandId, tenantId: g.tenant_id, priority: priority + 5, payload: { brandId, pageId: g.meta_id, connectionId: g.connection_id, source: "posts", cursor: null, run, startedAt }, idempotencyKey: `library:${brandId}:${g.meta_id}:${run}:posts:start` });
     }
   }
@@ -428,6 +430,7 @@ export async function librarySyncPage(p: SyncPayload, factory: AdapterFactory = 
   let stored = 0;
   let next: string | null = null;
   let note: string | null | undefined;
+  let attention: string | null = null;
   let read = 0;
   let total: number | null = null;
   try {
@@ -456,7 +459,7 @@ export async function librarySyncPage(p: SyncPayload, factory: AdapterFactory = 
         case "posts": {
           const r = await adapter.listPagePosts(key, p.cursor);
           await withSystem((tx) => storePosts(tx, p.brandId, r.items));
-          return { n: r.items.length, next: r.nextCursor, note: r.note, read: r.read ?? r.items.length, total: r.total ?? null };
+          return { n: r.items.length, next: r.nextCursor, note: r.note, read: r.read ?? r.items.length, total: r.total ?? null, attention: r.attention ?? null };
         }
       }
     };
@@ -464,6 +467,7 @@ export async function librarySyncPage(p: SyncPayload, factory: AdapterFactory = 
     stored = r.n;
     next = r.next;
     note = r.note;
+    attention = ("attention" in r ? r.attention : null) ?? null;
     read = r.read;
     total = r.total;
   } catch (err) {
@@ -481,6 +485,7 @@ export async function librarySyncPage(p: SyncPayload, factory: AdapterFactory = 
         'read', coalesce((cursor->>'read')::int, 0) + ${read}::int)
         || case when ${total}::int is null then '{}'::jsonb else jsonb_build_object('total', ${total}::int) end
         || case when ${note ?? null}::text is null then '{}'::jsonb else jsonb_build_object('note', ${note ?? null}::text) end
+        || case when ${attention}::text is null then '{}'::jsonb else jsonb_build_object('attention', ${attention}::text) end
       where brand_id = ${p.brandId} and ad_account_meta_id = ${key} and kind = ${kind}`;
   });
   if (next === null) await markSuccess(p.brandId, key, kind);

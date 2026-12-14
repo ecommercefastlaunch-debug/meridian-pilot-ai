@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { sql, type Db, type Tx } from "@/lib/db";
 import { MetaApiError, nextAfter } from "./errors";
+import { ADS_POSTS_NOT_ACCEPTED, ADS_POSTS_NOT_LISTED, isInvalidRequest, nextPagePostsCursor, readPagePostsCursor } from "./page-posts";
 import type { GraphClientHooks } from "./graph-client";
 import type {
   AccountActivity,
@@ -82,6 +83,8 @@ export type DemoFault =
    * through the same check. `at`: only the page asked for with this cursor (null: the first page; omitted: any page).
    */
   | { type: "paging_fault"; edge: "published_posts" | "ig_media"; at?: string | null; times: number }
+  /** Meta answers a read of `path` with its invalid-request refusal (#100, for example a field the edge does not accept). */
+  | { type: "read_invalid"; path: string; times: number }
   /** The activity log read fails (a transient error) on any page after the first `afterPages` pages. */
   | { type: "activity_partial"; afterPages: number; times: number }
   /** Sticky until clearFaults: Meta refuses the activity log for every account as unsupported (an invalid request). */
@@ -289,6 +292,9 @@ export class DemoAdapter implements MetaAdapter {
       throw new MetaApiError("throttled", "User request limit reached", { code: 80004, subcode: 2446079, retryAfterMs: t.regainSeconds * 1000 });
     }
     await this.hooks?.afterResponse?.({ maxPct: 12, regainAfterMs: null, accessTier: "development_access", byHeader: {} }, `demo-${Date.now()}`);
+    if (method === "GET" && (await this.takeFault("read_invalid", (f) => f.path === path))) {
+      throw new MetaApiError("invalid", "(#100) Tried accessing nonexisting field (DEMO)", { code: 100 });
+    }
   }
 
   private async writeGate(op: string, account: string, apply: () => Promise<{ id: string }>): Promise<{ id: string }> {
@@ -738,12 +744,29 @@ export class DemoAdapter implements MetaAdapter {
   }
 
   async listPagePosts(pageId: string, cursor: string | null): Promise<HistoryPage<PagePost>> {
-    await this.gate("GET", `${pageId}/promotable_posts`);
-    const page = this.pageOf(await this.all(pageId, "post"), cursor);
-    return {
-      ...page,
-      items: page.items.filter((p) => !p.unavailable).map((p) => demoPost(p, pageId)),
-    };
+    // as the live adapter: the published posts (published_posts), then the posts made for ads (ads_posts), one listing
+    const { edge, after } = readPagePostsCursor(cursor);
+    if (edge === "published_posts") {
+      await this.gate("GET", `${pageId}/published_posts`);
+      const posts = await this.all(pageId, "post");
+      const page = this.pageOf(posts.filter((p) => p.is_published !== false), after);
+      return { items: page.items.filter((p) => !p.unavailable).map((p) => demoPost(p, pageId)), nextCursor: nextPagePostsCursor("published_posts", page.nextCursor) };
+    }
+    // Meta lists ads posts only for a connection allowed to manage campaigns: the refusal ends the listing with the plain
+    // reason; its invalid-request refusal (#100) ends it with its own reason
+    try {
+      await this.gate("GET", `${pageId}/ads_posts`);
+      await this.needPermission("pages_manage_ads");
+      await this.needPermission("ads_management");
+    } catch (err) {
+      if (err instanceof MetaApiError && err.errorClass === "permission") return { items: [], nextCursor: null, attention: ADS_POSTS_NOT_LISTED };
+      if (isInvalidRequest(err)) return { items: [], nextCursor: null, attention: ADS_POSTS_NOT_ACCEPTED };
+      throw err;
+    }
+    // unpublished posts, and a published one Meta also returns there (`ads_post`: used in an ad)
+    const posts = await this.all(pageId, "post");
+    const page = this.pageOf(posts.filter((p) => p.is_published === false || p.ads_post === true), after);
+    return { items: page.items.filter((p) => !p.unavailable).map((p) => demoPost(p, pageId)), nextCursor: nextPagePostsCursor("ads_posts", page.nextCursor) };
   }
 
   async getPost(pageId: string, postId: string): Promise<PagePost | PostGone> {

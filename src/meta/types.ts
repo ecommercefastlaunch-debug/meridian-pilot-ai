@@ -243,7 +243,7 @@ export interface PagePost {
   mediaType: "video" | "image" | "other";
   videoId: string | null;
   permalink: string | null;
-  /** From promotable_posts (include_inline=true): dark posts created inside ads have isPublished false. */
+  /** From published_posts (true) or ads_posts (false unless Meta says otherwise): dark posts and posts created inside ads are not published. */
   isPublished?: boolean | null;
   isHidden?: boolean | null;
   eligibleForPromotion?: boolean | null;
@@ -318,6 +318,12 @@ export interface HistoryPage<T> extends Page<T> {
   read?: number;
   /** Something Meta would not return, said in plain words (for the coverage report). */
   note?: string | null;
+  /**
+   * Something the owner can act on, said in plain words (never Meta's text): recorded for the source and counted as
+   * needing attention, without failing the import. Only the Page posts listing sets it (ads_posts refused for lack of
+   * permission).
+   */
+  attention?: string | null;
   /** Ad sets and campaigns of the listed ads (archived ones included), read in the same call. */
   parents?: MetaObjectSnapshot[];
 }
@@ -468,7 +474,11 @@ export interface MetaAdapter {
   listCreatives(adAccountId: string, cursor: string | null): Promise<HistoryPage<CreativeInfo>>;
   listAdImages(adAccountId: string, cursor: string | null): Promise<HistoryPage<MediaImage>>;
   listAdVideos(adAccountId: string, cursor: string | null): Promise<HistoryPage<MediaVideo>>;
-  /** Promotable posts of a Page, dark (ad-created) posts included. Needs pages_read_engagement; throws a permission error without it. */
+  /**
+   * A Page's posts for the library: its published posts (published_posts), then the posts made for ads (ads_posts: dark
+   * and ad-created posts), as one listing. Needs pages_read_engagement; throws a permission error without it. A refusal of
+   * ads_posts (no campaign management, or Meta's #100) ends the listing with `attention` and the published posts kept.
+   */
   listPagePosts(pageId: string, cursor: string | null): Promise<HistoryPage<PagePost>>;
   /** One post, to validate reuse right before it is used. */
   getPost(pageId: string, postId: string): Promise<PagePost | PostGone>;
