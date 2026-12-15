@@ -597,6 +597,23 @@ describe("sales attribution: the Connections panel's data", () => {
     expect((await db()<{ n: number }[]>`select count(*)::int as n from jobs`)[0].n).toBe(before[0].n);
   });
 
+  it("I9 the panel says when the webhook last brought a change, and on an active shop silent for a day says to check Pancake", async () => {
+    const cid = await activeShop();
+    const line = async () => (await scoped((tx) => posPanelData(tx, brand, NOW)))!.shops.find((x) => x.id === cid)!.webhookLine;
+    // just connected: nothing yet, and no alarm
+    expect(await line()).toBe("Webhook: no change received yet");
+    // connected two days ago and still nothing: check Pancake
+    await sys((tx) => tx`update pos_connections set key_saved_at = ${new Date(NOW.getTime() - 48 * HOUR)} where id = ${cid}`);
+    expect(await line()).toBe("Webhook: no change received yet. Nothing in a day: check that the webhook is still on in Pancake (Settings › Apps › Webhook/API).");
+    await sys((tx) => tx`update pos_connections set last_hint_at = ${new Date(NOW.getTime() - 2 * HOUR)} where id = ${cid}`);
+    expect(await line()).toBe("Webhook: last change received Dec 10, 10:00 AM");
+    await sys((tx) => tx`update pos_connections set last_hint_at = ${new Date(NOW.getTime() - 25 * HOUR)} where id = ${cid}`);
+    expect(await line()).toBe("Webhook: last change received Dec 9, 11:00 AM. Nothing in a day: check that the webhook is still on in Pancake (Settings › Apps › Webhook/API).");
+    // a paused shop is not expected to hear anything: no hint
+    await sys((tx) => tx`update pos_connections set status = 'paused' where id = ${cid}`);
+    expect(await line()).toBe("Webhook: last change received Dec 9, 11:00 AM");
+  });
+
   it("the secret is shown once and never leaves the server-rendered body", async () => {
     await enableAttribution(brand, owner.id);
     const r = await scoped((tx) => connectPos(tx, { brandId: brand, shopId: SHOP_A, apiKey: PLANTED_KEY, adAccountIds: [ACCT], actor: owner, now: NOW }));

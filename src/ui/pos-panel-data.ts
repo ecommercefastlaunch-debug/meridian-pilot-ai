@@ -50,6 +50,8 @@ export interface PanelShop {
   statusCode: PosStatusCode | null;
   statusLine: string;
   reconcileLine: string | null;
+  /** Final review I9: when the webhook last brought a change (`last_hint_at`), with a plain hint on an active shop silent for a day. */
+  webhookLine: string | null;
   keySavedAt: Date | null;
   hookId: string;
   webhookUrl: string;
@@ -152,6 +154,7 @@ export const NO_REF = "(number not shown)";
 type ConnRow = {
   id: string; shop_external_id: string; shop_label: string | null; status: string; status_code: PosStatusCode | null; watermark_at: Date | null;
   last_reconciled_at: Date | null; money_confirmed_at: Date | null; key_saved_at: Date | null; hook_id: string; secret_pending: boolean; orders: number;
+  last_hint_at: Date | null;
 };
 type CostRow = {
   effective_date: string; currency: string; cogs_basis: string; cogs_value: bigint; outbound_shipping_minor: bigint | null; failed_delivery_minor: bigint | null;
@@ -202,6 +205,18 @@ export function checkLinesOf(report: Partial<DiagnosticReport> | null): string[]
   return lines;
 }
 
+const DAY_MS = 24 * 3_600_000;
+export const WEBHOOK_SILENT = "Nothing in a day: check that the webhook is still on in Pancake (Settings › Apps › Webhook/API).";
+
+/** `Webhook: last change received <time>`; on an active shop with nothing for over 24 hours (since the last change, or since the key was saved), what to check. */
+function webhookLineOf(c: ConnRow, now: Date): string | null {
+  if (c.status === "disconnected") return null;
+  const base = c.last_hint_at ? `Webhook: last change received ${manilaTimeText(c.last_hint_at)}` : "Webhook: no change received yet";
+  const since = c.last_hint_at ?? c.key_saved_at;
+  const silent = c.status === "active" && since !== null && now.getTime() - since.getTime() > DAY_MS;
+  return silent ? `${base}. ${WEBHOOK_SILENT}` : base;
+}
+
 async function shopOf(tx: Db, brandId: string, c: ConnRow, now: Date, accountCurrency: string | null): Promise<PanelShop> {
   const accounts = (await tx<{ a: string }[]>`select ad_account_meta_id as a from pos_shop_accounts where connection_id = ${c.id} and brand_id = ${brandId} order by 1`).map((r) => r.a);
   const [run] = await tx<{ created_at: Date; kind: string; state: string; sample_size: number | null; report: Partial<DiagnosticReport> | null }[]>`
@@ -238,6 +253,7 @@ async function shopOf(tx: Db, brandId: string, c: ConnRow, now: Date, accountCur
     statusCode: c.status_code,
     statusLine: statusLineOf(c.status, c.status_code),
     reconcileLine: reconcileLineOf(c, now),
+    webhookLine: webhookLineOf(c, now),
     keySavedAt: c.key_saved_at,
     hookId: c.hook_id,
     webhookUrl: `${env().APP_URL.replace(/\/+$/, "")}/api/pos/pancake/${c.hook_id}`,
@@ -293,7 +309,7 @@ export async function posPanelData(tx: Db, brandId: string, now: Date): Promise<
   if (!settings.enabled) return empty;
 
   const rows = await tx<ConnRow[]>`
-    select c.id, c.shop_external_id, c.shop_label, c.status, c.status_code, c.watermark_at, c.last_reconciled_at, c.money_confirmed_at, c.key_saved_at, c.hook_id,
+    select c.id, c.shop_external_id, c.shop_label, c.status, c.status_code, c.watermark_at, c.last_reconciled_at, c.money_confirmed_at, c.key_saved_at, c.hook_id, c.last_hint_at,
       c.pending_secret_ciphertext is not null as secret_pending,
       (select count(*)::int from pos_orders o where o.connection_id = c.id) as orders
     from pos_connections c where c.brand_id = ${brandId} order by c.created_at desc, c.id`;

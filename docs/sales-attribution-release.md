@@ -27,7 +27,7 @@ The acceptance tests of the owner's brief that guard the live Autopilot are in `
   each bridge file (Home's data, the scheduler, the two syncs) is pinned to the live-path files that load it today.
 - No POS or attribution code passes `runAfter`: nothing arms its own future run.
 - A second import of every order leaves every match as it was.
-- **A6.6** a brand switched off: every POS job stops before any call, the webhook answers 404, `tick` queues nothing,
+- **A6.6** a brand switched off: every POS job stops before any call, the webhook keeps nothing (200 to an authentic delivery), `tick` queues nothing,
   Home and the chat show nothing new, stored orders, CRM events, sync state and insights are unchanged; on again, the
   same figures.
 - The chat gets scoped totals only (no order number, order id, shop id, ad id, link or key).
@@ -209,7 +209,7 @@ detail reads to compare with. A real shop's report comes from the connect step, 
 
 ## Rollback
 
-- Switch the brand off on Connections › Pancake POS: jobs stop before any call, the webhook answers 404, screens and the
+- Switch the brand off on Connections › Pancake POS: jobs stop before any call, the webhook keeps nothing (200 to an authentic delivery), screens and the
   chat show what they showed before; stored orders stay.
 - Code: roll back the web app and the Mac worker together (previous deployment, previous commit).
 - Schema: `migrations/rollback/0019_down.sql`, before `0017_down.sql`. It refuses, and changes nothing, while any

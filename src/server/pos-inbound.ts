@@ -15,9 +15,11 @@ import { InboundError } from "./inbound";
  *
  * It shares no code path with the CRM import and never accepts `x-mab-signature`.
  *
- * Refusals are indistinguishable to the caller: an unknown hook, a wrong or missing secret, a disconnected or paused shop, a
- * brand whose switch is off (or archived), and a database without migration 0019 all answer 404 "Not found" after the same
- * work (one lookup, one hash, one constant-time comparison), and none of them writes or queues anything.
+ * Refusals are indistinguishable to the caller: an unknown hook, a wrong or missing secret, a disconnected shop, an archived
+ * brand, and a database without migration 0019 all answer 404 "Not found" after the same work (one lookup, one hash, one
+ * constant-time comparison), and none of them writes or queues anything. A delivery whose secret matched, to a paused shop or
+ * a brand whose switch is off, is answered 200 and dropped (final review I9): nothing is stored or queued, and Pancake keeps
+ * its webhook on for when the shop resumes.
  */
 export const POS_HOOK_MAX_BYTES = 256 * 1024;
 /**
@@ -27,7 +29,7 @@ export const POS_HOOK_MAX_BYTES = 256 * 1024;
  */
 export const POS_HINT_BACKLOG_MAX = 1000;
 
-export type PosHintResult = { status: 200 | 202; outcome: "queued" | "duplicate" | "no_order_id" | "wrong_shop" };
+export type PosHintResult = { status: 200 | 202; outcome: "queued" | "duplicate" | "no_order_id" | "wrong_shop" | "dropped" };
 
 const NOT_FOUND = () => new InboundError("Not found", 404);
 /** Hook ids are `randomToken(24)` (32 base64url characters); anything longer cannot match and is not sent to the database. */
@@ -100,7 +102,10 @@ export async function receivePosHint(tx: Db, hookId: string, raw: string, secret
   const stored = row?.hook_secret_sha256 && HEX64.test(row.hook_secret_sha256) ? row.hook_secret_sha256 : NO_HASH;
   const matches = safeEqualHex(sha256Hex(presented.slice(0, MAX_SECRET)), stored);
   const authentic = matches && row !== undefined && stored !== NO_HASH && presented !== "" && presented.length <= MAX_SECRET;
-  if (!row || !authentic || !row.enabled || row.brand_status === "archived" || row.status === "disconnected" || row.status === "paused") throw NOT_FOUND();
+  if (!row || !authentic || row.brand_status === "archived" || row.status === "disconnected") throw NOT_FOUND();
+  // I9: an AUTHENTIC delivery to a paused shop or a brand switched off is answered 200 and dropped (nothing stored, nothing
+  // queued): a refusal would make Pancake retry and then stop delivering, silently ending the webhook for when it resumes
+  if (!row.enabled || row.status === "paused") return { status: 200, outcome: "dropped" };
 
   const conn: ConnRef = { id: row.id, brandId: row.brand_id, tenantId: row.tenant_id };
   // a connection that is not reading yet (being checked, or waiting for the owner) keeps the hint; its next reconcile drains it
@@ -118,10 +123,14 @@ export async function receivePosHint(tx: Db, hookId: string, raw: string, secret
     return { status: 200, outcome: "no_order_id" };
   }
 
-  const deliveryKey = sha256Hex(`${lookupId}:${hint.orderId}:${hint.updated}:${sha256Hex(raw)}`);
-  const fresh = await tx`insert into webhook_deliveries (delivery_key, object_type, processed_at) values (${deliveryKey}, 'pos_order', ${now})
-    on conflict do nothing returning delivery_key`;
-  if (!fresh.length) return { status: 200, outcome: "duplicate" };
+  // M3: a repeat is recognised by the order's update time and the body; without an update time two real changes can carry the
+  // same body, so such a hint is never dropped as a duplicate (it only asks for one more read)
+  if (hint.updated !== "") {
+    const deliveryKey = sha256Hex(`${lookupId}:${hint.orderId}:${hint.updated}:${sha256Hex(raw)}`);
+    const fresh = await tx`insert into webhook_deliveries (delivery_key, object_type, processed_at) values (${deliveryKey}, 'pos_order', ${now})
+      on conflict do nothing returning delivery_key`;
+    if (!fresh.length) return { status: 200, outcome: "duplicate" };
+  }
 
   const [waiting] = await tx<{ dirty: boolean }[]>`select applied_seq < requested_seq as dirty from pos_order_refresh
     where connection_id = ${conn.id} and order_external_id = ${hint.orderId}`;

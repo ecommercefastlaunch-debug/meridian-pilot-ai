@@ -460,9 +460,11 @@ describe("sales attribution: matching, the switch and the chat", () => {
     expect(jobs.map((j) => j.kind).sort()).toEqual([...kinds].sort());
     for (const j of jobs) expect({ kind: j.kind, status: j.status, skipped: j.result?.skipped }).toEqual({ kind: j.kind, status: "succeeded", skipped: "off" });
     expect(await calls()).toBe(callsBefore);
-    // the webhook answers as if the hook did not exist
+    // the webhook takes the authentic delivery and keeps nothing (I9: a refusal would make Pancake stop delivering); a
+    // delivery without the secret still answers as if the hook did not exist
     const hook = JSON.stringify({ id: "900101001", shop_id: EXAMPLE_IDS.shop, updated_at: "2026-12-27T01:00:00" });
-    const refused = await handlePosWebhook(c.hook_id, hook, SECRET, NOW).catch((e: unknown) => e);
+    expect(await handlePosWebhook(c.hook_id, hook, SECRET, NOW)).toEqual({ status: 200, outcome: "dropped" });
+    const refused = await handlePosWebhook(c.hook_id, hook, "not-the-secret", NOW).catch((e: unknown) => e);
     expect(refused).toBeInstanceOf(InboundError);
     expect((refused as InboundError).status).toBe(404);
     // tick queues no POS job for the brand

@@ -59,7 +59,7 @@ Nothing arms a future run of itself. Every trigger is an event or the refresh Du
 
 A window that is not finished waits for the next trigger. Banned: a job choosing a later `run_after` for itself.
 Switched off, a brand's jobs exit before any call (`skipped: "off"`), `tick` queues nothing for it and its webhook
-answers 404.
+answers an authentic delivery 200 and keeps nothing (a refusal would make Pancake stop delivering); without the secret, 404.
 
 ## The money rule
 
@@ -156,7 +156,7 @@ Nothing here runs in tests or CI; each step touches a real shop, a real database
 ## Rollback
 
 - **Stop it for a brand:** switch the brand off (Connections › Pancake POS). Jobs stop before any call, the webhook
-  answers 404, screens and the chat show what they showed before. Stored orders stay; switching on again shows the
+  keeps nothing (an authentic delivery gets 200, so Pancake keeps delivering), screens and the chat show what they showed before. Stored orders stay; switching on again shows the
   same figures.
 - **Remove the schema:** `migrations/rollback/0019_down.sql`, before `0017_down.sql` (0018 belongs to another
   branch). It refuses, and changes nothing, while `pos_orders` holds any row: once a shop has been imported, roll

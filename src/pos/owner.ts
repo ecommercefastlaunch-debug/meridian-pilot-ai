@@ -253,7 +253,7 @@ export async function checkAgain(tx: Db, brandId: string, connectionId: string, 
   return true;
 }
 
-/** The owner pauses a shop: nothing is read from it, and its webhook answers as unknown, until the owner resumes it. */
+/** The owner pauses a shop: nothing is read from it, and its webhook keeps nothing (an authentic delivery still gets 200, I9), until the owner resumes it. */
 export async function pausePos(tx: Db, brandId: string, connectionId: string, actor: OwnerActor): Promise<void> {
   ownerOnly(actor, "pause Pancake");
   const c = await connOf(tx, brandId, connectionId);

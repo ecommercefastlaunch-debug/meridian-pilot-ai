@@ -197,7 +197,7 @@ describe("sales attribution: the Pancake webhook receiver", () => {
     expect(await deliveries()).toEqual([]);
   });
 
-  it("an unknown hook, a disconnected or paused shop, a brand switched off or archived are refused alike and queue nothing", async () => {
+  it("an unknown hook, a disconnected shop or an archived brand are refused alike; a paused shop or a switched-off brand answers an authentic delivery 200 and keeps nothing (I9)", async () => {
     const body = JSON.stringify({ id: "9005", shop_id: SHOP_A });
     const unknown = await refusal(handlePosWebhook("hk_unknown_hook_id_000000000000", body, c.hookSecret, NOW));
     const tooLong = await refusal(handlePosWebhook("x".repeat(5000), body, c.hookSecret, NOW));
@@ -207,27 +207,43 @@ describe("sales attribution: the Pancake webhook receiver", () => {
     await sys((tx) => tx`update pos_connections set status = 'disconnected' where id = ${c.id}`);
     const disconnected = await refusal(handlePosWebhook(c.hookId, body, c.hookSecret, NOW));
     await sys((tx) => tx`update pos_connections set status = 'paused' where id = ${c.id}`);
-    const paused = await refusal(handlePosWebhook(c.hookId, body, c.hookSecret, NOW));
+    // I9: Pancake stops delivering after enough refusals, so an AUTHENTIC delivery to a paused shop or a brand switched off is
+    // answered 200 and dropped: nothing stored, nothing queued. The wrong secret above still gets the plain 404.
+    const paused = await handlePosWebhook(c.hookId, body, c.hookSecret, NOW);
+    const pausedWrong = await refusal(handlePosWebhook(c.hookId, body, "not-the-secret", NOW));
     await sys((tx) => tx`update pos_connections set status = 'active' where id = ${c.id}`);
 
     await sys((tx) => setAttributionEnabled(tx, brand, false, { id: ids.users.owner, role: "owner" }));
-    const off = await refusal(handlePosWebhook(c.hookId, body, c.hookSecret, NOW));
+    const off = await handlePosWebhook(c.hookId, body, c.hookSecret, NOW);
+    const offWrong = await refusal(handlePosWebhook(c.hookId, body, "", NOW));
     // a brand with no settings row at all is off too
     await sys((tx) => tx`delete from attribution_settings where brand_id = ${brand}`);
-    const noRow = await refusal(handlePosWebhook(c.hookId, body, c.hookSecret, NOW));
+    const noRow = await handlePosWebhook(c.hookId, body, c.hookSecret, NOW);
     await enableAttribution(brand, ids.users.owner);
+    for (const r of [paused, off, noRow]) expect(r).toEqual({ status: 200, outcome: "dropped" });
 
     await sys((tx) => tx`update brands set status = 'archived' where id = ${brand}`);
     const archived = await refusal(handlePosWebhook(c.hookId, body, c.hookSecret, NOW));
     await sys((tx) => tx`update brands set status = 'active' where id = ${brand}`);
 
-    for (const r of [unknown, tooLong, wrong, disconnected, paused, off, noRow, archived]) expect(r).toEqual({ status: 404, message: "Not found" });
+    for (const r of [unknown, tooLong, wrong, disconnected, pausedWrong, offWrong, archived]) expect(r).toEqual({ status: 404, message: "Not found" });
     expect(await footprint()).toBe(before);
     expect(await jobs()).toEqual([]);
     expect(await refreshRows()).toEqual([]);
 
     // the same connection, live again, accepts the same delivery
     expect((await handlePosWebhook(c.hookId, body, c.hookSecret, NOW)).outcome).toBe("queued");
+  });
+
+  it("M3 a hint without an update time is never dropped as a duplicate: each one asks for a read", async () => {
+    const body = JSON.stringify({ id: "9031", shop_id: SHOP_A });
+    expect(await handlePosWebhook(c.hookId, body, c.hookSecret, NOW)).toEqual({ status: 200, outcome: "queued" });
+    expect(await handlePosWebhook(c.hookId, body, c.hookSecret, new Date(NOW.getTime() + 60_000))).toEqual({ status: 200, outcome: "queued" });
+    expect(await db()`select requested_seq from pos_order_refresh where order_external_id = '9031'`).toEqual([{ requested_seq: 2n }]);
+    // with an update time the same body is still one delivery
+    const timed = JSON.stringify({ id: "9032", shop_id: SHOP_A, updated_at: "2026-12-03T01:00:00" });
+    await handlePosWebhook(c.hookId, timed, c.hookSecret, NOW);
+    expect((await handlePosWebhook(c.hookId, timed, c.hookSecret, NOW)).outcome).toBe("duplicate");
   });
 
   it("another shop's hint is counted and queues nothing", async () => {
@@ -468,7 +484,8 @@ describe("sales attribution: the Pancake webhook receiver", () => {
     expect(await refreshRows()).toEqual([
       { order_external_id: "9301", requested_seq: 1n, applied_seq: 0n }, { order_external_id: "9302", requested_seq: 1n, applied_seq: 0n },
     ]);
-    expect((await deliveries()).length).toBe(2);
+    // M3: these hints carry no update time, so no delivery row is kept for them (they are never dropped as repeats)
+    expect((await deliveries()).length).toBe(0);
     expect(await jobs()).toEqual([]);
     expect(await connRow()).toMatchObject({ hints_without_id: 2, last_hint_at: NOW });
   });

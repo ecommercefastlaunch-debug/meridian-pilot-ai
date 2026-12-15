@@ -219,6 +219,7 @@ function Shop({ data, shop }: { data: PosPanelData; shop: PanelShop }) {
         <Row label="Webhook address"><code className="break-all font-mono text-[13px]">{shop.webhookUrl}</code></Row>
         <Row label="Header name"><code className="font-mono text-[13px]">{WEBHOOK_HEADER}</code></Row>
       </dl>
+      {shop.webhookLine ? <p className={`mt-1 ${shop.webhookLine.includes("Nothing in a day") ? "text-amber" : "text-ink-soft"}`}>{shop.webhookLine}</p> : null}
       <Secret brandId={data.brandId} shop={shop} />
 
       <dl className="mt-3 grid gap-x-6 gap-y-1">
