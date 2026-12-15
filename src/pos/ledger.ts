@@ -5,6 +5,7 @@ import type { KindRule, NormalizeCtx, NormalizedOrder, RawOrder } from "@/pos/ty
 import { classifyRoute, type RouteKey } from "@/pos/route";
 import { stageOf, type Stage } from "@/pos/status";
 import { retainedMinor } from "@/pos/money";
+import { REMATCH_PRIORITY } from "@/pos/keys";
 
 /**
  * The order ledger (design 7.4): one current row per (connection, order id), its status history and its signed money
@@ -621,7 +622,7 @@ export async function markApplied(tx: Db, connectionId: string, orderExternalId:
     where connection_id = ${connectionId} and order_external_id = ${orderExternalId}`;
 }
 
-/** Queues a re-match of one order (database only; no provider or Meta call). One job per order and reason. */
+/** Queues a re-match of one order (database only; no provider or Meta call). One job per order and reason, behind default reads (M13). */
 export async function enqueueRematch(tx: Db, o: { orderId: string; brandId: string; tenantId: string }, reason: string): Promise<void> {
   await enqueue(tx, {
     kind: "attr_rematch",
@@ -630,5 +631,6 @@ export async function enqueueRematch(tx: Db, o: { orderId: string; brandId: stri
     tenantId: o.tenantId,
     payload: { orderId: o.orderId },
     idempotencyKey: `attr_rematch:${o.orderId}:${reason}`,
+    priority: REMATCH_PRIORITY,
   });
 }

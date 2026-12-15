@@ -6,8 +6,7 @@ import { enqueue } from "@/jobs/queue";
 import { AuthError, type Role } from "@/server/auth";
 import { attributionOn, attributionSettings, setAttributionEnabled } from "@/attribution/settings";
 import { DEFAULT_AD_FIELDS, routeConfig, setRouteState } from "@/attribution/routes";
-import { enqueueRematch } from "./ledger";
-import { enqueuePosJob, enqueueReconcile, posLane, type ConnRef } from "./keys";
+import { enqueuePosJob, enqueueReconcile, enqueueRematchSet, posLane, type ConnRef } from "./keys";
 import { MAX_REFS, refOk } from "./refs";
 import type { RouteKey } from "./route";
 
@@ -155,10 +154,10 @@ export async function confirmRoute(tx: Db, brandId: string, connectionId: string
   if (current.adFields.length === 0) throw new UserError("Orders on this route cannot carry an ad id, so there is nothing to confirm.");
   if (current.state === "verified") return 0;
   const version = await setRouteState(tx, c.id, brandId, route, "verified", current.adFields, actorText(actor), now);
-  const orders = await tx<{ id: string; brand_id: string }[]>`select id, brand_id from pos_orders where connection_id = ${c.id} and route_key = ${route} order by id`;
-  for (const o of orders) await enqueueRematch(tx, { orderId: o.id, brandId: o.brand_id, tenantId: c.tenant_id }, `route:${version}`);
-  await audit(tx, { brandId, tenantId: c.tenant_id, actor: actorText(actor), action: "pos.route_confirmed", target: c.id, detail: { route, version, orders: orders.length } });
-  return orders.length;
+  // I8: one set-based statement, however many orders the route holds (not one insert per order inside the web request)
+  const queued = await enqueueRematchSet(tx, { id: c.id, tenantId: c.tenant_id }, `route:${version}`, tx`o.route_key = ${route}`);
+  await audit(tx, { brandId, tenantId: c.tenant_id, actor: actorText(actor), action: "pos.route_confirmed", target: c.id, detail: { route, version, orders: queued } });
+  return queued;
 }
 
 export interface CostInputs {

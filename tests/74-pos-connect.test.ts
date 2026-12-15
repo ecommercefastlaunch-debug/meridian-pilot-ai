@@ -1,6 +1,8 @@
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { db, drain, freshDemo, sys } from "./helpers";
-import { PLANTED_KEY, SHOP_A, enableAttribution, seedPosConnection } from "./pos-helpers";
+import { ADSET_A, AD_A, CAMPAIGN_1, PLANTED_KEY, SHOP_A, enableAttribution, seedAd, seedPosConnection } from "./pos-helpers";
+import { setRouteState } from "@/attribution/routes";
+import { rematchOrder } from "@/attribution/match";
 import { order } from "./pos-fixtures";
 import type { DemoIds } from "@/demo/seed";
 import { decryptSecret, sha256Hex } from "@/lib/crypto";
@@ -557,5 +559,30 @@ describe("sales attribution: the connect check", () => {
     expect(await jobsOf(r.connectionId, "pos_check")).toMatchObject([{ status: "succeeded", result: { skipped: "off" } }]);
     expect(await calls(r.connectionId)).toEqual([]);
     expect((await row(r.connectionId)).status).toBe("checking");
+  });
+  it("I7 changing a shop's ad accounts re-decides its orders credited to an account it did not have, in one statement", async () => {
+    const { id: cid } = await seedPosConnection(brand, { shopId: "900051", accounts: [] });
+    await seedAd(brand, ACCT, { ad: AD_A, adset: ADSET_A, campaign: CAMPAIGN_1, name: "Ad A (test)" });
+    await sys((tx) => setRouteState(tx, cid, brand, "form", "provisional", ["ad_id", "p_utm_content"], "system:diagnostic", NOW));
+    const orderId = await sys(async (tx) => (await applyOrderSnapshot(tx, (await loadConnectionCtx(tx, cid))!,
+      order({ id: "900051001", shop_id: "900051", ad_id: AD_A, link: "https://shop.example/p" }), "detail", NOW)).orderId!);
+    await sys((tx) => rematchOrder(tx, orderId, NOW));
+    const current = async () => (await db()<{ state: string; reason: string | null }[]>`select state, reason from pos_order_matches where order_id = ${orderId} and is_current`)[0];
+    expect(await current()).toEqual({ state: "conflict", reason: "wrong_account" });
+    // the owner adds the account the ad runs on: the order is queued, due now, behind default reads
+    const before = await db()<{ n: number }[]>`select count(*)::int as n from jobs where kind = 'attr_rematch' and payload->>'orderId' = ${orderId}`;
+    await connect("900051", { accounts: [ACCT] });
+    const queued = await db()<{ idempotency_key: string; priority: number; run_after: Date; created_at: Date }[]>`
+      select idempotency_key, priority, run_after, created_at from jobs where kind = 'attr_rematch' and payload->>'orderId' = ${orderId} order by created_at`;
+    expect(queued.length).toBe(before[0].n + 1);
+    const job = queued.at(-1)!;
+    expect(job.idempotency_key).toBe(`attr_rematch:${orderId}:accounts:${NOW.toISOString()}`);
+    expect(job.priority).toBe(120);
+    expect(job.run_after.getTime()).toBeLessThanOrEqual(job.created_at.getTime() + 60_000);
+    // saving the same accounts again re-decides nothing more
+    await connect("900051", { accounts: [ACCT] });
+    expect((await db()<{ n: number }[]>`select count(*)::int as n from jobs where kind = 'attr_rematch' and payload->>'orderId' = ${orderId}`)[0].n).toBe(before[0].n + 1);
+    await drain(undefined, 50, ["attr_rematch"]);
+    expect((await current()).reason).not.toBe("wrong_account");
   });
 });

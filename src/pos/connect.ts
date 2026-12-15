@@ -13,7 +13,7 @@ import { PancakeAdapter } from "./pancake/adapter";
 import { normalizeOrder, parsePosTime, PANCAKE_FIELDS_V1 } from "./pancake/normalize";
 import { SimPosAdapter } from "./sim";
 import { PosApiError, type KindRule, type PosAdapter, type PosHooks, type PosListPage, type PosListQuery, type PosShopInfo, type RawOrder } from "./types";
-import { enqueuePosJob, enqueueReconcile, posLane, type ConnRef } from "./keys";
+import { enqueuePosJob, enqueueReconcile, enqueueRematchSet, posLane, type ConnRef } from "./keys";
 import { POS_STATUS_TEXT, type PosStatusCode } from "./status-text";
 
 /**
@@ -213,6 +213,12 @@ export async function connectPos(
     await tx`delete from pos_shop_accounts where connection_id = ${connectionId} and not (ad_account_meta_id = any(${accounts}))`;
     for (const a of accounts)
       await tx`insert into pos_shop_accounts (connection_id, brand_id, ad_account_meta_id) values (${connectionId}, ${i.brandId}, ${a}) on conflict do nothing`;
+    // I7: the accounts decide which ads may earn credit, so the orders they can change are decided again, in one statement:
+    // a conflict on an account the shop did not have, an unknown ad, and a match to an account the shop no longer has
+    await enqueueRematchSet(tx, { id: connectionId, tenantId }, `accounts:${i.now.toISOString()}`, tx`exists (
+      select 1 from pos_order_matches m where m.order_id = o.id and m.is_current
+        and ((m.state = 'conflict' and m.reason = 'wrong_account') or m.state = 'unknown_ad'
+          or (m.ad_account_meta_id is not null and not (m.ad_account_meta_id = any(${accounts}::text[])))))`);
   }
   await audit(tx, { brandId: i.brandId, tenantId, actor: `user:${i.actor.id}`, action: "pos.connected", target: connectionId, detail: { shopId, adAccountIds: accounts } });
   if (!paused) await enqueuePosJob(tx, { id: connectionId, brandId: i.brandId, tenantId }, "pos_check", checkKey(connectionId, i.now));

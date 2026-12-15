@@ -179,6 +179,27 @@ describe("sales attribution: the owner's controls", () => {
     expect(manual).toBeInstanceOf(UserError);
   });
 
+  it("I8 confirming a route over many orders queues them all in one statement, due now, behind default reads", async () => {
+    const cid = await activeShop();
+    await sys((tx) => setRouteState(tx, cid, brand, "form", "provisional", ["ad_id", "p_utm_content"], "system:diagnostic", NOW));
+    // 120 orders on the route, stored directly (the ledger path is proven elsewhere)
+    await sys((tx) => tx`insert into pos_orders (brand_id, connection_id, order_external_id, first_seen_at, order_kind, route_key)
+      select ${brand}, ${cid}, (830100 + g)::text, ${NOW}, 'sale', 'form' from generate_series(1, 120) g`);
+    let inserts = 0;
+    const counting = (tx: Tx) => new Proxy(tx, {
+      apply(target, self, args) {
+        if (Array.isArray(args[0]) && args[0].join("").includes("insert into jobs")) inserts += 1;
+        return Reflect.apply(target as never, self, args);
+      },
+    });
+    expect(await scoped((tx) => confirmRoute(counting(tx), brand, cid, "form", owner, NOW))).toBe(120);
+    expect(inserts).toBe(1);
+    const jobs = await db()<{ n: number; p: number; late: number }[]>`
+      select count(*)::int as n, min(priority)::int as p, count(*) filter (where run_after > created_at + interval '1 minute')::int as late
+      from jobs where kind = 'attr_rematch' and idempotency_key like '%:route:2' and payload->>'orderId' in (select id::text from pos_orders where connection_id = ${cid})`;
+    expect(jobs[0]).toEqual({ n: 120, p: 120, late: 0 });
+  });
+
   it("costs are versioned", async () => {
     const cid = await activeShop();
     const input = { effectiveDate: "2026-12-01", currency: "PHP", cogsBasis: "per_order" as const, cogsValue: 40000n, outboundShippingMinor: 8500n, failedDeliveryMinor: 12000n, returnCostMinor: 5000n, paymentFeeBp: 250, otherVariableMinor: 1000n };

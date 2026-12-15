@@ -68,3 +68,25 @@ export async function enqueuePosJob(tx: Db, c: ConnRef, kind: "pos_check" | "pos
   if (!key.startsWith(`${kind}:${c.id}:`)) throw new Error(`A ${kind} key must start with "${kind}:<connection id>:"`);
   return put(tx, c, kind, key, 60);
 }
+
+/**
+ * `attr_rematch` jobs run behind the default reads (priority 100) in their lane (final review M13): a re-match is database
+ * work that can wait for the reads the screens need.
+ */
+export const REMATCH_PRIORITY = 120;
+
+/**
+ * Queues a re-match of every order of one connection that `where` names, in ONE statement (final review I7/I8): the same
+ * kind, lane, payload and key scheme as `enqueueRematch` (`attr_rematch:<order id>:<reason>`, lane `internal`, payload
+ * `{ orderId }`), due now (R1), at most `limit` orders (by id) when given. `where` is an SQL fragment over `pos_orders o`.
+ * An order already queued under the same reason adds nothing. Returns how many jobs were added.
+ */
+export async function enqueueRematchSet(tx: Db, c: { id: string; tenantId: string }, reason: string, where: ReturnType<Db>, limit?: number): Promise<number> {
+  const r = await tx`insert into jobs (tenant_id, brand_id, kind, lane, payload, idempotency_key, is_write, priority, run_after, max_attempts)
+    select ${c.tenantId}, o.brand_id, 'attr_rematch', 'internal', jsonb_build_object('orderId', o.id::text), 'attr_rematch:' || o.id::text || ':' || ${reason}::text,
+      false, ${REMATCH_PRIORITY}, ${new Date()}, 5
+    from pos_orders o where o.connection_id = ${c.id} and (${where})
+    order by o.id ${limit === undefined ? tx`` : tx`limit ${limit}`}
+    on conflict (idempotency_key) do nothing`;
+  return r.count;
+}
