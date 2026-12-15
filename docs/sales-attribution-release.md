@@ -9,9 +9,9 @@ called Meta, Pancake or Webcake, and nothing touched staging. What the feature d
 | Check | Command | Result |
 |---|---|---|
 | Type check | `npm run typecheck` | passed, no errors |
-| Unit and integration tests | `npm test` (local test database) | 81 files, 1,576 tests passed, none failed or skipped (1,084 s) |
+| Unit and integration tests | `npm test` (local test database) | 81 files, 1,601 tests passed, none failed or skipped (1,127 s), at `d94e672` |
 | Production build | `npm run build` | compiled; one warning, the existing one about the Drive folder reader tracing the project (not this feature) |
-| Full browser suite (the final release gate) | `npm run test:e2e` | Not run yet: it runs once, as the last gate after the review of the whole branch, and its result is recorded here then |
+| Full browser suite (the final release gate) | `npm run test:e2e` | 42 of 42 passed (3.0 min), at `d94e672`, run alone after the review of the whole branch and its fixes; the screenshots it writes were restored afterwards |
 | Browser test of the Connections panel only (Task 16 check, not the gate) | `npx playwright test e2e/pos-connections.spec.ts` (own database, port 3201) | 4 of 4 passed (laptop and phone layouts, the report run again, a viewer sees no panel) |
 | CI split | `node scripts/ci-shard.mjs --check 5` | all 81 test files are in exactly one job; about 470 to 477 s per job |
 | Live Autopilot files | `git diff --stat cf107e5 -- src/cycle/numbers.ts src/cycle/increases.ts src/cycle/evidence.ts src/cycle/moves.ts src/cycle/cutoff.ts src/cycle/refresh.ts src/jobs/queue.ts src/domain/guards.ts src/domain/rules.ts src/domain/crm.ts` | no output: none changed |
