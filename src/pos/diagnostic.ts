@@ -67,6 +67,18 @@ export interface DiagnosticReport {
   sources: { hinted: number; fields: Record<string, Source[]> };
   /** Crosswalk rows left on another brand than their order (`xrefBrandClashes`); 0 offline. */
   crosswalkClashes: number;
+  /**
+   * Final review I2: what the sample shows about the contract settings only the demo writes today (`prepaidVerified`,
+   * `refundField`, `kindRules`). Yes or no only, never a value. `returnsBeforeOriginal` lists the returns placed before the
+   * order they point to, which suggests `order_returned_ids` runs the other way.
+   */
+  contractChecks: {
+    prepaidSeen: boolean;
+    refunds: { field: string; seen: boolean };
+    exchangeSeen: boolean;
+    exchangeRules: number;
+    returnsBeforeOriginal: { count: number; orders: string[] };
+  };
 }
 
 /** One sampled order as `buildDiagnostic` reads it. `displayRef` names a row that has no normalised order (another shop's, or a typed reference). */
@@ -215,7 +227,11 @@ export function timeFormOf(raws: RawOrder[]): "utc_no_zone" | "utc_z" | "mixed" 
  * from its evidence alone. `adNames` holds the names of ads already in the mirror. `o` carries what only the caller can see:
  * the raw time form, how many sampled orders a webhook announced, and crosswalk clashes.
  */
-export function buildDiagnostic(rows: DiagRow[], adNames: Map<string, string>, o: { timeForm?: string; hinted?: number; crosswalkClashes?: number } = {}): DiagnosticReport {
+export function buildDiagnostic(
+  rows: DiagRow[],
+  adNames: Map<string, string>,
+  o: { timeForm?: string; hinted?: number; crosswalkClashes?: number; refundField?: string; exchangeRules?: number; placedElsewhere?: Map<string, Date> } = {},
+): DiagnosticReport {
   const classes = Object.fromEntries(DIAG_CLASSES.map((c) => [c, { count: 0, orders: [] as string[] }])) as DiagnosticReport["classes"];
   const conflicts = Object.fromEntries(CONFLICT_REASONS.map((c) => [c, 0])) as Record<ConflictReason, number>;
   const unknownAds = Object.fromEntries(UNKNOWN_REASONS.map((c) => [c, 0])) as Record<UnknownAdReason, number>;
@@ -277,6 +293,27 @@ export function buildDiagnostic(rows: DiagRow[], adNames: Map<string, string>, o
     .slice(0, 3)
     .map(({ r, n }) => ({ displayRef: refOf(r), amount: formatMoney(n.amounts.merchandise, n.currency), placedManila: MANILA_TIME.format(n.placedAt!) }));
 
+  // I2: the contract settings the demo alone writes, as the sample shows them (yes or no; no value is kept)
+  const refundField = o.refundField ?? "refunds";
+  const placedOf = new Map<string, Date>(o.placedElsewhere ?? []);
+  for (const { r } of own) {
+    const n = subjectOf(r)!;
+    if (n.placedAt) placedOf.set(n.externalId, n.placedAt);
+  }
+  const earlyReturns: string[] = [];
+  for (const { r } of own) {
+    const n = subjectOf(r)!;
+    if (n.kind !== "return" || !n.placedAt) continue;
+    if (n.relatedExternalIds.some((x) => (placedOf.get(x)?.getTime() ?? Number.NEGATIVE_INFINITY) > n.placedAt!.getTime())) earlyReturns.push(refOf(r));
+  }
+  const contractChecks: DiagnosticReport["contractChecks"] = {
+    prepaidSeen: own.some(({ r }) => (subjectOf(r)!.amounts.prepaid ?? 0n) > 0n),
+    refunds: { field: refundField, seen: own.some(({ r }) => subjectOf(r)!.refunds.length > 0 || subjectOf(r)!.fieldsSeen.includes(refundField)) },
+    exchangeSeen: own.some(({ r }) => subjectOf(r)!.kind === "exchange" || subjectOf(r)!.kind === "replacement"),
+    exchangeRules: Math.max(0, o.exchangeRules ?? 0),
+    returnsBeforeOriginal: { count: earlyReturns.length, orders: earlyReturns.sort() },
+  };
+
   const lists = rows.map((r) => r.list), details = rows.map((r) => r.detail);
   const listSeen = fieldsOf(lists), detailSeen = fieldsOf(details);
   const hinted = Math.max(0, o.hinted ?? 0);
@@ -309,6 +346,7 @@ export function buildDiagnostic(rows: DiagRow[], adNames: Map<string, string>, o
     unknownAds,
     sources: { hinted, fields: sources },
     crosswalkClashes: Math.max(0, o.crosswalkClashes ?? 0),
+    contractChecks,
   };
 }
 
@@ -338,7 +376,7 @@ function listRow(raw: RawOrder, ctx: NormalizeCtx): DiagRow {
 export function inspectFile(text: string, o: { shopId: string }): DiagnosticReport {
   const raws = fileRows(text);
   const ctx = OFFLINE_CTX(o.shopId);
-  return buildDiagnostic(raws.map((raw) => listRow(raw, ctx)), new Map(), { timeForm: timeFormOf(raws) });
+  return buildDiagnostic(raws.map((raw) => listRow(raw, ctx)), new Map(), { timeForm: timeFormOf(raws), refundField: ctx.refundField, exchangeRules: 0 });
 }
 
 export { MAX_REFS };
@@ -531,7 +569,17 @@ export async function runDiagnose(
         order by m.meta_id, m.last_synced_at desc nulls last`;
       for (const r of rows) if (r.name) names.set(r.meta_id, r.name);
     }
-    const report = buildDiagnostic(reads, names, { timeForm: timeFormOf(raws), hinted: h.n, crosswalkClashes: clashes });
+    // the originals the sampled returns point to that the ledger already holds, for the link-direction check (I2)
+    const related = [...new Set(reads.flatMap((r) => subjectOf(r)?.relatedExternalIds ?? []))];
+    const placedElsewhere = new Map<string, Date>();
+    if (related.length > 0) {
+      const held = await tx<{ order_external_id: string; placed_at: Date | null }[]>`
+        select order_external_id, placed_at from pos_orders where connection_id = ${connectionId} and order_external_id = any(${related})`;
+      for (const x of held) if (x.placed_at) placedElsewhere.set(x.order_external_id, x.placed_at);
+    }
+    const report = buildDiagnostic(reads, names, {
+      timeForm: timeFormOf(raws), hinted: h.n, crosswalkClashes: clashes, refundField: ctx.refundField, exchangeRules: ctx.kindRules.filter((k) => k.kind !== "return").length, placedElsewhere,
+    });
     const [run] = await tx<{ id: string }[]>`insert into pos_diagnostic_runs (connection_id, brand_id, kind, state, sample_size, report)
       values (${connectionId}, ${ctx.brandId}, ${kind}, ${contractOk ? "done" : "contract_failed"}, ${reads.length}, ${tx.json(report as never)})
       returning id`;

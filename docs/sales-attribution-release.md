@@ -223,5 +223,11 @@ detail reads to compare with. A real shop's report comes from the connect step, 
    shop id on Connections; tick the ad accounts.
 4. Paste the webhook URL and the `X-Ads-Pilot-Secret` header into POS, orders only.
 5. Read the 30-order report; confirm three amounts and each route; check three orders of known origin.
+5a. Before the first real shop counts money, settle the contract settings only the demo writes today, from the
+    report's "Before counting this shop's money" lines (no owner control exists yet; a developer sets them in the
+    connection's contract): prepaid fields (if wrong: prepaid orders are never counted as collected), the refund field
+    (if wrong: refunds unseen, net collected overstated), exchange and replacement rules (if wrong: an exchange counts
+    as a second sale), split shipments (if wrong: one sale counted per parcel) and the `order_returned_ids` direction
+    (if wrong: returns take value from the wrong order; the report flags a return placed before its original).
 6. Enter costs for contribution; choose the authority if a CRM import also runs.
 7. Later, with RD's approval: one launch with the new tags followed through the real checkout.

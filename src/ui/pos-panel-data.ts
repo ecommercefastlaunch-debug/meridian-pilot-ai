@@ -60,6 +60,8 @@ export interface PanelShop {
   samples: Array<{ displayRef: string; amount: string; placedManila: string }>;
   diagnostic: { at: Date; kind: string; state: string; sampleSize: number | null; report: Partial<DiagnosticReport> } | null;
   routes: PanelRoute[];
+  /** Final review I2: the report's contract checks in words (yes or no, never a value); empty before a report has them. */
+  checkLines: string[];
   countMismatchDays: string[];
   accounts: string[];
   orders: number;
@@ -142,6 +144,26 @@ function reconcileLineOf(c: ConnRow, now: Date): string | null {
   return late ? `${base}. ${WAITING_TEXT}` : base;
 }
 
+const yesNo = (b: boolean) => (b ? "yes" : "no");
+
+/** The diagnostic's contract checks (I2) as the panel prints them: yes or no, the refund field's name, and early returns by order number. */
+export function checkLinesOf(report: Partial<DiagnosticReport> | null): string[] {
+  const k = report?.contractChecks;
+  if (!k || typeof k !== "object") return [];
+  const field = typeof k.refunds?.field === "string" && /^[A-Za-z0-9_]{1,64}$/.test(k.refunds.field) ? k.refunds.field : "refunds";
+  const lines = [
+    `Prepaid amounts seen: ${yesNo(k.prepaidSeen === true)}`,
+    `Refund records seen (${field}): ${yesNo(k.refunds?.seen === true)}`,
+    `Exchange or replacement orders seen: ${k.exchangeSeen === true ? "yes" : Number(k.exchangeRules) > 0 ? "no" : "no (no rule recognises them yet)"}`,
+  ];
+  const early = Number(k.returnsBeforeOriginal?.count) || 0;
+  if (early > 0) {
+    const refs = (Array.isArray(k.returnsBeforeOriginal?.orders) ? k.returnsBeforeOriginal.orders : []).map(sampleRef).slice(0, 10).join(", ");
+    lines.push(`${early} ${early === 1 ? "return was" : "returns were"} placed before the order ${early === 1 ? "it points" : "they point"} to (${refs}). The link may run the other way: check these in POS before trusting returns.`);
+  }
+  return lines;
+}
+
 async function shopOf(tx: Db, brandId: string, c: ConnRow, now: Date, accountCurrency: string | null): Promise<PanelShop> {
   const accounts = (await tx<{ a: string }[]>`select ad_account_meta_id as a from pos_shop_accounts where connection_id = ${c.id} and brand_id = ${brandId} order by 1`).map((r) => r.a);
   const [run] = await tx<{ created_at: Date; kind: string; state: string; sample_size: number | null; report: Partial<DiagnosticReport> | null }[]>`
@@ -170,6 +192,7 @@ async function shopOf(tx: Db, brandId: string, c: ConnRow, now: Date, accountCur
     : [];
   const open = c.status !== "disconnected";
   return {
+    checkLines: checkLinesOf(report),
     id: c.id,
     shop: untrustedText(c.shop_label ?? "", 80) || c.shop_external_id,
     shopExternalId: c.shop_external_id,

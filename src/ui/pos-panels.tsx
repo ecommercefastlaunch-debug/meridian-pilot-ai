@@ -126,6 +126,12 @@ function Diagnostic({ brandId, shop }: { brandId: string; shop: PanelShop }) {
           Currency: {Object.entries(currencies).map(([c, n]) => `${c} ${n}`).join(" · ") || "none"}{r.money?.unknownCurrency ? ` · unknown currency ${r.money.unknownCurrency}` : ""} · Status not recognised: {r.unknownStatusCodes?.length ?? 0}
         </p>
       ) : null}
+      {shop.checkLines.length ? (
+        <div className="mt-2">
+          <p className="font-medium">Before counting this shop&apos;s money</p>
+          <ul className="text-ink-soft">{shop.checkLines.map((l) => <li key={l} className="break-words">{l}</li>)}</ul>
+        </div>
+      ) : null}
       {classes ? (
         <details className="mt-1">
           <summary className="min-h-11 cursor-pointer underline underline-offset-2">See the orders</summary>

@@ -202,8 +202,8 @@ describe("sales attribution: the 30-order diagnostic", () => {
 
   it("C1 a route the first sample could not support becomes provisional once a later sample carries an id, and can be confirmed", async () => {
     const cid = await shop("900319");
-    await put(cid, order({ id: "9319000000000001", display_id: "91901", shop_id: "900319", conversation_id: "conv_test_9" }));
-    await put(cid, order({ id: "9319000000000002", display_id: "91902", shop_id: "900319", ad_id: AD_A, link: LINK }));
+    await put(cid, order({ id: "9404000000000001", display_id: "91901", shop_id: "900319", conversation_id: "conv_test_9" }));
+    await put(cid, order({ id: "9404000000000002", display_id: "91902", shop_id: "900319", ad_id: AD_A, link: LINK }));
     await runDiagnose(cid, NOW);
     const open = () => db()<{ route_key: string; state: string; config_version: number }[]>`
       select route_key, state, config_version from pos_routes where connection_id = ${cid} and superseded_at is null order by route_key`;
@@ -217,7 +217,7 @@ describe("sales attribution: the 30-order diagnostic", () => {
     expect(chat1).toMatchObject({ state: "disabled", canConfirm: true });
 
     // a later order on the chat route carries an ad id: the next sample moves the route to provisional (a new version)
-    await put(cid, order({ id: "9319000000000003", display_id: "91903", shop_id: "900319", conversation_id: "conv_test_10", ad_id: AD_B }));
+    await put(cid, order({ id: "9404000000000003", display_id: "91903", shop_id: "900319", conversation_id: "conv_test_10", ad_id: AD_B }));
     await runDiagnose(cid, NOW, { kind: "manual" });
     expect(await open()).toEqual([
       { route_key: "chat", state: "provisional", config_version: 2 },
@@ -234,6 +234,38 @@ describe("sales attribution: the 30-order diagnostic", () => {
     await drain(undefined, 50, ["attr_rematch"]);
     expect((await open()).find((r) => r.route_key === "chat")).toEqual({ route_key: "chat", state: "verified", config_version: 3 });
     expect((await matchOf(cid, "91903")).at(-1)).toEqual({ state: "matched", provisional: false, route_config_version: 3 });
+  });
+
+  it("I2 the report says, without values, whether prepaid amounts, refund records and exchanges were seen, and flags a return placed before its original", async () => {
+    // a plain sample: none of the three seen
+    const plain = await shop("900320");
+    await put(plain, order({ id: "9405000000000001", display_id: "92001", shop_id: "900320", total_price: 500, cod: 500, link: LINK }));
+    const a = (await runRow((await runDiagnose(plain, NOW)).runId)).report;
+    expect(a.contractChecks).toEqual({ prepaidSeen: false, refunds: { field: "refunds", seen: false }, exchangeSeen: false, exchangeRules: 0, returnsBeforeOriginal: { count: 0, orders: [] } });
+
+    // a shop with a kind rule for exchanges: a prepaid order, a refund record, an exchange, and a return placed BEFORE the order it names
+    const busy = (await seedPosConnection(brand, { shopId: "900321", accounts: [ACCT], watermarkAt: CUTOFF,
+      contract: { kindRules: [{ field: "order_kind_code", equals: "EX", kind: "exchange" }], refundField: "refund_list" } })).id;
+    await put(busy, order({ id: "9407000000000001", display_id: "92101", shop_id: "900321", total_price: 777, prepaid: 777, link: LINK }));
+    await put(busy, order({ id: "9407000000000002", display_id: "92102", shop_id: "900321", total_price: 500, cod: 500,
+      refund_list: [{ id: "rf_test_1", amount: 100, inserted_at: "2026-12-02T00:00:00" }], link: LINK }));
+    await put(busy, order({ id: "9407000000000003", display_id: "92103", shop_id: "900321", total_price: 500, order_kind_code: "EX", link: LINK }));
+    await put(busy, order({ id: "9407000000000004", display_id: "92104", shop_id: "900321", total_price: 300, inserted_at: "2026-12-01T01:00:00", updated_at: "2026-12-03T00:00:00",
+      order_returned_ids: ["9407000000000005"] }));
+    await put(busy, order({ id: "9407000000000005", display_id: "92105", shop_id: "900321", total_price: 300, inserted_at: "2026-12-02T01:00:00", updated_at: "2026-12-02T01:00:00" }));
+    const b = (await runRow((await runDiagnose(busy, NOW)).runId)).report;
+    expect(b.contractChecks).toEqual({ prepaidSeen: true, refunds: { field: "refund_list", seen: true }, exchangeSeen: true, exchangeRules: 1, returnsBeforeOriginal: { count: 1, orders: ["92104"] } });
+    // no amount rides along with the flags
+    expect(JSON.stringify(b.contractChecks)).not.toMatch(/777|100|rf_test/);
+    // the panel says it in words
+    const panel = (await withBrandScope([brand], (tx) => posPanelData(tx, brand, NOW)))!;
+    const lines = panel.shops.find((s) => s.id === busy)!.checkLines;
+    expect(lines).toEqual([
+      "Prepaid amounts seen: yes",
+      "Refund records seen (refund_list): yes",
+      "Exchange or replacement orders seen: yes",
+      "1 return was placed before the order it points to (92104). The link may run the other way: check these in POS before trusting returns.",
+    ]);
   });
 
   it("the report holds no customer data", async () => {

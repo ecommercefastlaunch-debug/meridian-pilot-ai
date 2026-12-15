@@ -113,6 +113,15 @@ answers 404.
 | `ad_id` on a chat order is the ad that started the conversation | Wrong credit | Each route starts unconfirmed; nothing counts in headline figures until the owner confirms it |
 | Returns point at their original order | Returns not linked | An unlinked return is listed for review, never a negative sale and never a second purchase |
 | What statuses 11, 12, 13 and 20 mean | Wrong bucket between placed and confirmed | None of the four changes kept purchases or money |
+| Which fields prove a captured prepayment (`prepaid`, `transfer_money`) | Prepaid orders are never counted as collected (their payment stays "unknown") | The 30-order report says "Prepaid amounts seen: yes/no"; nothing sets `prepaidVerified` but the demo |
+| Where refunds live (`refunds` by default) | Refunds go unseen and net collected is overstated | The report says "Refund records seen (field): yes/no"; the field is a contract setting only the demo writes |
+| How an exchange or replacement order is marked | An exchange is counted as a second sale | The report says "Exchange or replacement orders seen: yes/no"; no rule recognises them until one is set |
+| A split shipment is one order, not several | One sale counted two or three times | Not checked yet: compare the order count with POS for a day that had split parcels |
+| `order_returned_ids` sits on the return and names the original | Returns linked the wrong way round; the original loses value it never had | The report flags a return placed before the order it points to |
+
+The prepaid, refund and exchange settings (`prepaidVerified`, `refundField`, `kindRules` in the connection's contract)
+have no owner control yet: nothing is live, so setting them from a real shop's report is a step before the first real
+shop counts money (see the release notes' remaining shop steps).
 
 Also unverified until the owner-run checks below are done (design 15):
 
