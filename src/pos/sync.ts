@@ -4,9 +4,9 @@ import { appNow } from "@/lib/clock";
 import { enqueue, NonRetryableError, type JobRow } from "@/jobs/queue";
 import { historyFrom } from "@/domain/sync";
 import { attributionOn } from "@/attribution/settings";
-import { applyOrderSnapshot, dirtyBatch, enqueueRematch, loadConnectionCtx, markApplied, markDirty, markRemoved, type ConnectionCtx } from "./ledger";
+import { applyOrderSnapshot, dirtyBatch, loadConnectionCtx, markApplied, markDirty, markRemoved, type ConnectionCtx } from "./ledger";
 import { keyStamp, loadConnection, posAdapterFor, posSettled, type PosConnection, type PosStatusCode } from "./connect";
-import { enqueueDrain, enqueuePosJob, posLane, reconcileSlot, type ConnRef } from "./keys";
+import { enqueueDrain, enqueuePosJob, enqueueRematchSet, posLane, reconcileSlot, type ConnRef } from "./keys";
 import { normalizeOrder, parsePosTime, PANCAKE_FIELDS_V1 as F } from "./pancake/normalize";
 import { PosApiError, type PosAdapter, type RawOrder } from "./types";
 
@@ -37,6 +37,10 @@ const MAX_HISTORY_MS = 180 * DAY;
 const NO_HISTORY_MS = 30 * DAY;
 const DRAIN_LIMIT = 100;
 const UNRESOLVED_LIMIT = 200;
+/** Sale orders with no current decision queued again per run (final review I6). */
+const UNDECIDED_LIMIT = 500;
+/** How long after placing an order whose ad is not in the mirror is re-matched (final review M2). */
+const NOT_IN_MIRROR_RETRY_MS = 30 * 86_400_000;
 const UNRESOLVED_AGE_MS = 14 * DAY;
 const REREAD_AFTER_MS = DAY;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -419,13 +423,16 @@ async function afterWindows(tx: Tx, ctx: ConnectionCtx, now: Date): Promise<void
   // re-match what the next Meta sync may change (T9-R6): an ad not in the mirror yet, a day whose numbers are not downloaded
   // yet, and a "no delivery" verdict for an order placed inside the 7-day re-fetch window (8 days covers any time zone).
   // Never `delivery_unknown`: those days can no longer be downloaded, so the verdict is final.
-  const unknown = await tx<{ id: string; brand_id: string }[]>`
-    select o.id, o.brand_id from pos_order_matches m join pos_orders o on o.id = m.order_id
-    where o.connection_id = ${ctx.id} and m.is_current
-      and ((m.state = 'unknown_ad' and m.reason in ('not_in_mirror', 'insights_not_synced'))
-        or (m.state = 'conflict' and m.reason = 'ad_not_delivering' and coalesce(o.placed_at, o.first_seen_at) >= ${new Date(now.getTime() - 8 * 86_400_000)}))
-    order by o.id`;
-  for (const u of unknown) await enqueueRematch(tx, { orderId: u.id, brandId: u.brand_id, tenantId: ctx.tenantId }, `retry:${slot}`);
+  // M2: an ad not in the mirror is looked for again for 30 days after the order was placed, then it stays "Not in Ads Pilot yet"
+  await enqueueRematchSet(tx, { id: ctx.id, tenantId: ctx.tenantId }, `retry:${slot}`, tx`exists (
+    select 1 from pos_order_matches m where m.order_id = o.id and m.is_current
+      and ((m.state = 'unknown_ad' and m.reason = 'not_in_mirror' and coalesce(o.placed_at, o.first_seen_at) >= ${new Date(now.getTime() - NOT_IN_MIRROR_RETRY_MS)})
+        or (m.state = 'unknown_ad' and m.reason = 'insights_not_synced')
+        or (m.state = 'conflict' and m.reason = 'ad_not_delivering' and coalesce(o.placed_at, o.first_seen_at) >= ${new Date(now.getTime() - 8 * 86_400_000)})))`);
+  // I6: a sale order with no current decision (its re-match ran while the switch was off, or never ran) is queued again,
+  // at most UNDECIDED_LIMIT per run, keyed by the slot
+  await enqueueRematchSet(tx, { id: ctx.id, tenantId: ctx.tenantId }, `retry:${slot}`,
+    tx`o.order_kind = 'sale' and not exists (select 1 from pos_order_matches m where m.order_id = o.id and m.is_current)`, UNDECIDED_LIMIT);
   await enqueue(tx, { kind: "attr_snapshot", lane: "internal", brandId: ctx.brandId, tenantId: ctx.tenantId, payload: { brandId: ctx.brandId }, idempotencyKey: `attr_snapshot:${ctx.brandId}:${slot}` });
   if ((await dirtyBatch(tx, ctx.id, 1)).length > 0) await enqueueDrain(tx, ref, now);
   const [open] = await tx`select 1 from pos_sync_intervals where connection_id = ${ctx.id} and kind = 'backfill' and state <> 'done' limit 1`;

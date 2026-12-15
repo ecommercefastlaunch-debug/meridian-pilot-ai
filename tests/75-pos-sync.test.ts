@@ -5,6 +5,7 @@ import type { DemoIds } from "@/demo/seed";
 import { stableStringify } from "@/lib/crypto";
 import { SimPosAdapter, SimShop, type SimFault } from "@/pos/sim";
 import { enqueue } from "@/jobs/queue";
+import { setAttributionEnabled } from "@/attribution/settings";
 import { dirtyBatch, markDirty } from "@/pos/ledger";
 import { enqueueDrain, enqueueReconcile, posLane } from "@/pos/keys";
 import { POS_STATUS_TEXT, loadConnection } from "@/pos/connect";
@@ -698,6 +699,53 @@ describe("sales attribution: backfill, reconcile and drain", () => {
     await sys((tx) => tx`update pos_order_refresh set applied_seq = requested_seq where connection_id = ${id}`);
     await runReconcile(id, at(NOW.getTime() + H));
     expect(await sys((tx) => dirtyBatch(tx, id, 10))).toEqual([]);
+  });
+
+  it("I6 orders left without a match while the switch was off are queued again at the next slot", async () => {
+    await fresh();
+    const { id } = await shop({ watermarkAt: at(NOW.getTime() - 2 * H), contract: PROVEN });
+    for (const o of [simple("8611", at(NOW.getTime() - H)), simple("8612", at(NOW.getTime() - H))]) await put(id, rev(o));
+    await runReconcile(id, NOW);
+    // the switch goes off while their re-matches wait: the jobs succeed as "off" and leave no decision
+    const owner = { id: ids.users.owner, role: "owner" as const };
+    await sys((tx) => setAttributionEnabled(tx, brand, false, owner));
+    await drain(undefined, 50, ["attr_rematch"]);
+    const matched = async () => (await db()<{ n: number }[]>`select count(*)::int as n from pos_order_matches m join pos_orders o on o.id = m.order_id
+      where o.connection_id = ${id} and m.is_current`)[0].n;
+    expect(await matched()).toBe(0);
+    // on again: the next slot's reconcile queues every sale order with no current decision, keyed by the slot
+    await sys((tx) => setAttributionEnabled(tx, brand, true, owner));
+    const next = at(NOW.getTime() + 6 * H);
+    const slot = "2026-12-10T10:00:00.000Z";
+    await runReconcile(id, next);
+    const orders = await db()<{ id: string }[]>`select id from pos_orders where connection_id = ${id} order by id`;
+    for (const o of orders) expect(await jobsLike(`attr_rematch:${o.id}:retry:${slot}`)).toMatchObject([{ status: "queued" }]);
+    await drain(undefined, 50, ["attr_rematch"]);
+    expect(await matched()).toBe(2);
+    // decided: the slot after queues nothing more for them
+    await runReconcile(id, at(next.getTime() + 6 * H));
+    for (const o of orders) expect(await jobsLike(`attr_rematch:${o.id}:retry:2026-12-10T16:00:00.000Z`)).toEqual([]);
+  });
+
+  it("M2 an ad not in Ads Pilot yet is re-matched for 30 days after the order was placed, then left as it is", async () => {
+    await fresh();
+    const { id } = await shop({ watermarkAt: at(NOW.getTime() - 2 * H), contract: PROVEN });
+    const young = simple("8621", at(NOW.getTime() - 29 * DAY), at(NOW.getTime() - H));
+    const old = simple("8622", at(NOW.getTime() - 31 * DAY), at(NOW.getTime() - H));
+    for (const o of [young, old]) await put(id, rev(o));
+    await runReconcile(id, NOW);
+    const orderOf = async (ext: string) => (await db()<{ id: string }[]>`select id from pos_orders where connection_id = ${id} and order_external_id = ${ext}`)[0].id;
+    const [y, o] = [await orderOf("8621"), await orderOf("8622")];
+    await sys((tx) => tx`update pos_order_matches set is_current = false where order_id = any(${[y, o]}::uuid[])`);
+    await sys((tx) => tx`insert into pos_order_matches (order_id, brand_id, level, state, reason, rule_version) values
+      (${y}, ${brand}, 'none', 'unknown_ad', 'not_in_mirror', 1), (${o}, ${brand}, 'none', 'unknown_ad', 'not_in_mirror', 1)`);
+    const next = at(NOW.getTime() + 6 * H);
+    await runReconcile(id, next);
+    const slot = "2026-12-10T10:00:00.000Z";
+    expect(await jobsLike(`attr_rematch:${y}:retry:${slot}`)).toHaveLength(1);
+    expect(await jobsLike(`attr_rematch:${o}:retry:${slot}`)).toEqual([]);
+    // it keeps its words: "Not in Ads Pilot yet"
+    expect((await db()<{ reason: string }[]>`select reason from pos_order_matches where order_id = ${o} and is_current`)[0].reason).toBe("not_in_mirror");
   });
 
   it("one count check per reconcile, of the last closed Manila day, once", async () => {
