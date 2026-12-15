@@ -417,6 +417,8 @@ describe("sales attribution: the live Autopilot is untouched (A6.2, R4)", () => 
     // each bridge is loaded by exactly the live-path files named for it
     expect(bridgeImporters(g)).toEqual(BRIDGE_IMPORTERS);
     expect(g.edges.some((e) => e.from === "src/jobs/scheduler.ts" && e.to === "src/pos/schedule.ts")).toBe(true);
+    // M17: tick keeps its own savepoint helper; it never loads the cycle's records statically
+    expect(importsOf(path.join(SRC, "jobs", "scheduler.ts")).map((i) => i.spec)).not.toContain("@/cycle/records");
     // the launch call sites reach only the tag builder, and it reaches only the logger
     expect(importsOf(path.join(SRC, "domain", "url-tags.ts")).filter((i) => !i.typeOnly).map((i) => resolveSpec(path.join(SRC, "domain", "url-tags.ts"), i.spec)).map((r) => (r ? rel(r) : r))).toEqual(["src/lib/log.ts"]);
 

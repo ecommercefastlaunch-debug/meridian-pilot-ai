@@ -1,7 +1,6 @@
-import { withSystem } from "@/lib/db";
+import { withSystem, type Db } from "@/lib/db";
 import { log } from "@/lib/log";
 import { laneForAccount, laneForConnection } from "@/meta/lanes";
-import { savepoint } from "@/cycle/records";
 import { enqueue, reapExpired } from "./queue";
 
 /**
@@ -12,6 +11,14 @@ import { enqueue, reapExpired } from "./queue";
  * data on a timer or changes ads. Idempotency keys use time buckets, so a tick that runs twice
  * enqueues each piece of work once per interval.
  */
+/**
+ * Runs fn in a savepoint of the caller's transaction (or a new transaction on the pool), so its failure rolls back only
+ * itself. The same as `savepoint` in src/cycle/records.ts, kept here so tick does not load the cycle's records (final review M17).
+ */
+function savepoint<T>(db: Db, fn: (sp: Db) => Promise<T>): Promise<T> {
+  return ("begin" in db ? db.begin((t) => fn(t as unknown as Db)) : (db as unknown as { savepoint: (f: (sp: Db) => Promise<T>) => Promise<T> }).savepoint(fn)) as Promise<T>;
+}
+
 const MIN = 60_000;
 const bucket = (now: Date, everyMs: number) => Math.floor(now.getTime() / everyMs);
 
