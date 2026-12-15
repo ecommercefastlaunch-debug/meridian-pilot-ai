@@ -111,6 +111,17 @@ describe("sales attribution: readiness for a later Autopilot step", () => {
     expect(note).toContain("10 kept purchases in the baseline and 12 in the test");
     expect(note).toContain("7 days each");
     expect(note).toContain("no upper limit");
+    // the baseline has had a week longer to settle, and the note says so
+    expect(note).toContain("The baseline period is 7 days older, so more of its late returns have landed; the marginal cost may read slightly low.");
+    // the average collected CPP at or below the target never reads as a reason to increase
+    const w1 = await read((tx) => shadowVerdict(tx, brand, ADSET_A, scope(W1, period(W1).to), 40000n, NOW));
+    expect(w1).toEqual({
+      line: "If Autopilot used collected sales: Ad A (test) ad set would not increase on this alone. At or below your PHP 400 target on collected sales; an increase would still need a marginal CPP test and your margin. Not used for decisions.",
+    });
+    // a test period must come after its baseline
+    expect((await m(period(W2), period(W1))) as { blocked: Block[] }).toMatchObject({ blocked: expect.arrayContaining(["periods_differ"]) });
+    // an ad set Ads Pilot does not know is blocked outright, never read across every ad account of the brand
+    expect(await read((tx) => marginalCpp(tx, brand, "120210000000009999", period(W1), period(W2), NOW))).toEqual({ blocked: ["too_few_kept_purchases"] });
 
     expect(await m(period(W1), period(W3))).toEqual({ blocked: ["no_extra_kept_purchases"] });
     expect((await m(period(W0), period(W2))) as { blocked: Block[] }).toMatchObject({ blocked: expect.arrayContaining(["too_few_kept_purchases"]) });
@@ -180,6 +191,10 @@ describe("sales attribution: readiness for a later Autopilot step", () => {
     expect(stale.confirmationRatePct).toEqual({ unavailable: expect.stringContaining("Orders not synced since") });
     expect(stale.costPerPlaced).toEqual({ unavailable: expect.stringContaining("Orders not synced since") });
     expect(await read((tx) => matureOutcomes(tx, brand, scope(day), NOW))).toEqual({ unavailable: expect.stringContaining("Orders not synced since") });
+    // a campaign with nothing in a day the feed does not cover: the feed's reason, never "no orders"
+    expect(await read((tx) => matureOutcomes(tx, brand, scope(day, day, { campaignId: "120210000000009998" }), NOW))).toEqual({ unavailable: expect.stringContaining("Orders not synced since") });
+    expect(await read((tx) => matureOutcomes(tx, brand, { accountIds: ["act_demo_client"], from: day, to: day, campaignId: CAMPAIGN_1 }, NOW)))
+      .toEqual({ unavailable: "No connected shop sells through these ad accounts" });
   });
 
   it("the shadow line says what a collected-sales rule would do and changes nothing", async () => {
@@ -190,7 +205,7 @@ describe("sales attribution: readiness for a later Autopilot step", () => {
     expect(await line(EXAMPLE_IDS.adsetA)).toEqual({ line: "If Autopilot used collected sales: Broad (DEMO) would hold (above your PHP 400 target). Not used for decisions." });
     // ad set B: PHP 333.33 is under the target, but 9 kept purchases are too few to increase on
     expect(await line(EXAMPLE_IDS.adsetB)).toEqual({
-      line: "If Autopilot used collected sales: Interest set (DEMO) would hold (at or below your PHP 400 target, but 9 kept purchases are too few to increase on). Not used for decisions.",
+      line: "If Autopilot used collected sales: Interest set (DEMO) would not increase on this alone. At or below your PHP 400 target on collected sales; an increase would still need a marginal CPP test and your margin. Not used for decisions.",
     });
     expect(await read((tx) => shadowVerdict(tx, brand, EXAMPLE_IDS.adsetA, ex.scope, null, NOW))).toBeNull();
     // the mature example as a whole
@@ -217,6 +232,12 @@ describe("sales attribution: readiness for a later Autopilot step", () => {
     for (let k = 0; k < 11; k++) await ingest(ex.connectionId, { ...placed(`98${String(k).padStart(2, "0")}`, null, ex.scope.from), shop_id: EXAMPLE_IDS.shop });
     await ingest(ex.connectionId, { ...placed("9811", null, ex.scope.from), shop_id: EXAMPLE_IDS.shop, total_price: "abc" });
     expect(await read((tx) => posReadiness(tx, brand, ex.scope, NOW))).toEqual(["reconciliation_open", "coverage_low"]);
+    expect(await line(EXAMPLE_IDS.adsetA)).toEqual(aLine);
+    // spend the scope cannot set against its orders (the shop also sells through an ad account outside it): no line
+    await db()`insert into pos_shop_accounts (connection_id, brand_id, ad_account_meta_id) values (${ex.connectionId}, ${brand}, 'act_synthetic_other')`;
+    expect(await read((tx) => posReadiness(tx, brand, ex.scope, NOW))).toContain("spend_unavailable");
+    expect(await line(EXAMPLE_IDS.adsetA)).toBeNull();
+    await db()`delete from pos_shop_accounts where connection_id = ${ex.connectionId} and ad_account_meta_id = 'act_synthetic_other'`;
     expect(await line(EXAMPLE_IDS.adsetA)).toEqual(aLine);
 
     // what Autopilot itself decided is named beside it, read only

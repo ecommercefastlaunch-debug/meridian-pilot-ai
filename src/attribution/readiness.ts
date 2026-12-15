@@ -81,7 +81,7 @@ export const BLOCK_TEXT: Record<Block, string> = {
   coverage_low: "Fewer than 70% of the orders that can carry an ad id are matched to an ad",
   amounts_unconfirmed: "The shop's amounts are not confirmed yet",
   routes_unconfirmed: "An order route is not confirmed yet",
-  periods_differ: "The two periods are not equally long, or they overlap",
+  periods_differ: "The two periods are not equally long, they overlap, or the test period does not come after the baseline",
   no_extra_spend: "The test period did not spend more than the baseline",
   spend_unavailable: "Meta's spend for these dates is incomplete, in another currency, or shared with ad accounts outside this selection",
 };
@@ -238,6 +238,8 @@ interface Gates {
   contribution: Figure<bigint>;
   coveragePct: number | null;
   mature: boolean;
+  /** Why the feed does not cover the scope (no shop, or orders not synced), on the shop's day; null when it does. */
+  feedReason: string | null;
 }
 
 /**
@@ -301,7 +303,7 @@ async function gates(tx: Db, brandId: string, scope: Scope, now: Date): Promise<
     // spend that cannot be set against the orders (not a stale feed, which is its own block, nor a zero denominator)
     if (figs.placed !== null && why !== null && !EMPTY.has(why)) blocks.add("spend_unavailable");
   }
-  return { blocks, figs, currencies, contribution, coveragePct, mature };
+  return { blocks, figs, currencies, contribution, coveragePct, mature, feedReason: scopeTrust(shops, scope.to).stale };
 }
 
 /**
@@ -315,7 +317,8 @@ async function gates(tx: Db, brandId: string, scope: Scope, now: Date): Promise<
 export async function matureOutcomes(tx: Db, brandId: string, scope: Scope, now: Date): Promise<MatureOutcomes | { unavailable: string }> {
   const g = await gates(tx, brandId, scope, now);
   const f = g.figs;
-  if (!f) return { unavailable: "no orders" };
+  // nothing to show: the feed's own reason when it is the cause (no shop, orders not synced), never "no orders" then
+  if (!f) return { unavailable: g.feedReason ?? "no orders" };
   if (g.currencies > 1) return { unavailable: OTHER_CURRENCY };
   if (f.placed === null || f.kept === null || f.settledPct === null) return { unavailable: reasonOf(f.netCollectedMinor) ?? "unavailable" };
   if (!g.mature) return { unavailable: STILL_COLLECTING };
@@ -356,9 +359,10 @@ async function adsetOf(tx: Db, brandId: string, adsetMetaId: string): Promise<{ 
 
 /**
  * Marginal CPP of an ad set (design §13): (spend in test − spend in baseline) ÷ (kept in test − kept in baseline), half up,
- * for two periods of the same ad set that are equally long, do not overlap, and are both mature. Spend is Meta's, at ad level,
+ * for two periods of the same ad set that are equally long, the test wholly after the baseline, and both mature. Spend is Meta's, at ad level,
  * of the ad set's ads; kept purchases are the POS orders matched to those ads, by order date. Blocked, with every block that
- * holds: the periods differ in length or overlap; either period still collecting; either has fewer than 10 kept purchases;
+ * holds: the periods differ in length, overlap or come in the wrong order (`periods_differ`); an ad set not in the mirror
+ * (`too_few_kept_purchases`, returned at once without reading any report); either period still collecting; either has fewer than 10 kept purchases;
  * extra kept ≤ 0; extra spend ≤ 0; and every block `posReadiness` names for either period's ad account (feed, amounts,
  * routes, reconciliation, coverage, spend). `rangeNote` says, in plain words, the assumptions, both volumes and how far chance
  * alone could move the figure.
@@ -373,9 +377,12 @@ export async function marginalCpp(
 ): Promise<{ value: bigint; currency: string; extraSpendMinor: bigint; extraKept: number; baselineKept: number; testKept: number; rangeNote: string } | { blocked: Block[] }> {
   const blocks = new Set<Block>();
   const n = days(baseline);
-  if (n < 1 || days(test) !== n || (baseline.from <= test.to && test.from <= baseline.to)) blocks.add("periods_differ");
+  // equally long, and the test wholly after the baseline (no overlap, never before it)
+  if (n < 1 || days(test) !== n || test.from <= baseline.to) blocks.add("periods_differ");
   const adset = await adsetOf(tx, brandId, adsetMetaId);
-  const scopeOf = (p: { from: string; to: string }): Scope => ({ accountIds: adset ? [adset.account] : [], from: p.from, to: p.to });
+  // an ad set Ads Pilot does not know has no kept purchases it can count; never read across every ad account of the brand
+  if (!adset) return { blocked: ordered(new Set<Block>([...blocks, "too_few_kept_purchases"])) };
+  const scopeOf = (p: { from: string; to: string }): Scope => ({ accountIds: [adset.account], from: p.from, to: p.to });
 
   const totals: Total[] = [];
   for (const p of [baseline, test]) {
@@ -402,18 +409,21 @@ export async function marginalCpp(
   const at = (k: number) => moneyText(BigInt(Math.round(Number(extraSpend) / k)), currency);
   const low = at(extraKept + se);
   const range = extraKept - se > 0 ? `between ${low} and ${at(extraKept - se)}` : `${low} or more, with no upper limit`;
+  // compare equally mature groups: an older baseline has had longer for late returns and refunds to land
+  const older = days({ from: baseline.from, to: test.from }) - 1;
   const rangeNote =
     `Assumes the two periods are comparable: the same ad set, ${n} days each, both settled; anything else that changed between them ` +
     `(creative, audience, season) is inside this figure. Volume: ${b.kept} kept purchases in the baseline and ${t.kept} in the test, ` +
     `${extraKept} extra for ${moneyText(extraSpend, currency)} extra spend. Chance alone moves the extra kept purchases by about ` +
-    `${Math.round(se)} either way, so the marginal CPP could be ${range}.`;
+    `${Math.round(se)} either way, so the marginal CPP could be ${range}.` +
+    (older > 1 ? ` The baseline period is ${older} days older, so more of its late returns have landed; the marginal cost may read slightly low.` : "");
   return { value, currency, extraSpendMinor: extraSpend, extraKept, baselineKept: b.kept, testKept: t.kept, rangeNote };
 }
 
 // ------------------------------------------------------------------------------------------ the shadow line
 
-/** Blocks under which no shadow line is shown at all: the figure itself cannot be trusted. */
-const SUPPRESS: Block[] = ["feed_stale", "amounts_unconfirmed", "routes_unconfirmed", "still_collecting"];
+/** Blocks under which no shadow line is shown at all: the figure itself cannot be trusted (spend the scope cannot set against its orders included). */
+const SUPPRESS: Block[] = ["feed_stale", "amounts_unconfirmed", "routes_unconfirmed", "still_collecting", "spend_unavailable"];
 
 const DECIDED: Record<string, string> = {
   continue: "continue",
@@ -430,10 +440,12 @@ const decidedDay = new Intl.DateTimeFormat("en-US", { timeZone: MANILA, month: "
 /**
  * The one display line of design §12.3: what a rule on collected sales would say for the ad set over the scope, beside what
  * Autopilot itself last decided for it (read from `autopilot_decisions`, never written). A display line, not a recommendation
- * to scale, and not used for decisions. Null when no target is given, when `posReadiness` for the scope holds a stale feed,
- * unconfirmed amounts or routes, or a cohort still collecting, or when the ad set's collected CPP cannot be worked out (no
- * spend, counts withheld, spend unreadable). Too few kept purchases, low coverage and an open reconciliation never hide the
- * line; under the target they keep the rule at "hold" and the line says why.
+ * to scale, and not used for decisions. Above the target the rule would hold. At or below it the line NEVER says "increase"
+ * (ruling T12-R1): an average collected CPP is not evidence for scaling, which needs a marginal CPP test and the margin, so
+ * the line says exactly that. Null when no target is given, when `posReadiness` for the scope holds a stale feed, unconfirmed
+ * amounts or routes, a cohort still collecting, or spend it cannot set against the orders, or when the ad set's collected
+ * CPP cannot be worked out (no spend, counts withheld, spend unreadable). Too few kept purchases, low coverage and an open
+ * reconciliation never hide the line.
  */
 export async function shadowVerdict(
   tx: Db,
@@ -452,13 +464,9 @@ export async function shadowVerdict(
   let verdict: string;
   if (t.kept === 0) verdict = `would hold (no kept purchases against your ${target} target)`;
   else if (divHalfUp(t.spend, BigInt(t.kept)) > targetCppMinor) verdict = `would hold (above your ${target} target)`;
-  else {
-    const thin = t.kept < MIN_KEPT ? `${t.kept} kept purchases are too few to increase on`
-      : blocks.includes("coverage_low") ? "too few orders are matched to an ad to increase on"
-      : blocks.includes("reconciliation_open") ? "the orders do not reconcile to the shop's totals yet"
-      : null;
-    verdict = thin ? `would hold (at or below your ${target} target, but ${thin})` : `would increase (at or below your ${target} target)`;
-  }
+  // ruling T12-R1: an average at or below the target is never a reason to increase. Scaling needs a marginal CPP test and
+  // the margin (contribution), which this line does not have, so it says only that.
+  else verdict = `would not increase on this alone. At or below your ${target} target on collected sales; an increase would still need a marginal CPP test and your margin`;
   const adset = await adsetOf(tx, brandId, adsetMetaId);
   const [d] = await tx<{ kind: string; created_at: Date }[]>`
     select kind, created_at from autopilot_decisions
