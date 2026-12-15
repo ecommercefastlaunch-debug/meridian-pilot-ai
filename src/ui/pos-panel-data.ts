@@ -94,11 +94,49 @@ export interface PosPanelData {
   /** Tasks waiting while the Mac is not online; null while it is. */
   waiting: number | null;
   macLine: string | null;
-  tagAudit: { counts: Record<TagState, number>; labels: Record<TagState, string>; total: number; handMadeNotTracked: number };
+  tagAudit: { counts: Record<TagState, number>; labels: Record<TagState, string>; total: number; handMadeNotTracked: number; existingPost: ExistingPostAds };
   /** Orders that also arrive through the CRM import (linked in `pos_order_xref`); null while that link is not measured (never 0). */
   crmOverlap: number | null;
   crmLine: string | null;
   accounts: Array<{ metaId: string; name: string; currency: string | null; linked: boolean }>;
+}
+
+/**
+ * Owner requirement 7 (final review I5): the ads that reuse an existing post (`attr_tag_audit.uses_existing_post`), read-only.
+ * `line` is null when there are none. `ads` lists them, those not tracked per ad first, then those that cannot be checked,
+ * then the tracked ones, at most `EXISTING_POST_LIST`; `more` counts the rest. Names pass through the one cleaner.
+ */
+export interface ExistingPostAds {
+  total: number;
+  notTracked: number;
+  cannotCheck: number;
+  line: string | null;
+  ads: Array<{ adMetaId: string; name: string; state: TagState; label: string; mark: string }>;
+  more: number;
+}
+export const EXISTING_POST_LIST = 20;
+export const REUSES_POST = "reuses a post";
+const NO_EXISTING_POST: ExistingPostAds = { total: 0, notTracked: 0, cannotCheck: 0, line: null, ads: [], more: 0 };
+
+async function existingPostAds(tx: Db, brandId: string): Promise<ExistingPostAds> {
+  const rows = await tx<{ ad: string; state: TagState; name: string | null }[]>`
+    select t.ad_meta_id as ad, t.tag_state as state,
+      (select m.name from meta_objects m where m.brand_id = t.brand_id and m.level = 'ad' and m.meta_id = t.ad_meta_id order by m.last_synced_at desc nulls last limit 1) as name
+    from attr_tag_audit t where t.brand_id = ${brandId} and t.uses_existing_post
+    order by case when t.tag_state = 'unverifiable' then 1 when t.tag_state = 'ok' then 2 else 0 end, t.ad_meta_id`;
+  if (rows.length === 0) return NO_EXISTING_POST;
+  const notTracked = rows.filter((r) => r.state !== "ok" && r.state !== "unverifiable").length;
+  const cannotCheck = rows.filter((r) => r.state === "unverifiable").length;
+  return {
+    total: rows.length,
+    notTracked,
+    cannotCheck,
+    line: `${rows.length} ${rows.length === 1 ? "ad reuses" : "ads reuse"} an existing post: ${notTracked} not tracked, ${cannotCheck} cannot be checked`,
+    ads: rows.slice(0, EXISTING_POST_LIST).map((r) => ({
+      adMetaId: r.ad, name: untrustedText(r.name ?? "", 80) || "Unnamed ad", state: r.state, label: TAG_LABEL[r.state] ?? r.state, mark: REUSES_POST,
+    })),
+    more: Math.max(0, rows.length - EXISTING_POST_LIST),
+  };
 }
 
 /**
@@ -248,7 +286,7 @@ export async function posPanelData(tx: Db, brandId: string, now: Date): Promise<
   const empty: PosPanelData = {
     brandId, settings, connection: null, statusLine: null, reconcileLine: null, diagnostic: null, routes: [], countMismatchDays: [], shops: [], disconnected: [], retired: [],
     waiting: null, macLine: null,
-    tagAudit: { counts: Object.fromEntries(TAG_STATES.map((s) => [s, 0])) as Record<TagState, number>, labels: { ...TAG_LABEL }, total: 0, handMadeNotTracked: 0 },
+    tagAudit: { counts: Object.fromEntries(TAG_STATES.map((s) => [s, 0])) as Record<TagState, number>, labels: { ...TAG_LABEL }, total: 0, handMadeNotTracked: 0, existingPost: NO_EXISTING_POST },
     crmOverlap: null, crmLine: null,
     accounts: grants.map((g) => ({ metaId: g.meta_id, name: untrustedText(g.name ?? "", 80) || g.meta_id, currency: g.currency, linked: false })),
   };
@@ -296,7 +334,10 @@ export async function posPanelData(tx: Db, brandId: string, now: Date): Promise<
     retired: feed.retired.map((r) => ({ connectionId: r.id, shop: untrustedText(r.shop, 80) || "(shop)" })),
     waiting,
     macLine: waiting === null ? null : `Mac offline: ${waiting} tasks waiting`,
-    tagAudit: { counts, labels: { ...TAG_LABEL }, total: tags.reduce((a, t) => a + t.n, 0), handMadeNotTracked: tags.reduce((a, t) => a + t.hand, 0) },
+    tagAudit: {
+      counts, labels: { ...TAG_LABEL }, total: tags.reduce((a, t) => a + t.n, 0), handMadeNotTracked: tags.reduce((a, t) => a + t.hand, 0),
+      existingPost: await existingPostAds(tx, brandId),
+    },
     crmOverlap: overlap > 0 ? overlap : null,
     crmLine: overlap > 0 ? `${overlap} order records arrive through both the CRM import and Pancake. Only the chosen source is counted.`
       : shops.length || disconnected.length ? CRM_NOT_MEASURED : null,

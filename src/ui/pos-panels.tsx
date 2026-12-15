@@ -355,6 +355,21 @@ export function PancakePanel({ brandName, data, msg, error }: {
             {data.tagAudit.total === 0 ? <p className="mt-1 text-ink-soft">Not checked yet. The check runs with the next data refresh.</p> : (
               <p className="mt-1">{TAG_STATES.filter((s) => data.tagAudit.counts[s] > 0).map((s) => `${data.tagAudit.labels[s]} ${data.tagAudit.counts[s]}`).join(" · ")}</p>
             )}
+            {data.tagAudit.existingPost.line ? (
+              <>
+                <p className="mt-1">{data.tagAudit.existingPost.line}</p>
+                <details className="mt-1">
+                  <summary className="min-h-11 cursor-pointer underline underline-offset-2">See which ads</summary>
+                  <ul className="mt-1 space-y-1">
+                    {data.tagAudit.existingPost.ads.map((a) => (
+                      <li key={a.adMetaId} className="break-words">{a.name} <span className="text-ink-soft">· {a.label} · {a.mark}</span></li>
+                    ))}
+                  </ul>
+                  {data.tagAudit.existingPost.more > 0 ? <p className="mt-1 text-ink-soft">and {data.tagAudit.existingPost.more} more</p> : null}
+                  <p className="mt-1 text-ink-soft">Ads Pilot keeps these posts as they are and never changes their tags.</p>
+                </details>
+              </>
+            ) : null}
             {data.tagAudit.handMadeNotTracked > 0 ? (
               <p className="mt-1 text-ink-soft">{data.tagAudit.handMadeNotTracked} ads made by hand in Ads Manager are not tracked per ad. Change their URL tags in Ads Manager; Ads Pilot never changes them.</p>
             ) : null}

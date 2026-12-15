@@ -545,6 +545,37 @@ describe("sales attribution: the Connections panel's data", () => {
     expect((await scoped((tx) => posPanelData(tx, brand, NOW)))!.connection!.amountsLine).toMatch(/^Amounts: confirmed by you on /);
   });
 
+  it("I5 the panel says how many ads reuse an existing post and lists them, read-only, names cleaned", async () => {
+    await activeShop();
+    const ad = (n: number) => `1202100000000${String(n).padStart(5, "0")}`;
+    // 22 existing-post ads: 2 tracked, 14 not tracked per ad, 6 that cannot be checked; and one ordinary ad that is not counted
+    const states = [...Array(2).fill("ok"), ...Array(10).fill("missing"), ...Array(4).fill("hardcoded"), ...Array(6).fill("unverifiable")];
+    for (const [i, state] of [...states.entries(), [22, "missing"] as const]) {
+      const name = i === 0 ? "Promo https://shop.example/MARKER_NOTE" : `Post ad ${i}`;
+      await db()`insert into meta_objects (brand_id, ad_account_meta_id, level, meta_id, parent_meta_id, campaign_meta_id, name, status, effective_status, management)
+        values (${brand}, ${ACCT}, 'ad', ${ad(i)}, null, null, ${name}, 'ACTIVE', 'ACTIVE', 'monitor_only')`;
+      await db()`insert into attr_tag_audit (brand_id, ad_account_meta_id, ad_meta_id, uses_existing_post, tag_state, checked_at)
+        values (${brand}, ${ACCT}, ${ad(i)}, ${i < 22}, ${state}, ${NOW})`;
+    }
+    const before = await db()<{ n: number }[]>`select count(*)::int as n from jobs`;
+    const p = (await scoped((tx) => posPanelData(tx, brand, NOW)))!;
+    const e = p.tagAudit.existingPost;
+    expect(e.line).toBe("22 ads reuse an existing post: 14 not tracked, 6 cannot be checked");
+    expect(e.ads).toHaveLength(20);
+    expect(e.more).toBe(2);
+    // not tracked first, then cannot be checked, then tracked; each with its state and the mark
+    expect(e.ads[0]).toEqual({ adMetaId: ad(2), name: "Post ad 2", state: "missing", label: "Not tracked", mark: "reuses a post" });
+    expect(e.ads.map((a) => a.state)).toEqual([...Array(10).fill("missing"), ...Array(4).fill("hardcoded"), ...Array(6).fill("unverifiable")]);
+    expect(e.ads.every((a) => a.mark === "reuses a post")).toBe(true);
+    expect(e.ads.map((a) => a.adMetaId)).not.toContain(ad(22));
+    // a name holding a link is cleaned
+    const text = JSON.stringify(e);
+    expect(text).not.toContain("https://");
+    expect(text).not.toContain("MARKER_");
+    // read-only: nothing queued, nothing written
+    expect((await db()<{ n: number }[]>`select count(*)::int as n from jobs`)[0].n).toBe(before[0].n);
+  });
+
   it("the secret is shown once and never leaves the server-rendered body", async () => {
     await enableAttribution(brand, owner.id);
     const r = await scoped((tx) => connectPos(tx, { brandId: brand, shopId: SHOP_A, apiKey: PLANTED_KEY, adAccountIds: [ACCT], actor: owner, now: NOW }));
