@@ -16,6 +16,13 @@ import { enqueue } from "@/jobs/queue";
 import { setAgentProvider } from "@/agents/llm";
 import { ask, facts } from "@/autopilot/chat";
 import { decisionEvidence, movesInputFor } from "@/cycle/evidence";
+import { refreshData } from "@/cycle/refresh";
+import { makeDemoVideo } from "@/demo/seed";
+import { FixtureDriveClient } from "@/drive/fixture";
+import { createGoogleConnection } from "@/drive/inbox";
+import { createFolderBatch } from "@/launch/batch";
+import { syncLocalAssets } from "@/library/sync";
+import { refreshCandidates } from "@/autopilot/discovery";
 import { publishPlans, reviewAction, currentPlans, submitPlan } from "@/cycle/plans";
 import { runCutoff } from "@/cycle/cutoff";
 import { verifiedProfit, ownerNumbers } from "@/cycle/numbers";
@@ -126,6 +133,7 @@ function withoutUuids(v: unknown): string {
 // owner's review, the 10 PM cutoff through countingFactory.
 const D = "2026-12-12";
 const PHP = (n: number) => BigInt(Math.round(n * 100));
+const IDENTITY = "inbox@demo-project.iam.gserviceaccount.com";
 const TEST = "demo_g85_test", LOSER = "demo_g85_lose", READY = "demo_g85_ready";
 const OBJECTS = [
   { adset: TEST, campaign: "demo_g85_c_test", name: "Guard test 1", budget: PHP(300) },
@@ -151,7 +159,35 @@ async function cycleWorld() {
   for (const d of ["2026-12-06", "2026-12-07", "2026-12-08", "2026-12-09", "2026-12-10", "2026-12-11"]) await seed.insight(READY, d, PHP(200), 2);
   // the example's ads and spend are the same mirror in both readings: only the shop side differs
   await exampleMirrorOnly(w.brand, w.acct, at(D, "12:00"));
+  // I10: two prepared Drive creatives (as tests/34 sets them up), so the day can launch a test
+  await sys(async (tx) => {
+    await FixtureDriveClient.folder(tx, "fld_guardday", "Guard creatives", null, [IDENTITY]);
+    await createGoogleConnection(tx, w.ids.tenantId, { kind: "fixture" }, w.ids.users.owner);
+  });
+  for (const n of ["a", "b"]) {
+    const clip = await makeDemoVideo(2 + "ab".indexOf(n), n === "a" ? "A" : "B");
+    await sys((tx) => FixtureDriveClient.putFile(tx, { fileId: `g85_file_${n}_0001`, parentId: "fld_guardday", name: `guard-${n}.mp4`, bytes: clip, owner: IDENTITY, visibleTo: [IDENTITY] }));
+  }
+  await sys((tx) => createFolderBatch(tx, { brandId: w.brand, userId: w.ids.users.owner, offerId: w.ids.offers.masterclass, links: ["https://drive.google.com/drive/folders/fld_guardday"], paths: [], remember: false }));
+  await drain(undefined, 60, ["launch_scan", "launch_import", "launch_covers"]);
+  await db()`update variants set internal_screening = 'passed' where offer_id = ${w.ids.offers.masterclass} and internal_screening = 'needs_review'`;
+  // one import transaction gives both clips the same created_at: spread the tie by file name so the order never depends on the disk
+  await db()`update videos v set created_at = v.created_at - make_interval(secs => r.n * 0.001)
+    from (select id, row_number() over (partition by created_at order by original_filename, id) - 1 as n from videos where brand_id = ${w.brand}) r
+    where v.id = r.id and r.n > 0`;
+  await sys((tx) => syncLocalAssets(tx, w.brand));
+  await sys((tx) => refreshCandidates(tx, w.brand));
   return w;
+}
+
+/**
+ * I10: the refresh, the one live-path run that executes new code (structure sync's audience record, tick's POS block, the
+ * library sync's url_tags), on the simulated adapter (APP_ENV=demo: no outbound call), then the 21:30 stamp the cutoff reads.
+ */
+async function refreshed(brand: string, acct: string, now: Date): Promise<void> {
+  await setNow(now);
+  await refreshData(brand, now, { caller: "test", factory: countingFactory().factory });
+  await stampSync(brand, acct, at(D, "21:30"));
 }
 
 /** The day: noon plan, 8 PM publish, the owner's review, the 10 PM cutoff (with the POS side first when `pos`). */
@@ -159,8 +195,12 @@ async function cycleDay(pos: boolean) {
   const { brand, acct, owner } = await cycleWorld();
   const noon = at(D, "12:00");
   if (pos) await featureOn(brand, owner.id, acct, noon);
-  await setNow(noon);
-  const moves = [`pause:${TEST}`, `pause:${LOSER}`, `budget_increase:${READY}`];
+  await refreshed(brand, acct, noon);
+  // the day launches a test too (I10): the launch_test move the rules offer
+  const ev = await sys((tx) => decisionEvidence(tx, brand, acct, noon));
+  const launch = ev.allowedMoves.find((x) => x.kind === "launch_test");
+  expect(launch, "a launch_test move is offered").toBeTruthy();
+  const moves = [`pause:${TEST}`, `pause:${LOSER}`, `budget_increase:${READY}`, launch!.moveId];
   const { rejected } = await sys((tx) => submitPlan(tx, brand, { account: acct, summary: "Guard day", actions: moves.map((m) => ({ move_id: m })) }, noon, "test"));
   expect(rejected).toEqual([]);
   await sys((tx) => publishPlans(tx, brand, at(D, "20:00"), "test"));
@@ -178,7 +218,9 @@ async function cycleDay(pos: boolean) {
   // two actions of one plan share priority and created_at (one insert), so the report lists them in id order, which is
   // random in either run: compare them in a fixed order (by what they are), then by order of first appearance
   const sorted = { ...report, plans: report.plans.map((p) => ({ ...p, actions: [...p.actions].sort((a, b) => `${a.kind}|${a.reason}|${a.exec_status}`.localeCompare(`${b.kind}|${b.reason}|${b.exec_status}`)) })) };
-  return { writes: [...c.writes], report: withoutUuids(sorted), counts, posOrders: (await db()<{ n: number }[]>`select count(*)::int as n from pos_orders`)[0].n };
+  const launched = plan.actions.find((a) => a.moveId === launch!.moveId)!;
+  const [run] = await db()<{ exec_status: string }[]>`select exec_status from plan_actions where id = ${launched.id}`;
+  return { writes: [...c.writes], report: withoutUuids(sorted), counts, launch: run.exec_status, posOrders: (await db()<{ n: number }[]>`select count(*)::int as n from pos_orders`)[0].n };
 }
 
 // ------------------------------------------------------------------------------------------ the import graph
@@ -315,9 +357,12 @@ describe("sales attribution: the live Autopilot is untouched (A6.2, R4)", () => 
     // (a) one database, one simulated now: the same mirror and spend, then only the shop side and the switch are added
     const { brand, acct, owner } = await cycleWorld();
     const now = at(D, "12:00");
+    // each reading follows a refresh (I10), so the code the refresh runs is in both
+    await refreshed(brand, acct, now);
     const E1 = stableStringify(jsonSafe(await sys((tx) => decisionEvidence(tx, brand, acct, now))));
     const M1 = stableStringify(jsonSafe(await sys((tx) => movesInputFor(tx, brand, acct, now))));
     await featureOn(brand, owner.id, acct, now);
+    await refreshed(brand, acct, now);
     const E2 = stableStringify(jsonSafe(await sys((tx) => decisionEvidence(tx, brand, acct, now))));
     const M2 = stableStringify(jsonSafe(await sys((tx) => movesInputFor(tx, brand, acct, now))));
     expect(E1.length).toBeGreaterThan(100);
@@ -330,6 +375,8 @@ describe("sales attribution: the live Autopilot is untouched (A6.2, R4)", () => 
     expect(off.posOrders).toBe(0);
     expect(on.posOrders).toBe(25);
     expect(off.writes.length).toBeGreaterThan(0);
+    // the launch ran on both sides (never vacuous)
+    expect([off.launch, on.launch]).toEqual(["executed", "executed"]);
     expect(on.writes).toEqual(off.writes);
     expect(on.report).toBe(off.report);
     // (c) nothing the guards or the planner read was written differently
