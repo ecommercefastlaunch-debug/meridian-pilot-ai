@@ -131,6 +131,30 @@ describe("sales attribution: Home, Campaigns, Creatives and the drawer", () => {
     expect(figureText({ unavailable: "no spend" }, "PHP")).toBe("Unavailable: no spend");
   });
 
+  it("I4 the headline CPP and ROAS come from orders matched to Meta ads; whole-shop totals are labelled and come second", async () => {
+    const ex = await seedPosExample(brand, owner.id, { now: NOW });
+    const kept16 = { status: 16, cod: 1200, total_price: 1200, status_history: [{ status: 0, updated_at: "2026-12-02T02:00:00" }, { status: 3, updated_at: "2026-12-03T02:00:00" },
+      { status: 16, updated_at: "2026-12-05T02:00:00" }], updated_at: "2026-12-05T02:00:00" };
+    // an organic order typed in by staff, and a marketplace order: both kept, neither from a Meta ad
+    await ingest(ex.connectionId, { id: "900101970", ...kept16, link: undefined });
+    await ingest(ex.connectionId, { id: "900101971", ...kept16, link: undefined, order_sources_name: "Shopee" });
+    const home = await read((tx) => posHome(tx, brand, [ACCT], W, NOW));
+    const s = home.summaries![0];
+    // whole-shop totals count every source: 17 kept, PHP 20,400.00
+    expect([s.kept, s.netCollectedMinor]).toEqual([17, { value: 2_040_000n }]);
+    // the matched ratios leave the organic and marketplace orders out: still 15 kept, PHP 400.00 and 3.00x
+    expect(s.matched).toMatchObject({ kept: 15, netCollectedMinor: { value: 1_800_000n }, collectedCpp: { value: 40_000n }, collectedRoasX100: { value: 300 } });
+    const lines = homeLines(s, W);
+    expect([lines.cpp, lines.roas]).toEqual(["PHP 400.00", "3.00×"]);
+    expect([lines.net, lines.kept]).toEqual(["PHP 20,400.00", "17"]);
+    expect(lines.wholeShopRatios).toBe("Whole shop, all sources: Collected CPP PHP 352.94 · Collected ROAS 3.40×");
+    const out = html(createElement(PosHomeBlock, { home, window: W, reviewHref: "/r", owner: false }));
+    for (const t of ["Collected CPP (orders matched to Meta ads)", "Collected ROAS (orders matched to Meta ads)", "Net collected (whole shop, all sources)",
+      "Kept purchases (whole shop, all sources)", "Orders placed (whole shop, all sources)"]) expect(out).toContain(t);
+    // the whole-shop ratio is placed after the matched one
+    expect(out.indexOf("Whole shop, all sources: Collected CPP")).toBeGreaterThan(out.indexOf("Collected CPP (orders matched to Meta ads)"));
+  });
+
   it("with authority crm the verified line stands and the POS block is labelled; with pos it is replaced", async () => {
     const before = await read((tx) => homeBlocks(tx, brand, [ACCT], NOW, W));
     expect(fault.verifiedCalls).toBe(1);
@@ -411,13 +435,14 @@ describe("sales attribution screens: fix round 1", () => {
     const shop = (pending: number) => ({
       ...f(pending), contribution: { unavailable: "needs your costs: cost of goods" }, pendingCod: { orders: 0, minor: 0n }, groups: null, underReturned: null,
       coverage: null, unmatched: null, provisional: 0, shippingChargedMinor: 0n, withheld: null,
-      feed: { watermarkAt: null, metaSyncedAt: null } as never, matched: { kept: 4, netCollectedMinor: { value: 400_000n }, collectedCpp: { value: 25_000n }, collectedRoasX100: { value: 400 } },
+      feed: { watermarkAt: null, metaSyncedAt: null } as never, matched: { kept: 4, netCollectedMinor: { value: 400_000n }, collectedCpp: { value: 25_000n }, collectedRoasX100: { value: 400 }, pendingMoney: pending },
     }) as never;
     const note = "(incomplete: 2 orders pending)";
     const h = homeLines(shop(2));
     for (const v of [h.net, h.cpp, h.roas]) expect(v).toContain(note);
     expect(homeLines(shop(1)).net).toContain("(incomplete: 1 order pending)");
     for (const v of [h.spend, h.kept, h.placed]) expect(v).not.toContain("incomplete");
+    expect(h.wholeShopRatios).toBe(`Whole shop, all sources: Collected CPP PHP 250.00 ${note} · Collected ROAS 4.00× ${note}`);
     const ad = { ...f(2), adMetaId: AD_UNKNOWN, adName: "Ad", adsetMetaId: null, audienceKind: null, campaignMetaId: null, adAccountMetaId: ACCT, managed: false };
     const c = adCells(ad);
     for (const v of [c.net, c.cpp, c.roas]) expect(v).toContain(note);

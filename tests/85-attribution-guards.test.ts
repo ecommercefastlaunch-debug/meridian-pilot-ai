@@ -505,9 +505,16 @@ describe("sales attribution: matching, the switch and the chat", () => {
     const req = await capture(owner);
     const all = JSON.stringify(req);
     for (const t of ["collected_sales", "PHP 18,000.00", "PHP 400.00", "3.00×"]) expect(all).toContain(t);
-    const sales = req.facts!.collected_sales as { source: string; collected_basis: string; window: string; per_currency: Array<Record<string, string>>; top_campaigns: Array<Record<string, string>> };
+    const sales = req.facts!.collected_sales as { source: string; collected_basis: string; window: string; per_currency: Array<Record<string, unknown>>; top_campaigns: Array<Record<string, string>> };
     expect([sales.source, sales.collected_basis, sales.window]).toEqual(["Pancake POS, by order date", "Collected (per POS status)", "Dec 1 to Dec 7"]);
-    expect(sales.per_currency).toEqual([expect.objectContaining({ currency: "PHP", spend: "PHP 6,000.00", net_collected: "PHP 18,000.00", kept_purchases: "15", placed: "25", collected_cpp: "PHP 400.00", collected_roas: "3.00×", unmatched_orders: "0" })]);
+    // FW-R1: the headline ratios are the matched orders', in the screens' words; the whole shop's come second, labelled
+    expect(sales.per_currency).toEqual([expect.objectContaining({
+      currency: "PHP", spend: "PHP 6,000.00", unmatched_orders: "0",
+      collected_cpp: { label: "Collected CPP (orders matched to Meta ads)", value: "PHP 400.00" },
+      collected_roas: { label: "Collected ROAS (orders matched to Meta ads)", value: "3.00×" },
+      whole_shop: { label: "Whole shop, all sources", net_collected: "PHP 18,000.00", kept_purchases: "15", placed: "25", collected_cpp: "PHP 400.00", collected_roas: "3.00×" },
+    })]);
+    expect(Object.keys(sales.per_currency[0]).indexOf("whole_shop")).toBeGreaterThan(Object.keys(sales.per_currency[0]).indexOf("collected_roas"));
     expect(sales.top_campaigns).toEqual([{ id: EXAMPLE_IDS.campaign, placed: "25", kept: "15", collected_cpp: "PHP 400.00" }]);
     // no order, shop, ad, address or key of any kind
     const [{ refs }] = await db()<{ refs: string[] }[]>`select array_agg(display_ref) || array_agg(order_external_id) || array_agg(id::text) as refs from pos_orders where brand_id = ${brand}`;

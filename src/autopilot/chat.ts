@@ -35,7 +35,7 @@ import { autopilotTop, heldToday } from "@/ui/autopilot-data";
 import { amount, change, chip, HELD_TODAY, headline, HOLD_GROUP, NO_PLAN_YET, NOTHING_RUNS, NOT_PROMISED_STATES, perDay, PLAN_STATE_LABEL } from "@/ui/cycle/labels";
 import { savepoint, willRunTonight } from "@/cycle/records";
 import { lastChangeText, lastSevenDays, POS_SOURCE_SENTENCE, posSwitch, roomLeftShown, verifiedScopeTitle } from "@/ui/home-data";
-import { campaignPosColumns, feedState, manilaTimeText, roasText, shopSummary, type Figure, type PosFigures, type ShopSummary } from "@/attribution/report";
+import { campaignPosColumns, feedState, manilaTimeText, MATCHED_CPP, MATCHED_ROAS, roasText, shopSummary, WHOLE_SHOP, type Figure, type PosFigures, type ShopSummary } from "@/attribution/report";
 import { loadCampaigns } from "@/ui/campaign-data";
 
 /**
@@ -126,7 +126,7 @@ The person may write in English or Taglish. Tell apart a question (answer it, no
 "This creative" means context.selected_creative; "this campaign" means context.selected_campaign. If what the person means is not on the page and not named, ask which one.
 New tests start only from tonight's plan, never from chat: to test a creative, say it will be considered at noon and that the person approves the plan's launch actions on the Autopilot page. Never propose test_creative or start_tests.
 "Stop looking for new tests" is stop_discovery: it never pauses running ads. To list creatives worth testing set show "candidates"; for what you did today set show "activity"; for recurring jobs set show "routines"; for tonight's plan with a link to each action set show "tonight"; for what was held today and why set show "held". The server attaches the verified records and their links, so do not list them yourself and never write a link, a web address or an id in your reply.
-How the ads are doing comes from owner_numbers (the same figures as the Home page, for the dates it names) and verified_profit. Name where the figures come from with their "source" line, for example "Meta, synced 6:02 PM". Quote only figures given there; a figure given as "unknown: ..." is missing, say why. The estimate is not verified profit: say so. collected_sales, when present, is the brand's Pancake POS orders by order date set beside Meta's spend: orders are "matched to" an ad, never "caused by" it; "collected" means collected per POS status; never add these figures to Meta's purchases or to verified_profit, and quote them only as given. tonight is the Autopilot page's own line about tonight. held_today lists what the plan held today: to say why something was held, use its stored reason from the names block (held), word for word; never work out a reason yourself.
+How the ads are doing comes from owner_numbers (the same figures as the Home page, for the dates it names) and verified_profit. Name where the figures come from with their "source" line, for example "Meta, synced 6:02 PM". Quote only figures given there; a figure given as "unknown: ..." is missing, say why. The estimate is not verified profit: say so. collected_sales, when present, is the brand's Pancake POS orders by order date set beside Meta's spend: orders are "matched to" an ad, never "caused by" it; "collected" means collected per POS status; never add these figures to Meta's purchases or to verified_profit, and quote them only as given; its collected CPP and ROAS are those of the orders matched to Meta ads, and whole_shop holds the whole shop's figures from every source, so say which one you quote. tonight is the Autopilot page's own line about tonight. held_today lists what the plan held today: to say why something was held, use its stored reason from the names block (held), word for word; never work out a reason yourself.
 Autopilot now runs as a daily cycle: a plan is published at 8 PM, the person reviews it, and approved actions run at 10 PM. todays_plan lists tonight's plan for the selected account with each action's id.
 To disapprove one action use disapprove_action with its id (done right away). approve_action (one action), approve_all and disapprove_all (plan_id), edit_action (an action's daily budget, which can only make the change smaller, or a test's start time as YYYY-MM-DD HH:MM, Manila time) and run_approved_now (every account's approved actions, after review closes) wait for the person's Confirm; say so. Propose approve_action only when the person asked to approve. Use only ids from todays_plan; never guess one.
 pause_autopilot pauses the daily cycle (ads keep running as they are; nothing runs at 10 PM). resume_autopilot turns it back on and needs the owner's Confirm.
@@ -419,20 +419,32 @@ const countFact = (n: number | null, why: string) => (n === null ? UNKNOWN(why) 
 /** Why a reader left a count or amount out: its own reason. */
 const posWhy = (s: PosFigures & { withheld?: string | null }) => s.withheld ?? ("unavailable" in s.netCollectedMinor ? s.netCollectedMinor.unavailable : "not known");
 
-/** One currency of the shop summary, as the chat states it. */
-function posCurrencyFacts(s: ShopSummary): Record<string, string> {
+/** "(incomplete: N orders pending)" after a figure built on net sales that has a value (the screens' own words). */
+const pendingText = (n: number | null) => (n && n > 0 ? ` (incomplete: ${n} ${n === 1 ? "order" : "orders"} pending)` : "");
+const withPending = <T,>(f: Figure<T>, text: string, n: number | null) => ("value" in f ? `${text}${pendingText(n)}` : text);
+
+/**
+ * One currency of the shop summary, as the chat states it. Ruling FW-R1, in the screens' words: the headline CPP and ROAS are
+ * those of the orders matched to Meta ads; the whole shop's totals and ratios (every source) are labelled and come second.
+ */
+function posCurrencyFacts(s: ShopSummary): Record<string, unknown> {
   const cur = s.currency;
   const why = posWhy(s);
-  const pending = s.pendingMoney && s.pendingMoney > 0 ? ` (incomplete: ${s.pendingMoney} orders pending)` : "";
   const c = s.coverage;
+  const m = s.matched;
   return {
     currency: cur,
     spend: s.spendMinor !== null ? formatMoney(s.spendMinor, cur) : UNKNOWN("Meta's spend for these dates is missing or incomplete"),
-    net_collected: "value" in s.netCollectedMinor ? `${formatMoney(s.netCollectedMinor.value, cur)}${pending}` : UNKNOWN(s.netCollectedMinor.unavailable),
-    kept_purchases: countFact(s.kept, why),
-    placed: countFact(s.placed, why),
-    collected_cpp: moneyFigure(s.collectedCpp, cur),
-    collected_roas: ratioFigure(s.collectedRoasX100),
+    collected_cpp: { label: MATCHED_CPP, value: withPending(m.collectedCpp, moneyFigure(m.collectedCpp, cur), m.pendingMoney) },
+    collected_roas: { label: MATCHED_ROAS, value: withPending(m.collectedRoasX100, ratioFigure(m.collectedRoasX100), m.pendingMoney) },
+    whole_shop: {
+      label: WHOLE_SHOP,
+      net_collected: withPending(s.netCollectedMinor, moneyFigure(s.netCollectedMinor, cur), s.pendingMoney),
+      kept_purchases: countFact(s.kept, why),
+      placed: countFact(s.placed, why),
+      collected_cpp: withPending(s.collectedCpp, moneyFigure(s.collectedCpp, cur), s.pendingMoney),
+      collected_roas: withPending(s.collectedRoasX100, ratioFigure(s.collectedRoasX100), s.pendingMoney),
+    },
     settled: s.settledPct === null ? UNKNOWN(why) : `${s.settledPct}%`,
     still_collecting: s.settledPct === null ? UNKNOWN(why) : s.mature ? "no" : "yes",
     pending_cod: s.pendingCod === null ? UNKNOWN(why)

@@ -5,6 +5,8 @@ import { isKept } from "@/pos/money";
 import type { RouteKey } from "@/pos/route";
 import { checkMetaId } from "@/attribution/evidence";
 import { UNKNOWN_AD_LABEL, type UnknownAdReason } from "@/attribution/labels";
+/** The FW-R1 labels, for the screens and the chat (which reach the words through this reader). */
+export { MATCHED_CPP, MATCHED_ROAS, WHOLE_SHOP } from "@/attribution/labels";
 import { settleDays } from "@/attribution/maturity";
 
 /**
@@ -114,6 +116,13 @@ export interface FeedState {
  * `Figure` fields carry the same reason); amounts not confirmed null every amount (counts stand).
  */
 export interface ShopSummary extends PosFigures {
+  /**
+   * Ruling FW-R1: the headline ratios, from kept orders matched to one ad of the shop's ad accounts in the scope (the
+   * headline bucket) set against the same Meta spend as the whole-shop figures; a ratio of totals, with the same withheld
+   * rules. Organic, marketplace, typed-in and every other order that is not matched to a Meta ad never enter it. The
+   * PosFigures fields of the summary itself stay the whole shop's, all sources.
+   */
+  matched: Pick<PosFigures, "kept" | "netCollectedMinor" | "collectedCpp" | "collectedRoasX100" | "pendingMoney">;
   contribution: Figure<bigint>;
   pendingCod: { orders: number; minor: bigint | null } | null;
   groups: Record<Group, number> | null;
@@ -1043,6 +1052,12 @@ export async function shopSummary(tx: Db, brandId: string, scope: Scope, now: Da
     if (s.partly) acc.ratioBlock = PARTLY_SELECTED;
     for (const r of spend) addSpend(acc, r);
     for (const o of mine) addOrder(acc, o);
+    // FW-R1: the same spend against the orders matched to Meta ads only
+    const matchedAcc = emptyAcc(currency);
+    matchedAcc.ratioBlock = acc.ratioBlock;
+    for (const r of spend) addSpend(matchedAcc, r);
+    for (const o of mine) if (headline(o)) addOrder(matchedAcc, o);
+    const mf = figures(matchedAcc, ctx);
     const groups = Object.fromEntries(GROUPS.map((g) => [g, 0])) as Record<Group, number>;
     const underReturned = { returning: 0, partial_return: 0, refunded: 0 };
     const pendingCod = { orders: 0, minor: 0n };
@@ -1077,6 +1092,7 @@ export async function shopSummary(tx: Db, brandId: string, scope: Scope, now: Da
     }
     out.push({
       ...figures(acc, ctx),
+      matched: { kept: mf.kept, netCollectedMinor: mf.netCollectedMinor, collectedCpp: mf.collectedCpp, collectedRoasX100: mf.collectedRoasX100, pendingMoney: mf.pendingMoney },
       contribution: await contributionOf(tx, brandId, currency, scope, mine, acc, blockedOf(acc, ctx, { money: true, ratio: true })),
       pendingCod: counts ? { orders: pendingCod.orders, minor: amount(pendingCod.minor) } : null,
       groups: counts ? groups : null,

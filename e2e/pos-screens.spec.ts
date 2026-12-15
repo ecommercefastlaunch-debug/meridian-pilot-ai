@@ -124,7 +124,10 @@ test("a viewer sees the figures and no correction control", async ({ page }) => 
   await expect(block.getByText("PHP 18,000.00", { exact: true })).toBeVisible();
   await expect(block.getByText(/^Matched to an ad: \d+ of \d+ orders/)).toBeVisible();
   // collected sales, ratios and counts for every role; Contribution (a profit figure) for the owner only (ruling T15-R3)
-  await expect(block.getByRole("term").filter({ hasText: /^(Net collected|Collected CPP|Collected ROAS|Kept purchases|Orders placed)$/ })).toHaveCount(5);
+  // FW-R1: the ratios are the matched orders'; the totals are labelled whole shop, all sources
+  await expect(block.getByRole("term").filter({
+    hasText: /^(Net collected \(whole shop, all sources\)|Collected CPP \(orders matched to Meta ads\)|Collected ROAS \(orders matched to Meta ads\)|Kept purchases \(whole shop, all sources\)|Orders placed \(whole shop, all sources\))$/,
+  })).toHaveCount(5);
   await expect(block.getByText("Contribution")).toHaveCount(0);
   await expect(block.getByText(/Needs your costs/)).toHaveCount(0);
   await expect(page.getByRole("dialog").getByRole("heading", { level: 2, name: /^Review unmatched/ })).toBeVisible();

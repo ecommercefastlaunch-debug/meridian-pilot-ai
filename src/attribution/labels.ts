@@ -10,3 +10,8 @@ export const UNKNOWN_AD_LABEL: Record<UnknownAdReason, string> = {
   insights_not_synced: "Waiting for Meta's numbers",
   delivery_unknown: "Ads Pilot cannot confirm the ad was running that day",
 };
+
+/** Ruling FW-R1: the headline ratios' labels (orders matched to Meta ads), and the label of every whole-shop total. */
+export const MATCHED_CPP = "Collected CPP (orders matched to Meta ads)";
+export const MATCHED_ROAS = "Collected ROAS (orders matched to Meta ads)";
+export const WHOLE_SHOP = "Whole shop, all sources";

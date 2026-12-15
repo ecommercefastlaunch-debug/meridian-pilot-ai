@@ -9,7 +9,7 @@ import { posSwitch } from "@/ui/home-data";
 import { resultOf, type CampaignRow } from "@/ui/campaign-data";
 import type { Preset } from "@/domain/measurement";
 import {
-  adReport, creativePosReport, campaignPosColumns, manilaTimeText, roasText, shopSummary, unmatchedOrders,
+  adReport, creativePosReport, campaignPosColumns, manilaTimeText, MATCHED_CPP, MATCHED_ROAS, roasText, shopSummary, unmatchedOrders, WHOLE_SHOP,
   type AdRow, type CreativeRow, type Figure, type PosFigures, type Scope, type ShopSummary, type UnmatchedFilter,
 } from "@/attribution/report";
 import { reconciliation } from "@/attribution/reconcile";
@@ -36,6 +36,8 @@ export const POS_TITLE = "Collected sales (Pancake POS)";
 export const POS_GROUP = "Pancake POS, by order date";
 export const META_PURCHASES = "Purchases (Meta-reported)";
 export const REVIEW_UNMATCHED = "Review unmatched";
+/** Ruling FW-R1: the headline ratios' labels, and the label of every whole-shop total. */
+export { MATCHED_CPP, MATCHED_ROAS, WHOLE_SHOP };
 /** Why the shop's own count and Orders placed can differ (both appear on Home). */
 export const COUNTS_DIFFER =
   "The shop's own count takes every order of the shop on the Manila day it was placed, while Orders placed counts each order on its ad account's day and leaves out orders credited to ad accounts outside this selection and orders that still need a brand.";
@@ -144,7 +146,7 @@ function stagesText(s: ShopSummary): string {
 export function homeLines(
   s: ShopSummary,
   window?: { from: string; to: string },
-): Record<"title" | "spend" | "net" | "kept" | "placed" | "cpp" | "roas" | "contribution" | "pendingCod" | "stages" | "coverage" | "unmatched" | "feeds", string> {
+): Record<"title" | "spend" | "net" | "kept" | "placed" | "cpp" | "roas" | "wholeShopRatios" | "contribution" | "pendingCod" | "stages" | "coverage" | "unmatched" | "feeds", string> {
   const cur = s.currency;
   const why = whyOf(s);
   const settled = s.settledPct === null ? why ?? "settled share not known" : `${s.settledPct}% settled${s.mature ? "" : ", still collecting"}`;
@@ -180,8 +182,10 @@ export function homeLines(
     net: netBased(s.netCollectedMinor, figureText(s.netCollectedMinor, cur), s),
     kept: countText(s.kept, why),
     placed: countText(s.placed, why),
-    cpp: netBased(s.collectedCpp, figureText(s.collectedCpp, cur), s),
-    roas: netBased(s.collectedRoasX100, ratioText(s.collectedRoasX100), s),
+    // FW-R1: the headline ratios are the matched orders'; the whole shop's come second, labelled
+    cpp: netBased(s.matched.collectedCpp, figureText(s.matched.collectedCpp, cur), s.matched),
+    roas: netBased(s.matched.collectedRoasX100, ratioText(s.matched.collectedRoasX100), s.matched),
+    wholeShopRatios: `${WHOLE_SHOP}: Collected CPP ${netBased(s.collectedCpp, figureText(s.collectedCpp, cur), s)} · Collected ROAS ${netBased(s.collectedRoasX100, ratioText(s.collectedRoasX100), s)}`,
     contribution,
     pendingCod,
     stages: stagesText(s),

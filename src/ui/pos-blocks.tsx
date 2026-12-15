@@ -2,7 +2,8 @@ import Link from "next/link";
 import { Tag } from "@/ui/components";
 import type { CreativeRow, PosFigures } from "@/attribution/report";
 import {
-  adCells, campaignCells, campaignNotes, CONNECT_SHOP, COUNTS_DIFFER, creativeLines, homeLines, POS_GROUP, POS_TITLE, REVIEW_UNMATCHED, shopCountLine,
+  adCells, campaignCells, campaignNotes, CONNECT_SHOP, COUNTS_DIFFER, creativeLines, homeLines, MATCHED_CPP, MATCHED_ROAS, POS_GROUP, POS_TITLE, REVIEW_UNMATCHED,
+  shopCountLine, WHOLE_SHOP,
   type AdReport, type posHome,
 } from "@/ui/pos-data";
 
@@ -65,13 +66,14 @@ export function PosHomeBlock({ home, window, reviewHref, owner }: { home: PosHom
             </div>
             <dl className="grid grid-cols-2 md:grid-cols-3">
               <Figure label="Spend" value={l.spend} />
-              <Figure label="Net collected" value={l.net} />
-              <Figure label="Kept purchases" value={l.kept} />
-              <Figure label="Collected CPP" value={l.cpp} />
-              <Figure label="Collected ROAS" value={l.roas} />
-              <Figure label="Orders placed" value={l.placed} />
+              <Figure label={MATCHED_CPP} value={l.cpp} />
+              <Figure label={MATCHED_ROAS} value={l.roas} />
+              <Figure label={`Net collected (${WHOLE_SHOP.toLowerCase()})`} value={l.net} />
+              <Figure label={`Kept purchases (${WHOLE_SHOP.toLowerCase()})`} value={l.kept} />
+              <Figure label={`Orders placed (${WHOLE_SHOP.toLowerCase()})`} value={l.placed} />
             </dl>
             <div className="space-y-2 border-t border-rule px-4 py-3 text-[14px]">
+              <p className="break-words">{l.wholeShopRatios}</p>
               <dl className="space-y-2">
                 {owner ? <Line label="Contribution">{l.contribution}</Line> : null}
                 <Line label="Pending COD">{l.pendingCod}</Line>
