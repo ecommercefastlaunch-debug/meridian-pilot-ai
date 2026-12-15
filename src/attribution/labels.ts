@@ -15,3 +15,14 @@ export const UNKNOWN_AD_LABEL: Record<UnknownAdReason, string> = {
 export const MATCHED_CPP = "Collected CPP (orders matched to Meta ads)";
 export const MATCHED_ROAS = "Collected ROAS (orders matched to Meta ads)";
 export const WHOLE_SHOP = "Whole shop, all sources";
+
+/** Final review M4: what a Pending COD amount is made of, and why it is withheld when an amount cannot be read. */
+export type PendingCodBasis = "cod_due" | "merchandise" | "mixed";
+export const PENDING_COD_BASIS: Record<PendingCodBasis, string> = {
+  cod_due: "COD due",
+  merchandise: "merchandise value",
+  mixed: "COD due, or the merchandise value where COD due is missing",
+};
+export const PENDING_COD_UNREADABLE = "an amount could not be read";
+/** Final review M5: a scope with no orders has no settled share. */
+export const NO_ORDERS = "No orders";

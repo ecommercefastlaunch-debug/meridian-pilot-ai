@@ -9,7 +9,7 @@ import { posSwitch } from "@/ui/home-data";
 import { resultOf, type CampaignRow } from "@/ui/campaign-data";
 import type { Preset } from "@/domain/measurement";
 import {
-  adReport, creativePosReport, campaignPosColumns, manilaTimeText, MATCHED_CPP, MATCHED_ROAS, roasText, shopSummary, unmatchedOrders, WHOLE_SHOP,
+  adReport, creativePosReport, campaignPosColumns, manilaTimeText, MATCHED_CPP, MATCHED_ROAS, NO_ORDERS, PENDING_COD_BASIS, roasText, shopSummary, unmatchedOrders, WHOLE_SHOP,
   type AdRow, type CreativeRow, type Figure, type PosFigures, type Scope, type ShopSummary, type UnmatchedFilter,
 } from "@/attribution/report";
 import { reconciliation } from "@/attribution/reconcile";
@@ -149,7 +149,8 @@ export function homeLines(
 ): Record<"title" | "spend" | "net" | "kept" | "placed" | "cpp" | "roas" | "wholeShopRatios" | "contribution" | "pendingCod" | "stages" | "coverage" | "unmatched" | "feeds", string> {
   const cur = s.currency;
   const why = whyOf(s);
-  const settled = s.settledPct === null ? why ?? "settled share not known" : `${s.settledPct}% settled${s.mature ? "" : ", still collecting"}`;
+  // M5: a scope with no orders has nothing to settle
+  const settled = s.settledPct === null ? why ?? "settled share not known" : s.placed === 0 ? NO_ORDERS : `${s.settledPct}% settled${s.mature ? "" : ", still collecting"}`;
   const title = [POS_TITLE, window ? `orders placed ${dateRange(window)}` : null, settled].filter(Boolean).join(" · ");
   const contribution = "value" in s.contribution
     ? formatMoney(s.contribution.value, cur)
@@ -159,8 +160,8 @@ export function homeLines(
   const pendingCod = s.pendingCod === null
     ? unavailable(s.withheld)
     : s.pendingCod.minor === null
-      ? `${s.pendingCod.orders} orders delivered, not collected yet (amount unavailable: ${s.withheld ?? "not known"})`
-      : `${s.pendingCod.orders} orders, ${formatMoney(s.pendingCod.minor, cur)} delivered, not collected yet`;
+      ? `${s.pendingCod.orders} orders delivered, not collected yet (amount unavailable: ${s.pendingCod.unavailable ?? s.withheld ?? "not known"})`
+      : `${s.pendingCod.orders} orders, ${formatMoney(s.pendingCod.minor, cur)} delivered, not collected yet${s.pendingCod.basis ? ` (${PENDING_COD_BASIS[s.pendingCod.basis]})` : ""}`;
   let coverage: string;
   if (s.coverage === null) coverage = `Matched to an ad: ${unavailable(s.withheld)}`;
   else {
@@ -299,7 +300,7 @@ export function adCells(r: AdRow): Record<"id" | "name" | "audience" | "spend" |
     cpp: netBased(r.collectedCpp, figureText(r.collectedCpp, r.currency), r),
     net: netBased(r.netCollectedMinor, figureText(r.netCollectedMinor, r.currency), r),
     roas: netBased(r.collectedRoasX100, ratioText(r.collectedRoasX100), r),
-    settled: r.settledPct === null ? unavailable(why) : `${r.settledPct}%`,
+    settled: r.settledPct === null ? unavailable(why) : r.placed === 0 ? NO_ORDERS : `${r.settledPct}%`,
   };
 }
 

@@ -113,7 +113,7 @@ describe("sales attribution: reports", () => {
     const [s] = await read((tx) => shopSummary(tx, brand, ex.scope, NOW));
     expect([s.currency, s.spendMinor, s.placed, s.kept, s.netCollectedMinor, s.collectedCpp, s.collectedRoasX100]).toEqual(["PHP", 600000n, 25, 15, { value: 1800000n }, { value: 40000n }, { value: 300 }]);
     expect([s.pendingCod, s.settledPct, s.mature, s.coverage, s.unmatched]).toEqual([
-      { orders: 3, minor: 360000n }, 88, true, { matched: 25, eligible: 25, netMatchedMinor: 1800000n, netEligibleMinor: 1800000n }, { orders: 0, minor: 0n },
+      { orders: 3, minor: 360000n, basis: "cod_due", unavailable: null }, 88, true, { matched: 25, eligible: 25, netMatchedMinor: 1800000n, netEligibleMinor: 1800000n }, { orders: 0, minor: 0n },
     ]);
     expect(s.groups).toEqual({ Placed: 0, Confirmed: 0, Shipped: 0, Delivered: 4, Collected: 15, Canceled: 4, Returned: 2, "Status not recognised": 0 });
     expect(s.underReturned).toEqual({ returning: 0, partial_return: 0, refunded: 1 });
@@ -254,7 +254,23 @@ describe("sales attribution: reports", () => {
     expect(s.groups).toEqual({ Placed: 4, Confirmed: 5, Shipped: 1, Delivered: 1, Collected: 2, Canceled: 2, Returned: 3, "Status not recognised": 1 });
     expect(Object.values(s.groups!).reduce((a, b) => a + b, 0)).toBe(s.placed);
     expect(s.placed).toBe(await read((tx) => orderCount(tx, brand, scope(D), NOW)));
-    expect([s.placed, s.kept, s.pendingCod, s.underReturned]).toEqual([19, 1, { orders: 1, minor: 120000n }, { returning: 1, partial_return: 1, refunded: 1 }]);
+    expect([s.placed, s.kept, s.pendingCod, s.underReturned]).toEqual([19, 1, { orders: 1, minor: 120000n, basis: "cod_due", unavailable: null }, { returning: 1, partial_return: 1, refunded: 1 }]);
+  });
+
+  it("M4 Pending COD uses COD due, else the merchandise value, says which, and is withheld when any amount cannot be read", async () => {
+    const cid = await shop();
+    for (const id of ["7101", "7102"])
+      await ingest(cid, { id, cod: 1200, total_price: 1500, status: 3, inserted_at: `${D}T02:00:00`, updated_at: `${D}T09:00:00`,
+        status_history: [{ status: 0, updated_at: `${D}T02:00:00` }, { status: 3, updated_at: `${D}T09:00:00` }] });
+    const pending = async () => (await read((tx) => shopSummary(tx, brand, scope(D), NOW)))[0].pendingCod;
+    expect(await pending()).toEqual({ orders: 2, minor: 240000n, basis: "cod_due", unavailable: null });
+    // one order without COD due: its merchandise value stands in, and the label says so
+    await db()`update pos_orders set cod_due_minor = null where connection_id = ${cid} and order_external_id = '7102'`;
+    const mixed = await pending();
+    expect(mixed).toEqual({ orders: 2, minor: expect.any(BigInt), basis: "mixed", unavailable: null });
+    // one amount that cannot be read at all: never added as 0, the figure is withheld with the reason
+    await db()`update pos_orders set merchandise_minor = null where connection_id = ${cid} and order_external_id = '7102'`;
+    expect(await pending()).toEqual({ orders: 2, minor: null, basis: null, unavailable: "an amount could not be read" });
   });
 
   it("spend is never multiplied", async () => {
@@ -574,7 +590,7 @@ describe("sales attribution: reports", () => {
     const hidden = "Amounts not confirmed yet";
     const [u] = await read((tx) => shopSummary(tx, brand, early, now));
     expect([u.placed, u.kept, u.pendingCod, u.coverage, u.unmatched, u.shippingChargedMinor, u.withheld]).toEqual([
-      2, 2, { orders: 0, minor: null }, { matched: 2, eligible: 2, netMatchedMinor: null, netEligibleMinor: null }, { orders: 0, minor: null }, null, hidden,
+      2, 2, { orders: 0, minor: null, basis: null, unavailable: hidden }, { matched: 2, eligible: 2, netMatchedMinor: null, netEligibleMinor: null }, { orders: 0, minor: null }, null, hidden,
     ]);
     expect(await read((tx) => cashView(tx, brand, "2026-12-01", "2026-12-02", now))).toEqual([
       { date: "2026-12-01", currency: "PHP", collectedMinor: null, refundedMinor: null, unavailable: hidden },

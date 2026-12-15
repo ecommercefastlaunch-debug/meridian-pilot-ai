@@ -6,7 +6,8 @@ import type { RouteKey } from "@/pos/route";
 import { checkMetaId } from "@/attribution/evidence";
 import { UNKNOWN_AD_LABEL, type UnknownAdReason } from "@/attribution/labels";
 /** The FW-R1 labels, for the screens and the chat (which reach the words through this reader). */
-export { MATCHED_CPP, MATCHED_ROAS, WHOLE_SHOP } from "@/attribution/labels";
+export { MATCHED_CPP, MATCHED_ROAS, NO_ORDERS, PENDING_COD_BASIS, PENDING_COD_UNREADABLE, WHOLE_SHOP, type PendingCodBasis } from "@/attribution/labels";
+import { PENDING_COD_UNREADABLE as COD_UNREADABLE, type PendingCodBasis as CodBasis } from "@/attribution/labels";
 import { settleDays } from "@/attribution/maturity";
 
 /**
@@ -124,7 +125,11 @@ export interface ShopSummary extends PosFigures {
    */
   matched: Pick<PosFigures, "kept" | "netCollectedMinor" | "collectedCpp" | "collectedRoasX100" | "pendingMoney">;
   contribution: Figure<bigint>;
-  pendingCod: { orders: number; minor: bigint | null } | null;
+  /**
+   * Delivered COD orders not collected yet. Each counts its COD due, else its merchandise value (`basis` says which); when any
+   * of them has no readable amount (or no currency) the amount is withheld with `unavailable` (final review M4), never added as 0.
+   */
+  pendingCod: { orders: number; minor: bigint | null; basis: CodBasis | null; unavailable: string | null } | null;
   groups: Record<Group, number> | null;
   underReturned: { returning: number; partial_return: number; refunded: number } | null;
   coverage: { matched: number; eligible: number; netMatchedMinor: bigint | null; netEligibleMinor: bigint | null } | null;
@@ -384,6 +389,7 @@ export interface ScopedOrder {
   currency: string | null;
   money_state: string;
   merchandise_minor: bigint | null;
+  cod_due_minor: bigint | null;
   collected_minor: bigint | null;
   retained_minor: bigint | null;
   collection_basis: string;
@@ -457,7 +463,7 @@ export async function scopedOrders(
   const hi = new Date(`${addDaysLocal(scope.to, 3)}T00:00:00Z`);
   const rows = await tx<Omit<ScopedOrder, "cohort">[]>`
     select o.id::text as id, o.connection_id::text as connection_id, o.order_external_id, o.display_ref, o.placed_at, o.stage, o.brand_state, o.route_key,
-      o.currency, o.money_state, o.merchandise_minor, o.collected_minor, o.retained_minor, o.collection_basis, o.payment_kind, o.shipping_charged_minor,
+      o.currency, o.money_state, o.merchandise_minor, o.cod_due_minor, o.collected_minor, o.retained_minor, o.collection_basis, o.payment_kind, o.shipping_charged_minor,
       o.refunded_minor, o.shipped_at, o.delivered_at,
       m.level as m_level, m.state as m_state, m.reason as m_reason, m.provisional as m_provisional, m.ad_account_meta_id as m_account,
       m.campaign_meta_id as m_campaign, m.adset_meta_id as m_adset, m.ad_meta_id as m_ad, m.post_id as m_post, m.asset_id::text as m_asset,
@@ -1060,7 +1066,7 @@ export async function shopSummary(tx: Db, brandId: string, scope: Scope, now: Da
     const mf = figures(matchedAcc, ctx);
     const groups = Object.fromEntries(GROUPS.map((g) => [g, 0])) as Record<Group, number>;
     const underReturned = { returning: 0, partial_return: 0, refunded: 0 };
-    const pendingCod = { orders: 0, minor: 0n };
+    const pendingCod = { orders: 0, minor: 0n, unreadable: false, cod: false, merchandise: false };
     const coverage = { matched: 0, eligible: 0, netMatchedMinor: 0n, netEligibleMinor: 0n };
     const unmatched = { orders: 0, minor: 0n };
     let provisional = 0;
@@ -1072,7 +1078,13 @@ export async function shopSummary(tx: Db, brandId: string, scope: Scope, now: Da
       if (o.refunded_minor !== null && o.refunded_minor > 0n) underReturned.refunded += 1;
       if (o.stage === "delivered" && (o.payment_kind === "cod" || o.payment_kind === "mixed") && o.collected_minor === null) {
         pendingCod.orders += 1;
-        if (o.currency === currency) pendingCod.minor += o.merchandise_minor ?? 0n;
+        const due = o.cod_due_minor ?? o.merchandise_minor;
+        if (o.currency !== currency || due === null) pendingCod.unreadable = true;
+        else {
+          pendingCod.minor += due;
+          if (o.cod_due_minor !== null) pendingCod.cod = true;
+          else pendingCod.merchandise = true;
+        }
       }
       const value = kept(o) && o.currency === currency ? o.retained_minor! : 0n;
       if (o.route_state === "verified" && (o.route_fields ?? []).length > 0) {
@@ -1094,7 +1106,7 @@ export async function shopSummary(tx: Db, brandId: string, scope: Scope, now: Da
       ...figures(acc, ctx),
       matched: { kept: mf.kept, netCollectedMinor: mf.netCollectedMinor, collectedCpp: mf.collectedCpp, collectedRoasX100: mf.collectedRoasX100, pendingMoney: mf.pendingMoney },
       contribution: await contributionOf(tx, brandId, currency, scope, mine, acc, blockedOf(acc, ctx, { money: true, ratio: true })),
-      pendingCod: counts ? { orders: pendingCod.orders, minor: amount(pendingCod.minor) } : null,
+      pendingCod: counts ? pendingCodOf(pendingCod, amount(pendingCod.minor), withheld) : null,
       groups: counts ? groups : null,
       underReturned: counts ? underReturned : null,
       coverage: counts ? { matched: coverage.matched, eligible: coverage.eligible, netMatchedMinor: amount(coverage.netMatchedMinor), netEligibleMinor: amount(coverage.netEligibleMinor) } : null,
@@ -1106,6 +1118,14 @@ export async function shopSummary(tx: Db, brandId: string, scope: Scope, now: Da
     });
   }
   return out;
+}
+
+/** Final review M4: the Pending COD figure, withheld when an amount cannot be read or amounts are withheld, with its basis. */
+function pendingCodOf(p: { orders: number; unreadable: boolean; cod: boolean; merchandise: boolean }, minor: bigint | null, withheld: string | null): NonNullable<ShopSummary["pendingCod"]> {
+  if (p.unreadable) return { orders: p.orders, minor: null, basis: null, unavailable: COD_UNREADABLE };
+  if (minor === null) return { orders: p.orders, minor: null, basis: null, unavailable: withheld };
+  const basis: CodBasis | null = p.cod && p.merchandise ? "mixed" : p.cod ? "cod_due" : p.merchandise ? "merchandise" : null;
+  return { orders: p.orders, minor, basis, unavailable: null };
 }
 
 /**

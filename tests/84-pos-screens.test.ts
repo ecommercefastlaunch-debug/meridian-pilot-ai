@@ -120,7 +120,7 @@ describe("sales attribution: Home, Campaigns, Creatives and the drawer", () => {
     expect(lines.stages).not.toContain("Status not recognised");
     expect([...lines.stages.matchAll(/\d+/g)].reduce((n, m) => n + Number(m[0]), 0)).toBe(25);
     expect(lines.contribution).toMatch(/^Needs your costs: cost of goods/);
-    expect(lines.pendingCod).toBe("3 orders, PHP 3,600.00 delivered, not collected yet");
+    expect(lines.pendingCod).toBe("3 orders, PHP 3,600.00 delivered, not collected yet (COD due)");
     expect(lines.coverage).toBe("Matched to an ad: 25 of 25 orders (100%) · PHP 18,000.00 of PHP 18,000.00 (100%)");
     expect(lines.unmatched).toBe("Unmatched across the shop: 0 orders, PHP 0.00");
     expect(lines.feeds).toMatch(/^Orders synced Dec 28, 12:00 PM · Meta synced (not yet|[A-Z][a-z]{2} \d{1,2}, \d{1,2}:\d{2} [AP]M)$/);
@@ -433,7 +433,7 @@ describe("sales attribution screens: fix round 1", () => {
       collectedCpp: { value: 25_000n }, collectedRoasX100: { value: 400 }, settledPct: 80, mature: true, pendingMoney: pending,
     });
     const shop = (pending: number) => ({
-      ...f(pending), contribution: { unavailable: "needs your costs: cost of goods" }, pendingCod: { orders: 0, minor: 0n }, groups: null, underReturned: null,
+      ...f(pending), contribution: { unavailable: "needs your costs: cost of goods" }, pendingCod: { orders: 0, minor: 0n, basis: null, unavailable: null }, groups: null, underReturned: null,
       coverage: null, unmatched: null, provisional: 0, shippingChargedMinor: 0n, withheld: null,
       feed: { watermarkAt: null, metaSyncedAt: null } as never, matched: { kept: 4, netCollectedMinor: { value: 400_000n }, collectedCpp: { value: 25_000n }, collectedRoasX100: { value: 400 }, pendingMoney: pending },
     }) as never;
@@ -455,6 +455,24 @@ describe("sales attribution screens: fix round 1", () => {
     // nothing pending: no note
     const none = homeLines(shop(0));
     for (const v of [none.net, none.cpp, none.roas, adCells({ ...ad, pendingMoney: 0 }).net]) expect(v).not.toContain("incomplete");
+  });
+
+  it("M4/M5 Pending COD names its basis or why it is withheld, and a scope with no orders says No orders", () => {
+    const base = {
+      currency: "PHP", spendMinor: 100_000n, metaPurchases: 0n, placed: 0, kept: 0, netCollectedMinor: { value: 0n }, costPerPlaced: { unavailable: "no orders" },
+      collectedCpp: { unavailable: "no kept purchases" }, collectedRoasX100: { value: 0 }, settledPct: 0, mature: false, pendingMoney: 0,
+      contribution: { unavailable: "needs your costs: cost of goods" }, pendingCod: { orders: 0, minor: 0n, basis: null, unavailable: null }, groups: null, underReturned: null,
+      coverage: null, unmatched: null, provisional: 0, shippingChargedMinor: 0n, withheld: null, feed: { watermarkAt: null, metaSyncedAt: null },
+      matched: { kept: 0, netCollectedMinor: { value: 0n }, collectedCpp: { unavailable: "no kept purchases" }, collectedRoasX100: { value: 0 }, pendingMoney: 0 },
+    };
+    const empty = homeLines(base as never);
+    expect(empty.title).toContain("No orders");
+    expect(empty.title).not.toMatch(/settled|still collecting/);
+    expect(homeLines({ ...base, placed: 4, settledPct: 50 } as never).title).toContain("50% settled, still collecting");
+    const cod = (p: object) => homeLines({ ...base, placed: 4, pendingCod: { orders: 2, ...p } } as never).pendingCod;
+    expect(cod({ minor: 240_000n, basis: "merchandise", unavailable: null })).toBe("2 orders, PHP 2,400.00 delivered, not collected yet (merchandise value)");
+    expect(cod({ minor: 240_000n, basis: "mixed", unavailable: null })).toBe("2 orders, PHP 2,400.00 delivered, not collected yet (COD due, or the merchandise value where COD due is missing)");
+    expect(cod({ minor: null, basis: null, unavailable: "an amount could not be read" })).toBe("2 orders delivered, not collected yet (amount unavailable: an amount could not be read)");
   });
 
   it("campaign cells without a row, and with a failed read", async () => {

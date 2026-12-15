@@ -35,7 +35,7 @@ import { autopilotTop, heldToday } from "@/ui/autopilot-data";
 import { amount, change, chip, HELD_TODAY, headline, HOLD_GROUP, NO_PLAN_YET, NOTHING_RUNS, NOT_PROMISED_STATES, perDay, PLAN_STATE_LABEL } from "@/ui/cycle/labels";
 import { savepoint, willRunTonight } from "@/cycle/records";
 import { lastChangeText, lastSevenDays, POS_SOURCE_SENTENCE, posSwitch, roomLeftShown, verifiedScopeTitle } from "@/ui/home-data";
-import { campaignPosColumns, feedState, manilaTimeText, MATCHED_CPP, MATCHED_ROAS, roasText, shopSummary, WHOLE_SHOP, type Figure, type PosFigures, type ShopSummary } from "@/attribution/report";
+import { campaignPosColumns, feedState, manilaTimeText, MATCHED_CPP, MATCHED_ROAS, NO_ORDERS, PENDING_COD_BASIS, roasText, shopSummary, WHOLE_SHOP, type Figure, type PosFigures, type ShopSummary } from "@/attribution/report";
 import { loadCampaigns } from "@/ui/campaign-data";
 
 /**
@@ -445,10 +445,10 @@ function posCurrencyFacts(s: ShopSummary): Record<string, unknown> {
       collected_cpp: withPending(s.collectedCpp, moneyFigure(s.collectedCpp, cur), s.pendingMoney),
       collected_roas: withPending(s.collectedRoasX100, ratioFigure(s.collectedRoasX100), s.pendingMoney),
     },
-    settled: s.settledPct === null ? UNKNOWN(why) : `${s.settledPct}%`,
-    still_collecting: s.settledPct === null ? UNKNOWN(why) : s.mature ? "no" : "yes",
+    settled: s.settledPct === null ? UNKNOWN(why) : s.placed === 0 ? NO_ORDERS : `${s.settledPct}%`,
+    still_collecting: s.settledPct === null ? UNKNOWN(why) : s.placed === 0 ? NO_ORDERS : s.mature ? "no" : "yes",
     pending_cod: s.pendingCod === null ? UNKNOWN(why)
-      : `${s.pendingCod.orders} orders delivered, not collected yet${s.pendingCod.minor === null ? ` (amount unknown: ${why})` : `, ${formatMoney(s.pendingCod.minor, cur)}`}`,
+      : `${s.pendingCod.orders} orders delivered, not collected yet${s.pendingCod.minor === null ? ` (amount unknown: ${s.pendingCod.unavailable ?? why})` : `, ${formatMoney(s.pendingCod.minor, cur)}${s.pendingCod.basis ? ` (${PENDING_COD_BASIS[s.pendingCod.basis]})` : ""}`}`,
     coverage: c === null ? UNKNOWN(why) : c.eligible === 0 ? "no order here came on a route that can carry an ad id"
       : `${c.matched} of ${c.eligible} orders matched to an ad${c.netMatchedMinor === null || c.netEligibleMinor === null ? "" : `, ${formatMoney(c.netMatchedMinor, cur)} of ${formatMoney(c.netEligibleMinor, cur)}`}`,
     unmatched_orders: s.unmatched === null ? UNKNOWN(why) : String(s.unmatched.orders),
