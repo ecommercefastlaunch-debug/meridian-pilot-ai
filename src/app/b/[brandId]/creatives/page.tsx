@@ -22,6 +22,9 @@ import { appNow } from "@/lib/clock";
 import { manilaDate } from "@/cycle/clock";
 import { candidateSources, nextToTestView, sourceLine } from "@/ui/candidates-data";
 import { NextToTest } from "@/ui/candidates";
+import { posCreatives } from "@/ui/pos-data";
+import { PosCreativeDetail } from "@/ui/pos-blocks";
+import type { CreativeRow as PosCreativeRow } from "@/attribution/report";
 
 const PAGE_SIZE = 50;
 const MANILA = "Asia/Manila";
@@ -162,6 +165,13 @@ export default async function CreativeLibrary({ params, searchParams }: { params
   const openId = sp.open && /^[0-9a-f-]{36}$/i.test(sp.open) ? sp.open : null;
   const detail = openId ? await brandRead(brandId, (tx) => libraryDetail(tx, brandId, openId, scope.accountIds, since, until)) : null;
   if (detail && "mergedInto" in detail && detail.mergedInto) redirect(`${base}${keep({ open: detail.mergedInto })}`);
+  // Pancake POS (sales attribution): this creative's ads with the orders matched to them, for the selected dates; read only
+  const posDetail = openId && detail && "asset" in detail && detail.asset
+    ? await brandRead(brandId, async (tx) => {
+      const p = await posCreatives(tx, brandId, { accountIds: scope.accountIds, from: scope.w.since, to: scope.w.until, assetId: openId }, await appNow(tx));
+      return p.on ? { row: p.rows?.find((r) => r.assetId === openId) ?? null, error: p.error, rangeLabel: scope.rangeLabel } : null;
+    })
+    : null;
   // a post behind this creative can run again as it is (same post id, engagement kept)
   const reuse = openId && detail && "asset" in detail && detail.asset
     ? await brandRead(brandId, async (tx) => ({
@@ -586,6 +596,7 @@ export default async function CreativeLibrary({ params, searchParams }: { params
           freeBytes={store?.freeBytes ?? null}
           rangeLabel={allHistory ? "all history" : scope.rangeLabel}
           reuse={reuse?.post ? { postId: reuse.post.postId, dark: reuse.post.dark, hidden: reuse.post.hidden, ctaLink: reuse.post.ctaLink, ads: reuse.post.ads, offers: reuse.offers } : null}
+          pos={posDetail}
         />
       ) : null}
       <FocusReturn open={!!detail} />
@@ -596,7 +607,8 @@ export default async function CreativeLibrary({ params, searchParams }: { params
 type Detail = NonNullable<Awaited<ReturnType<typeof libraryDetail>>> & { asset: Record<string, unknown> };
 
 async function DetailPanel(props: { brandId: string; base: string; closeHref: string; here: string; detail: Detail; canEdit: boolean; useButton: React.ReactNode; readyCopy: number; freeBytes: number | null; rangeLabel: string;
-  reuse: { postId: string; dark: boolean; hidden: boolean; ctaLink: string | null; ads: number; offers: Array<{ id: string; name: string }> } | null }) {
+  reuse: { postId: string; dark: boolean; hidden: boolean; ctaLink: string | null; ads: number; offers: Array<{ id: string; name: string }> } | null;
+  pos: { row: PosCreativeRow | null; error: string | null; rangeLabel: string } | null }) {
   const { detail: d } = props;
   const a = d.asset;
   const name = String(a.name);
@@ -686,6 +698,8 @@ async function DetailPanel(props: { brandId: string; base: string; closeHref: st
             </ul>
           ) : <p className="text-ink-soft">Not used in any ad in the selected accounts.</p>}
         </section>
+
+        {props.pos ? <PosCreativeDetail row={props.pos.row} name={name} error={props.pos.error} rangeLabel={props.pos.rangeLabel} /> : null}
 
         {d.trend?.length ? (
           <section>

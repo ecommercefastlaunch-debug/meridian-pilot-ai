@@ -7,6 +7,7 @@ import { dateRange, LAST_CHANGE_YOU, ownerNumbers, VERIFIED_LABEL, verifiedProfi
 import { savepoint } from "@/cycle/records";
 import { log } from "@/lib/log";
 import { outcomeEvent } from "@/ui/kpis";
+import { attributionSettings } from "@/attribution/settings";
 import type { Preset } from "@/domain/measurement";
 
 /**
@@ -78,14 +79,33 @@ export const roomLeftShown = (n: Pick<OwnerNumbers, "roomLeftMinor" | "roomLeftR
 
 export interface HomeVerified { row: VerifiedProfit; title: string }
 
+/** Home's verified line when Pancake POS is the brand's source for sales and profit (sales attribution, R8). */
+export const POS_SOURCE_SENTENCE = "Order records now come from Pancake POS";
+
+/**
+ * Whether Pancake POS is the brand's source for sales and profit: its switch is on and the owner chose Pancake (R8). Read in a
+ * savepoint; any failure, or a database without migration 0019, reads as "no" (today's Home).
+ */
+async function posIsSource(tx: Db, brandId: string): Promise<boolean> {
+  try {
+    const s = await savepoint(tx, (sp) => attributionSettings(sp, brandId));
+    return s.enabled && s.purchaseAuthority === "pos";
+  } catch (e) {
+    log.warn("home: a block could not be read", { block: "attribution", error: (e as Error)?.constructor?.name ?? "unknown" });
+    return false;
+  }
+}
+
 /**
  * One block per account (in the order given) for `window` (default: the last 7 complete days), named as the rest of Home names
  * the account (the brand's own label, else Meta's name); verified net profit once per currency of those accounts (the brand's
  * figure for that currency, never per account), titled for what it covers; and the ONE button, under all blocks. A block that
  * throws is contained: it says "Could not be read" and the error's class is logged (no data). Throws for an account that is
- * not the brand's (the reader's own check), before any block is built.
+ * not the brand's (the reader's own check), before any block is built. When Pancake POS is the brand's source for sales and
+ * profit (switch on, authority `pos`), `verifiedProfit` is not called: `verified` is empty and `verifiedNote` says so;
+ * otherwise `verifiedNote` is null and everything is as before.
  */
-export async function homeBlocks(tx: Db, brandId: string, accountIds: string[], now: Date, window: Window = lastSevenDays(now)): Promise<{ blocks: HomeBlock[]; verified: HomeVerified[]; verifiedError: string | null; button: { label: string; href: string } }> {
+export async function homeBlocks(tx: Db, brandId: string, accountIds: string[], now: Date, window: Window = lastSevenDays(now)): Promise<{ blocks: HomeBlock[]; verified: HomeVerified[]; verifiedError: string | null; verifiedNote: string | null; button: { label: string; href: string } }> {
   const today = manilaDate(now);
   const plans = await currentPlans(tx, brandId, today);
   const [cut] = await tx<{ finished_at: Date | null }[]>`
@@ -120,6 +140,7 @@ export async function homeBlocks(tx: Db, brandId: string, accountIds: string[], 
   const currencies = new Set(blocks.map((b) => b.numbers?.currency).filter((c): c is string => !!c));
   let verified: HomeVerified[] = [];
   let verifiedError: string | null = null;
+  if (await posIsSource(tx, brandId)) return { blocks, verified, verifiedError, verifiedNote: POS_SOURCE_SENTENCE, button };
   if (blocks.length) {
     try {
       const rows = (await savepoint(tx, (sp) => verifiedProfit(sp, brandId, window, now))).filter((v) => currencies.has(v.currency));
@@ -130,5 +151,5 @@ export async function homeBlocks(tx: Db, brandId: string, accountIds: string[], 
       verifiedError = HOME_UNREADABLE;
     }
   }
-  return { blocks, verified, verifiedError, button };
+  return { blocks, verified, verifiedError, verifiedNote: null, button };
 }

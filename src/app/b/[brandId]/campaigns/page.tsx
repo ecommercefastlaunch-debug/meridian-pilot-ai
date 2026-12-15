@@ -16,6 +16,10 @@ import { appNow } from "@/lib/clock";
 import type { Db } from "@/lib/db";
 import { sourceLine } from "@/cycle/numbers";
 import { campaignLines, SEE_EVIDENCE, type CampaignLine, type Viewer } from "@/ui/campaign-decisions";
+import { FILTERS, META_PURCHASES, POS_GROUP, REVIEW_UNMATCHED, posCampaigns, posUnmatched } from "@/ui/pos-data";
+import { PosCampaignCells } from "@/ui/pos-blocks";
+import { UnmatchedDrawer } from "@/ui/unmatched-drawer";
+import type { PosFigures, UnmatchedFilter } from "@/attribution/report";
 
 const EXTRA = {
   budget: "Daily budget",
@@ -31,7 +35,7 @@ const LAUNCH_STATUS: Record<string, string> = {
   activating: "turning on", failed: "failed", blocked: "blocked",
 };
 
-type SP = { msg?: string; error?: string; q?: string; status?: string; col?: string | string[]; days?: string; acct?: string; sort?: string; dir?: string };
+type SP = { msg?: string; error?: string; q?: string; status?: string; col?: string | string[]; days?: string; acct?: string; sort?: string; dir?: string; unmatched?: string; uf?: string };
 
 export default async function Campaigns({ params, searchParams }: { params: Promise<{ brandId: string }>; searchParams: Promise<SP> }) {
   const { brandId } = await params;
@@ -43,8 +47,12 @@ export default async function Campaigns({ params, searchParams }: { params: Prom
   const q = (sp.q ?? "").trim().slice(0, 100);
   const status = (["active", "paused", "issues"] as const).find((s) => s === sp.status) ?? null;
   const cols = new Set((Array.isArray(sp.col) ? sp.col : sp.col ? sp.col.split(",") : []).filter((c): c is Extra => c in EXTRA));
+  // Pancake POS columns and the Review unmatched drawer (sales attribution), for the same accounts and dates
+  const posScope = { accountIds: scope.accountIds, from: scope.w.since, to: scope.w.until };
+  const uf: UnmatchedFilter = FILTERS.find((f) => f === sp.uf) ?? "all";
 
-  const { rows, launches, refresh, from, lines, source } = await brandRead(brandId, async (tx) => ({
+  const { rows, launches, refresh, from, lines, source, pos, unmatched } = await brandRead(brandId, async (tx) => ({
+    ...(await posReads(tx, brandId, posScope, sp.unmatched === "1" ? uf : null)),
     from: await historyFrom(tx, brandId, scope.accountIds),
     // each campaign's last increase and its stored result (read only), and where the figures come from
     ...(await increaseLines(tx, brandId, scope.accountIds, { role: ctx.role, userId: user.id })),
@@ -68,7 +76,7 @@ export default async function Campaigns({ params, searchParams }: { params: Prom
   const base = `/b/${brandId}/campaigns`;
   const keep = (patch: Record<string, string | null>) => {
     const u = new URLSearchParams();
-    const cur: Record<string, string | null> = { q: q || null, status, col: cols.size ? [...cols].join(",") : null, days: sp.days ?? null, acct: sp.acct ?? null, sort: sp.sort ? sortKey : null, dir: sp.sort ? sortDir : null, ...patch };
+    const cur: Record<string, string | null> = { q: q || null, status, col: cols.size ? [...cols].join(",") : null, days: sp.days ?? null, acct: sp.acct ?? null, sort: sp.sort ? sortKey : null, dir: sp.sort ? sortDir : null, unmatched: null, uf: null, ...patch };
     for (const [k, v] of Object.entries(cur)) if (v) u.set(k, v);
     const s = u.toString();
     return s ? `?${s}` : "";
@@ -84,6 +92,12 @@ export default async function Campaigns({ params, searchParams }: { params: Prom
             {scope.rangeLabel} · {scope.tz ?? "UTC"} · stored data, Meta-attributed. Imported campaigns stay monitor-only until an owner opts them in.
           </p>
           <p className="mt-1 text-[13px] text-ink-soft">{source}</p>
+          {pos.on ? (
+            <p className="mt-1 flex flex-wrap items-center gap-x-3 text-[13px] text-ink-soft">
+              <span>{POS_GROUP}: orders from Pancake POS matched to each campaign&rsquo;s ads, beside Meta&rsquo;s own purchases.{pos.error ? ` ${pos.error}.` : ""}</span>
+              <Link href={`${base}${keep({ unmatched: "1" })}`} scroll={false} className="inline-flex min-h-11 items-center text-[14px] text-steel underline-offset-2 hover:underline">{REVIEW_UNMATCHED}</Link>
+            </p>
+          ) : null}
           <HistoryNote from={from} since={scope.w.since} />
         </div>
         <div className="flex flex-wrap items-center gap-3">
@@ -165,26 +179,39 @@ export default async function Campaigns({ params, searchParams }: { params: Prom
         <p className="rounded-[10px] border border-dashed border-rule px-5 py-8 text-center text-[15px] text-ink-soft">No campaign matches these filters. <Link className="text-steel underline" href={`${base}${keep({ q: null, status: null })}`}>Clear filters</Link></p>
       ) : (
         <div className="rounded-[10px] border border-rule bg-card">
-          <div className="hidden gap-4 border-b border-rule px-5 py-2.5 text-[14px] text-ink-soft md:grid" style={{ gridTemplateColumns: gridCols(cols) }}>
+          <div className={`hidden gap-x-4 border-b border-rule px-5 py-2.5 text-[14px] text-ink-soft md:grid ${pos.on ? "[&>*]:[grid-row:2]" : ""}`} style={{ gridTemplateColumns: gridCols(cols, pos.on) }}>
+            {pos.on ? <span className="border-b border-rule pb-1 text-center text-[13px] font-medium text-ink" style={{ gridRow: 1, gridColumn: `${6 + cols.size} / span 4` }}>{POS_GROUP}</span> : null}
             <span>Campaign</span>
             <SortHeader label="Status" k="status" active={sortKey} dir={sortDir} href={(k, d) => `${base}${keep({ sort: k, dir: d })}`} />
             <SortHeader label="Spend" k="spend" active={sortKey} dir={sortDir} href={(k, d) => `${base}${keep({ sort: k, dir: d })}`} right />
-            <SortHeader label="Results" k="results" active={sortKey} dir={sortDir} href={(k, d) => `${base}${keep({ sort: k, dir: d })}`} right />
+            <SortHeader label={pos.on ? META_PURCHASES : "Results"} k="results" active={sortKey} dir={sortDir} href={(k, d) => `${base}${keep({ sort: k, dir: d })}`} right />
             <SortHeader label="Cost per result" k="cpr" active={sortKey} dir={sortDir} href={(k, d) => `${base}${keep({ sort: k, dir: d })}`} right />
             {[...cols].map((c) => <span key={c} className="text-right">{EXTRA[c]}</span>)}
+            {pos.on ? ["Placed", "Kept", "Collected CPP", "Collected ROAS"].map((h) => <span key={h} className="text-right">{h}</span>) : null}
             <span className="text-right">Review</span>
           </div>
           <ul>
             {shown.map((c) => (
               <Row key={c.meta_id} c={c} preset={preset} cols={cols} href={`${base}/${encodeURIComponent(c.meta_id)}${listQs}`} reviewHref={`${base}/${encodeURIComponent(c.meta_id)}${listQs}#review`}
-                line={lines.get(c.meta_id) ?? null} listQs={listQs} />
+                line={lines.get(c.meta_id) ?? null} listQs={listQs} pos={pos.on ? { figures: pos.columns?.get(c.meta_id) ?? null, error: pos.error } : null} />
             ))}
           </ul>
         </div>
       )}
       <p className="mt-3 text-[13px] text-ink-soft">Results follow each campaign&rsquo;s own objective. Campaigns with different goals are never added together.</p>
+      {unmatched ? (
+        <UnmatchedDrawer data={unmatched} window={{ from: posScope.from, to: posScope.to }} filter={uf} closeHref={`${base}${listQs}`} brandId={brandId} canCorrect={ctx.role === "owner"}
+          filterHref={(f) => `${base}${keep({ unmatched: "1", uf: f === "all" ? null : f })}`} returnTo={`${base}${keep({ unmatched: "1", uf: uf === "all" ? null : uf })}`} />
+      ) : null}
     </>
   );
+}
+
+/** The POS columns of the list and, when asked for, the Review unmatched drawer: nothing at all while the brand's switch is off. */
+async function posReads(tx: Db, brandId: string, scope: { accountIds: string[]; from: string; to: string }, uf: UnmatchedFilter | null) {
+  const now = await appNow(tx);
+  const pos = await posCampaigns(tx, brandId, scope, now);
+  return { pos, unmatched: pos.on && uf ? await posUnmatched(tx, brandId, scope, uf, now) : null };
 }
 
 async function increaseLines(tx: Db, brandId: string, accountIds: string[], viewer: Viewer) {
@@ -192,11 +219,11 @@ async function increaseLines(tx: Db, brandId: string, accountIds: string[], view
   return { lines: await campaignLines(tx, brandId, accountIds, now, { viewer }), source: await sourceLine(tx, brandId, accountIds, now) };
 }
 
-function gridCols(cols: Set<string>) {
-  return `minmax(0,2.4fr) minmax(7rem,0.9fr) repeat(${3 + cols.size}, minmax(6.5rem,1fr)) 6.5rem`;
+function gridCols(cols: Set<string>, pos = false) {
+  return `minmax(0,2.4fr) minmax(7rem,0.9fr) repeat(${3 + cols.size + (pos ? 4 : 0)}, minmax(6.5rem,1fr)) 6.5rem`;
 }
 
-function Row({ c, preset, cols, href, reviewHref, line, listQs }: { c: CampaignRow; preset: Preset; cols: Set<Extra>; href: string; reviewHref: string; line: CampaignLine | null; listQs: string }) {
+function Row({ c, preset, cols, href, reviewHref, line, listQs, pos }: { c: CampaignRow; preset: Preset; cols: Set<Extra>; href: string; reviewHref: string; line: CampaignLine | null; listQs: string; pos: { figures: PosFigures | null; error: string | null } | null }) {
   const st = statusOf(c);
   const r = resultOf(c, preset);
   const cpr = r.count !== null && r.count > 0n && c.spend ? c.spend / r.count : null;
@@ -209,16 +236,17 @@ function Row({ c, preset, cols, href, reviewHref, line, listQs }: { c: CampaignR
     roas: c.objective === "OUTCOME_SALES" && c.days && c.spend ? (c.revenue === null ? "No revenue" : `${(Number(c.revenue) / Number(c.spend)).toFixed(2)}×`) : "—",
   };
   return (
-    <li className="grid grid-cols-1 gap-x-4 gap-y-1 border-t border-rule px-5 py-3 first:border-t-0 md:items-center md:[grid-template-columns:var(--cols)]" style={{ ["--cols" as string]: gridCols(cols) }}>
+    <li className="grid grid-cols-1 gap-x-4 gap-y-1 border-t border-rule px-5 py-3 first:border-t-0 md:items-center md:[grid-template-columns:var(--cols)]" style={{ ["--cols" as string]: gridCols(cols, pos !== null) }}>
       <div className="min-w-0">
         <ListLink href={href} className="line-clamp-2 text-[15px] font-medium hover:text-steel hover:underline">{c.name}</ListLink>
         <p className="mt-0.5 text-[12px] text-ink-soft">{c.management === "managed" ? "Managed" : "Monitor-only"}{c.objective ? ` · ${c.objective.replace(/^OUTCOME_/, "").toLowerCase()}` : ""}</p>
       </div>
       <p className="text-[14px]"><span className="sr-only">Status </span><Tag tone={st.key === "active" ? "ok" : st.key === "issues" ? "stop" : "neutral"}>{st.label}</Tag></p>
       <Cell label="Spend">{c.days ? money(c.spend ?? 0n, c.currency) : <span className="text-ink-soft">No data</span>}</Cell>
-      <Cell label="Results">{r.count === null ? <span className="text-ink-soft">{c.days ? "Not comparable" : "No data"}</span> : <>{num(r.count)} <span className="text-ink-soft">{r.unit}</span></>}</Cell>
+      <Cell label={pos ? META_PURCHASES : "Results"}>{r.count === null ? <span className="text-ink-soft">{c.days ? "Not comparable" : "No data"}</span> : <>{num(r.count)} <span className="text-ink-soft">{r.unit}</span></>}</Cell>
       <Cell label="Cost per result">{cpr === null ? <span className="text-ink-soft">—</span> : money(cpr, c.currency)}</Cell>
       {[...cols].map((k) => <Cell key={k} label={EXTRA[k]}>{extra[k]}</Cell>)}
+      {pos ? <PosCampaignCells f={pos.figures} error={pos.error} /> : null}
       <div className="text-[14px] md:text-right">
         {c.reviews ? <Link href={reviewHref} className="inline-flex min-h-11 items-center rounded-[10px] border border-steel/60 px-3 font-medium hover:bg-steel/15">{c.reviews} to review</Link> : <span className="text-ink-soft"><span className="md:hidden">Review: </span>—</span>}
       </div>

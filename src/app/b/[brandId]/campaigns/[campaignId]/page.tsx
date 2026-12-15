@@ -17,6 +17,8 @@ import { AudienceTests } from "@/ui/audience-tests";
 import { appNow } from "@/lib/clock";
 import { sourceLine } from "@/cycle/numbers";
 import { campaignEvidence, campaignLines, EVIDENCE_HEADING, NO_EVIDENCE } from "@/ui/campaign-decisions";
+import { posCampaignPage } from "@/ui/pos-data";
+import { PosAdTable } from "@/ui/pos-blocks";
 
 interface Child {
   meta_id: string;
@@ -98,10 +100,12 @@ export default async function CampaignDetail({ params, searchParams }: { params:
       line: (await campaignLines(tx, brandId, [c.ad_account_meta_id], now, { viewer: { role: ctx.role, userId: user.id }, campaignMetaId: campaignId })).get(campaignId) ?? null,
       source: await sourceLine(tx, brandId, [c.ad_account_meta_id], now),
     };
-    return { c, children, queue, experiments, history, tests, attribution, attrChoices, learnings, evidence };
+    // Pancake POS (sales attribution): this campaign's ads with the orders matched to them, read only (also for campaigns made in Ads Manager)
+    const pos = await posCampaignPage(tx, brandId, { accountIds: [c.ad_account_meta_id], from: scope.w.since, to: scope.w.until, campaignId }, now);
+    return { c, children, queue, experiments, history, tests, attribution, attrChoices, learnings, evidence, pos };
   });
   if (!data) notFound();
-  const { c, children, queue, experiments, history, tests, attribution, attrChoices, learnings, evidence } = data;
+  const { c, children, queue, experiments, history, tests, attribution, attrChoices, learnings, evidence, pos } = data;
   const thumbs = new Map(await Promise.all(children.filter((x) => x.thumbnail_key).map(async (x) => [x.meta_id, await signedReadUrl(x.thumbnail_key!, 900)] as const)));
 
   const acct = ctx.accounts.find((a) => a.metaId === c.ad_account_meta_id);
@@ -213,6 +217,8 @@ export default async function CampaignDetail({ params, searchParams }: { params:
           </form>
         ) : null}
       </div>
+
+      {pos.on ? <PosAdTable report={pos.report} shadow={pos.shadow} error={pos.error} currency={c.currency} /> : null}
 
       <section id="review" aria-labelledby="c-review" className="mb-7 scroll-mt-24">
         <h2 id="c-review" className="mb-1 text-[19px] font-semibold">Needs review {queue.length ? <span className="text-[15px] font-normal text-ink-soft">{queue.length}</span> : null}</h2>

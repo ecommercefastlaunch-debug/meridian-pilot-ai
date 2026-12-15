@@ -20,6 +20,10 @@ import { RefreshControl } from "@/ui/refresh-control";
 import { appNow } from "@/lib/clock";
 import { homeBlocks } from "@/ui/home-data";
 import { HomeBlocks } from "@/ui/home-blocks";
+import { FILTERS, posHome, posUnmatched } from "@/ui/pos-data";
+import { PosHomeBlock } from "@/ui/pos-blocks";
+import { UnmatchedDrawer } from "@/ui/unmatched-drawer";
+import type { UnmatchedFilter } from "@/attribution/report";
 
 interface TopCampaign {
   meta_id: string;
@@ -34,7 +38,7 @@ interface TopCampaign {
 
 const OBJECTIVE_FOR_GOAL = { sales: "OUTCOME_SALES", leads: "OUTCOME_LEADS" } as const;
 
-export default async function Home({ params, searchParams }: { params: Promise<{ brandId: string }>; searchParams: Promise<{ msg?: string; error?: string; days?: string; acct?: string; review?: string; top?: string; tdir?: string }> }) {
+export default async function Home({ params, searchParams }: { params: Promise<{ brandId: string }>; searchParams: Promise<{ msg?: string; error?: string; days?: string; acct?: string; review?: string; top?: string; tdir?: string; unmatched?: string; uf?: string }> }) {
   const { brandId } = await params;
   const sp = await searchParams;
   const user = await requireUser();
@@ -50,6 +54,9 @@ export default async function Home({ params, searchParams }: { params: Promise<{
   // "Top campaigns" can be ranked by any of its columns; default is spend, highest first
   const topKey: SortKey = SORT_KEYS.find((k) => k === sp.top) ?? "spend";
   const topDir: SortDir = sp.tdir === "asc" || sp.tdir === "desc" ? sp.tdir : FIRST_DIR[topKey];
+  // Review unmatched (sales attribution): a drawer over Home for the same accounts and dates
+  const posWindow = { from: scope.w.since, to: scope.w.until };
+  const uf: UnmatchedFilter = FILTERS.find((f) => f === sp.uf) ?? "all";
   const data = await brandRead(brandId, async (tx) => {
     const tracking = await tx<{ signal: string; status: string }[]>`select signal, status from tracking_health where brand_id = ${brandId}`;
     const opts = { level: "account", objectIds: scope.accountIds, primaryEvent: event };
@@ -69,8 +76,12 @@ export default async function Home({ params, searchParams }: { params: Promise<{
     const refresh = await refreshState(tx, scope.accountIds);
     const from = await historyFrom(tx, brandId, scope.accountIds);
     // the answer first (D18): the owner-numbers reader's figures for the same accounts and dates as the rest of the page
-    const home = await homeBlocks(tx, brandId, scope.accountIds, await appNow(tx), { from: scope.w.since, to: scope.w.until });
-    return { tracking, cur, prior, queue, queued, refresh, from, home, top: sortTop([...top].sort(bySpend), topKey, topDir, goal).slice(0, 5) };
+    const now = await appNow(tx);
+    const home = await homeBlocks(tx, brandId, scope.accountIds, now, { from: scope.w.since, to: scope.w.until });
+    // collected sales from Pancake POS (only when the brand's switch is on; a failed read is contained)
+    const pos = await posHome(tx, brandId, scope.accountIds, posWindow, now);
+    const unmatched = pos.on && sp.unmatched === "1" ? await posUnmatched(tx, brandId, { accountIds: scope.accountIds, ...posWindow }, uf, now) : null;
+    return { tracking, cur, prior, queue, queued, refresh, from, home, pos, unmatched, top: sortTop([...top].sort(bySpend), topKey, topDir, goal).slice(0, 5) };
   });
 
   const synced = inScope.length > 0 && inScope.every((a) => a.lastSync && a.connection === "active");
@@ -125,7 +136,8 @@ export default async function Home({ params, searchParams }: { params: Promise<{
       </header>
       <FlashMessages msg={sp.msg} error={sp.error} />
 
-      <HomeBlocks blocks={data.home.blocks} verified={data.home.verified} verifiedError={data.home.verifiedError} button={data.home.button} brandId={brandId} owner={ctx.role === "owner"} />
+      <HomeBlocks blocks={data.home.blocks} verified={data.home.verified} verifiedError={data.home.verifiedError} verifiedNote={data.home.verifiedNote} button={data.home.button} brandId={brandId} owner={ctx.role === "owner"}
+        pos={<PosHomeBlock home={data.pos} window={posWindow} reviewHref={`${base}${qs({ unmatched: "1" })}`} />} />
 
       <section aria-label="Headline numbers" className="space-y-3">
         {rows.length === 0 ? (
@@ -243,8 +255,12 @@ export default async function Home({ params, searchParams }: { params: Promise<{
       ) : null}
 
       {open ? <ReviewPanel item={open} ctx={ctx} brandId={brandId} userId={user.id} closeHref={closeHref} /> : null}
+      {data.unmatched && !open ? (
+        <UnmatchedDrawer data={data.unmatched} window={posWindow} filter={uf} closeHref={closeHref} brandId={brandId} canCorrect={ctx.role === "owner"}
+          filterHref={(f) => `${base}${qs({ unmatched: "1", uf: f === "all" ? undefined : f })}`} returnTo={`${base}${qs({ unmatched: "1", uf: uf === "all" ? undefined : uf })}`} />
+      ) : null}
       {sp.review && !open ? <p role="status" className="mt-4 text-[14px] text-ink-soft">That item is no longer open. It may have been decided already.</p> : null}
-      <FocusReturn open={!!open} />
+      <FocusReturn open={!!open || !!data.unmatched} />
     </>
   );
 }

@@ -5,14 +5,19 @@ import { money, num } from "@/ui/format";
 import { creativeReport, type CreativeRow } from "@/domain/creative";
 import { signedReadUrl } from "@/media/storage";
 import { appNow } from "@/lib/clock";
+import { readScope } from "@/ui/scope";
+import { posCreatives } from "@/ui/pos-data";
+import { PosCreativeTable } from "@/ui/pos-blocks";
 
 const rate = (n: number | null, d: number) => (n === null ? "Unavailable" : d === 0 ? "No impressions" : `${((n / d) * 100).toFixed(1)}% (${num(n)} of ${num(d)})`);
 
-export default async function Creative({ params, searchParams }: { params: Promise<{ brandId: string }>; searchParams: Promise<{ days?: string }> }) {
+export default async function Creative({ params, searchParams }: { params: Promise<{ brandId: string }>; searchParams: Promise<{ days?: string; acct?: string }> }) {
   const { brandId } = await params;
   const sp = await searchParams;
   const user = await requireUser();
-  await loadBrand(user, brandId);
+  const ctx = await loadBrand(user, brandId);
+  // the Pancake POS columns follow the accounts and dates chosen in the top bar, as the library does
+  const scope = await readScope(brandId, ctx.accounts, sp);
   const days = Math.min(90, Math.max(3, Number(sp.days ?? 14) || 14));
   const data = await brandRead(brandId, async (tx) => {
     const now = await appNow(tx);
@@ -21,7 +26,8 @@ export default async function Creative({ params, searchParams }: { params: Promi
     const report = await creativeReport(tx, brandId, since, until);
     const segs = await tx<{ id: string; transcript: { segments?: Array<{ start_ms: number; text: string }> } | null }[]>`select id, transcript from videos where id = any(${report.rows.map((r) => r.video_id)})`;
     const [brief] = await tx<{ title: string; opening_line: string; variable_to_change: string; body: string }[]>`select title, opening_line, variable_to_change, body from creative_briefs where brand_id = ${brandId} order by created_at desc limit 1`;
-    return { ...report, since, until, segs, brief };
+    const pos = await posCreatives(tx, brandId, { accountIds: scope.accountIds, from: scope.w.since, to: scope.w.until }, now);
+    return { ...report, since, until, segs, brief, pos };
   });
   const thumbs = new Map(await Promise.all(data.rows.filter((r) => r.thumbnail_key).map(async (r) => [r.ad_meta_id, await signedReadUrl(r.thumbnail_key!, 900)] as const)));
   const groups = new Map<string, CreativeRow[]>();
@@ -30,6 +36,10 @@ export default async function Creative({ params, searchParams }: { params: Promi
   return (
     <>
       <PageHead title="Creative performance" intro={`How each video's first three seconds performed, ${data.since} to ${data.until}. Rates show their denominator. Paid enrollments come from your CRM, never from Claude, and are left blank when payment tracking is not healthy.`} />
+      {data.pos.on ? (
+        <PosCreativeTable rows={data.pos.rows} names={data.pos.names} error={data.pos.error} rangeLabel={scope.rangeLabel}
+          detailHref={(id) => `/b/${brandId}/creatives?${new URLSearchParams({ open: id, ...(sp.days ? { days: sp.days } : {}), ...(sp.acct ? { acct: sp.acct } : {}) }).toString()}`} />
+      ) : null}
       {data.paidTracking !== "healthy" ? <Notice tone="warn" title={`Payment tracking is ${data.paidTracking.replace("_", " ")}`}>Paid enrollments per ad are unknown for this period, so “few paid enrollments” cannot be judged yet.</Notice> : null}
       {data.rows.length === 0 ? <Empty title="No launched ads yet">Ads appear here once a scheduled test has been created in Meta and Insights have synced.</Empty> : [...groups.entries()].map(([g, rows]) => (
         <Panel key={g} title={`Footage: ${rows[0].filename}`} className="mb-4">

@@ -37,8 +37,10 @@ function Estimate({ n, setupHref }: { n: OwnerNumbers; setupHref: string }) {
  * and ROAS, then (owner only, as no other part of Home shows them) the estimate, the last change and the room left, and the source
  * line; under all blocks, verified net profit once per currency, titled for what it covers (owner only), and the page's ONE
  * primary button. A block that could not be read says so. Every figure is the reader's; this component only formats.
+ * `pos` (sales attribution) sits under the account blocks; with Pancake POS the source for sales and profit, `verifiedNote`
+ * replaces the verified line.
  */
-export function HomeBlocks({ blocks, verified, verifiedError = null, button, brandId, owner }: { blocks: HomeBlock[]; verified: HomeVerified[]; verifiedError?: string | null; button: { label: string; href: string }; brandId: string; owner: boolean }) {
+export function HomeBlocks({ blocks, verified, verifiedError = null, verifiedNote = null, pos = null, button, brandId, owner }: { blocks: HomeBlock[]; verified: HomeVerified[]; verifiedError?: string | null; verifiedNote?: string | null; pos?: React.ReactNode; button: { label: string; href: string }; brandId: string; owner: boolean }) {
   if (blocks.length === 0) return null;
   const setupHref = `/b/${brandId}/autopilot#setup`;
   const many = new Set(verified.map((v) => v.row.currency)).size > 1;
@@ -82,7 +84,10 @@ export function HomeBlocks({ blocks, verified, verifiedError = null, button, bra
           </article>
         );
       })}
-      {owner && verified.length ? (
+      {pos}
+      {owner && verifiedNote ? (
+        <p className="rounded-[10px] border border-rule bg-card px-4 py-3 text-[14px]">{verifiedNote}</p>
+      ) : owner && verified.length ? (
         <dl className="space-y-2 rounded-[10px] border border-rule bg-card px-4 py-3 text-[14px]">
           {verified.map(({ row: v, title }) => (
             <Line key={v.currency} label={many && !title.includes(`all ${v.currency}`) ? `${title} (${v.currency})` : title}>
