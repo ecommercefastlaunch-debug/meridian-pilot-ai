@@ -2,7 +2,7 @@ import Link from "next/link";
 import { Tag } from "@/ui/components";
 import type { CreativeRow, PosFigures } from "@/attribution/report";
 import {
-  adCells, campaignCells, campaignNotes, COUNTS_DIFFER, creativeLines, homeLines, POS_GROUP, POS_TITLE, REVIEW_UNMATCHED, shopCountLine,
+  adCells, campaignCells, campaignNotes, CONNECT_SHOP, COUNTS_DIFFER, creativeLines, homeLines, POS_GROUP, POS_TITLE, REVIEW_UNMATCHED, shopCountLine,
   type AdReport, type posHome,
 } from "@/ui/pos-data";
 
@@ -28,9 +28,13 @@ function Figure({ label, value }: { label: string; value: string }) {
 /**
  * Home's block (§12.2), one per currency, under the account blocks. With the CRM import still the source for sales and
  * profit it is marked "from Pancake POS" and the verified line stands; `reviewHref` opens the Review unmatched drawer.
+ * Contribution is a profit figure: owners only, as every profit figure on Home (ruling T15-R3); collected sales, the ratios,
+ * counts and coverage are for every role. Switched on without any Pancake connection: at most one plain line for the owner,
+ * nothing else (T15-R2).
  */
-export function PosHomeBlock({ home, window, reviewHref }: { home: PosHome; window: { from: string; to: string }; reviewHref: string }) {
-  if (!home.on) return null;
+export function PosHomeBlock({ home, window, reviewHref, owner }: { home: PosHome; window: { from: string; to: string }; reviewHref: string; owner: boolean }) {
+  // the line points to the owner's own step (Connections), so only an owner sees it
+  if (!home.on) return home.noShop && owner ? <p className="rounded-[10px] border border-rule bg-card px-4 py-3 text-[14px] text-ink-soft">{CONNECT_SHOP}</p> : null;
   const mark = home.authority === "crm" ? <Tag tone="neutral">from Pancake POS</Tag> : null;
   if (home.error || !home.summaries) {
     return (
@@ -69,7 +73,7 @@ export function PosHomeBlock({ home, window, reviewHref }: { home: PosHome; wind
             </dl>
             <div className="space-y-2 border-t border-rule px-4 py-3 text-[14px]">
               <dl className="space-y-2">
-                <Line label="Contribution">{l.contribution}</Line>
+                {owner ? <Line label="Contribution">{l.contribution}</Line> : null}
                 <Line label="Pending COD">{l.pendingCod}</Line>
               </dl>
               <p className="break-words">{l.stages}</p>
@@ -156,8 +160,8 @@ export function PosAdTable({ report, shadow, error, currency }: { report: AdRepo
             </ul>
           )}
           <div className="mt-2 space-y-1 text-[14px]">
-            {campaignNotes(report, currency).map((n) => <p key={n} className="break-words text-ink-soft">{n}</p>)}
-            {shadow.map((s) => <p key={s} className="break-words">{s}</p>)}
+            {campaignNotes(report, currency).map((n, i) => <p key={`note-${i}`} className="break-words text-ink-soft">{n}</p>)}
+            {shadow.map((s, i) => <p key={`shadow-${i}`} className="break-words">{s}</p>)}
           </div>
         </>
       )}
@@ -165,19 +169,22 @@ export function PosAdTable({ report, shadow, error, currency }: { report: AdRepo
   );
 }
 
-/** A creative's POS lines in its detail (§12.4): the head line, one line per ad with its audience, and the two counts. */
-export function PosCreativeDetail({ row, name, error, rangeLabel }: { row: CreativeRow | null; name: string; error: string | null; rangeLabel: string }) {
+/**
+ * A creative's POS lines in its detail (§12.4), once per currency the creative ran in: the head line, one line per ad with
+ * its audience, and the two counts.
+ */
+export function PosCreativeDetail({ rows, name, error, rangeLabel }: { rows: CreativeRow[]; name: string; error: string | null; rangeLabel: string }) {
   return (
     <section aria-labelledby="lib-pos">
       <h3 id="lib-pos" className="mb-1.5 text-[13px] font-semibold text-ink-soft">{POS_GROUP} ({rangeLabel})</h3>
-      {error ? <p className="text-ink-soft">{error}</p> : !row ? <p className="text-ink-soft">No spend and no orders matched to this creative on these dates.</p> : (() => {
+      {error ? <p className="text-ink-soft">{error}</p> : rows.length === 0 ? <p className="text-ink-soft">No spend and no orders matched to this creative on these dates.</p> : rows.map((row) => {
         const l = creativeLines(row, name);
         return (
-          <div className="space-y-2">
+          <div key={row.currency} className="space-y-2 [&+&]:mt-3">
             <p className="break-words font-medium">{l.head}</p>
             <ul className="divide-y divide-rule rounded-[10px] border border-rule">
               {l.ads.map((a) => (
-                <li key={a.name} className="flex flex-wrap gap-x-3 gap-y-0.5 px-3 py-2">
+                <li key={a.id} className="flex flex-wrap gap-x-3 gap-y-0.5 px-3 py-2">
                   <span className="font-medium">{a.audience}</span>
                   <span className="min-w-0 break-words">{a.name}</span>
                   <span>Kept {a.kept}</span>
@@ -188,7 +195,7 @@ export function PosCreativeDetail({ row, name, error, rangeLabel }: { row: Creat
             <p className="break-words text-[13px] text-ink-soft">{l.foot}</p>
           </div>
         );
-      })()}
+      })}
     </section>
   );
 }

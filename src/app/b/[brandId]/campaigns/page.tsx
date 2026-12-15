@@ -16,7 +16,7 @@ import { appNow } from "@/lib/clock";
 import type { Db } from "@/lib/db";
 import { sourceLine } from "@/cycle/numbers";
 import { campaignLines, SEE_EVIDENCE, type CampaignLine, type Viewer } from "@/ui/campaign-decisions";
-import { FILTERS, META_PURCHASES, POS_GROUP, REVIEW_UNMATCHED, posCampaigns, posUnmatched } from "@/ui/pos-data";
+import { FILTERS, POS_GROUP, REVIEW_UNMATCHED, posCampaigns, posUnmatched, resultHeader, resultLabel } from "@/ui/pos-data";
 import { PosCampaignCells } from "@/ui/pos-blocks";
 import { UnmatchedDrawer } from "@/ui/unmatched-drawer";
 import type { PosFigures, UnmatchedFilter } from "@/attribution/report";
@@ -184,7 +184,7 @@ export default async function Campaigns({ params, searchParams }: { params: Prom
             <span>Campaign</span>
             <SortHeader label="Status" k="status" active={sortKey} dir={sortDir} href={(k, d) => `${base}${keep({ sort: k, dir: d })}`} />
             <SortHeader label="Spend" k="spend" active={sortKey} dir={sortDir} href={(k, d) => `${base}${keep({ sort: k, dir: d })}`} right />
-            <SortHeader label={pos.on ? META_PURCHASES : "Results"} k="results" active={sortKey} dir={sortDir} href={(k, d) => `${base}${keep({ sort: k, dir: d })}`} right />
+            <SortHeader label={resultHeader(shown, preset, pos.on)} k="results" active={sortKey} dir={sortDir} href={(k, d) => `${base}${keep({ sort: k, dir: d })}`} right />
             <SortHeader label="Cost per result" k="cpr" active={sortKey} dir={sortDir} href={(k, d) => `${base}${keep({ sort: k, dir: d })}`} right />
             {[...cols].map((c) => <span key={c} className="text-right">{EXTRA[c]}</span>)}
             {pos.on ? ["Placed", "Kept", "Collected CPP", "Collected ROAS"].map((h) => <span key={h} className="text-right">{h}</span>) : null}
@@ -243,7 +243,7 @@ function Row({ c, preset, cols, href, reviewHref, line, listQs, pos }: { c: Camp
       </div>
       <p className="text-[14px]"><span className="sr-only">Status </span><Tag tone={st.key === "active" ? "ok" : st.key === "issues" ? "stop" : "neutral"}>{st.label}</Tag></p>
       <Cell label="Spend">{c.days ? money(c.spend ?? 0n, c.currency) : <span className="text-ink-soft">No data</span>}</Cell>
-      <Cell label={pos ? META_PURCHASES : "Results"}>{r.count === null ? <span className="text-ink-soft">{c.days ? "Not comparable" : "No data"}</span> : <>{num(r.count)} <span className="text-ink-soft">{r.unit}</span></>}</Cell>
+      <Cell label={resultLabel(c, preset, pos !== null)}>{r.count === null ? <span className="text-ink-soft">{c.days ? "Not comparable" : "No data"}</span> : <>{num(r.count)} <span className="text-ink-soft">{r.unit}</span></>}</Cell>
       <Cell label="Cost per result">{cpr === null ? <span className="text-ink-soft">—</span> : money(cpr, c.currency)}</Cell>
       {[...cols].map((k) => <Cell key={k} label={EXTRA[k]}>{extra[k]}</Cell>)}
       {pos ? <PosCampaignCells f={pos.figures} error={pos.error} /> : null}

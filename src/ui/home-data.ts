@@ -7,7 +7,7 @@ import { dateRange, LAST_CHANGE_YOU, ownerNumbers, VERIFIED_LABEL, verifiedProfi
 import { savepoint } from "@/cycle/records";
 import { log } from "@/lib/log";
 import { outcomeEvent } from "@/ui/kpis";
-import { attributionSettings } from "@/attribution/settings";
+import { attributionInstalled, attributionSettings } from "@/attribution/settings";
 import type { Preset } from "@/domain/measurement";
 
 /**
@@ -83,17 +83,33 @@ export interface HomeVerified { row: VerifiedProfit; title: string }
 export const POS_SOURCE_SENTENCE = "Order records now come from Pancake POS";
 
 /**
- * Whether Pancake POS is the brand's source for sales and profit: its switch is on and the owner chose Pancake (R8). Read in a
- * savepoint; any failure, or a database without migration 0019, reads as "no" (today's Home).
+ * The brand's sales attribution switch as the screens read it (sales attribution, Task 15): `off` when migration 0019 is not
+ * applied, the switch is off or the read fails; `no_shop` when it is on but the brand has no Pancake connection at all (ruling
+ * T15-R2: a disconnected shop that still holds orders counts as one), in which case every screen is as with the switch off;
+ * else `on` with the brand's source for purchases. Read in savepoints: a failure is "off" and only its class is logged.
  */
-async function posIsSource(tx: Db, brandId: string): Promise<boolean> {
+export async function posSwitch(tx: Db, brandId: string): Promise<{ state: "off" } | { state: "no_shop" } | { state: "on"; authority: "crm" | "pos" }> {
   try {
-    const s = await savepoint(tx, (sp) => attributionSettings(sp, brandId));
-    return s.enabled && s.purchaseAuthority === "pos";
+    return await savepoint(tx, async (sp) => {
+      if (!(await attributionInstalled(sp))) return { state: "off" as const };
+      const s = await attributionSettings(sp, brandId);
+      if (!s.enabled) return { state: "off" as const };
+      const [shop] = await sp<{ id: string }[]>`
+        select c.id::text as id from pos_connections c
+        where c.brand_id = ${brandId} and (c.status <> 'disconnected' or exists (select 1 from pos_orders o where o.connection_id = c.id and o.brand_id = c.brand_id))
+        limit 1`;
+      return shop ? { state: "on" as const, authority: s.purchaseAuthority } : { state: "no_shop" as const };
+    });
   } catch (e) {
-    log.warn("home: a block could not be read", { block: "attribution", error: (e as Error)?.constructor?.name ?? "unknown" });
-    return false;
+    log.warn("pos screens: the switch could not be read", { error: (e as Error)?.constructor?.name ?? "unknown" });
+    return { state: "off" };
   }
+}
+
+/** Whether Pancake POS is the brand's source for sales and profit: switched on, with a shop, and the owner chose Pancake (R8). */
+async function posIsSource(tx: Db, brandId: string): Promise<boolean> {
+  const sw = await posSwitch(tx, brandId);
+  return sw.state === "on" && sw.authority === "pos";
 }
 
 /**
@@ -102,7 +118,7 @@ async function posIsSource(tx: Db, brandId: string): Promise<boolean> {
  * figure for that currency, never per account), titled for what it covers; and the ONE button, under all blocks. A block that
  * throws is contained: it says "Could not be read" and the error's class is logged (no data). Throws for an account that is
  * not the brand's (the reader's own check), before any block is built. When Pancake POS is the brand's source for sales and
- * profit (switch on, authority `pos`), `verifiedProfit` is not called: `verified` is empty and `verifiedNote` says so;
+ * profit (switch on, a Pancake connection, authority `pos`), `verifiedProfit` is not called: `verified` is empty and `verifiedNote` says so;
  * otherwise `verifiedNote` is null and everything is as before.
  */
 export async function homeBlocks(tx: Db, brandId: string, accountIds: string[], now: Date, window: Window = lastSevenDays(now)): Promise<{ blocks: HomeBlock[]; verified: HomeVerified[]; verifiedError: string | null; verifiedNote: string | null; button: { label: string; href: string } }> {

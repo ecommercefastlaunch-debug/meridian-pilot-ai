@@ -67,6 +67,8 @@ for (const view of VIEWS) {
     await expect(block.getByRole("definition").filter({ hasText: /^PHP [\d,]+\.\d{2}$/ }).first()).toBeVisible();
     await expect(block.getByRole("definition").filter({ hasText: /^\d+\.\d{2}×$/ })).toHaveCount(1);
     await expect(block.getByRole("definition").filter({ hasText: /^15$/ })).toHaveCount(1);
+    // Contribution is a profit figure: the owner sees it (ruling T15-R3)
+    await expect(block.getByRole("term").filter({ hasText: /^Contribution$/ })).toHaveCount(1);
     await expect(block.getByText(/Collected \(per POS status\) 15/)).toBeVisible();
     await expect(block.getByText(/^Orders synced .+ · Meta synced /)).toBeVisible();
     await expect(block.getByText(/^The shop's own count for these dates: \d+ orders\. The shop's own count takes/)).toBeVisible();
@@ -86,7 +88,13 @@ for (const view of VIEWS) {
     // Campaigns: the POS group beside Meta's own purchases
     await page.goto(p.campaigns);
     await expect(page.getByText("Pancake POS, by order date").locator("visible=true").first()).toBeVisible();
-    await expect(page.getByText("Purchases (Meta-reported)").locator("visible=true").first()).toBeVisible();
+    // ruling T15-R1: "Purchases (Meta-reported)" only where a campaign's result is purchases. This list mixes sales and
+    // registration campaigns, so the shared laptop header stays "Results"; on the phone each sales row carries the label
+    if (view.name === "laptop") await expect(page.getByRole("link", { name: /^Results: sort/ })).toBeVisible();
+    else {
+      await expect(page.getByText("Purchases (Meta-reported)").locator("visible=true").first()).toBeVisible();
+      await expect(page.getByText("Results", { exact: true }).locator("visible=true").first()).toBeVisible();
+    }
     await noSideScroll(page);
 
     // the campaign page: two ad rows at PHP 500.00 and PHP 333.33
@@ -112,7 +120,13 @@ for (const view of VIEWS) {
 test("a viewer sees the figures and no correction control", async ({ page }) => {
   await signIn(page, "viewer");
   await page.goto(`${pages().home}&unmatched=1&uf=conflict`);
-  await expect(page.getByRole("article", { name: /^Collected sales \(Pancake POS\)/ }).getByText("PHP 18,000.00", { exact: true })).toBeVisible();
+  const block = page.getByRole("article", { name: /^Collected sales \(Pancake POS\)/ });
+  await expect(block.getByText("PHP 18,000.00", { exact: true })).toBeVisible();
+  await expect(block.getByText(/^Matched to an ad: \d+ of \d+ orders/)).toBeVisible();
+  // collected sales, ratios and counts for every role; Contribution (a profit figure) for the owner only (ruling T15-R3)
+  await expect(block.getByRole("term").filter({ hasText: /^(Net collected|Collected CPP|Collected ROAS|Kept purchases|Orders placed)$/ })).toHaveCount(5);
+  await expect(block.getByText("Contribution")).toHaveCount(0);
+  await expect(block.getByText(/Needs your costs/)).toHaveCount(0);
   await expect(page.getByRole("dialog").getByRole("heading", { level: 2, name: /^Review unmatched/ })).toBeVisible();
   await expect(page.getByRole("button", { name: /^Use / })).toHaveCount(0);
   await expect(page.getByRole("button", { name: "Leave unmatched" })).toHaveCount(0);

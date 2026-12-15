@@ -3,7 +3,11 @@ import { formatMoney } from "@/lib/money";
 import { log } from "@/lib/log";
 import { savepoint } from "@/cycle/records";
 import { dateRange } from "@/cycle/numbers";
-import { attributionInstalled, attributionSettings } from "@/attribution/settings";
+import { untrustedText } from "@/lib/untrusted";
+import { refOk } from "@/pos/refs";
+import { posSwitch } from "@/ui/home-data";
+import { resultOf, type CampaignRow } from "@/ui/campaign-data";
+import type { Preset } from "@/domain/measurement";
 import {
   adReport, creativePosReport, campaignPosColumns, manilaTimeText, roasText, shopSummary, unmatchedOrders,
   type AdRow, type CreativeRow, type Figure, type PosFigures, type Scope, type ShopSummary, type UnmatchedFilter,
@@ -26,6 +30,8 @@ import type { RouteKey } from "@/pos/route";
 export const POS_UNREADABLE = "Could not be read";
 /** Home's verified line when Pancake POS is the source for sales and profit; defined beside `homeBlocks`, which prints it. */
 export { POS_SOURCE_SENTENCE } from "@/ui/home-data";
+/** Home's one line when the switch is on but the brand has no Pancake connection (ruling T15-R2); nothing else is shown. */
+export const CONNECT_SHOP = "Connect a Pancake shop on Connections to see collected sales.";
 export const POS_TITLE = "Collected sales (Pancake POS)";
 export const POS_GROUP = "Pancake POS, by order date";
 export const META_PURCHASES = "Purchases (Meta-reported)";
@@ -36,17 +42,20 @@ export const COUNTS_DIFFER =
 
 type Authority = "crm" | "pos";
 
-/** The brand's switch: null when 0019 is not applied or the brand is off. Never throws (a failed read is "off"). */
+/**
+ * The brand's switch: null when 0019 is not applied, the brand is off, or it has no Pancake connection at all (T15-R2: the
+ * screens are then exactly as with the switch off). Never throws (a failed read is "off").
+ */
 async function switchOf(tx: Db, brandId: string): Promise<{ authority: Authority } | null> {
-  if (!(await attributionInstalled(tx))) return null;
-  try {
-    const s = await savepoint(tx, (sp) => attributionSettings(sp, brandId));
-    return s.enabled ? { authority: s.purchaseAuthority } : null;
-  } catch (e) {
-    log.warn("pos screens: the switch could not be read", { error: (e as Error)?.constructor?.name ?? "unknown" });
-    return null;
-  }
+  const sw = await posSwitch(tx, brandId);
+  return sw.state === "on" ? { authority: sw.authority } : null;
 }
+
+/** A provider or Meta name as the screens print it: through the one cleaner, else the plain fallback. */
+const nameText = (name: string | null | undefined, fallback: string) => untrustedText(name, 80) || fallback;
+/** An order's number as the drawer prints it: the shop's own number when it is fit to show, else a short Ads Pilot id. */
+export const orderRefText = (o: { orderId: string; displayRef: string | null }) =>
+  o.displayRef && refOk(o.displayRef) ? `#${o.displayRef}` : `order ${o.orderId.slice(0, 8)}`;
 
 /** Runs a read in a savepoint; a failure is contained, its class logged (no data), and the block says "Could not be read". */
 async function contained<T>(tx: Db, block: string, fn: (sp: Db) => Promise<T>): Promise<{ value: T } | { error: string }> {
@@ -73,16 +82,17 @@ export async function posHome(
   accountIds: string[],
   window: { from: string; to: string },
   now: Date,
-): Promise<{ on: boolean; authority: Authority; summaries: ShopSummary[] | null; shopTotals: ShopTotal[] | null; error: string | null }> {
-  const sw = await switchOf(tx, brandId);
-  if (!sw) return { on: false, authority: "crm", summaries: null, shopTotals: null, error: null };
+): Promise<{ on: boolean; noShop: boolean; authority: Authority; summaries: ShopSummary[] | null; shopTotals: ShopTotal[] | null; error: string | null }> {
+  const s = await posSwitch(tx, brandId);
+  if (s.state !== "on") return { on: false, noShop: s.state === "no_shop", authority: "crm", summaries: null, shopTotals: null, error: null };
+  const sw = { authority: s.authority };
   const scope: Scope = { accountIds, from: window.from, to: window.to };
   const r = await contained(tx, "pos_home", async (sp) => ({
     summaries: await shopSummary(sp, brandId, scope, now),
     shopTotals: (await reconciliation(sp, brandId, scope, now)).map((x) => ({ currency: x.currency, count: x.shop.count, withheld: x.withheld && x.shop.count === null ? x.withheld : null })),
   }));
-  if ("error" in r) return { on: true, authority: sw.authority, summaries: null, shopTotals: null, error: r.error };
-  return { on: true, authority: sw.authority, ...r.value, error: null };
+  if ("error" in r) return { on: true, noShop: false, authority: sw.authority, summaries: null, shopTotals: null, error: r.error };
+  return { on: true, noShop: false, authority: sw.authority, ...r.value, error: null };
 }
 
 const unavailable = (why: string | null | undefined) => `Unavailable: ${why ?? "not known"}`;
@@ -125,7 +135,7 @@ export function homeLines(
 ): Record<"title" | "spend" | "net" | "kept" | "placed" | "cpp" | "roas" | "contribution" | "pendingCod" | "stages" | "coverage" | "unmatched" | "feeds", string> {
   const cur = s.currency;
   const why = whyOf(s);
-  const settled = s.settledPct === null ? why ?? "not known" : `${s.settledPct}% settled${s.mature ? "" : ", still collecting"}`;
+  const settled = s.settledPct === null ? why ?? "settled share not known" : `${s.settledPct}% settled${s.mature ? "" : ", still collecting"}`;
   const title = [POS_TITLE, window ? `orders placed ${dateRange(window)}` : null, settled].filter(Boolean).join(" · ");
   const contribution = "value" in s.contribution
     ? formatMoney(s.contribution.value, cur)
@@ -183,6 +193,19 @@ export async function posCampaigns(tx: Db, brandId: string, scope: Scope, now: D
   return "error" in r ? { on: true, columns: null, error: r.error } : { on: true, columns: r.value, error: null };
 }
 
+/**
+ * The label of a campaign's Meta result (ruling T15-R1): "Purchases (Meta-reported)" beside the POS columns only where the
+ * campaign's result IS purchases; any other campaign keeps "Results" (its unit is printed beside the count).
+ */
+export function resultLabel(c: Pick<CampaignRow, "objective" | "purchases" | "leads" | "registrations" | "days">, preset: Preset, posOn: boolean): string {
+  return posOn && resultOf(c, preset).unit === "purchases" ? META_PURCHASES : "Results";
+}
+
+/** The list's header for the result column: "Purchases (Meta-reported)" only when every campaign shown counts purchases. */
+export function resultHeader(rows: Array<Pick<CampaignRow, "objective" | "purchases" | "leads" | "registrations" | "days">>, preset: Preset, posOn: boolean): string {
+  return posOn && rows.length > 0 && rows.every((c) => resultLabel(c, preset, true) === META_PURCHASES) ? META_PURCHASES : "Results";
+}
+
 /** The four POS cells of a campaign row: Placed, Kept, Collected CPP, Collected ROAS. */
 export function campaignCells(f: PosFigures | null): { placed: string; kept: string; cpp: string; roas: string } {
   if (!f) { const none = "Not in the POS report for these dates"; return { placed: none, kept: none, cpp: none, roas: none }; }
@@ -220,11 +243,21 @@ export async function posCampaignPage(tx: Db, brandId: string, scope: Scope, now
     const adsets = [...new Map(report.rows.filter((x) => x.adsetMetaId !== null).map((x) => [x.adsetMetaId!, x.currency])).entries()];
     for (const [adset, currency] of adsets) {
       const line = await shadowVerdict(sp, brandId, adset, scope, await targetCppFor(sp, brandId, adset, currency), now);
-      if (line) shadow.push(line.line);
+      if (line) shadow.push(await cleanAdsetName(sp, brandId, adset, line.line));
     }
     return { report, shadow };
   });
   return "error" in r ? { on: true, report: null, shadow: [], error: r.error } : { on: true, ...r.value, error: null };
+}
+
+/**
+ * The shadow line as the reader gives it, except the ad set's own name (Meta text, which the line quotes) goes through the
+ * one cleaner, as every name on these screens does.
+ */
+async function cleanAdsetName(tx: Db, brandId: string, adsetMetaId: string, line: string): Promise<string> {
+  const [r] = await tx<{ name: string | null }[]>`
+    select name from meta_objects where brand_id = ${brandId} and level = 'adset' and meta_id = ${adsetMetaId} order by last_synced_at desc nulls last limit 1`;
+  return r?.name ? line.split(r.name).join(nameText(r.name, `ad set ${adsetMetaId}`)) : line;
 }
 
 export const AUDIENCE_LABEL: Record<string, string> = {
@@ -233,10 +266,11 @@ export const AUDIENCE_LABEL: Record<string, string> = {
 const audienceText = (kind: string | null) => (kind === null ? "Audience not recorded" : AUDIENCE_LABEL[kind] ?? kind);
 
 /** One ad row of the campaign page or a creative's detail, as printed. */
-export function adCells(r: AdRow): Record<"name" | "audience" | "spend" | "metaPurchases" | "placed" | "kept" | "costPerPlaced" | "cpp" | "net" | "roas" | "settled", string> {
+export function adCells(r: AdRow): Record<"id" | "name" | "audience" | "spend" | "metaPurchases" | "placed" | "kept" | "costPerPlaced" | "cpp" | "net" | "roas" | "settled", string> {
   const why = whyOf(r);
   return {
-    name: r.adName,
+    id: r.adMetaId,
+    name: nameText(r.adName, "Unnamed ad"),
     audience: audienceText(r.audienceKind),
     spend: r.spendMinor === null ? unavailable("no complete Meta spend for these dates") : formatMoney(r.spendMinor, r.currency),
     metaPurchases: r.metaPurchases === null ? unavailable("no complete Meta numbers for these dates") : Number(r.metaPurchases).toLocaleString("en-PH"),
@@ -253,7 +287,7 @@ export function adCells(r: AdRow): Record<"name" | "audience" | "spend" | "metaP
 /** The campaign page's notes under its ad table, each only when present. */
 export function campaignNotes(r: AdReport, currency: string | null): string[] {
   const out: string[] = [];
-  out.push(r.levelOnly === null ? `Orders matched to this campaign but not to one ad: ${unavailable("the orders of these dates are not all synced")}` : `Orders matched to this campaign but not to one ad: ${r.levelOnly}`);
+  out.push(`Orders matched to this campaign but not to one ad: ${r.levelOnly === null ? unavailable(r.levelOnlyWithheld) : r.levelOnly}`);
   if (r.spendNotByAdMinor !== null && r.spendNotByAdMinor !== 0n && currency) out.push(`Spend not broken down by ad: ${formatMoney(r.spendNotByAdMinor, currency)}`);
   if (r.boundaryNote) out.push(r.boundaryNote);
   return out;
@@ -268,7 +302,7 @@ export async function posCreatives(tx: Db, brandId: string, scope: Scope, now: D
     const rows = await creativePosReport(sp, brandId, scope, now);
     const ids = [...new Set(rows.map((x) => x.assetId))];
     const names = new Map((await sp<{ id: string; name: string | null }[]>`select id::text as id, name from library_assets where brand_id = ${brandId} and id = any(${ids}::uuid[])`)
-      .map((x) => [x.id, x.name ?? "Creative"] as const));
+      .map((x) => [x.id, nameText(x.name, "Creative")] as const));
     return { rows, names };
   });
   return "error" in r ? { on: true, rows: null, names: new Map(), error: r.error } : { on: true, ...r.value, error: null };
@@ -278,7 +312,7 @@ export async function posCreatives(tx: Db, brandId: string, scope: Scope, now: D
 export function creativeLines(c: CreativeRow, name: string): { head: string; ads: Array<ReturnType<typeof adCells>>; foot: string } {
   const why = whyOf(c);
   const head = [
-    name, `${c.ads.length} ad${c.ads.length === 1 ? "" : "s"}`, `Spend ${spendText(c)}`, `Placed ${countText(c.placed, why)}`, `Kept ${countText(c.kept, why)}`,
+    nameText(name, "Creative"), `${c.ads.length} ad${c.ads.length === 1 ? "" : "s"}`, `Spend ${spendText(c)}`, `Placed ${countText(c.placed, why)}`, `Kept ${countText(c.kept, why)}`,
     `Collected CPP ${figureText(c.collectedCpp, c.currency)}`, `ROAS ${ratioText(c.collectedRoasX100)}`,
   ].join(" · ");
   const foot = `Matched to this post but not to one ad: ${countText(c.postOnly, why)} · Creative on that date not recorded: ${countText(c.notRecorded, why)}`;
@@ -332,7 +366,7 @@ export async function posUnmatched(
     if (ids.length)
       for (const a of await sp<{ meta_id: string; name: string | null }[]>`
         select distinct on (meta_id) meta_id, name from meta_objects where brand_id = ${brandId} and level = 'ad' and meta_id = any(${ids}::text[])
-        order by meta_id, last_synced_at desc nulls last`) if (a.name) adNames[a.meta_id] = a.name;
+        order by meta_id, last_synced_at desc nulls last`) adNames[a.meta_id] = nameText(a.name, `ad ${a.meta_id}`);
     return { rows, unavailable: why, counts, conflicts, adNames };
   });
   return "error" in r ? { on: true, rows: null, unavailable: null, counts: none, conflicts: [], adNames: {}, error: r.error } : { on: true, ...r.value, error: null };

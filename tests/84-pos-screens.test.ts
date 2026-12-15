@@ -1,5 +1,8 @@
 import { readFileSync } from "node:fs";
 import path from "node:path";
+import { randomUUID } from "node:crypto";
+import { createElement, type ReactNode } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { db, freshDemo, sys } from "./helpers";
 import { enableAttribution, seedPosConnection, without0019 } from "./pos-helpers";
@@ -12,18 +15,47 @@ import { correctMatch, rematchOrder } from "@/attribution/match";
 import { UNKNOWN_AD_LABEL } from "@/attribution/labels";
 import { homeBlocks } from "@/ui/home-data";
 import {
-  POS_SOURCE_SENTENCE, POS_UNREADABLE, COUNTS_DIFFER, adCells, creativeLines, figureText, homeLines, posCampaignPage, posCreatives, posHome, posUnmatched, shopCountLine,
+  POS_SOURCE_SENTENCE, POS_UNREADABLE, COUNTS_DIFFER, CONNECT_SHOP, META_PURCHASES, adCells, campaignCells, campaignNotes, creativeLines, figureText, homeLines, orderRefText,
+  posCampaignPage, posCampaigns, posCreatives, posHome, posUnmatched, resultHeader, resultLabel, shopCountLine,
 } from "@/ui/pos-data";
+import { sha256Hex } from "@/lib/crypto";
+import { loadCampaigns } from "@/ui/campaign-data";
+import type { Preset } from "@/domain/measurement";
+import { PosAdTable, PosCampaignCells, PosCreativeDetail, PosCreativeTable, PosHomeBlock } from "@/ui/pos-blocks";
+import { UnmatchedDrawer } from "@/ui/unmatched-drawer";
+import { correctMatchAction } from "@/app/actions-attribution";
 
-/** With `fault.pos` the shop reader runs a statement the database refuses; with `fault.verified` the spy counts calls. */
-const fault = vi.hoisted(() => ({ pos: false, verifiedCalls: 0 }));
+/**
+ * With `fault.pos` the shop reader runs a statement the database refuses (`fault.columns`: the campaign columns' reader);
+ * with `fault.verified` the spy counts calls.
+ */
+const fault = vi.hoisted(() => ({ pos: false, columns: false, verifiedCalls: 0 }));
 vi.mock("@/attribution/report", async (orig) => {
   const real = await orig<typeof import("@/attribution/report")>();
-  return { ...real, shopSummary: async (tx: Db, ...rest: Parameters<typeof real.shopSummary> extends [unknown, ...infer R] ? R : never) => {
-    if (fault.pos) await tx`select 1 / 0`;
-    return real.shopSummary(tx, ...rest);
-  } };
+  return {
+    ...real,
+    shopSummary: async (tx: Db, ...rest: Parameters<typeof real.shopSummary> extends [unknown, ...infer R] ? R : never) => {
+      if (fault.pos) await tx`select 1 / 0`;
+      return real.shopSummary(tx, ...rest);
+    },
+    campaignPosColumns: async (tx: Db, ...rest: Parameters<typeof real.campaignPosColumns> extends [unknown, ...infer R] ? R : never) => {
+      if (fault.columns) await tx`select 1 / 0`;
+      return real.campaignPosColumns(tx, ...rest);
+    },
+  };
 });
+// the correction action runs for real: a session cookie, and the redirect it ends with caught as the page's ?msg= / ?error=
+const session = vi.hoisted(() => ({ token: "" }));
+class Redirected extends Error {
+  constructor(readonly url: string) {
+    super(`redirect ${url}`);
+  }
+}
+vi.mock("next/headers", () => ({ cookies: async () => ({ get: () => (session.token ? { value: session.token } : undefined) }) }));
+vi.mock("next/navigation", () => ({ redirect: (url: string) => { throw new Redirected(url); } }));
+vi.mock("next/cache", () => ({ revalidatePath: () => undefined }));
+// the side panel needs the browser's router; its content is what is checked here
+vi.mock("@/ui/dialog", () => ({ SidePanel: ({ children }: { children: ReactNode }) => children, FocusReturn: () => null }));
 vi.mock("@/cycle/numbers", async (orig) => {
   const real = await orig<typeof import("@/cycle/numbers")>();
   return { ...real, verifiedProfit: async (...args: Parameters<typeof real.verifiedProfit>) => {
@@ -56,7 +88,9 @@ beforeEach(async () => {
   brand = ids.brands.masterclass;
   owner = { id: ids.users.owner, role: "owner" };
   fault.pos = false;
+  fault.columns = false;
   fault.verifiedCalls = 0;
+  session.token = "";
   // the demo's own Meta numbers are dated by the real clock; every figure below comes from rows these tests write
   await db()`delete from insights_daily where brand_id = ${brand}`;
 });
@@ -123,7 +157,7 @@ describe("sales attribution: Home, Campaigns, Creatives and the drawer", () => {
     const ok = await read((tx) => homeBlocks(tx, brand, [ACCT], NOW, W));
     fault.pos = true;
     const both = await read(async (tx) => ({ pos: await posHome(tx, brand, [ACCT], W, NOW), home: await homeBlocks(tx, brand, [ACCT], NOW, W) }));
-    expect(both.pos).toEqual({ on: true, authority: "crm", summaries: null, shopTotals: null, error: "Could not be read" });
+    expect(both.pos).toEqual({ on: true, noShop: false, authority: "crm", summaries: null, shopTotals: null, error: "Could not be read" });
     expect(POS_UNREADABLE).toBe("Could not be read");
     expect(both.home.blocks).toEqual(ok.blocks);
     expect(both.home.blocks.every((b) => b.error === null)).toBe(true);
@@ -227,5 +261,214 @@ describe("sales attribution: Home, Campaigns, Creatives and the drawer", () => {
       expect((await homeBlocks(tx, brand, [ACCT], NOW)).verifiedNote).toBeNull();
       expect((await posUnmatched(tx, brand, { accountIds: [ACCT], ...W }, "all", NOW)).on).toBe(false);
     });
+  });
+});
+
+// ------------------------------------------------------------------------------------------ fix round 1
+
+/** A link and a phone number planted in a name: neither may reach any screen. */
+const PLANT = "www.planted.example 0917 555 0123";
+const PLANTED = /planted|555 0123|5550123/;
+const html = (el: Parameters<typeof renderToStaticMarkup>[0]) => renderToStaticMarkup(el);
+
+async function signInAs(userId: string) {
+  session.token = randomUUID() + randomUUID();
+  await db()`insert into sessions (user_id, token_hash, expires_at) values (${userId}, ${sha256Hex(session.token)}, ${new Date(Date.now() + 3_600_000)})`;
+}
+
+/** Posts the drawer's form to the real action and returns what the page would show (?msg= or ?error=). */
+async function post(fields: Record<string, string>): Promise<{ url: string; error: string | null; msg: string | null }> {
+  const fd = new FormData();
+  fd.set("brandId", brand);
+  fd.set("returnTo", `/b/${brand}?unmatched=1`);
+  for (const [k, v] of Object.entries(fields)) fd.set(k, v);
+  try {
+    await correctMatchAction(fd);
+  } catch (e) {
+    if (!(e instanceof Redirected)) throw e;
+    const q = new URL(e.url, "http://x").searchParams;
+    return { url: e.url, error: q.get("error"), msg: q.get("msg") };
+  }
+  throw new Error("the action did not redirect");
+}
+
+const presetOf = async (): Promise<Preset> => (await db()<{ p: Preset }[]>`select outcome_preset as p from brands where id = ${brand}`)[0].p;
+
+describe("sales attribution screens: fix round 1", () => {
+  it("names and order numbers from the shop or Meta pass the cleaner on every surface; the shadow line is shown as given", async () => {
+    const ex = await seedPosExample(brand, owner.id, { now: NOW });
+    await db()`update meta_objects set name = ${`Ad A ${PLANT}`} where brand_id = ${brand} and level = 'ad' and meta_id = ${EXAMPLE_IDS.adA}`;
+    await db()`update meta_objects set name = ${`Ad B ${PLANT}`} where brand_id = ${brand} and level = 'ad' and meta_id = ${EXAMPLE_IDS.adB}`;
+    await db()`update meta_objects set name = ${`Broad ${PLANT}`} where brand_id = ${brand} and level = 'adset' and meta_id = ${EXAMPLE_IDS.adsetA}`;
+    await db()`update library_assets set name = ${`Video ${PLANT}`} where brand_id = ${brand} and id = ${ex.assetId}`;
+    // an owner's target cost per purchase, so the campaign page has its shadow lines
+    await db()`insert into offer_economics (brand_id, offer_id, version, currency, revenue_minor, target_cpp_minor) values (${brand}, ${ids.offers.masterclass}, 1, 'PHP', 120000, 45000)`;
+    const conflict = await ingest(ex.connectionId, { id: "900101902", display_id: "09175550123", ad_id: EXAMPLE_IDS.adA, p_utm_content: EXAMPLE_IDS.adB });
+    const linked = await ingest(ex.connectionId, { id: "900101903", display_id: "https://planted.example/x" });
+    await ingest(ex.connectionId, { id: "900101904", display_id: "SO-1001" });
+
+    const d = await read((tx) => posUnmatched(tx, brand, ex.scope, "all", NOW));
+    expect(d.rows).toHaveLength(3);
+    expect(d.rows!.map((o) => orderRefText(o)).sort()).toEqual(["#SO-1001", `order ${conflict.slice(0, 8)}`, `order ${linked.slice(0, 8)}`].sort());
+    const drawer = html(createElement(UnmatchedDrawer, { data: d, window: W, filter: "all", closeHref: "/c", filterHref: () => "/f", brandId: brand, returnTo: "/r", canCorrect: true }));
+    expect(drawer).toContain("#SO-1001");
+    expect(drawer).toContain("Use Ad A");
+    expect(drawer).toContain("Use Ad B");
+
+    const page = await read((tx) => posCampaignPage(tx, brand, { ...ex.scope, campaignId: EXAMPLE_IDS.campaign }, NOW));
+    expect(page.shadow.length).toBeGreaterThan(0);
+    for (const line of page.shadow) expect(line).toMatch(/^If Autopilot used collected sales: .+ Not used for decisions\.$/);
+    expect(page.shadow.join(" ")).toContain("If Autopilot used collected sales: Broad would hold (above your PHP 450 target). Not used for decisions.");
+    const table = html(createElement(PosAdTable, { report: page.report, shadow: page.shadow, error: null, currency: "PHP" }));
+    expect(table).toContain("If Autopilot used collected sales: Broad would hold");
+
+    const cr = await read((tx) => posCreatives(tx, brand, ex.scope, NOW));
+    const mine = cr.rows!.filter((r) => r.assetId === ex.assetId);
+    const detail = html(createElement(PosCreativeDetail, { rows: mine, name: cr.names.get(ex.assetId)!, error: null, rangeLabel: "Dec 1 – Dec 7" }));
+    const perf = html(createElement(PosCreativeTable, { rows: cr.rows, names: cr.names, error: null, detailHref: () => "/d", rangeLabel: "Dec 1 – Dec 7" }));
+    expect(detail).toContain("Video · 2 ads");
+    expect(table).toContain("Ad A");
+
+    for (const out of [drawer, table, detail, perf, JSON.stringify(d.adNames), page.shadow.join(" "), [...cr.names.values()].join(" "), JSON.stringify(page.report!.rows.map(adCells))])
+      expect(out).not.toMatch(PLANTED);
+  });
+
+  it("T15-R1: Purchases (Meta-reported) only where the campaign's result is purchases", async () => {
+    const preset = await presetOf();
+    expect(preset).toBe("paid_training");
+    await seedPosExample(brand, owner.id, { now: NOW });
+    const rows = await read((tx) => loadCampaigns(tx, brand, [ACCT], W.from, W.to));
+    // the example's campaign has no objective of its own: on this paid-training brand its result is registrations
+    const leads = rows.find((c) => c.meta_id === EXAMPLE_IDS.campaign)!;
+    const sales = rows.find((c) => c.objective === "OUTCOME_SALES")!;
+    expect([!!leads, !!sales]).toEqual([true, true]);
+    expect(resultLabel(leads, preset, true)).toBe("Results");
+    expect(resultLabel(sales, preset, true)).toBe(META_PURCHASES);
+    expect(resultLabel(sales, preset, false)).toBe("Results");
+    // the shared header says purchases only when every campaign shown counts purchases
+    expect(resultHeader(rows, preset, true)).toBe("Results");
+    expect(resultHeader([sales], preset, true)).toBe(META_PURCHASES);
+    expect(resultHeader([sales], preset, false)).toBe("Results");
+  });
+
+  it("T15-R2: switched on with no Pancake connection, Home and Campaigns are as with the switch off", async () => {
+    const before = await read((tx) => homeBlocks(tx, brand, [ACCT], NOW, W));
+    const rows = await read((tx) => loadCampaigns(tx, brand, [ACCT], W.from, W.to));
+    const preset = await presetOf();
+    await enableAttribution(brand, owner.id);
+    await db()`update attribution_settings set purchase_authority = 'pos' where brand_id = ${brand}`;
+    const scope = { accountIds: [ACCT], ...W };
+    const look = () => read(async (tx) => ({
+      home: await posHome(tx, brand, [ACCT], W, NOW),
+      cols: await posCampaigns(tx, brand, scope, NOW),
+      page: await posCampaignPage(tx, brand, { ...scope, campaignId: EXAMPLE_IDS.campaign }, NOW),
+      creatives: await posCreatives(tx, brand, scope, NOW),
+      unmatched: await posUnmatched(tx, brand, scope, "all", NOW),
+      blocks: await homeBlocks(tx, brand, [ACCT], NOW, W),
+    }));
+    const none = await look();
+    expect(none.home).toEqual({ on: false, noShop: true, authority: "crm", summaries: null, shopTotals: null, error: null });
+    expect([none.cols.on, none.page.on, none.creatives.on, none.unmatched.on]).toEqual([false, false, false, false]);
+    expect(none.blocks).toEqual({ ...before, verifiedNote: null });
+    expect(fault.verifiedCalls).toBe(2);
+    // Home: one plain line pointing to Connections, nothing else
+    const block = html(createElement(PosHomeBlock, { home: none.home, window: W, reviewHref: "/r", owner: true }));
+    expect(block).toContain(CONNECT_SHOP);
+    expect(block).not.toMatch(/Collected sales|Review unmatched|Contribution/);
+    expect(html(createElement(PosHomeBlock, { home: none.home, window: W, reviewHref: "/r", owner: false }))).toBe("");
+    // Campaigns: no extra columns and today's header
+    expect(resultHeader(rows, preset, none.cols.on)).toBe("Results");
+    expect(rows.every((c) => resultLabel(c, preset, none.cols.on) === "Results")).toBe(true);
+
+    // a disconnected shop with no orders is still no connection; one that holds orders is one
+    const c = await seedPosConnection(brand, { shopId: EXAMPLE_IDS.shop, accounts: [ACCT], moneyConfirmed: true, watermarkAt: NOW });
+    await db()`update pos_connections set status = 'disconnected' where id = ${c.id}`;
+    expect((await look()).home).toMatchObject({ on: false, noShop: true });
+    await db()`update pos_connections set status = 'active' where id = ${c.id}`;
+    await ingest(c.id, { id: "900101801", ad_id: EXAMPLE_IDS.adA });
+    await db()`update pos_connections set status = 'disconnected' where id = ${c.id}`;
+    const held = await look();
+    expect([held.home.on, held.home.noShop, held.cols.on, held.blocks.verifiedNote]).toEqual([true, false, true, POS_SOURCE_SENTENCE]);
+  });
+
+  it("T15-R3: Contribution is for owners; collected sales, ratios, counts and coverage for every role", async () => {
+    const ex = await seedPosExample(brand, owner.id, { now: NOW });
+    const home = await read((tx) => posHome(tx, brand, ex.scope.accountIds, W, NOW));
+    const forOwner = html(createElement(PosHomeBlock, { home, window: W, reviewHref: "/r", owner: true }));
+    const forOthers = html(createElement(PosHomeBlock, { home, window: W, reviewHref: "/r", owner: false }));
+    expect(forOwner).toContain("Contribution");
+    expect(forOwner).toContain("Needs your costs: cost of goods");
+    expect(forOthers).not.toMatch(/Contribution|Needs your costs/);
+    for (const t of ["Net collected", "PHP 18,000.00", "Collected CPP", "PHP 400.00", "3.00×", "Kept purchases", "Orders placed", "Pending COD", "Matched to an ad: 25 of 25 orders (100%)", "Review unmatched"])
+      expect(forOthers).toContain(t);
+  });
+
+  it("campaign cells without a row, and with a failed read", async () => {
+    const none = "Not in the POS report for these dates";
+    expect(campaignCells(null)).toEqual({ placed: none, kept: none, cpp: none, roas: none });
+    const ex = await seedPosExample(brand, owner.id, { now: NOW });
+    expect((await read((tx) => posCampaigns(tx, brand, ex.scope, NOW))).columns?.has(EXAMPLE_IDS.campaign)).toBe(true);
+    fault.columns = true;
+    const cols = await read((tx) => posCampaigns(tx, brand, ex.scope, NOW));
+    expect(cols).toEqual({ on: true, columns: null, error: POS_UNREADABLE });
+    const cells = html(createElement(PosCampaignCells, { f: null, error: cols.error }));
+    expect(cells.match(/Could not be read/g)).toHaveLength(4);
+    expect(cells).not.toMatch(/>0<|NaN|null/);
+  });
+
+  it("two currencies on Home: one block each, never mixed", async () => {
+    const ex = await seedPosExample(brand, owner.id, { now: NOW });
+    // version 1 values PHP and VND: a VND sale matched to a PHP ad account makes a second, VND, summary
+    await ingest(ex.connectionId, { id: "900101960", ad_id: EXAMPLE_IDS.adA, p_utm_content: EXAMPLE_IDS.adA, order_currency: "VND", cod: 500000, total_price: 500000 });
+    const home = await read((tx) => posHome(tx, brand, ex.scope.accountIds, W, NOW));
+    expect(home.summaries!.map((s) => s.currency).sort()).toEqual(["PHP", "VND"]);
+    const out = html(createElement(PosHomeBlock, { home, window: W, reviewHref: "/r", owner: true }));
+    const blocks = out.split("<article").slice(1);
+    expect(blocks).toHaveLength(2);
+    const php = blocks.find((b) => b.includes("Collected sales (Pancake POS) PHP"))!;
+    const vnd = blocks.find((b) => b.includes("Collected sales (Pancake POS) VND"))!;
+    expect(php).toContain("PHP 18,000.00");
+    expect(php).not.toContain("VND");
+    expect(vnd).not.toContain("PHP");
+    expect(vnd).not.toMatch(/NaN|null|undefined/);
+  });
+
+  it("the correction action: the session's owner only, and only a choice the drawer offers", async () => {
+    const ex = await seedPosExample(brand, owner.id, { now: NOW });
+    const conflict = await ingest(ex.connectionId, { id: "900101902", ad_id: EXAMPLE_IDS.adA, p_utm_content: EXAMPLE_IDS.adB });
+    const second = await ingest(ex.connectionId, { id: "900101905", ad_id: EXAMPLE_IDS.adB, p_utm_content: EXAMPLE_IDS.adA });
+    const conflicts = async () => (await read((tx) => posUnmatched(tx, brand, ex.scope, "all", NOW))).counts.conflict;
+    expect(await conflicts()).toBe(2);
+
+    // no session: sign in first; a viewer or an operator (whatever role the form claims) is refused
+    expect((await post({ orderId: conflict, choice: `ad:${EXAMPLE_IDS.adB}` })).url).toBe("/login");
+    for (const who of [ids.users.viewer, ids.users.operator]) {
+      await signInAs(who);
+      const r = await post({ orderId: conflict, choice: `ad:${EXAMPLE_IDS.adB}`, role: "owner" });
+      expect([r.error === null, r.msg]).toEqual([false, null]);
+    }
+    expect(await conflicts()).toBe(2);
+
+    // the owner: a choice that is not one of the drawer's is refused before anything is read or written
+    await signInAs(owner.id);
+    for (const choice of ["", "ad:", "ad:12ab", `${EXAMPLE_IDS.adB}`, "adB", "unattributed ", "ad:1 or 1=1"]) {
+      const r = await post({ orderId: conflict, choice });
+      expect(r.error).toBe(choice === "unattributed " ? null : "Choose one of the ads on the order, or leave it unmatched.");
+      if (choice === "unattributed ") {
+        // the form value is trimmed as every field is: this one is a real "leave unmatched"
+        expect(r.msg).toBe("The order is left unmatched.");
+      }
+    }
+    expect(await conflicts()).toBe(1);
+    // an ad the order did not carry is refused by correctMatch, and nothing changes
+    const stranger = await post({ orderId: second, choice: `ad:${AD_UNKNOWN}` });
+    expect(stranger.error).not.toBeNull();
+    expect(stranger.msg).toBeNull();
+    expect(await conflicts()).toBe(1);
+    // one of the ads it carried: the order counts for it, and the page says so
+    const ok = await post({ orderId: second, choice: `ad:${EXAMPLE_IDS.adA}` });
+    expect([ok.error, ok.msg]).toEqual([null, "The order now counts for the ad you chose."]);
+    expect(ok.url.startsWith(`/b/${brand}?unmatched=1&msg=`)).toBe(true);
+    expect(await conflicts()).toBe(0);
   });
 });

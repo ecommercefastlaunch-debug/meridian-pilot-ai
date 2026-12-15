@@ -125,7 +125,7 @@ describe("sales attribution: reports", () => {
     // seeding again changes nothing
     const again = await seedPosExample(brand, owner.id, { now: NOW });
     expect(again).toEqual(ex);
-    expect(comparable(await read((tx) => adReport(tx, brand, ex.scope, NOW)))).toBe(comparable({ rows, levelOnly: 0, spendNotByAdMinor: 0n, boundaryNote: null }));
+    expect(comparable(await read((tx) => adReport(tx, brand, ex.scope, NOW)))).toBe(comparable({ rows, levelOnly: 0, levelOnlyWithheld: null, spendNotByAdMinor: 0n, boundaryNote: null }));
   });
 
   it("A4.3 two ad rows, one creative total", async () => {

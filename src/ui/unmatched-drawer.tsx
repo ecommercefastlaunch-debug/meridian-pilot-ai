@@ -5,7 +5,7 @@ import { SidePanel } from "@/ui/dialog";
 import { SubmitButton } from "@/ui/submit-button";
 import { manilaTimeText } from "@/attribution/report";
 import type { UnmatchedFilter } from "@/attribution/report";
-import { FILTER_LABEL, FILTERS, LEAVE_UNMATCHED, REVIEW_UNMATCHED, ROUTE_TEXT, STAGE_LABEL, type posUnmatched } from "@/ui/pos-data";
+import { FILTER_LABEL, FILTERS, LEAVE_UNMATCHED, orderRefText, REVIEW_UNMATCHED, ROUTE_TEXT, STAGE_LABEL, type posUnmatched } from "@/ui/pos-data";
 
 type Drawer = Awaited<ReturnType<typeof posUnmatched>>;
 
@@ -59,7 +59,7 @@ export function UnmatchedDrawer(props: {
                   return (
                     <li key={o.orderId} className="space-y-1 px-3 py-2.5">
                       <p className="flex flex-wrap gap-x-3 gap-y-0.5">
-                        <span className="font-medium">#{o.displayRef}</span>
+                        <span className="font-medium">{orderRefText(o)}</span>
                         <span className="text-ink-soft">{manilaTimeText(o.placedAt).replace(/,.*$/, "")}</span>
                         <span>{STAGE_LABEL[o.stage] ?? o.stage}</span>
                         <span>{ROUTE_TEXT[o.route] ?? o.route}</span>

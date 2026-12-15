@@ -809,12 +809,13 @@ function sortBy<T>(xs: T[], spend: (x: T) => bigint | null, placed: (x: T) => nu
 
 /**
  * One row per ad: spend, Meta's purchases, placed orders, kept purchases, net collected sales and the ratios. `levelOnly`
- * counts the orders credited to an ad set or campaign but not to one ad (null when the feed does not cover the scope).
+ * counts the orders credited to an ad set or campaign but not to one ad (null when the feed does not cover the scope, with
+ * `levelOnlyWithheld` saying why).
  * `spendNotByAdMinor` is the spend Meta reports for the account (or the campaign, with `campaignId`) beyond the ad rows:
  * shown apart, never added in; null when it cannot be told (no such rows, an incomplete day, several currencies, or an asset
  * filter). `boundaryNote` says when the ad accounts' day is not Manila's.
  */
-export async function adReport(tx: Db, brandId: string, scope: Scope, now: Date): Promise<{ rows: AdRow[]; levelOnly: number | null; spendNotByAdMinor: bigint | null; boundaryNote: string | null }> {
+export async function adReport(tx: Db, brandId: string, scope: Scope, now: Date): Promise<{ rows: AdRow[]; levelOnly: number | null; levelOnlyWithheld: string | null; spendNotByAdMinor: bigint | null; boundaryNote: string | null }> {
   const m = await adModel(tx, brandId, scope, now);
   const byAd = new Map<string, Acc>();
   for (const u of m.units) {
@@ -843,7 +844,7 @@ export async function adReport(tx: Db, brandId: string, scope: Scope, now: Date)
   const manila = tzOffsetMs(MANILA, at);
   const offsets = [...new Set(m.accts.map((a) => m.accounts.get(a)?.tz ?? MANILA).filter((tz) => tzOffsetMs(tz, at) !== manila).map((tz) => utcOffsetText(tz, at)))];
   const boundaryNote = offsets.length ? `Orders are grouped by the ad account's day (${offsets.join(", ")}); the shop's day is Manila.` : null;
-  return { rows, levelOnly, spendNotByAdMinor, boundaryNote };
+  return { rows, levelOnly, levelOnlyWithheld: m.scopeCtx.stale, spendNotByAdMinor, boundaryNote };
 }
 
 /**

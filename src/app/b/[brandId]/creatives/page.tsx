@@ -169,7 +169,7 @@ export default async function CreativeLibrary({ params, searchParams }: { params
   const posDetail = openId && detail && "asset" in detail && detail.asset
     ? await brandRead(brandId, async (tx) => {
       const p = await posCreatives(tx, brandId, { accountIds: scope.accountIds, from: scope.w.since, to: scope.w.until, assetId: openId }, await appNow(tx));
-      return p.on ? { row: p.rows?.find((r) => r.assetId === openId) ?? null, error: p.error, rangeLabel: scope.rangeLabel } : null;
+      return p.on ? { rows: (p.rows ?? []).filter((r) => r.assetId === openId), error: p.error, rangeLabel: scope.rangeLabel } : null;
     })
     : null;
   // a post behind this creative can run again as it is (same post id, engagement kept)
@@ -608,7 +608,7 @@ type Detail = NonNullable<Awaited<ReturnType<typeof libraryDetail>>> & { asset: 
 
 async function DetailPanel(props: { brandId: string; base: string; closeHref: string; here: string; detail: Detail; canEdit: boolean; useButton: React.ReactNode; readyCopy: number; freeBytes: number | null; rangeLabel: string;
   reuse: { postId: string; dark: boolean; hidden: boolean; ctaLink: string | null; ads: number; offers: Array<{ id: string; name: string }> } | null;
-  pos: { row: PosCreativeRow | null; error: string | null; rangeLabel: string } | null }) {
+  pos: { rows: PosCreativeRow[]; error: string | null; rangeLabel: string } | null }) {
   const { detail: d } = props;
   const a = d.asset;
   const name = String(a.name);
@@ -699,7 +699,7 @@ async function DetailPanel(props: { brandId: string; base: string; closeHref: st
           ) : <p className="text-ink-soft">Not used in any ad in the selected accounts.</p>}
         </section>
 
-        {props.pos ? <PosCreativeDetail row={props.pos.row} name={name} error={props.pos.error} rangeLabel={props.pos.rangeLabel} /> : null}
+        {props.pos ? <PosCreativeDetail rows={props.pos.rows} name={name} error={props.pos.error} rangeLabel={props.pos.rangeLabel} /> : null}
 
         {d.trend?.length ? (
           <section>
