@@ -107,6 +107,18 @@ export function ratioText(f: Figure<number>): string {
   return "value" in f ? roasText(f.value) : unavailable(f.unavailable);
 }
 
+/**
+ * "(incomplete: N orders pending)" when orders of the figure's total are pending reconciliation (design §10.3; final review
+ * I3), else nothing. Appended to every shown figure built on net collected sales (net, collected CPP, ROAS); an unavailable
+ * figure already says why it is missing.
+ */
+export function pendingNote(f: { pendingMoney: number | null }): string {
+  const n = f.pendingMoney ?? 0;
+  return n > 0 ? ` (incomplete: ${n} ${n === 1 ? "order" : "orders"} pending)` : "";
+}
+/** A money figure built on net sales: its text, and the pending note when it has a value. */
+const netBased = <T>(f: Figure<T>, text: string, of: { pendingMoney: number | null }) => ("value" in f ? `${text}${pendingNote(of)}` : text);
+
 /** A count, or the reason the reader withheld it. */
 const countText = (n: number | bigint | null, why: string | null) => (n === null ? unavailable(why) : Number(n).toLocaleString("en-PH"));
 /** Whole percent, rounded down (as the readers' own percentages are). */
@@ -165,11 +177,11 @@ export function homeLines(
   return {
     title,
     spend: spendText(s),
-    net: figureText(s.netCollectedMinor, cur),
+    net: netBased(s.netCollectedMinor, figureText(s.netCollectedMinor, cur), s),
     kept: countText(s.kept, why),
     placed: countText(s.placed, why),
-    cpp: figureText(s.collectedCpp, cur),
-    roas: ratioText(s.collectedRoasX100),
+    cpp: netBased(s.collectedCpp, figureText(s.collectedCpp, cur), s),
+    roas: netBased(s.collectedRoasX100, ratioText(s.collectedRoasX100), s),
     contribution,
     pendingCod,
     stages: stagesText(s),
@@ -210,7 +222,10 @@ export function resultHeader(rows: Array<Pick<CampaignRow, "objective" | "purcha
 export function campaignCells(f: PosFigures | null): { placed: string; kept: string; cpp: string; roas: string } {
   if (!f) { const none = "Not in the POS report for these dates"; return { placed: none, kept: none, cpp: none, roas: none }; }
   const why = whyOf(f);
-  return { placed: countText(f.placed, why), kept: countText(f.kept, why), cpp: figureText(f.collectedCpp, f.currency), roas: ratioText(f.collectedRoasX100) };
+  return {
+    placed: countText(f.placed, why), kept: countText(f.kept, why),
+    cpp: netBased(f.collectedCpp, figureText(f.collectedCpp, f.currency), f), roas: netBased(f.collectedRoasX100, ratioText(f.collectedRoasX100), f),
+  };
 }
 
 /**
@@ -277,9 +292,9 @@ export function adCells(r: AdRow): Record<"id" | "name" | "audience" | "spend" |
     placed: countText(r.placed, why),
     kept: countText(r.kept, why),
     costPerPlaced: figureText(r.costPerPlaced, r.currency),
-    cpp: figureText(r.collectedCpp, r.currency),
-    net: figureText(r.netCollectedMinor, r.currency),
-    roas: ratioText(r.collectedRoasX100),
+    cpp: netBased(r.collectedCpp, figureText(r.collectedCpp, r.currency), r),
+    net: netBased(r.netCollectedMinor, figureText(r.netCollectedMinor, r.currency), r),
+    roas: netBased(r.collectedRoasX100, ratioText(r.collectedRoasX100), r),
     settled: r.settledPct === null ? unavailable(why) : `${r.settledPct}%`,
   };
 }
@@ -313,7 +328,7 @@ export function creativeLines(c: CreativeRow, name: string): { head: string; ads
   const why = whyOf(c);
   const head = [
     nameText(name, "Creative"), `${c.ads.length} ad${c.ads.length === 1 ? "" : "s"}`, `Spend ${spendText(c)}`, `Placed ${countText(c.placed, why)}`, `Kept ${countText(c.kept, why)}`,
-    `Collected CPP ${figureText(c.collectedCpp, c.currency)}`, `ROAS ${ratioText(c.collectedRoasX100)}`,
+    `Collected CPP ${netBased(c.collectedCpp, figureText(c.collectedCpp, c.currency), c)}`, `ROAS ${netBased(c.collectedRoasX100, ratioText(c.collectedRoasX100), c)}`,
   ].join(" · ");
   const foot = `Matched to this post but not to one ad: ${countText(c.postOnly, why)} · Creative on that date not recorded: ${countText(c.notRecorded, why)}`;
   return { head, ads: c.ads.map(adCells), foot };

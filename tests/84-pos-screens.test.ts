@@ -403,6 +403,35 @@ describe("sales attribution screens: fix round 1", () => {
       expect(forOthers).toContain(t);
   });
 
+  it("I3 orders pending reconciliation show beside net collected, CPP and ROAS on every screen", () => {
+    const f = (pending: number) => ({
+      currency: "PHP", spendMinor: 100_000n, metaPurchases: 3n, placed: 5, kept: 4, netCollectedMinor: { value: 400_000n }, costPerPlaced: { value: 20_000n },
+      collectedCpp: { value: 25_000n }, collectedRoasX100: { value: 400 }, settledPct: 80, mature: true, pendingMoney: pending,
+    });
+    const shop = (pending: number) => ({
+      ...f(pending), contribution: { unavailable: "needs your costs: cost of goods" }, pendingCod: { orders: 0, minor: 0n }, groups: null, underReturned: null,
+      coverage: null, unmatched: null, provisional: 0, shippingChargedMinor: 0n, withheld: null,
+      feed: { watermarkAt: null, metaSyncedAt: null } as never, matched: { kept: 4, netCollectedMinor: { value: 400_000n }, collectedCpp: { value: 25_000n }, collectedRoasX100: { value: 400 } },
+    }) as never;
+    const note = "(incomplete: 2 orders pending)";
+    const h = homeLines(shop(2));
+    for (const v of [h.net, h.cpp, h.roas]) expect(v).toContain(note);
+    expect(homeLines(shop(1)).net).toContain("(incomplete: 1 order pending)");
+    for (const v of [h.spend, h.kept, h.placed]) expect(v).not.toContain("incomplete");
+    const ad = { ...f(2), adMetaId: AD_UNKNOWN, adName: "Ad", adsetMetaId: null, audienceKind: null, campaignMetaId: null, adAccountMetaId: ACCT, managed: false };
+    const c = adCells(ad);
+    for (const v of [c.net, c.cpp, c.roas]) expect(v).toContain(note);
+    expect(c.costPerPlaced).not.toContain("incomplete");
+    const cr = creativeLines({ ...f(2), assetId: "a", ads: [ad], postOnly: 0, notRecorded: 0 }, "Creative");
+    expect(cr.head).toContain(`Collected CPP PHP 250.00 ${note}`);
+    expect(cr.head).toContain(`ROAS 4.00× ${note}`);
+    const cells = campaignCells(f(2));
+    for (const v of [cells.cpp, cells.roas]) expect(v).toContain(note);
+    // nothing pending: no note
+    const none = homeLines(shop(0));
+    for (const v of [none.net, none.cpp, none.roas, adCells({ ...ad, pendingMoney: 0 }).net]) expect(v).not.toContain("incomplete");
+  });
+
   it("campaign cells without a row, and with a failed read", async () => {
     const none = "Not in the POS report for these dates";
     expect(campaignCells(null)).toEqual({ placed: none, kept: none, cpp: none, roas: none });
