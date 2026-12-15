@@ -1,4 +1,5 @@
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
+import path from "node:path";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { db, drain, freshDemo, sys } from "./helpers";
 import { makePausedLaunch } from "./flows";
@@ -10,7 +11,7 @@ import { FixtureDriveClient } from "@/drive/fixture";
 import { proposeLaunch } from "@/agents/strategist";
 import { setAgentProvider } from "@/agents/llm";
 import { addDaysLocal, localDate } from "@/domain/slots";
-import { approveBatch, executeItem, getItems, type ItemRow } from "@/domain/schedule";
+import { approveBatch, createBatch, executeItem, getItems, type ItemRow } from "@/domain/schedule";
 import { approveFolderBatch, createFolderBatch, saveFolderSettings, type FolderSettings } from "@/launch/batch";
 import { startLibrarySync } from "@/library/sync";
 import { createReuseBatch } from "@/reuse/post";
@@ -18,7 +19,8 @@ import { buildUrlTags, HELPER_URL_TAGS, LEGACY_URL_TAGS, urlTagsFor } from "@/do
 
 /**
  * Task 13 of the sales attribution plan: one builder for the url_tags of NEW ads Ads Pilot launches. Off (no row, a row
- * with tag_helper false, 0019 absent, or any failure to read the switch) it gives today's string byte for byte; on, it adds
+ * without both `enabled` and `tag_helper`, 0019 absent, or any failure to read the switch) it gives today's string byte for
+ * byte; on, it adds
  * the ad set id and leaves out any parameter the destination link already sets. Post-reuse ads keep sending no tags (R5).
  * Every launch runs against the simulated Meta adapter; the tests read what that adapter stored.
  */
@@ -68,7 +70,9 @@ const PAGE = "demo_page_rd";
 const HIDDEN = `${PAGE}_hidden_1`;
 const FOLDER = "fld_url_tags";
 
-const setHelper = (brandId: string, on: boolean) => db()`update attribution_settings set tag_helper = ${on} where brand_id = ${brandId}`;
+/** Sets the brand's two switches; the helper is on only when both are. */
+const setSwitches = (brandId: string, enabled: boolean, helper: boolean) =>
+  db()`update attribution_settings set enabled = ${enabled}, tag_helper = ${helper} where brand_id = ${brandId}`;
 /** What a launch planned (plan.url_tags) and what the simulated Meta stored on each creative the launch made. */
 async function launchTags(launchId: string) {
   const [l] = await db()<{ tags: string | null }[]>`select plan->>'url_tags' as tags from launches where id = ${launchId}`;
@@ -157,6 +161,13 @@ beforeAll(async () => {
   await sys((tx) => approveBatch(tx, batchId, bv.version, { id: ids.users.approver, role: "approver" }));
   scheduled = (await sys((tx) => getItems(tx, batchId))).sort((x, y) => x.slot_start!.getTime() - y.slot_start!.getTime());
   expect(scheduled).toHaveLength(3);
+  // a fourth scheduled test from the same template, for the "attribution off, helper on" state
+  const again = await sys((tx) => createBatch(tx, { brandId: SH(), templateId: ctx.templateId, videoIds: [scheduled[0].video_id!], source: "dashboard", requestedBy: `user:${ids.users.owner}` }));
+  await drain(undefined, 10, ["schedule_prepare"]);
+  const [av] = await db()<{ version: number }[]>`select version from schedule_batches where id = ${again.batchId}`;
+  await sys((tx) => approveBatch(tx, again.batchId, av.version, { id: ids.users.approver, role: "approver" }));
+  scheduled.push(...(await sys((tx) => getItems(tx, again.batchId))));
+  expect(scheduled).toHaveLength(4);
   // the folder path: one new video in a simulated Drive folder the brand's Drive connection can see
   const clip = await makeDemoVideo(3, "A");
   await sys(async (tx) => {
@@ -168,7 +179,7 @@ beforeAll(async () => {
   await drain(undefined, 200, ["library_sync", "library_history", "library_thumbs", "media_download"]);
 }, 300_000);
 
-
+// these cases run in order: each starts from the switches the case before left (no row, then rows, then helper states)
 describe("launch paths", () => {
   it("with no settings row every launch path sends today's string", async () => {
     expect(await db()`select 1 from attribution_settings where brand_id = any(${[MC(), SH()]})`).toHaveLength(0);
@@ -193,27 +204,40 @@ describe("launch paths", () => {
     }
   }, 180_000);
 
+  it("with attribution off and tag_helper on every launch path sends today's string", async () => {
+    await setSwitches(MC(), false, true);
+    await setSwitches(SH(), false, true);
+    for (const launchId of [await strategistLaunch(), await scheduleLaunch(3), await folderLaunch()]) {
+      const t = await launchTags(launchId);
+      expect(t.plan).toBe(LEGACY_URL_TAGS);
+      expect(t.creatives.length).toBeGreaterThan(0);
+      for (const c of t.creatives) expect(c.urlTags).toBe(LEGACY_URL_TAGS);
+    }
+    await setSwitches(MC(), true, false);
+    await setSwitches(SH(), true, false);
+  }, 180_000);
+
   it("R5 a post-reuse launch sends no tags and keeps its post, helper on or off", async () => {
     for (const on of [false, true]) {
-      await setHelper(MC(), on);
+      await setSwitches(MC(), true, on);
       const t = await launchTags(await postReuseLaunch());
       expect(t.plan).toBe(on ? HELPER_URL_TAGS : LEGACY_URL_TAGS); // the plan's tags are never sent for a post
       expect(t.creatives).toEqual([{ urlTags: null, storyId: HIDDEN, sentStory: HIDDEN }]);
     }
-    await setHelper(MC(), false);
+    await setSwitches(MC(), true, false);
   }, 180_000);
 
   it("with the helper on a new video ad carries the ad set id", async () => {
-    await setHelper(MC(), true);
-    await setHelper(SH(), true);
+    await setSwitches(MC(), true, true);
+    await setSwitches(SH(), true, true);
     for (const launchId of [await strategistLaunch(), await scheduleLaunch(2), await folderLaunch()]) {
       const t = await launchTags(launchId);
       expect(t.plan).toBe(HELPER_URL_TAGS);
       expect(t.creatives.length).toBeGreaterThan(0);
       for (const c of t.creatives) expect(c.urlTags).toBe(HELPER_URL_TAGS);
     }
-    await setHelper(MC(), false);
-    await setHelper(SH(), false);
+    await setSwitches(MC(), true, false);
+    await setSwitches(SH(), true, false);
   }, 180_000);
 });
 
@@ -232,13 +256,13 @@ async function rolledBack(fn: (tx: Parameters<Parameters<typeof sys>[0]>[0]) => 
 
 /** The brand's tag helper on, inside the given transaction (a row is made when the brand has none). */
 const helperOnIn = (tx: Parameters<Parameters<typeof sys>[0]>[0], brandId: string) =>
-  tx`insert into attribution_settings (brand_id, enabled, tag_helper) values (${brandId}, true, true) on conflict (brand_id) do update set tag_helper = true`;
+  tx`insert into attribution_settings (brand_id, enabled, tag_helper) values (${brandId}, true, true) on conflict (brand_id) do update set enabled = true, tag_helper = true`;
 
 describe("reading the switch", () => {
   beforeEach(async () => { await db()`update attribution_settings set tag_helper = false`; });
   afterEach(() => vi.restoreAllMocks());
 
-  it("only a row with tag_helper true turns it on; a brand's owner switching attribution off leaves it off", async () => {
+  it("the helper is on only when the brand's attribution switch and tag_helper are both on", async () => {
     await rolledBack(async (tx) => {
       await tx`delete from attribution_settings where brand_id = ${MC()}`;
       expect(await urlTagsFor(tx, MC(), "https://shop.example/p")).toEqual({ tags: LEGACY_URL_TAGS, warnings: [] });
@@ -248,6 +272,9 @@ describe("reading the switch", () => {
       expect(await urlTagsFor(tx, MC(), "https://shop.example/p?utm_content=x")).toEqual({ tags: LEGACY_URL_TAGS, warnings: [] });
       await tx`update attribution_settings set tag_helper = true where brand_id = ${MC()}`;
       expect(await urlTagsFor(tx, MC(), "https://shop.example/p")).toEqual({ tags: HELPER_URL_TAGS, warnings: [] });
+      // the owner switches attribution off: the helper goes off with it, even though tag_helper stays true
+      await tx`update attribution_settings set enabled = false where brand_id = ${MC()}`;
+      expect(await urlTagsFor(tx, MC(), "https://shop.example/p")).toEqual({ tags: LEGACY_URL_TAGS, warnings: [] });
       // another brand's switch is not this brand's
       expect(await urlTagsFor(tx, SH(), "https://shop.example/p")).toEqual({ tags: LEGACY_URL_TAGS, warnings: [] });
     });
@@ -330,5 +357,42 @@ describe("reading the switch", () => {
       const body = publish.slice(start, publish.indexOf("\n}\n", start));
       expect(body).not.toContain("urlTags");
     }
+  });
+});
+
+/** Every module under src/ that `entry` loads, following static, re-exported and dynamic imports (type-only ones excluded). */
+function reachable(entry: string): Set<string> {
+  const seen = new Set<string>();
+  const resolve = (from: string, spec: string): string | null => {
+    const base = spec.startsWith("@/") ? path.join("src", spec.slice(2)) : spec.startsWith(".") ? path.join(path.dirname(from), spec) : null;
+    if (!base) return null; // a package
+    for (const f of [base, `${base}.ts`, `${base}.tsx`, path.join(base, "index.ts"), path.join(base, "index.tsx")]) if (existsSync(f) && f.match(/\.tsx?$/)) return f;
+    throw new Error(`cannot resolve ${spec} from ${from}`);
+  };
+  const visit = (f: string) => {
+    if (seen.has(f)) return;
+    seen.add(f);
+    const src = readFileSync(f, "utf8");
+    const specs = [
+      ...[...src.matchAll(/^\s*(?:import|export)\s+(?!type\b)[^;]*?\sfrom\s+"([^"]+)"/gm)].map((m) => m[1]),
+      ...[...src.matchAll(/^\s*import\s+"([^"]+)"/gm)].map((m) => m[1]),
+      ...[...src.matchAll(/\bimport\(\s*"([^"]+)"\s*\)/g)].map((m) => m[1]),
+    ];
+    for (const spec of specs) {
+      const next = resolve(f, spec);
+      if (next) visit(next);
+    }
+  };
+  visit(entry);
+  return seen;
+}
+
+describe("what the launch path loads", () => {
+  it("the tag helper reaches no cycle, autopilot, reuse or Drive module (no import cycle into the launch path)", () => {
+    const mods = [...reachable("src/domain/url-tags.ts")];
+    expect(mods).toContain("src/lib/log.ts"); // the walker follows imports (Db is a type-only import)
+    expect(mods.filter((m) => /^src\/(cycle|autopilot|reuse|drive|attribution|pos)\//.test(m))).toEqual([]);
+    // nothing it loads imports a launch path back
+    expect(mods.filter((m) => ["src/agents/strategist.ts", "src/domain/schedule.ts", "src/launch/publish.ts"].includes(m))).toEqual([]);
   });
 });
