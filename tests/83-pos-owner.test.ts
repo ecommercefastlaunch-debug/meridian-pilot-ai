@@ -1,11 +1,12 @@
 import { readFileSync, readdirSync, statSync } from "node:fs";
 import path from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { db, drain, freshDemo, sys } from "./helpers";
 import { PLANTED_KEY, SHOP_A, SHOP_B, enableAttribution, seedPosConnection, without0019 } from "./pos-helpers";
 import { order } from "./pos-fixtures";
 import type { DemoIds } from "@/demo/seed";
 import { stableStringify, sha256Hex } from "@/lib/crypto";
+import { NextRequest } from "next/server";
 import { withBrandScope, type Tx } from "@/lib/db";
 import { env } from "@/lib/env";
 import { UserError } from "@/lib/errors";
@@ -26,6 +27,9 @@ import {
   switchAttribution, syncNow,
 } from "@/pos/owner";
 import { posPanelData, posPanelSecret } from "@/ui/pos-panel-data";
+import { DEMO_PASSWORD, DEMO_USERS } from "@/demo/seed";
+import { SESSION_COOKIE, login } from "@/server/auth";
+import { GET as secretFrame } from "@/app/connections/webhook-secret/route";
 
 /**
  * Task 14 of the sales attribution plan: the owner's controls behind the Connections page's Pancake POS panel, and the data
@@ -58,7 +62,7 @@ beforeEach(async () => {
   viewer = { id: ids.users.viewer, role: "viewer" };
 });
 
-afterEach(() => {
+beforeAll(() => {
   process.env.LOG_SILENT = "1";
 });
 
@@ -141,7 +145,14 @@ describe("sales attribution: the owner's purchase authority (R8)", () => {
       }
     };
     walk(root);
-    const writers = files.filter((f) => /purchase_authority\s*=/.test(readFileSync(f, "utf8"))).map((f) => path.relative(root, f));
+    // an assignment (update ... set purchase_authority =), or the column named in an insert's column list or an upsert
+    const writes = (text: string) => /purchase_authority\s*=/.test(text)
+      || /insert\s+into\s+attribution_settings\s*\([^)]*purchase_authority/i.test(text)
+      || /excluded\.purchase_authority/i.test(text);
+    expect(writes("insert into attribution_settings (brand_id, enabled, purchase_authority) values ($1, true, 'pos')")).toBe(true);
+    expect(writes("insert into attribution_settings (brand_id) values ($1) on conflict (brand_id) do update set purchase_authority = excluded.purchase_authority")).toBe(true);
+    expect(writes("select purchase_authority from attribution_settings")).toBe(false);
+    const writers = files.filter((f) => writes(readFileSync(f, "utf8"))).map((f) => path.relative(root, f));
     expect(writers).toEqual([path.join("pos", "owner.ts")]);
   });
 });
@@ -204,11 +215,49 @@ describe("sales attribution: the owner's controls", () => {
     }
     await expect(scoped((tx) => deleteImportedOrders(tx, brand, cid, operator, "DELETE"))).rejects.toBeInstanceOf(AuthError);
     expect((await db()<{ n: number }[]>`select count(*)::int as n from pos_orders where connection_id = ${cid}`)[0].n).toBe(1);
-    expect(await scoped((tx) => deleteImportedOrders(tx, brand, cid, owner, " DELETE "))).toBe(1);
+    const held = (await db()<{ n: number }[]>`select count(*)::int as n from pos_orders where connection_id = ${cid}`)[0].n;
+    expect(await scoped((tx) => deleteImportedOrders(tx, brand, cid, owner, " DELETE "))).toBe(held);
     for (const table of ["pos_orders", "pos_shop_accounts", "pos_routes", "pos_sync_intervals", "pos_order_refresh", "pos_connections"])
       expect((await db().unsafe(`select count(*)::int as n from ${table} where ${table === "pos_connections" ? "id" : "connection_id"} = $1`, [cid]))[0].n).toBe(0);
     expect(comparable(await db()`select * from crm_events where brand_id = ${brand} order by id`)).toBe(crmBefore);
+    expect((await auditOf("pos.shop_removed")).map((a) => a.detail)).toEqual([{ shopId: SHOP_A, orders: held }]);
+  });
+
+  it("T14-R3 a shop whose orders also go to another brand is not removed", async () => {
+    const other = ids.brands.shop;
+    const cid = await activeShop();
+    await sys((tx) => tx`insert into pos_brand_rules (brand_id, connection_id, match_field, match_value, target_brand_id)
+      values (${brand}, ${cid}, 'tag', 'side-shop', ${other}), (${brand}, ${cid}, 'tag', 'main-shop', ${brand})`);
+    const mine = await ingest(cid, { ...formOrder("830111"), tags: [{ id: 2, name: "main-shop" }] });
+    const theirs = await ingest(cid, { ...formOrder("830112"), tags: [{ id: 1, name: "side-shop" }] });
+    expect(await db()`select id, brand_id from pos_orders where connection_id = ${cid} order by order_external_id`).toEqual([
+      { id: mine, brand_id: brand }, { id: theirs, brand_id: other },
+    ]);
+    await scoped((tx) => disconnectPos(tx, brand, cid, owner));
+    const snapshot = async () => comparable(await db()`
+      select (select count(*)::int from pos_orders where connection_id = ${cid}) as orders,
+        (select count(*)::int from pos_order_matches m join pos_orders o on o.id = m.order_id where o.connection_id = ${cid}) as matches,
+        (select count(*)::int from pos_brand_rules where connection_id = ${cid}) as rules,
+        (select count(*)::int from pos_shop_accounts where connection_id = ${cid}) as accounts,
+        (select count(*)::int from pos_routes where connection_id = ${cid}) as routes,
+        (select count(*)::int from pos_connections where id = ${cid}) as connection`);
+    const before = await snapshot();
+    const refusal = "Some orders of this shop belong to another brand, so it cannot be removed here. Nothing was deleted.";
+    const err = await scoped((tx) => deleteImportedOrders(tx, brand, cid, owner, "DELETE")).catch((e) => e);
+    expect(err).toBeInstanceOf(UserError);
+    expect(err.message).toBe(refusal);
+    expect(await snapshot()).toBe(before);
+    expect(await auditOf("pos.shop_removed")).toEqual([]);
+    // a rule that sends orders to another brand is enough, even before any such order arrived
+    await db()`delete from pos_orders where id = ${theirs}`;
+    const ruleOnly = await scoped((tx) => deleteImportedOrders(tx, brand, cid, owner, "DELETE")).catch((e) => e);
+    expect(ruleOnly.message).toBe(refusal);
+    expect((await db()<{ n: number }[]>`select count(*)::int as n from pos_orders where id = ${mine}`)[0].n).toBe(1);
+    // with only the brand's own rule left, the shop is removed with its one order
+    await db()`delete from pos_brand_rules where connection_id = ${cid} and target_brand_id = ${other}`;
+    expect(await scoped((tx) => deleteImportedOrders(tx, brand, cid, owner, "DELETE"))).toBe(1);
     expect((await auditOf("pos.shop_removed")).map((a) => a.detail)).toEqual([{ shopId: SHOP_A, orders: 1 }]);
+    expect((await db()<{ n: number }[]>`select count(*)::int as n from pos_connections where id = ${cid}`)[0].n).toBe(0);
   });
 
   it("Review Focus 5: pressing Sync now five times in a minute queues one reconcile", async () => {
@@ -266,6 +315,29 @@ describe("sales attribution: the owner's controls", () => {
     await expect(scoped((tx) => checkAgain(tx, brand, cid, owner, NOW))).rejects.toBeInstanceOf(UserError);
   });
 
+  it("a check that gives up twice in a minute is queued again each time, and the status follows the queue", async () => {
+    const cid = await activeShop({ status: "needs_attention" });
+    const giveUp = () => db()`update pos_connections set status = 'needs_attention', status_code = 'unreachable' where id = ${cid}`;
+    const state = async () => (await db()<{ status: string; status_code: string | null }[]>`select status, status_code from pos_connections where id = ${cid}`)[0];
+    await giveUp();
+    expect(await scoped((tx) => checkAgain(tx, brand, cid, owner, NOW))).toBe(true);
+    await drain(undefined, 50, ["pos_check"]);
+    await giveUp();
+    const second = new Date(NOW.getTime() + 20_000);
+    expect(await scoped((tx) => checkAgain(tx, brand, cid, owner, second))).toBe(true);
+    const jobs = await jobsOf(cid, "pos_check");
+    expect(jobs).toHaveLength(2);
+    expect(jobs.filter((j) => j.status === "queued").map((j) => j.idempotency_key)).toEqual([`pos_check:${cid}:again:${second.toISOString()}`]);
+    expect(await state()).toEqual({ status: "checking", status_code: null });
+    expect(await auditOf("pos.check_requested")).toHaveLength(2);
+    // a press that queues nothing (the same instant again) leaves the shop as it is and writes nothing
+    await db()`update jobs set status = 'failed' where kind = 'pos_check' and payload->>'connectionId' = ${cid}`;
+    await giveUp();
+    expect(await scoped((tx) => checkAgain(tx, brand, cid, owner, second))).toBe(false);
+    expect(await state()).toEqual({ status: "needs_attention", status_code: "unreachable" });
+    expect(await auditOf("pos.check_requested")).toHaveLength(2);
+  });
+
   it("turning the switch on queues the check that was skipped while it was off", async () => {
     await sys((tx) => setAttributionEnabled(tx, brand, true, owner));
     const r = await scoped((tx) => connectPos(tx, { brandId: brand, shopId: SHOP_A, apiKey: PLANTED_KEY, adAccountIds: [ACCT], actor: owner, now: NOW }));
@@ -284,6 +356,26 @@ describe("sales attribution: the owner's controls", () => {
     // off and on again while the new check still waits: nothing more either
     await scoped((tx) => switchAttribution(tx, brand, false, owner, NOW));
     expect(await scoped((tx) => switchAttribution(tx, brand, true, owner, new Date(NOW.getTime() + HOUR)))).toBe(0);
+  });
+
+  it("turning the switch on queues the report that was skipped while it was off, with its order numbers", async () => {
+    const cid = await activeShop();
+    expect(await scoped((tx) => runDiagnosticAgain(tx, brand, cid, owner, NOW, ["EX-1001"]))).toBe(true);
+    await sys((tx) => setAttributionEnabled(tx, brand, false, owner));
+    await drain(undefined, 50, ["pos_diagnose"]);
+    const [skipped] = await jobsOf(cid, "pos_diagnose");
+    expect((await db()<{ result: Record<string, unknown> }[]>`select result from jobs where idempotency_key = ${skipped.idempotency_key}`)[0].result).toEqual({ skipped: "off" });
+    const on = new Date(NOW.getTime() + HOUR);
+    expect(await scoped((tx) => switchAttribution(tx, brand, true, owner, on))).toBe(1);
+    const jobs = await jobsOf(cid, "pos_diagnose");
+    expect(jobs.map((j) => [j.idempotency_key, j.status, j.payload, j.lane])).toEqual([
+      [skipped.idempotency_key, "succeeded", { connectionId: cid, kind: "manual", refs: ["EX-1001"] }, posLane(cid)],
+      [`pos_diagnose:${cid}:on:${on.toISOString()}`, "queued", { connectionId: cid, kind: "manual", refs: ["EX-1001"] }, posLane(cid)],
+    ]);
+    expect(jobs[1].run_after.getTime()).toBeLessThanOrEqual(Date.now());
+    // the same press again queues nothing more
+    await scoped((tx) => switchAttribution(tx, brand, false, owner, on));
+    expect(await scoped((tx) => switchAttribution(tx, brand, true, owner, on))).toBe(0);
   });
 
   it("T14-R2 a paused shop stays paused when its key is saved again, and only Resume checks it", async () => {
@@ -362,9 +454,14 @@ describe("sales attribution: a disconnected shop (T14-R1)", () => {
     await scoped((tx) => disconnectPos(tx, brand, a.id, owner));
     await seedPosConnection(brand, { shopId: SHOP_B, accounts: [ACCT], moneyConfirmed: true, watermarkAt: NOW });
     const before = await scoped((tx) => feedState(tx, brand, NOW));
-    expect([before.moneyConfirmed, before.retired]).toEqual([false, [{ shop: SHOP_A, status: "disconnected" }]]);
+    expect([before.moneyConfirmed, before.retired]).toEqual([false, [{ id: a.id, shop: SHOP_A, status: "disconnected" }]]);
+    // the panel matches the retired shop by its connection, and prints its label cleaned
+    await db()`update pos_connections set shop_label = ${"Old <b>shop</b>\u202E"} where id = ${a.id}`;
     const panel = await scoped((tx) => posPanelData(tx, brand, NOW));
-    expect(panel!.retired).toEqual([{ shop: SHOP_A, status: "disconnected" }]);
+    expect(panel!.retired).toEqual([{ connectionId: a.id, shop: "Old 'b'shop'/b'" }]);
+    const ui = readFileSync(path.resolve(import.meta.dirname, "..", "src", "ui", "pos-panels.tsx"), "utf8");
+    expect(ui).toContain("r.connectionId === shop.id");
+    expect(ui).not.toContain("r.shop === shop.shop");
     expect(panel!.disconnected.map((d) => [d.id, d.canConfirmAmounts, d.canRemove])).toEqual([[a.id, true, true]]);
     await scoped((tx) => confirmAmounts(tx, brand, a.id, owner, NOW));
     expect((await scoped((tx) => feedState(tx, brand, NOW))).moneyConfirmed).toBe(true);
@@ -471,6 +568,52 @@ describe("sales attribution: the Connections panel's data", () => {
     expect(panels).not.toContain("'use client'");
   });
 
+  it("the secret is shown in its own framed document, never in the page's payload, and only to the owner's frame", async () => {
+    await enableAttribution(brand, owner.id);
+    const r = await scoped((tx) => connectPos(tx, { brandId: brand, shopId: SHOP_A, apiKey: PLANTED_KEY, adAccountIds: [ACCT], actor: owner, now: NOW }));
+    const [c] = await db()<{ hook_secret_sha256: string }[]>`select hook_secret_sha256 from pos_connections where id = ${r.connectionId}`;
+    const pending = async () => (await db()<{ p: boolean }[]>`select pending_secret_ciphertext is not null as p from pos_connections where id = ${r.connectionId}`)[0].p;
+    const session = async (who: "owner" | "viewer") => (await login(DEMO_USERS[who], DEMO_PASSWORD)).token;
+    const ask = async (token: string | null, headers: Record<string, string> = { "sec-fetch-dest": "iframe", "sec-fetch-site": "same-origin" }, conn = r.connectionId) => {
+      const res = await secretFrame(new NextRequest(`http://localhost:3200/connections/webhook-secret?b=${brand}&c=${conn}`, {
+        headers: { ...headers, ...(token ? { cookie: `${SESSION_COOKIE}=${token}` } : {}) },
+      }));
+      return { status: res.status, headers: res.headers, body: await res.text() };
+    };
+    const found = (body: string) => body.match(/<code>([A-Za-z0-9_-]{20,})<\/code>/)?.[1] ?? null;
+    // not the owner, not signed in, not a same-origin frame, a prefetch, another brand's connection: nothing is taken
+    const ownerToken = await session("owner");
+    for (const attempt of [
+      await ask(await session("viewer")),
+      await ask(null),
+      await ask(ownerToken, { "sec-fetch-dest": "document", "sec-fetch-site": "same-origin" }),
+      await ask(ownerToken, { "sec-fetch-dest": "iframe", "sec-fetch-site": "cross-site" }),
+      await ask(ownerToken, { "sec-fetch-dest": "iframe", "sec-fetch-site": "same-origin", "sec-purpose": "prefetch" }),
+      await ask(ownerToken, undefined, "00000000-0000-4000-8000-000000000000"),
+    ]) {
+      expect(found(attempt.body)).toBeNull();
+      expect(attempt.body).not.toContain("Copy this now.");
+    }
+    expect(await pending()).toBe(true);
+    // the owner's frame shows it once, in a document no cache keeps and only this site may frame
+    const first = await ask(ownerToken);
+    expect(first.status).toBe(200);
+    expect(first.body).toContain("Copy this now. It is shown once.");
+    const secret = found(first.body)!;
+    expect(sha256Hex(secret)).toBe(c.hook_secret_sha256);
+    expect(first.headers.get("cache-control")).toContain("no-store");
+    expect(first.headers.get("content-security-policy")).toContain("frame-ancestors 'self'");
+    expect(first.headers.get("referrer-policy")).toBe("no-referrer");
+    expect(await pending()).toBe(false);
+    const again = await ask(ownerToken);
+    expect(found(again.body)).toBeNull();
+    expect(again.body).toMatch(/Secret shown on .+\. Lost it\? Make a new one\./);
+    expect(await auditOf("pos.hook_secret_shown")).toEqual([{ actor: `user:${owner.id}`, target: r.connectionId, detail: {} }]);
+    // the page itself never takes the secret, so its payload (kept by the browser's router for Back) never holds it
+    const page = readFileSync(path.resolve(import.meta.dirname, "..", "src", "app", "connections", "page.tsx"), "utf8");
+    expect(page).not.toMatch(/posPanelSecret|takePendingSecret/);
+  });
+
   it("every Pancake action is the owner's, and none changes the tag helper", () => {
     const src = readFileSync(path.resolve(import.meta.dirname, "..", "src", "app", "actions-pos.ts"), "utf8");
     const actions = [...src.matchAll(/export async function (\w+)\(fd: FormData\)/g)].map((m) => m[1]);
@@ -479,6 +622,12 @@ describe("sales attribution: the Connections panel's data", () => {
     expect((src.match(/runAction\(fd, \["owner"\]/g) ?? []).length).toBe(actions.length);
     expect(src).not.toMatch(/tag_helper|tagHelper/);
     expect(src).not.toMatch(/log\.|console\./);
+    // the actions' modules do not load the diagnostic (and with it the adapters, the ledger and matching)
+    const owner = readFileSync(path.resolve(import.meta.dirname, "..", "src", "pos", "owner.ts"), "utf8");
+    expect(owner).not.toMatch(/from "(?:\.\/|@\/pos\/)diagnostic"/);
+    expect(src).not.toMatch(/from "@\/pos\/diagnostic"/);
+    const refs = readFileSync(path.resolve(import.meta.dirname, "..", "src", "pos", "refs.ts"), "utf8");
+    expect([...refs.matchAll(/from "([^"]+)"/g)].map((m) => m[1])).toEqual(["@/lib/untrusted"]);
   });
 
   it("a new webhook secret replaces the old one", async () => {

@@ -1,5 +1,4 @@
 import Link from "next/link";
-import { headers } from "next/headers";
 import { usageFor } from "@/meta/guard";
 import { sql, withBrandScope } from "@/lib/db";
 import { env } from "@/lib/env";
@@ -18,10 +17,10 @@ import { connectionsLine } from "@/domain/activity";
 import { untrustedText } from "@/lib/untrusted";
 import { appNow } from "@/lib/clock";
 import { log } from "@/lib/log";
-import { posPanelData, posPanelSecret, type PosPanelData } from "@/ui/pos-panel-data";
+import { posPanelData, type PosPanelData } from "@/ui/pos-panel-data";
 import { PancakePanel } from "@/ui/pos-panels";
 
-/** Rendered per request: the Pancake panel may take a webhook secret for its one showing (never from a cache or a prefetch). */
+/** Rendered per request: the Pancake panel's status, waiting secret and jobs are read fresh every time. */
 export const dynamic = "force-dynamic";
 
 interface Conn {
@@ -31,25 +30,15 @@ interface Conn {
 }
 
 /**
- * The Pancake POS panel's data for each brand this person owns, and the webhook secret of a shop that has one waiting: taken
- * (read and cleared) in the same transaction as the data, only by a real page request, never a prefetch, so a prefetch cannot
- * use up the one showing. A brand whose panel cannot be read shows that, and the rest of the page stands.
+ * The Pancake POS panel's data for each brand this person owns. The page never takes a webhook secret: the panel frames
+ * `/connections/webhook-secret` while one waits, so this render's payload (which the browser's router keeps for Back) never
+ * holds it. A brand whose panel cannot be read shows that, and the rest of the page stands.
  */
-async function pancakePanels(brandIds: string[], userId: string, prefetch: boolean): Promise<Map<string, { data: PosPanelData | null; secrets: Record<string, string> } | { failed: true }>> {
-  const out = new Map<string, { data: PosPanelData | null; secrets: Record<string, string> } | { failed: true }>();
+async function pancakePanels(brandIds: string[]): Promise<Map<string, { data: PosPanelData | null } | { failed: true }>> {
+  const out = new Map<string, { data: PosPanelData | null } | { failed: true }>();
   for (const brandId of brandIds) {
     try {
-      out.set(brandId, await withBrandScope([brandId], async (tx) => {
-        const now = await appNow(tx);
-        const before = await posPanelData(tx, brandId, now);
-        const secrets: Record<string, string> = {};
-        if (!before || prefetch) return { data: before, secrets };
-        for (const shop of before.shops.filter((s) => s.secretPending)) {
-          const secret = await posPanelSecret(tx, brandId, shop.id, { id: userId, role: "owner" });
-          if (secret) secrets[shop.id] = secret;
-        }
-        return { data: Object.keys(secrets).length ? await posPanelData(tx, brandId, now) : before, secrets };
-      }));
+      out.set(brandId, { data: await withBrandScope([brandId], async (tx) => posPanelData(tx, brandId, await appNow(tx))) });
     } catch (err) {
       log.warn("pancake panel could not be read", { brandId, errorClass: err instanceof Error ? err.name : "error" });
       out.set(brandId, { failed: true });
@@ -89,10 +78,7 @@ export default async function Connections({ searchParams }: { searchParams: Prom
     from google_connections where tenant_id = ${user.tenantId} and environment = ${appEnv} and status <> 'revoked' order by created_at`;
   const google = googleSignInAvailable();
   const mac = await workerStatus(sql(), appEnv);
-  const h = await headers();
-  const prefetch = h.get("next-router-prefetch") !== null || h.get("next-router-segment-prefetch") !== null || h.get("purpose") === "prefetch"
-    || (h.get("sec-purpose") ?? "").includes("prefetch");
-  const pancake = await pancakePanels(editable.map((b) => b.id), user.id, prefetch);
+  const pancake = await pancakePanels(editable.map((b) => b.id));
   const posFlash = (id: string) => (sp.pos === "1" && sp.b === id ? { msg: sp.msg, error: sp.error } : {});
   return (
     <div className="mx-auto max-w-5xl px-4 py-6">
@@ -180,7 +166,7 @@ export default async function Connections({ searchParams }: { searchParams: Prom
         const p = pancake.get(b.id);
         if (!p) return null;
         if ("failed" in p) return <p key={b.id} className="mt-10 text-sm text-stop">Pancake POS · {b.name}: could not be read. The rest of this page is unaffected.</p>;
-        return p.data ? <PancakePanel key={b.id} brandName={b.name} data={p.data} secrets={p.secrets} {...posFlash(b.id)} /> : null;
+        return p.data ? <PancakePanel key={b.id} brandName={b.name} data={p.data} {...posFlash(b.id)} /> : null;
       })}
 
       {ws ? (

@@ -6,7 +6,7 @@ import { audit } from "@/domain/audit";
 import type { Role } from "@/server/auth";
 import { attributionInstalled, attributionSettings, type AttributionSettings } from "@/attribution/settings";
 import { routeConfig, type RouteState } from "@/attribution/routes";
-import { feedState, manilaTimeText, type FeedState } from "@/attribution/report";
+import { feedState, manilaTimeText } from "@/attribution/report";
 import { crmOverlap } from "@/attribution/crosswalk";
 import { TAG_LABEL, TAG_STATES, type TagState } from "@/attribution/tag-audit";
 import { POS_STATUS_TEXT, takePendingSecret, type PosStatusCode } from "@/pos/connect";
@@ -85,8 +85,8 @@ export interface PosPanelData {
   shops: PanelShop[];
   /** Disconnected shops, which keep their imported orders until the owner removes them (T14-R1). */
   disconnected: PanelShop[];
-  /** Disconnected shops replaced on every ad account by an open shop (the readers' `feedState.retired`). */
-  retired: FeedState["retired"];
+  /** Disconnected shops replaced on every ad account by an open shop (the readers' `feedState.retired`), by connection, label cleaned. */
+  retired: Array<{ connectionId: string; shop: string }>;
   /** Tasks waiting while the Mac is not online; null while it is. */
   waiting: number | null;
   macLine: string | null;
@@ -124,6 +124,7 @@ function statusLineOf(status: string, code: PosStatusCode | null): string {
 function reconcileLineOf(c: ConnRow, now: Date): string | null {
   if (c.status === "disconnected") return null;
   const base = c.last_reconciled_at ? `Last reconciled ${manilaTimeText(c.last_reconciled_at)}` : "Not reconciled yet";
+  // keyed to watermark_at (how far orders are read), not last_reconciled_at: a reconcile that ran but moved nothing is still late
   const late = c.status === "active" && (c.watermark_at === null || now.getTime() - c.watermark_at.getTime() > SIX_HOURS);
   return late ? `${base}. ${WAITING_TEXT}` : base;
 }
@@ -149,7 +150,7 @@ async function shopOf(tx: Db, brandId: string, c: ConnRow, now: Date, accountCur
     select effective_date::text as effective_date, currency, cogs_basis, cogs_value, outbound_shipping_minor, failed_delivery_minor, return_cost_minor,
       payment_fee_bp, other_variable_minor, verified_at
     from pos_cost_inputs where connection_id = ${c.id} and brand_id = ${brandId} and superseded_at is null order by effective_date desc, created_at desc`;
-  const [shown] = await tx<{ at: Date }[]>`select max(created_at) as at from audit_log where brand_id = ${brandId} and action = 'pos.hook_secret_shown' and target = ${c.id}`;
+  const shown = await secretShownAt(tx, brandId, c.id);
   const samples = Array.isArray(report?.money?.samples)
     ? report.money.samples.slice(0, 3).map((s) => ({ displayRef: String(s.displayRef), amount: String(s.amount), placedManila: String(s.placedManila) }))
     : [];
@@ -166,7 +167,7 @@ async function shopOf(tx: Db, brandId: string, c: ConnRow, now: Date, accountCur
     hookId: c.hook_id,
     webhookUrl: `${env().APP_URL.replace(/\/+$/, "")}/api/pos/pancake/${c.hook_id}`,
     secretPending: c.secret_pending,
-    secretShownAt: shown?.at ?? null,
+    secretShownAt: shown,
     moneyConfirmedAt: c.money_confirmed_at,
     amountsLine: c.money_confirmed_at ? `Amounts: confirmed by you on ${manilaTimeText(c.money_confirmed_at)}` : samples.length ? "Do these match what POS shows?" : null,
     samples,
@@ -255,7 +256,7 @@ export async function posPanelData(tx: Db, brandId: string, now: Date): Promise<
     countMismatchDays: first?.countMismatchDays ?? [],
     shops,
     disconnected,
-    retired: feed.retired,
+    retired: feed.retired.map((r) => ({ connectionId: r.id, shop: untrustedText(r.shop, 80) || "(shop)" })),
     waiting,
     macLine: waiting === null ? null : `Mac offline: ${waiting} tasks waiting`,
     tagAudit: { counts, labels: { ...TAG_LABEL }, total: tags.reduce((a, t) => a + t.n, 0), handMadeNotTracked: tags.reduce((a, t) => a + t.hand, 0) },
@@ -265,10 +266,17 @@ export async function posPanelData(tx: Db, brandId: string, now: Date): Promise<
   };
 }
 
+/** When the shop's webhook secret was last shown (the audit row `pos.hook_secret_shown`), or null. */
+export async function secretShownAt(tx: Db, brandId: string, connectionId: string): Promise<Date | null> {
+  const [shown] = await tx<{ at: Date | null }[]>`select max(created_at) as at from audit_log where brand_id = ${brandId} and action = 'pos.hook_secret_shown' and target = ${connectionId}`;
+  return shown?.at ?? null;
+}
+
 /**
- * The webhook secret for the page's one showing (the only place a page obtains it): `takePendingSecret` reads and clears it in
- * one statement, so the next call gets null. Owners only (anyone else: AuthError, and the secret stays). One audit row
- * `pos.hook_secret_shown` with an EMPTY detail records that it was shown, never what. Callers run it inside the brand's scope.
+ * The webhook secret for its one showing (only the Connections page's secret frame, `/connections/webhook-secret`, calls
+ * this): `takePendingSecret` reads and clears it in one statement, so the next call gets null. Owners only (anyone else:
+ * AuthError, and the secret stays). One audit row `pos.hook_secret_shown` with an EMPTY detail records that it was shown,
+ * never what. Callers run it inside the brand's scope.
  */
 export async function posPanelSecret(tx: Db, brandId: string, connectionId: string, actor: { id: string; role: Role }): Promise<string | null> {
   const secret = await takePendingSecret(tx, brandId, connectionId, actor);

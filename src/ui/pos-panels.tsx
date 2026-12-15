@@ -11,9 +11,9 @@ import { UNKNOWN_AD_LABEL } from "@/attribution/labels";
 
 /**
  * The Connections page's Pancake POS panel for one brand (sales attribution design §12.1), for that brand's owners only. A
- * SERVER component on purpose: the webhook secret, when this render is the one that took it (`posPanelSecret`), is printed in
- * the page body here and passed to no client component, form field, URL or store. The stored key is never rendered; the key
- * field is a password field that starts empty.
+ * SERVER component. The webhook secret is never part of this render: while one waits, the panel frames
+ * `/connections/webhook-secret`, whose own never-cached document shows it once, so the page's payload (which the browser's
+ * router keeps for Back) never holds it. The stored key is never rendered; the key field is a password field that starts empty.
  */
 const CLASS_LABEL: Record<string, string> = {
   matched: "Matched to a known ad",
@@ -72,23 +72,15 @@ function ConnectForm({ data, title }: { data: PosPanelData; title: string }) {
   );
 }
 
-function Secret({ brandId, shop, secret }: { brandId: string; shop: PanelShop; secret: string | null }) {
-  if (secret) {
-    return (
-      <div className="mt-2 rounded-[10px] border border-amber bg-amber-soft p-3">
-        <p className="font-medium">Copy this now. It is shown once.</p>
-        <p className="mt-1"><code className="break-all font-mono text-[13px]">{secret}</code></p>
-        <p className="mt-1 text-xs text-ink-soft">In Pancake POS: Settings › Apps › Webhook/API. Paste the address above, add the header {WEBHOOK_HEADER} with this value.</p>
-      </div>
-    );
-  }
+function Secret({ brandId, shop }: { brandId: string; shop: PanelShop }) {
   return (
     <div className="mt-1">
-      <p>
-        {shop.secretPending
-          ? "A new secret is waiting. Reload this page to see it."
-          : shop.secretShownAt ? `Secret shown on ${when(shop.secretShownAt)}. Lost it? Make a new one.` : "Lost the secret? Make a new one."}
-      </p>
+      {shop.secretPending ? (
+        <iframe title="Webhook secret" src={`/connections/webhook-secret?b=${brandId}&c=${shop.id}`} referrerPolicy="no-referrer" sandbox=""
+          className="mt-2 block h-48 w-full border-0 sm:h-28" />
+      ) : (
+        <p>{shop.secretShownAt ? `Secret shown on ${when(shop.secretShownAt)}. Lost it? Make a new one.` : "Lost the secret? Make a new one."}</p>
+      )}
       {shop.status !== "disconnected" ? (
         <form action={newHookSecretAction} className="mt-1">
           <Hidden brandId={brandId} connectionId={shop.id} />
@@ -199,7 +191,7 @@ function Costs({ brandId, shop }: { brandId: string; shop: PanelShop }) {
   );
 }
 
-function Shop({ data, shop, secret }: { data: PosPanelData; shop: PanelShop; secret: string | null }) {
+function Shop({ data, shop }: { data: PosPanelData; shop: PanelShop }) {
   const tag = STATUS_TAG[shop.status] ?? { text: shop.status, tone: "neutral" as const };
   const accounts = data.accounts.filter((a) => shop.accounts.includes(a.metaId));
   return (
@@ -221,7 +213,7 @@ function Shop({ data, shop, secret }: { data: PosPanelData; shop: PanelShop; sec
         <Row label="Webhook address"><code className="break-all font-mono text-[13px]">{shop.webhookUrl}</code></Row>
         <Row label="Header name"><code className="font-mono text-[13px]">{WEBHOOK_HEADER}</code></Row>
       </dl>
-      <Secret brandId={data.brandId} shop={shop} secret={secret} />
+      <Secret brandId={data.brandId} shop={shop} />
 
       <dl className="mt-3 grid gap-x-6 gap-y-1">
         {shop.reconcileLine ? <Row label="Orders">{shop.reconcileLine}</Row> : null}
@@ -275,7 +267,7 @@ function Shop({ data, shop, secret }: { data: PosPanelData; shop: PanelShop; sec
 }
 
 function Disconnected({ data, shop }: { data: PosPanelData; shop: PanelShop }) {
-  const retired = data.retired.some((r) => r.shop === shop.shop);
+  const retired = data.retired.some((r) => r.connectionId === shop.id);
   return (
     <li className="rounded-[10px] border border-rule p-4 text-sm">
       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -305,11 +297,9 @@ function Disconnected({ data, shop }: { data: PosPanelData; shop: PanelShop }) {
   );
 }
 
-export function PancakePanel({ brandName, data, secrets, msg, error }: {
+export function PancakePanel({ brandName, data, msg, error }: {
   brandName: string;
   data: PosPanelData;
-  /** Secrets taken by THIS render for the brand's shops (connection id → secret); every other render passes none. */
-  secrets: Record<string, string>;
   msg?: string;
   error?: string;
 }) {
@@ -333,7 +323,7 @@ export function PancakePanel({ brandName, data, secrets, msg, error }: {
         <div className="mt-3 space-y-4 text-sm">
           {data.macLine ? <p className="text-amber">{data.macLine}</p> : null}
           {data.shops.length ? (
-            <ul className="space-y-4">{data.shops.map((s) => <Shop key={s.id} data={data} shop={s} secret={secrets[s.id] ?? null} />)}</ul>
+            <ul className="space-y-4">{data.shops.map((s) => <Shop key={s.id} data={data} shop={s} />)}</ul>
           ) : (
             <div className="rounded-[10px] border border-rule bg-card p-4"><ConnectForm data={data} title="Connect a Pancake POS shop" /></div>
           )}

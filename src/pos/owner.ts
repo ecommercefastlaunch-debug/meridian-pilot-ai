@@ -8,7 +8,7 @@ import { attributionOn, attributionSettings, setAttributionEnabled } from "@/att
 import { DEFAULT_AD_FIELDS, routeConfig, setRouteState } from "@/attribution/routes";
 import { enqueueRematch } from "./ledger";
 import { enqueuePosJob, enqueueReconcile, posLane, type ConnRef } from "./keys";
-import { MAX_REFS, refOk } from "./diagnostic";
+import { MAX_REFS, refOk } from "./refs";
 import type { RouteKey } from "./route";
 
 /**
@@ -31,6 +31,7 @@ const SWITCH_OFF = "Turn on sales from Pancake POS for this brand first.";
 const CONFIRM_SOURCE = "Confirm that Pancake should be the source for sales and profit.";
 const CONFIRM_AMOUNTS = "Confirm the sample amounts first.";
 const DISCONNECTED = "This shop is disconnected. Connect it again with the form.";
+const SHARED_SHOP = "Some orders of this shop belong to another brand, so it cannot be removed here. Nothing was deleted.";
 const MAX_MINOR = 1_000_000_000_000n;
 const minute = (now: Date) => new Date(Math.floor(now.getTime() / 60_000) * 60_000).toISOString();
 
@@ -49,6 +50,19 @@ async function connOf(tx: Db, brandId: string, connectionId: string): Promise<Co
     where c.id = ${connectionId} and c.brand_id = ${brandId} for update of c`;
   if (!c) throw new UserError(NO_CONNECTION);
   return c;
+}
+
+/**
+ * A read past the brand's scope inside the caller's transaction (row-level security lets the system context see every
+ * brand): the setting is restored right after, and the query must name its connection and brand itself. A failed read aborts
+ * the transaction, and the setting with it.
+ */
+async function systemRead<T>(tx: Db, read: () => Promise<T>): Promise<T> {
+  const [was] = await tx<{ v: string | null }[]>`select current_setting('app.system', true) as v`;
+  await tx`select set_config('app.system', 'on', true)`;
+  const out = await read();
+  await tx`select set_config('app.system', ${was?.v === "on" ? "on" : "off"}, true)`;
+  return out;
 }
 
 const refOf = (c: Conn): ConnRef => ({ id: c.id, brandId: c.brand_id, tenantId: c.tenant_id });
@@ -96,9 +110,9 @@ export async function setPurchaseAuthority(tx: Db, brandId: string, authority: "
 
 /**
  * The owner switches sales from Pancake POS on or off for the brand (`setAttributionEnabled`: owner only, audited, a repeat
- * changes nothing). Turning it on queues the connect check again for each shop whose last check was skipped because the
- * switch was off (key `pos_check:<id>:on:<now>`), so a shop connected while it was off is not left "checking". Returns how
- * many checks were queued.
+ * changes nothing). Turning it on queues again, for each shop, the connect check and the report whose last run was skipped
+ * because the switch was off (keys `pos_check:<id>:on:<now>` and `pos_diagnose:<id>:on:<now>`; the report keeps its payload,
+ * typed order numbers included), so a shop connected while it was off is not left "checking". Returns how many were queued.
  */
 export async function switchAttribution(tx: Db, brandId: string, on: boolean, actor: OwnerActor, now: Date): Promise<number> {
   ownerOnly(actor, "switch sales from Pancake POS on or off");
@@ -115,6 +129,14 @@ export async function switchAttribution(tx: Db, brandId: string, on: boolean, ac
       select status, result->>'skipped' as skipped from jobs where kind = 'pos_check' and lane = ${posLane(c.id)} and brand_id = ${brandId}
       order by created_at desc, id desc limit 1`;
     if (last?.status === "succeeded" && last.skipped === "off" && (await enqueuePosJob(tx, refOf(c), "pos_check", `pos_check:${c.id}:on:${now.toISOString()}`))) queued++;
+    const [report] = await tx<{ status: string; skipped: string | null; payload: Record<string, unknown> }[]>`
+      select status, result->>'skipped' as skipped, payload from jobs where kind = 'pos_diagnose' and lane = ${posLane(c.id)} and brand_id = ${brandId}
+      order by created_at desc, id desc limit 1`;
+    if (report?.status === "succeeded" && report.skipped === "off") {
+      const r = await enqueue(tx, { kind: "pos_diagnose", lane: posLane(c.id), brandId: c.brand_id, tenantId: c.tenant_id, payload: { ...report.payload, connectionId: c.id },
+        idempotencyKey: `pos_diagnose:${c.id}:on:${now.toISOString()}`, priority: 60 });
+      if (r.created) queued++;
+    }
   }
   return queued;
 }
@@ -215,18 +237,21 @@ export async function runDiagnosticAgain(tx: Db, brandId: string, connectionId: 
 }
 
 /**
- * "Run again" after the connect check gave up (needs attention): the shop goes back to checking and one `pos_check` is
- * queued for its saved key, keyed by the minute. "Sync now" alone does not restart a check. True when queued.
+ * "Run again" after the connect check gave up (needs attention): one `pos_check` is queued for the saved key, keyed by the
+ * press's own instant (`pos_check:<id>:again:<now>`, as Resume is), so a press after a later give-up always queues one. Only
+ * when a job was queued does the shop go back to checking and the press get its audit row: the status never says "checking"
+ * with nothing queued. "Sync now" alone does not restart a check. True when queued.
  */
 export async function checkAgain(tx: Db, brandId: string, connectionId: string, actor: OwnerActor, now: Date): Promise<boolean> {
   ownerOnly(actor, "check the shop again");
   await switchOn(tx, brandId);
   const c = await connOf(tx, brandId, connectionId);
   if (c.status !== "needs_attention") throw new UserError("Run again is for a shop that needs attention.");
+  const created = await enqueuePosJob(tx, refOf(c), "pos_check", `pos_check:${c.id}:again:${now.toISOString()}`);
+  if (!created) return false;
   await tx`update pos_connections set status = 'checking', status_code = null where id = ${c.id} and brand_id = ${brandId}`;
-  const created = await enqueuePosJob(tx, refOf(c), "pos_check", `pos_check:${c.id}:again:${minute(now)}`);
   await audit(tx, { brandId, tenantId: c.tenant_id, actor: actorText(actor), action: "pos.check_requested", target: c.id, detail: {} });
-  return created;
+  return true;
 }
 
 /** The owner pauses a shop: nothing is read from it, and its webhook answers as unknown, until the owner resumes it. */
@@ -257,20 +282,28 @@ export async function resumePos(tx: Db, brandId: string, connectionId: string, a
  * imported from it, in this one transaction: its account links, its orders (and their status events, adjustments, links,
  * evidence, matches and crosswalk rows), its sync intervals and refresh requests, its routes, reports, costs and the
  * connection itself. That is what clears the days it kept at "Orders not synced since …" and the amounts it kept
- * unconfirmed. The CRM import is not touched. A connected shop is refused (it would import its orders again). Returns the
- * number of orders removed.
+ * unconfirmed. The CRM import is not touched. A connected shop is refused (it would import its orders again).
+ *
+ * T14-R3: removing the connection cascades to every order of it, and a foreign key's cascade ignores row-level security. So
+ * while any order of the shop belongs to another brand, or any brand rule of the shop sends orders to another brand, nothing
+ * is deleted and the owner is told why. That check reads past the brand's scope (orders of another brand are hidden in it),
+ * naming this connection and brand explicitly, in this same transaction. Returns the number of orders removed, which is the
+ * number the audit row records.
  */
 export async function deleteImportedOrders(tx: Db, brandId: string, connectionId: string, actor: OwnerActor, typed: string): Promise<number> {
   ownerOnly(actor, "remove a shop");
   if (String(typed ?? "").trim() !== "DELETE") throw new UserError("Type DELETE to remove this shop and its imported orders.");
   const c = await connOf(tx, brandId, connectionId);
   if (c.status !== "disconnected") throw new UserError("Disconnect the shop first. A connected shop would import its orders again.");
-  const [n] = await tx<{ n: number }[]>`select count(*)::int as n from pos_orders where connection_id = ${c.id}`;
+  const [elsewhere] = await systemRead(tx, () => tx<{ orders: number; rules: number }[]>`
+    select (select count(*)::int from pos_orders where connection_id = ${c.id} and brand_id <> ${brandId}) as orders,
+      (select count(*)::int from pos_brand_rules where connection_id = ${c.id} and target_brand_id <> ${brandId}) as rules`);
+  if (elsewhere.orders > 0 || elsewhere.rules > 0) throw new UserError(SHARED_SHOP);
   await tx`delete from pos_shop_accounts where connection_id = ${c.id} and brand_id = ${brandId}`;
-  await tx`delete from pos_orders where connection_id = ${c.id}`;
-  await tx`delete from pos_order_refresh where connection_id = ${c.id}`;
-  await tx`delete from pos_sync_intervals where connection_id = ${c.id}`;
+  const removed = await tx`delete from pos_orders where connection_id = ${c.id} and brand_id = ${brandId}`;
+  await tx`delete from pos_order_refresh where connection_id = ${c.id} and brand_id = ${brandId}`;
+  await tx`delete from pos_sync_intervals where connection_id = ${c.id} and brand_id = ${brandId}`;
   await tx`delete from pos_connections where id = ${c.id} and brand_id = ${brandId}`;
-  await audit(tx, { brandId, tenantId: c.tenant_id, actor: actorText(actor), action: "pos.shop_removed", target: c.id, detail: { shopId: c.shop_external_id, orders: n.n } });
-  return n.n;
+  await audit(tx, { brandId, tenantId: c.tenant_id, actor: actorText(actor), action: "pos.shop_removed", target: c.id, detail: { shopId: c.shop_external_id, orders: removed.count } });
+  return removed.count;
 }

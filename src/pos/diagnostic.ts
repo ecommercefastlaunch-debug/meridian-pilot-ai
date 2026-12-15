@@ -11,6 +11,7 @@ import { enqueuePosJob, enqueueReconcile, type ConnRef } from "./keys";
 import { LEDGER_FIELDS, applyOrderSnapshot, loadConnectionCtx, markRemoved, xrefBrandClashes, type ConnectionCtx } from "./ledger";
 import { PANCAKE_FIELDS_V1 as F, normalizeOrder, parseLossless, parsePosTime } from "./pancake/normalize";
 import { classifyRoute, type RouteKey } from "./route";
+import { MAX_REFS, refOk } from "./refs";
 import { stageOf, type Stage } from "./status";
 import type { NormalizeCtx, NormalizedOrder, RawOrder } from "./types";
 
@@ -99,21 +100,11 @@ const EVIDENCE_COUNTS: Array<[string, (e: NormalizedOrder["evidence"]) => boolea
 ];
 const PAYMENT_FIELDS = [F.cod, F.codFallback, F.prepaid, F.prepaidFallback, F.courierFee];
 const ROUTE_ORDER: RouteKey[] = ["form", "chat", "manual", "marketplace", "unknown"];
-/** An order number as shops write them. Anything else is not shown: provider text never rides into the report. */
-const REF = /^[0-9A-Za-z_#-]{1,32}$/;
 /** A currency code shown with its text: three letters A–Z, or one of the provider's known encodings. Anything else: "(unknown)". */
 const CURRENCY = /^(?:[A-Z]{3}|PHP100|VND100)$/;
 const NO_REF = "(no order number)";
 const MANILA_TIME = new Intl.DateTimeFormat("en-US", { timeZone: "Asia/Manila", month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
 
-/** A Philippine mobile number written as plain digits: 09 + 9 digits, 639 + 9 digits, or +639 + 9 digits. */
-const PH_MOBILE = /^(?:09|\+?639)\d{9}$/;
-/**
- * An order number fit to keep (ruling T10-R2): order-number characters only, never a Philippine mobile form, and, unless it
- * is plain digits, nothing the untrusted-text cleaner would remove (a number with phone-style separators, such as
- * 0917-123-4567). Plain digit strings of any other shape (1234567890, 123456789012) are order numbers and are kept.
- */
-export const refOk = (s: string) => REF.test(s) && !PH_MOBILE.test(s) && (/^[0-9]+$/.test(s) || untrustedText(s, 64) === s);
 const refText = (v: unknown): string | null => {
   const s = typeof v === "string" ? v : typeof v === "number" && Number.isSafeInteger(v) ? String(v) : null;
   return s !== null && refOk(s) ? s : null;
@@ -350,11 +341,12 @@ export function inspectFile(text: string, o: { shopId: string }): DiagnosticRepo
   return buildDiagnostic(raws.map((raw) => listRow(raw, ctx)), new Map(), { timeForm: timeFormOf(raws) });
 }
 
+export { MAX_REFS };
+
 const SAMPLE_SIZE = 30;
 /** One list page: room for more than the sample, so "most recent" is picked here and not by the provider's order (T2-R2). */
 const LIST_PAGE_SIZE = 100;
 const SAMPLE_WINDOW_MS = 30 * 86_400_000;
-export const MAX_REFS = 30;
 /** Orders of routes the diagnostic creates that were already in the ledger, re-matched under the new route (at most). */
 const ROUTE_REMATCH_LIMIT = 500;
 

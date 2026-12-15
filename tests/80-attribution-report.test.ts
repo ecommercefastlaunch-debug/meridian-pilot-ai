@@ -663,7 +663,7 @@ describe("sales attribution: reports", () => {
     expect([row.placed, row.collectedCpp]).toEqual([1, { value: 100000n }]);
     const feed = await read((tx) => feedState(tx, brand, now));
     // the retired shop's orders were never confirmed: the brand's amounts are not all confirmed (T11-R3)
-    expect([feed.status, feed.stale, feed.moneyConfirmed, feed.retired]).toEqual(["active", false, false, [{ shop: SHOP_A, status: "disconnected" }]]);
+    expect([feed.status, feed.stale, feed.moneyConfirmed, feed.retired]).toEqual(["active", false, false, [{ id: a.id, shop: SHOP_A, status: "disconnected" }]]);
     // a scope holding the retired shop's unconfirmed order shows no amount (fix round 3, item 4); its counts stand
     const hidden = { unavailable: "Amounts not confirmed yet" };
     const [wide] = await read((tx) => shopSummary(tx, brand, scope("2026-12-01", "2026-12-05"), now));

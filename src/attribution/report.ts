@@ -107,7 +107,7 @@ export interface FeedState {
   notSyncedSince: Date | null;
   moneyConfirmed: boolean;
   /** Shops that no longer speak for any ad account because an active shop replaced them (named apart, not the brand's status). */
-  retired: Array<{ shop: string; status: string }>;
+  retired: Array<{ id: string; shop: string; status: string }>;
 }
 /**
  * `withheld` says why fields are null: a feed that does not cover the scope nulls every count and amount below (and the
@@ -311,7 +311,7 @@ export async function feedState(tx: Db, brandId: string, now: Date): Promise<Fee
   const covs = accounts.map((a) => feed.cov(a));
   const unlinked = conns.filter((c) => !links.some((l) => l.connection_id === c.id));
   const speakers = [...new Map([...covs.flatMap((c) => c.speakers), ...unlinked].map((c) => [c.id, c])).values()];
-  const retired = conns.filter((c) => !speakers.some((s) => s.id === c.id)).map((c) => ({ shop: c.shop, status: c.status }));
+  const retired = conns.filter((c) => !speakers.some((s) => s.id === c.id)).map((c) => ({ id: c.id, shop: c.shop, status: c.status }));
   const [h] = await tx<{ n: number }[]>`
     select count(*)::int as n from pos_order_refresh f join pos_connections c on c.id = f.connection_id
     where f.brand_id = ${brandId} and c.status <> 'disconnected' and f.applied_seq < f.requested_seq`;

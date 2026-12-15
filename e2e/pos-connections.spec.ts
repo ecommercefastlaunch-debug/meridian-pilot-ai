@@ -72,19 +72,34 @@ for (const view of VIEWS) {
     }
     await noSideScroll(page);
 
-    // a new webhook secret is shown once, in the page body only
+    // a new webhook secret is shown once, in its own framed document, never in the page's own HTML or payload
     await panel.getByRole("button", { name: "Make a new webhook secret" }).click();
-    await expect(panelOf(page).getByText("Copy this now. It is shown once.")).toBeVisible();
-    const secret = (await panelOf(page).locator("code", { hasText: /^[A-Za-z0-9_-]{30,}$/ }).first().textContent())!.trim();
+    const frame = () => panelOf(page).frameLocator("iframe[title='Webhook secret']");
+    await expect(frame().getByText("Copy this now. It is shown once.")).toBeVisible();
+    const secret = (await frame().locator("code").first().textContent())!.trim();
     expect(secret).toMatch(/^[A-Za-z0-9_-]{30,}$/);
+    expect(await page.content()).not.toContain(secret);
     await noSideScroll(page);
     const stores = async () => [page.url(), await page.evaluate(() => document.cookie), await page.evaluate(() => JSON.stringify({ ...localStorage })), await page.evaluate(() => JSON.stringify({ ...sessionStorage }))];
     for (const s of await stores()) expect(s).not.toContain(secret);
+    // a client-side navigation away and Back does not bring the secret back: the restored page asks the frame again
+    await page.getByRole("link", { name: "Back to brands" }).click();
+    await page.waitForURL(/\/b\//);
+    await page.goBack();
+    await expect(page.getByRole("heading", { level: 1, name: "Connections" })).toBeVisible();
+    await expect(panelOf(page).getByRole("heading", { level: 2, name: PANEL })).toBeVisible();
+    await expect(frame().getByText(/^Secret shown on .+ Lost it\? Make a new one\.$/)).toBeVisible();
+    await expect(frame().getByText("Copy this now. It is shown once.")).toHaveCount(0);
+    await expect(frame().locator("code")).toHaveCount(0);
+    await expect(page.getByText("Copy this now. It is shown once.")).toHaveCount(0);
+    expect(await page.content()).not.toContain(secret);
+    for (const f of page.frames()) expect(await f.content()).not.toContain(secret);
     await page.reload();
     await expect(panelOf(page).getByRole("heading", { level: 2, name: PANEL })).toBeVisible();
     await expect(panelOf(page).getByText("Copy this now. It is shown once.")).toHaveCount(0);
     await expect(panelOf(page).getByText(/^Secret shown on .+ Lost it\? Make a new one\.$/)).toBeVisible();
-    expect(await page.content()).not.toContain(secret);
+    await expect(page.locator("iframe[title='Webhook secret']")).toHaveCount(0);
+    for (const f of page.frames()) expect(await f.content()).not.toContain(secret);
     for (const s of await stores()) expect(s).not.toContain(secret);
   });
 }
