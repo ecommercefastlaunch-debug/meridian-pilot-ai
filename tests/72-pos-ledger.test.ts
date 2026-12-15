@@ -739,6 +739,37 @@ describe("sales attribution: the order ledger", () => {
       }
     });
 
+    it("(5) a list row of the same time with another body never restores a detail read that said removed: the drain's detail read decides", async () => {
+      const removedDetail = order({ id: "689", status: 3, is_removed: true, updated_at: t(2), cod: 900, total_price: 900 });
+      await apply(ctxA, removedDetail, D(2));
+      expect((await orderRow("689"))[0]).toMatchObject({ stage: "removed", removed: true });
+      // the list omits the flag (a different body): no restore, the order is marked for a detail read
+      const listed = order({ id: "689", status: 3, updated_at: t(2), cod: 900, total_price: 900 });
+      expect(Object.hasOwn(listed, "is_removed")).toBe(false);
+      expect(await apply(ctxA, listed, D(3), "list")).toMatchObject({ outcome: "ambiguous", dirty: true });
+      expect((await orderRow("689"))[0]).toMatchObject({ stage: "removed", removed: true });
+      expect((await sys((tx) => dirtyBatch(tx, ctxA.id, 100))).some((r) => r.orderExternalId === "689")).toBe(true);
+      // the drain's detail read of a body without the flag (the shop answers for the order): restored
+      await apply(ctxA, listed, D(4), "detail");
+      expect((await orderRow("689"))[0]).toMatchObject({ stage: "delivered", removed: false });
+    });
+
+    it("(6) restoring a return gives its value back to the original, refreshes it and re-matches it", async () => {
+      await apply(ctxA, order({ id: "618", cod: 1200, total_price: 1200, status: 16, updated_at: "2026-12-04T03:00:00", status_history: [{ status: 16, updated_at: "2026-12-04T03:00:00" }] }), D(4));
+      const ret = order({ id: "718", total_price: 400, order_returned_ids: ["618"], status: 0, inserted_at: "2026-12-06T03:00:00", updated_at: "2026-12-06T03:00:00" });
+      await apply(ctxA, ret, D(6));
+      const original = async () => (await orderRow("618"))[0];
+      const retAdj = async () => (await adjustmentKeys("618")).filter((a) => a.event_key === "ret:718").map((a) => a.amount_minor);
+      expect([(await original()).retained_minor, await retAdj()]).toEqual([80000n, [-40000n]]);
+      await sys((tx) => markRemoved(tx, ctxA, "718", D(7)));
+      expect([(await original()).retained_minor, await retAdj()]).toEqual([120000n, []]);
+      const before = (await rematches("618")).length;
+      await apply(ctxA, ret, D(8));
+      expect((await orderRow("718"))[0]).toMatchObject({ removed: false, order_kind: "return" });
+      expect([(await original()).retained_minor, await retAdj()]).toEqual([80000n, [-40000n]]);
+      expect((await rematches("618")).length).toBe(before + 1);
+    });
+
     it("(4) a genuinely older snapshot still cannot overwrite newer data", async () => {
       await apply(ctxA, order({ id: "698", status: 3, updated_at: t(3), cod: 900, total_price: 900 }), D(3));
       await sys((tx) => markRemoved(tx, ctxA, "698", D(4)));

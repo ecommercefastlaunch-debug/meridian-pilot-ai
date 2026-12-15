@@ -394,9 +394,15 @@ export async function applyOrderSnapshot(
     // early returns below would keep it removed until POS edits it, so it is restored here (removal only: nothing else of the
     // stored row is taken from this read, which keeps the ordering gate; a genuinely older read, cmp < 0, never restores)
     const restore = cmp === 0 && cur.removed && !(has(raw, F.removed) && n.removed) && (has(raw, F.status) ? n.statusCode : cur.status_code) !== REMOVED_STATUS;
-    if (restore && (n.payloadSha256 === cur.payload_sha256 || equalListAfterDetail)) {
+    if (restore && n.payloadSha256 === cur.payload_sha256) {
       await restoreRemoved(tx, conn, cur, has(raw, F.status) ? n.statusCode : cur.status_code, now, sha16);
       return { orderId: cur.id, outcome: "updated", dirty: false, rematch: true };
+    }
+    // a list row of the same time with another body never overrides a detail read, a removal included: the drain's detail
+    // read decides (it restores the order when the shop answers for it without the flag)
+    if (restore && equalListAfterDetail) {
+      await markDirty(tx, { id: conn.id, brandId: cur.brand_id }, n.externalId, "ambiguous", now);
+      return { orderId: cur.id, outcome: "ambiguous", dirty: true, rematch: false };
     }
     if (cmp === 0 && n.payloadSha256 === cur.payload_sha256) return { orderId: cur.id, outcome: "unchanged", dirty: false, rematch: false };
     if (cmp < 0 || equalListAfterDetail) {
