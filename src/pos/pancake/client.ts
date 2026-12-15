@@ -155,6 +155,10 @@ export class PancakeClient {
     const kind = classify(status, code, successFalse);
     // a body that is not the provider's JSON (a gateway page, a changed path) is bad_json unless its status already says more
     if (!parsed && (kind === null || kind === "other")) throw new PosApiError({ status, endpoint: label, kind: "bad_json" });
+    // a not-found is the provider's own answer only as its JSON object (T2/I1): `null`, a bare string or an array is not, and
+    // reading it as "no such order" would remove an order the shop still has
+    const objectBody = typeof body === "object" && body !== null && !Array.isArray(body);
+    if (kind === "other" && status === 404 && !objectBody) throw new PosApiError({ status, endpoint: label, kind: "bad_json" });
     if (kind) throw new PosApiError({ status, errorCode: code, endpoint: label, kind, retryAfterMs: kind === "rate" ? retryAfterMs(res.headers.get("retry-after")) : null });
     return body;
   }

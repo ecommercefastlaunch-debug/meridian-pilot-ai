@@ -411,7 +411,9 @@ export async function applyOrderSnapshot(
   const carried = (f: string) => has(raw, f);
   const m = moneyOf(raw, n, cur, conn);
   const statusCode = !cur || carried(F.status) ? n.statusCode : cur.status_code;
-  const removed = !cur || carried(F.removed) ? n.removed : cur.removed;
+  // I1: a successful read proves the order exists, so a snapshot without the flag is not removed (an earlier 404 is undone);
+  // status 7 still maps to the removed stage
+  const removed = carried(F.removed) ? n.removed : false;
   const stage: Stage = removed ? "removed" : stageOf(statusCode);
   const kind = !cur || n.kind !== "sale" || carried(F.related) ? n.kind : cur.order_kind;
   const ev = mergedEvidence(cur, n.evidence);

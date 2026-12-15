@@ -314,6 +314,9 @@ describe("sales attribution: the provider contract", () => {
     await expect(adapter(() => json({ success: false, error_code: 105 }, 404)).getOrder("5")).rejects.toMatchObject({ kind: "auth", status: 404 });
     await expect(adapter(() => new Response("<html>gateway</html>", { status: 404 })).getOrder("5")).rejects.toMatchObject({ kind: "bad_json", status: 404 });
     expect(await adapter(() => json({ success: false, message: "Order not found" }, 404)).getOrder("5")).toBeNull();
+    // T2/I1: a 404 whose body parses but is not the provider's JSON object is not "no such order"
+    for (const body of [null, "not found", [], 404])
+      await expect(adapter(() => json(body, 404)).getOrder("5")).rejects.toMatchObject({ kind: "bad_json", status: 404 });
     // a 4xx the client cannot parse is bad_json, never a plain 'other'
     expect((await failure(() => new Response("<html>", { status: 400 }))).kind).toBe("bad_json");
     // a detail or shop body that is not the documented shape stops

@@ -672,4 +672,22 @@ describe("sales attribution: the order ledger", () => {
     // an order the ledger never held: nothing to remove
     expect(await sys((tx) => markRemoved(tx, ctxA, "699", NOW))).toEqual({ orderId: null, changed: false });
   });
+
+  it("I1 a later successful read of an order a 404 removed brings it back; status 7 still removes it", async () => {
+    const t = (d: number) => `2026-12-0${d}T04:00:00`;
+    await apply(ctxA, order({ id: "692", status: 1, updated_at: t(1), total_price: 500 }), NOW);
+    await sys((tx) => markRemoved(tx, ctxA, "692", NOW));
+    expect((await orderRow("692"))[0]).toMatchObject({ stage: "removed", removed: true });
+    // the shop answers for the order again, in a payload that does not carry is_removed: it exists
+    const back = order({ id: "692", status: 2, updated_at: t(2), total_price: 500 });
+    expect(Object.hasOwn(back, "is_removed")).toBe(false);
+    await apply(ctxA, back, NOW);
+    expect((await orderRow("692"))[0]).toMatchObject({ stage: "shipped", removed: false });
+    // status 7 (deleted in POS) still maps to removed without the flag
+    await apply(ctxA, order({ id: "692", status: 7, updated_at: t(3), total_price: 500 }), NOW);
+    expect((await orderRow("692"))[0]).toMatchObject({ stage: "removed" });
+    // and an explicit flag is still read
+    await apply(ctxA, order({ id: "693", status: 1, updated_at: t(1), is_removed: true }), NOW);
+    expect((await orderRow("693"))[0]).toMatchObject({ stage: "removed", removed: true });
+  });
 });
