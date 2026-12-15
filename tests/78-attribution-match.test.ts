@@ -521,6 +521,20 @@ describe("sales attribution: matching", () => {
     expect(await matchOf("3702")).toMatchObject({ state: "unknown_ad", reason: "not_in_mirror", level: "none", campaign_meta_id: null });
   });
 
+  it("M15 an ad or ad set known only in another tenant reads as not in Ads Pilot, never as a conflict", async () => {
+    const AD_FOREIGN = "120210000000000411", ADSET_FOREIGN = "120210000000000412", CAMPAIGN_FOREIGN = "120210000000000413";
+    const foreign = await sys(async (tx) => {
+      const [t] = await tx<{ id: string }[]>`insert into tenants (name) values ('Other tenant (test)') returning id`;
+      const [b] = await tx<{ id: string }[]>`insert into brands (tenant_id, name, slug) values (${t.id}, 'Other tenant brand (test)', 'other-tenant-brand-test') returning id`;
+      return b.id;
+    });
+    await seedAd(foreign, "act_900000000000011", { ad: AD_FOREIGN, adset: ADSET_FOREIGN, campaign: CAMPAIGN_FOREIGN, name: "Other tenant (test)" });
+    await ingest(order({ id: "3751", ad_id: AD_FOREIGN, link: LINK }));
+    expect(await matchOf("3751")).toMatchObject({ state: "unknown_ad", reason: "not_in_mirror", level: "none", ad_meta_id: null });
+    await ingest(order({ id: "3752", p_utm_campaign: CAMPAIGN_1, p_utm_term: ADSET_FOREIGN, link: LINK }));
+    expect(await matchOf("3752")).toMatchObject({ state: "unknown_ad", reason: "not_in_mirror", level: "none", campaign_meta_id: null });
+  });
+
   it("fix 3 (T9-R2): a post earns credit only when it is the brand's own", async () => {
     // a post the client brand's creative uses
     const [{ id: a }] = await db()<{ id: string }[]>`insert into library_assets (brand_id, kind, source, name, ad_account_meta_id) values (${ids.brands.client}, 'video', 'meta', 'Other post (test)', ${OTHER_BRAND_ACCT}) returning id`;

@@ -225,12 +225,15 @@ export async function audienceAt(tx: Db, brandId: string, account: string, adset
 
 /**
  * An ad Ads Pilot knows of: the mirror first, then the library (ads known only from insights: no parents, no name). Any brand:
- * callers run under withSystem and compare the brand themselves.
+ * callers run under withSystem and compare the brand themselves. With `tenantOfBrand`, only brands of that brand's tenant
+ * are looked at (final review M15: whether another tenant has the ad is never visible).
  */
-export async function knownAd(tx: Db, adMetaId: string): Promise<{ brandId: string; adAccountMetaId: string; adsetMetaId: string | null; campaignMetaId: string | null; name: string | null; management: string | null } | null> {
+export async function knownAd(tx: Db, adMetaId: string, tenantOfBrand?: string): Promise<{ brandId: string; adAccountMetaId: string; adsetMetaId: string | null; campaignMetaId: string | null; name: string | null; management: string | null } | null> {
+  const tenant = tenantOfBrand === undefined ? tx`` : tx`and brand_id in (select id from brands where tenant_id = (select tenant_id from brands where id = ${tenantOfBrand}))`;
   const [m] = await tx<{ brand_id: string; ad_account_meta_id: string; parent_meta_id: string | null; campaign_meta_id: string | null; name: string | null; management: string | null }[]>`
-    select brand_id, ad_account_meta_id, parent_meta_id, campaign_meta_id, name, management from meta_objects where level = 'ad' and meta_id = ${adMetaId} order by last_synced_at desc nulls last limit 1`;
+    select brand_id, ad_account_meta_id, parent_meta_id, campaign_meta_id, name, management from meta_objects where level = 'ad' and meta_id = ${adMetaId} ${tenant}
+    order by last_synced_at desc nulls last limit 1`;
   if (m) return { brandId: m.brand_id, adAccountMetaId: m.ad_account_meta_id, adsetMetaId: m.parent_meta_id, campaignMetaId: m.campaign_meta_id, name: m.name, management: m.management };
-  const [l] = await tx<{ brand_id: string; ad_account_meta_id: string }[]>`select brand_id, ad_account_meta_id from library_ads where ad_meta_id = ${adMetaId} limit 1`;
+  const [l] = await tx<{ brand_id: string; ad_account_meta_id: string }[]>`select brand_id, ad_account_meta_id from library_ads where ad_meta_id = ${adMetaId} ${tenant} limit 1`;
   return l ? { brandId: l.brand_id, adAccountMetaId: l.ad_account_meta_id, adsetMetaId: null, campaignMetaId: null, name: null, management: null } : null;
 }

@@ -301,7 +301,9 @@ async function decide(tx: Db, o: OrderForMatch, opts: { treatRouteAs?: "provisio
     const campaign = camp.ok ? await scopedParent(tx, o, "campaign", camp.id) : null;
     if (campaign && camp.ok && term.ok) {
       // the order names an ad set this brand's shop cannot vouch for, beside this brand's campaign: never campaign credit
-      const [elsewhere] = await tx`select 1 from meta_objects where level = 'adset' and meta_id = ${term.id} limit 1`;
+      // M15: looked for in the order's own tenant only
+      const [elsewhere] = await tx`select 1 from meta_objects where level = 'adset' and meta_id = ${term.id}
+        and brand_id in (select id from brands where tenant_id = (select tenant_id from brands where id = ${o.brand_id})) limit 1`;
       return elsewhere
         ? out({ level: "none", state: "conflict", reason: "hierarchy_mismatch", provisional })
         : out({ level: "none", state: "unknown_ad", reason: "not_in_mirror", provisional });
@@ -322,7 +324,7 @@ async function decide(tx: Db, o: OrderForMatch, opts: { treatRouteAs?: "provisio
   const ad = await scopedAd(tx, o, adMetaId);
   if (!ad) {
     // known anywhere else (another brand, or an account not mapped to this shop): a conflict; nothing of it is read here
-    const elsewhere = await knownAd(tx, adMetaId);
+    const elsewhere = await knownAd(tx, adMetaId, o.brand_id);
     return elsewhere
       ? out({ level: "none", state: "conflict", reason: "wrong_account", provisional })
       : out({ level: "none", state: "unknown_ad", reason: "not_in_mirror", provisional });
