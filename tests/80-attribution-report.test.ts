@@ -1,0 +1,488 @@
+import { beforeEach, describe, expect, it } from "vitest";
+import { db, freshDemo, sys } from "./helpers";
+import { withBrandScope, type Tx } from "@/lib/db";
+import { ADSET_A, ADSET_B, AD_A, AD_B, CAMPAIGN_1, POST_1, SHOP_A, SHOP_B, enableAttribution, seedAd, seedPosConnection, seedSpend } from "./pos-helpers";
+import { order } from "./pos-fixtures";
+import type { DemoIds } from "@/demo/seed";
+import { formatMoney } from "@/lib/money";
+import { stableStringify } from "@/lib/crypto";
+import { applyOrderSnapshot, loadConnectionCtx } from "@/pos/ledger";
+import { recordAudience, snapshotHistory } from "@/attribution/history";
+import { setRouteState } from "@/attribution/routes";
+import { rematchOrder } from "@/attribution/match";
+import { linkCrm } from "@/attribution/crosswalk";
+import { verifiedProfit } from "@/cycle/numbers";
+import {
+  adReport, campaignPosColumns, cashView, creativePosReport, feedState, orderCount, roasText, shopSummary, unmatchedOrders, type Scope,
+} from "@/attribution/report";
+import { settleDays } from "@/attribution/maturity";
+import { reconciliation } from "@/attribution/reconcile";
+import { EXAMPLE_IDS, seedPosExample } from "@/demo/pos-example";
+
+/**
+ * Task 11 of the sales attribution plan: the readers. Meta spend (ad level, one attribution setting per account) and the
+ * POS orders matched to each ad are summed apart and joined by ad id; kept purchases and net collected sales follow design
+ * §10.3; ratios are ratios of totals, and an input that is missing, unconfirmed, stale or in another currency makes a ratio
+ * unavailable with its reason, never zero. Every reader runs under the pages' role (`withBrandScope`). Every id is synthetic.
+ */
+const ACCT = "act_demo_ph";
+const NOW = new Date("2026-06-30T04:00:00Z"); // 30 June, 12:00 PM in Manila
+const D = "2026-06-01";
+const LINK = "https://shop.example/p";
+const CR_A = "120210000000000901", CR_B = "120210000000000902";
+const AD_X = "120210000000000033", AD_UNKNOWN = "120210000000000999";
+
+let ids: DemoIds;
+let brand: string;
+let owner: { id: string; role: "owner" };
+
+const read = <T>(fn: (tx: Tx) => Promise<T>) => withBrandScope([brand], fn);
+const scope = (from: string, to = from, o: Partial<Scope> = {}): Scope => ({ accountIds: [ACCT], from, to, ...o });
+const comparable = (v: unknown) => stableStringify(JSON.parse(JSON.stringify(v, (_k, x) => (typeof x === "bigint" ? `${x}n` : x))));
+
+beforeEach(async () => {
+  ids = await freshDemo();
+  brand = ids.brands.masterclass;
+  owner = { id: ids.users.owner, role: "owner" };
+  // the demo's own Meta numbers are dated by the real clock; every figure below comes from rows these tests write
+  await db()`delete from insights_daily where brand_id = ${brand}`;
+});
+
+/** A connected shop for one test: amounts confirmed and fed until `watermarkAt` (default NOW) unless told otherwise. */
+async function shop(o: { shopId?: string; moneyConfirmed?: boolean; watermarkAt?: Date; status?: string; formRoute?: "verified" | "provisional"; at?: Date } = {}): Promise<string> {
+  await enableAttribution(brand, owner.id);
+  const c = await seedPosConnection(brand, { shopId: o.shopId ?? SHOP_A, accounts: [ACCT], moneyConfirmed: o.moneyConfirmed ?? true, watermarkAt: o.watermarkAt ?? NOW, status: o.status });
+  await sys((tx) => setRouteState(tx, c.id, brand, "form", o.formRoute ?? "verified", ["ad_id", "p_utm_content"], `user:${owner.id}`, o.at ?? NOW));
+  return c.id;
+}
+
+/** Ads A and B: one video, two ad sets (broad and interest), with creative and audience history from 1 January. */
+async function twoAds(): Promise<string> {
+  const { assetId } = await seedAd(brand, ACCT, { ad: AD_A, adset: ADSET_A, campaign: CAMPAIGN_1, name: "Ad A (test)", creative: CR_A });
+  await seedAd(brand, ACCT, { ad: AD_B, adset: ADSET_B, campaign: CAMPAIGN_1, name: "Ad B (test)", creative: CR_B, assetId });
+  const since = new Date("2026-01-01T00:00:00Z");
+  await sys(async (tx) => {
+    await snapshotHistory(tx, brand, since);
+    await recordAudience(tx, brand, ACCT, ADSET_A, { geo_locations: { countries: ["PH"] } }, since, since);
+    await recordAudience(tx, brand, ACCT, ADSET_B, { geo_locations: { countries: ["PH"] }, flexible_spec: [{ interests: [{ id: "6003000000001" }] }] }, since, since);
+  });
+  return assetId;
+}
+
+/** Applies one snapshot through the ledger and decides its match, as the worker would. */
+async function ingest(cid: string, o: Record<string, unknown> & { id: string }, now = NOW): Promise<string> {
+  const id = await sys(async (tx) => {
+    const c = await loadConnectionCtx(tx, cid);
+    return (await applyOrderSnapshot(tx, c!, order(o), "detail", now)).orderId!;
+  });
+  await sys((tx) => rematchOrder(tx, id, now));
+  return id;
+}
+
+/** A COD order of `ad` placed on `day` (10:00 in Manila) and collected the same day at PHP 1,200. */
+const collected = (id: string, ad: string | null, day: string, o: Record<string, unknown> = {}) => ({
+  id, ...(ad ? { ad_id: ad, p_utm_content: ad } : {}), link: LINK, cod: 1200, total_price: 1200, status: 16,
+  inserted_at: `${day}T02:00:00`, updated_at: `${day}T08:00:00`,
+  status_history: [{ status: 0, updated_at: `${day}T02:00:00` }, { status: 16, updated_at: `${day}T08:00:00` }], ...o,
+});
+
+describe("sales attribution: reports", () => {
+  it("A5.1 the worked example", async () => {
+    const ex = await seedPosExample(brand, owner.id, { now: NOW });
+    const { rows } = await read((tx) => adReport(tx, brand, ex.scope, NOW));
+    const a = rows.find((r) => r.adMetaId === ex.adA)!, b = rows.find((r) => r.adMetaId === ex.adB)!;
+    expect([a.spendMinor, a.placed, a.kept, a.netCollectedMinor]).toEqual([300000n, 15, 6, { value: 720000n }]);
+    expect([b.spendMinor, b.placed, b.kept, b.netCollectedMinor]).toEqual([300000n, 10, 9, { value: 1080000n }]);
+    expect([a.costPerPlaced, a.collectedCpp, a.collectedRoasX100]).toEqual([{ value: 20000n }, { value: 50000n }, { value: 240 }]);
+    expect([b.costPerPlaced, b.collectedCpp, b.collectedRoasX100]).toEqual([{ value: 30000n }, { value: 33333n }, { value: 360 }]);
+    const [video] = await read((tx) => creativePosReport(tx, brand, ex.scope, NOW));
+    expect([video.spendMinor, video.placed, video.kept, video.netCollectedMinor, video.costPerPlaced, video.collectedCpp, video.collectedRoasX100])
+      .toEqual([600000n, 25, 15, { value: 1800000n }, { value: 24000n }, { value: 40000n }, { value: 300 }]);
+    expect([formatMoney(50000n, "PHP"), formatMoney(33333n, "PHP"), formatMoney(40000n, "PHP"), roasText(300)]).toEqual(["PHP 500.00", "PHP 333.33", "PHP 400.00", "3.00×"]);
+    // Meta's own purchase count is its own column, never added to the POS figures
+    expect([a.metaPurchases, b.metaPurchases]).toEqual([14n, 11n]);
+    expect([a.audienceKind, b.audienceKind, a.campaignMetaId, a.adAccountMetaId, a.mature, a.pendingMoney]).toEqual(["broad", "interest", EXAMPLE_IDS.campaign, ex.scope.accountIds[0], true, 0]);
+    // the whole shop: 3 delivered COD orders are pending, not kept and not failures; the prepaid refund kept nothing
+    const [s] = await read((tx) => shopSummary(tx, brand, ex.scope, NOW));
+    expect([s.currency, s.spendMinor, s.placed, s.kept, s.netCollectedMinor, s.collectedCpp, s.collectedRoasX100]).toEqual(["PHP", 600000n, 25, 15, { value: 1800000n }, { value: 40000n }, { value: 300 }]);
+    expect([s.pendingCod, s.settledPct, s.mature, s.coverage, s.unmatched]).toEqual([
+      { orders: 3, minor: 360000n }, 88, true, { matched: 25, eligible: 25, netMatchedMinor: 1800000n, netEligibleMinor: 1800000n }, { orders: 0, minor: 0n },
+    ]);
+    expect(s.groups).toEqual({ Placed: 0, Confirmed: 0, Shipped: 0, Delivered: 4, Collected: 15, Canceled: 4, Returned: 2, "Status not recognised": 0 });
+    expect(s.underReturned).toEqual({ returning: 0, partial_return: 0, refunded: 1 });
+    // shipping the customer paid is shown on its own, never in sales
+    expect(s.shippingChargedMinor).toBe(20000n);
+    expect(s.feed).toMatchObject({ connected: true, status: "active", stale: false, moneyConfirmed: true, watermarkAt: NOW });
+    const cols = await read((tx) => campaignPosColumns(tx, brand, ex.scope, NOW));
+    expect([cols.get(EXAMPLE_IDS.campaign)?.placed, cols.get(EXAMPLE_IDS.campaign)?.kept, cols.get(EXAMPLE_IDS.campaign)?.collectedCpp]).toEqual([25, 15, { value: 40000n }]);
+    // seeding again changes nothing
+    const again = await seedPosExample(brand, owner.id, { now: NOW });
+    expect(again).toEqual(ex);
+    expect(comparable(await read((tx) => adReport(tx, brand, ex.scope, NOW)))).toBe(comparable({ rows, levelOnly: 0, spendNotByAdMinor: 0n, boundaryNote: null }));
+  });
+
+  it("A4.3 two ad rows, one creative total", async () => {
+    const ex = await seedPosExample(brand, owner.id, { now: NOW });
+    expect((await read((tx) => adReport(tx, brand, ex.scope, NOW))).rows.map((r) => r.adMetaId).sort()).toEqual([ex.adA, ex.adB].sort());
+    const videos = await read((tx) => creativePosReport(tx, brand, ex.scope, NOW));
+    expect(videos).toHaveLength(1);
+    expect(videos[0].ads.map((x) => [x.audienceKind, x.kept]).sort()).toEqual([["broad", 6], ["interest", 9]]);
+    expect(videos[0].placed).toBe(25); // the union: no order twice
+    expect([videos[0].assetId, videos[0].postOnly, videos[0].notRecorded]).toEqual([ex.assetId, 0, 0]);
+    // the asset filter narrows to the same creative
+    expect((await read((tx) => adReport(tx, brand, { ...ex.scope, assetId: ex.assetId }, NOW))).rows).toHaveLength(2);
+  });
+
+  it("A4.5 four reports of one sale are one order", async () => {
+    const cid = await shop();
+    await twoAds();
+    await seedSpend(brand, ACCT, AD_A, D, 100000n, { purchases: 1 });
+    const orderId = await ingest(cid, collected("4501", AD_A, D, { display_id: "EX-4501" }));
+    await db()`insert into crm_events (brand_id, source, external_id, event_type, occurred_at, value_minor, currency)
+      values (${brand}, 'csv', '4501', 'purchase', ${new Date(`${D}T02:00:00Z`)}, 120000, 'PHP')`;
+    await db()`insert into pos_order_xref (order_id, brand_id, source, external_id) values (${orderId}, ${brand}, 'webcake', 'WC-4501')`;
+    const crmBefore = comparable(await db()`select * from crm_events where brand_id = ${brand} order by id`);
+    const profitBefore = comparable(await sys((tx) => verifiedProfit(tx, brand, { from: D, to: D }, NOW)));
+    expect(await sys((tx) => linkCrm(tx, brand))).toBe(1);
+    expect(comparable(await db()`select * from crm_events where brand_id = ${brand} order by id`)).toBe(crmBefore);
+    expect(comparable(await sys((tx) => verifiedProfit(tx, brand, { from: D, to: D }, NOW)))).toBe(profitBefore);
+    expect(await read((tx) => orderCount(tx, brand, scope(D)))).toBe(1);
+    expect((await read((tx) => shopSummary(tx, brand, scope(D), NOW)))[0].placed).toBe(1);
+    const [row] = (await read((tx) => adReport(tx, brand, scope(D), NOW))).rows;
+    expect([row.adMetaId, row.placed, row.kept, row.metaPurchases]).toEqual([AD_A, 1, 1, 1n]);
+  });
+
+  it("A5.8 a late refund revises its cohort once", async () => {
+    const now = new Date("2026-12-29T04:00:00Z");
+    const cid = await shop({ watermarkAt: now });
+    const base = { id: "5801", link: LINK, cod: 1200, total_price: 1200, inserted_at: "2026-12-01T04:00:00" };
+    const history = [{ status: 0, updated_at: "2026-12-01T04:00:00" }, { status: 16, updated_at: "2026-12-03T04:00:00" }];
+    await ingest(cid, { ...base, status: 16, updated_at: "2026-12-03T04:00:00", status_history: history }, new Date("2026-12-03T05:00:00Z"));
+    let [week] = await read((tx) => shopSummary(tx, brand, scope("2026-12-01", "2026-12-07"), now));
+    expect([week.kept, week.netCollectedMinor]).toEqual([1, { value: 120000n }]);
+    await ingest(cid, { ...base, status: 16, updated_at: "2026-12-20T04:00:00", status_history: history, refunds: [{ id: "r1", amount: 1200, inserted_at: "2026-12-20T04:00:00" }] }, new Date("2026-12-20T05:00:00Z"));
+    [week] = await read((tx) => shopSummary(tx, brand, scope("2026-12-01", "2026-12-07"), now));
+    expect([week.placed, week.kept, week.netCollectedMinor, week.underReturned.refunded]).toEqual([1, 0, { value: 0n }, 1]);
+    expect(await read((tx) => cashView(tx, brand, "2026-12-01", "2026-12-31"))).toEqual([
+      { date: "2026-12-03", currency: "PHP", collectedMinor: 120000n, refundedMinor: 0n },
+      { date: "2026-12-20", currency: "PHP", collectedMinor: 0n, refundedMinor: -120000n },
+    ]);
+    // the refund day's cohort has no sale at all, never a negative one
+    const [day20] = await read((tx) => shopSummary(tx, brand, scope("2026-12-20"), now));
+    expect([day20.placed, day20.kept, day20.netCollectedMinor]).toEqual([0, 0, { value: 0n }]);
+    // reading again (a later visit) moves nothing
+    expect(await read((tx) => cashView(tx, brand, "2026-12-20", "2026-12-20"))).toEqual([{ date: "2026-12-20", currency: "PHP", collectedMinor: 0n, refundedMinor: -120000n }]);
+  });
+
+  it("A6.5 buckets equal the shop's totals", async () => {
+    const cid = await shop();
+    await twoAds();
+    await db()`update library_creatives set object_story_id = ${POST_1} where creative_meta_id = ${CR_A}`;
+    await seedSpend(brand, ACCT, AD_A, D, 100000n);
+    await seedSpend(brand, ACCT, AD_B, D, 100000n);
+    const other = await seedPosConnection(brand, { shopId: SHOP_B, accounts: [ACCT], moneyConfirmed: true, watermarkAt: NOW });
+    await db()`insert into pos_brand_rules (brand_id, connection_id, match_field, match_value, target_brand_id) values (${brand}, ${other.id}, 'tag', 'MARKER_BRAND', ${brand})`;
+    await ingest(cid, collected("6501", AD_A, D)); // matched to an ad
+    await ingest(cid, collected("6502", null, D, { link: `${LINK}?utm_source=facebook&utm_term=${ADSET_A}` })); // ad set only
+    await ingest(cid, collected("6503", null, D, { post_id: POST_1 })); // post only
+    await ingest(cid, collected("6504", AD_A, D, { p_utm_content: AD_B })); // conflict
+    await ingest(cid, collected("6505", AD_UNKNOWN, D)); // unknown ad
+    await ingest(cid, collected("6506", null, D)); // unattributed
+    await ingest(cid, collected("6507", null, D, { link: `${LINK}?utm_source=google` })); // known non-Meta
+    await ingest(cid, collected("6508", null, D, { link: null, conversation_id: "MARKER_CONVERSATION" })); // chat: route not confirmed
+    await ingest(other.id, collected("6509", null, D, { shop_id: SHOP_B })); // a shop of several brands, no rule names it
+    await ingest(cid, collected("6510", null, D, { order_currency: "XXX" })); // unknown currency
+    await ingest(cid, collected("6511", null, D, { inserted_at: "not a time" })); // unreadable time
+    const states = await db()<{ ext: string; state: string }[]>`select o.order_external_id as ext, m.state from pos_orders o join pos_order_matches m on m.order_id = o.id and m.is_current order by 1`;
+    expect(states.map((s) => s.state)).toEqual(["matched", "partial_level", "post_only", "conflict", "unknown_ad", "unattributed", "non_meta", "route_disabled", "needs_brand", "unattributed", "unattributed"]);
+    const [r] = await read((tx) => reconciliation(tx, brand, scope(D)));
+    expect(r.currency).toBe("PHP");
+    expect(r.balanced).toBe(true);
+    for (const b of ["matched_ad", "adset_or_campaign", "post_only", "conflict", "unknown_ad", "non_meta", "route_not_confirmed", "needs_brand"] as const) expect(r.buckets[b]).toEqual({ count: 1, netMinor: 120000n });
+    // the unknown-currency order is counted, never valued
+    expect(r.buckets.unattributed).toEqual({ count: 2, netMinor: 120000n });
+    expect(Object.values(r.buckets).reduce((n, b) => n + b.count, 0)).toBe(r.shop.count);
+    expect(r.shop).toEqual({ count: 10, netMinor: 1080000n });
+    expect(r.differences).toEqual([{ label: "orders with unknown currency", count: 1 }, { label: "orders with an unreadable time", count: 1 }]);
+    // the drawer: every unmatched order with its reason in plain words; needs-a-brand orders are in no figure but their bucket
+    const all = await read((tx) => unmatchedOrders(tx, brand, scope(D), "all"));
+    expect(all.map((u) => [u.displayRef, u.reasonText])).toEqual([
+      ["6504", "Conflict: two different ad ids"],
+      ["6505", "Unknown ad: Not in Ads Pilot yet"],
+      ["6506", "No ad id: the order carried no ad id"],
+      ["6508", "Route not confirmed: Chat orders count once you confirm this route"],
+      ["6509", "Needs a brand: no brand rule names this order"],
+      ["6510", "No ad id: the order carried no ad id"],
+    ]);
+    expect((await read((tx) => unmatchedOrders(tx, brand, scope(D), "conflict")))[0].candidates.sort()).toEqual([AD_A, AD_B].sort());
+    expect((await read((tx) => unmatchedOrders(tx, brand, scope(D), "no_ad_id"))).map((u) => u.displayRef)).toEqual(["6506", "6510"]);
+    const [s] = await read((tx) => shopSummary(tx, brand, scope(D), NOW));
+    // unmatched across the shop: the conflict, the unknown ad, the two without an ad id and the unconfirmed route (the unknown
+    // currency is counted, never valued); coverage counts the orders on routes that can carry an ad id
+    expect([s.placed, s.unmatched, s.coverage.matched, s.coverage.eligible]).toEqual([9, { orders: 5, minor: 480000n }, 1, 8]);
+    const lone = (await read((tx) => adReport(tx, brand, scope(D), NOW)));
+    expect(lone.levelOnly).toBe(1);
+    // the post-only order is counted under the one video its post shows, never as a sale of an ad
+    const [video] = await read((tx) => creativePosReport(tx, brand, scope(D), NOW));
+    expect([video.placed, video.postOnly]).toEqual([1, 1]);
+  });
+
+  it("the seven stages are shown apart and add up", async () => {
+    const cid = await shop();
+    const codes = [0, 17, 11, 20, 1, 12, 13, 8, 9, 2, 3, 16, 4, 15, 5, 6, 7, 99];
+    for (const code of codes)
+      await ingest(cid, { id: `70${code}`, cod: 1200, total_price: 1200, status: code, inserted_at: `${D}T02:00:00`, updated_at: `${D}T09:00:00`,
+        status_history: [{ status: 0, updated_at: `${D}T02:00:00` }, { status: code, updated_at: `${D}T09:00:00` }] });
+    await ingest(cid, { ...collected("7999", null, D), refunds: [{ id: "r1", amount: 1200, inserted_at: `${D}T10:00:00` }] });
+    const [s] = await read((tx) => shopSummary(tx, brand, scope(D), NOW));
+    expect(s.groups).toEqual({ Placed: 4, Confirmed: 5, Shipped: 1, Delivered: 1, Collected: 2, Canceled: 2, Returned: 3, "Status not recognised": 1 });
+    expect(Object.values(s.groups).reduce((a, b) => a + b, 0)).toBe(s.placed);
+    expect(s.placed).toBe(await read((tx) => orderCount(tx, brand, scope(D))));
+    expect([s.placed, s.kept, s.pendingCod, s.underReturned]).toEqual([19, 1, { orders: 1, minor: 120000n }, { returning: 1, partial_return: 1, refunded: 1 }]);
+  });
+
+  it("spend is never multiplied", async () => {
+    const cid = await shop();
+    await twoAds();
+    await seedSpend(brand, ACCT, AD_A, D, 100000n, { purchases: 3 });
+    await db()`insert into insights_daily (brand_id, ad_account_meta_id, level, object_meta_id, date, attribution_setting, currency, spend_minor, impressions, actions)
+      values (${brand}, ${ACCT}, 'ad', ${AD_A}, ${D}, '7d_click_1d_view', 'PHP', 250000, 1000, ${db().json({ purchase: 9 } as never)})`;
+    for (let i = 0; i < 15; i++) await ingest(cid, collected(`80${String(i).padStart(2, "0")}`, AD_A, D));
+    const { rows } = await read((tx) => adReport(tx, brand, scope(D), NOW));
+    expect(rows.map((r) => [r.adMetaId, r.spendMinor, r.metaPurchases, r.placed, r.kept])).toEqual([[AD_A, 100000n, 3n, 15, 15]]);
+    expect((await read((tx) => creativePosReport(tx, brand, scope(D), NOW)))[0].spendMinor).toBe(100000n);
+    expect((await read((tx) => shopSummary(tx, brand, scope(D), NOW)))[0].spendMinor).toBe(100000n);
+    expect((await read((tx) => campaignPosColumns(tx, brand, scope(D), NOW))).get(CAMPAIGN_1)?.spendMinor).toBe(100000n);
+    // the account's own rows hold PHP 1,500 the ad rows do not explain: shown apart, never added in
+    await db()`insert into insights_daily (brand_id, ad_account_meta_id, level, object_meta_id, date, currency, spend_minor, impressions)
+      values (${brand}, ${ACCT}, 'account', ${ACCT}, ${D}, 'PHP', 250000, 5000)`;
+    const after = await read((tx) => adReport(tx, brand, scope(D), NOW));
+    expect([after.rows[0].spendMinor, after.spendNotByAdMinor]).toEqual([100000n, 150000n]);
+  });
+
+  it("an ad with spend and no orders stays, an ad with orders and no spend stays", async () => {
+    const cid = await shop();
+    await twoAds();
+    await seedSpend(brand, ACCT, AD_A, D, 100000n);
+    // Ad B delivered the day before (so the orders match it) but has no spend in the scope
+    await seedSpend(brand, ACCT, AD_B, "2026-05-31", 50000n);
+    await ingest(cid, collected("8101", AD_B, D));
+    await ingest(cid, collected("8102", AD_B, D));
+    const { rows } = await read((tx) => adReport(tx, brand, scope(D), NOW));
+    const a = rows.find((r) => r.adMetaId === AD_A)!, b = rows.find((r) => r.adMetaId === AD_B)!;
+    expect([a.spendMinor, a.placed, a.kept, a.netCollectedMinor, a.collectedCpp, a.costPerPlaced, a.collectedRoasX100]).toEqual([
+      100000n, 0, 0, { value: 0n }, { unavailable: "no kept purchases" }, { unavailable: "no orders" }, { value: 0 },
+    ]);
+    expect([b.spendMinor, b.metaPurchases, b.placed, b.kept, b.netCollectedMinor, b.collectedCpp, b.costPerPlaced, b.collectedRoasX100]).toEqual([
+      null, null, 2, 2, { value: 240000n }, { unavailable: "no spend" }, { unavailable: "no spend" }, { unavailable: "no spend" },
+    ]);
+    expect([a.adName, b.adName, b.adsetMetaId, b.managed]).toEqual(["Ad A (test)", "Ad B (test)", ADSET_B, false]);
+  });
+
+  it("amounts stay hidden until confirmed", async () => {
+    const cid = await shop({ moneyConfirmed: false });
+    await twoAds();
+    await seedSpend(brand, ACCT, AD_A, D, 100000n);
+    await ingest(cid, collected("8201", AD_A, D));
+    await ingest(cid, collected("8202", AD_A, D));
+    const [row] = (await read((tx) => adReport(tx, brand, scope(D), NOW))).rows;
+    const hidden = { unavailable: "Amounts not confirmed yet" };
+    expect([row.netCollectedMinor, row.collectedCpp, row.collectedRoasX100]).toEqual([hidden, hidden, hidden]);
+    expect([row.placed, row.kept, row.costPerPlaced]).toEqual([2, 2, { value: 50000n }]);
+    const [s] = await read((tx) => shopSummary(tx, brand, scope(D), NOW));
+    expect([s.netCollectedMinor, s.collectedCpp, s.collectedRoasX100, s.placed, s.kept, s.feed.moneyConfirmed]).toEqual([hidden, hidden, hidden, 2, 2, false]);
+    expect(s.contribution).toEqual(hidden);
+  });
+
+  it("different currencies give no ratio", async () => {
+    const cid = await shop();
+    await twoAds();
+    await seedSpend(brand, ACCT, AD_A, D, 100000n);
+    // version 1 values PHP and VND only (any other code is an unknown currency): a VND sale credited to a PHP ad account
+    await ingest(cid, collected("8301", AD_A, D, { order_currency: "VND", cod: 500000, total_price: 500000 }));
+    const [row] = (await read((tx) => adReport(tx, brand, scope(D), NOW))).rows;
+    const other = { unavailable: "different currencies" };
+    expect([row.currency, row.spendMinor, row.placed, row.kept]).toEqual(["PHP", 100000n, 1, 1]);
+    expect([row.netCollectedMinor, row.costPerPlaced, row.collectedCpp, row.collectedRoasX100]).toEqual([other, other, other, other]);
+    // the shop is split by currency: the VND sales have no VND spend beside them
+    const summaries = await read((tx) => shopSummary(tx, brand, scope(D), NOW));
+    expect(summaries.map((s) => [s.currency, s.spendMinor, s.kept, s.netCollectedMinor])).toEqual([["VND", null, 1, { value: 500000n }], ["PHP", 100000n, 0, { value: 0n }]]);
+    expect(summaries[0].collectedCpp).toEqual(other);
+  });
+
+  it("amount pending is never zero", async () => {
+    const cid = await shop();
+    await twoAds();
+    await seedSpend(brand, ACCT, AD_A, D, 100000n);
+    await ingest(cid, collected("8401", AD_A, D));
+    // collected, amount pending: the merchandise cannot be read
+    await ingest(cid, collected("8402", AD_A, D, { total_price: "abc" }));
+    // collected, then partly returned with no return order: what came back is not known
+    await ingest(cid, collected("8403", AD_A, D, { status: 15, updated_at: `${D}T12:00:00`,
+      status_history: [{ status: 0, updated_at: `${D}T02:00:00` }, { status: 16, updated_at: `${D}T08:00:00` }, { status: 15, updated_at: `${D}T12:00:00` }] }));
+    const [row] = (await read((tx) => adReport(tx, brand, scope(D), NOW))).rows;
+    expect([row.placed, row.kept, row.pendingMoney, row.netCollectedMinor, row.collectedRoasX100]).toEqual([3, 1, 2, { value: 120000n }, { value: 120 }]);
+    const [s] = await read((tx) => shopSummary(tx, brand, scope(D), NOW));
+    expect([s.pendingMoney, s.netCollectedMinor]).toEqual([2, { value: 120000n }]);
+    const [r] = await read((tx) => reconciliation(tx, brand, scope(D)));
+    expect(r.differences).toEqual([{ label: "orders with an unreadable amount", count: 1 }, { label: "orders with amount pending", count: 1 }]);
+  });
+
+  it("provisional routes are counted apart", async () => {
+    const cid = await shop({ formRoute: "provisional" });
+    await twoAds();
+    await seedSpend(brand, ACCT, AD_A, D, 100000n);
+    for (const id of ["8501", "8502", "8503"]) await ingest(cid, collected(id, AD_A, D));
+    const [row] = (await read((tx) => adReport(tx, brand, scope(D), NOW))).rows;
+    expect([row.adMetaId, row.placed, row.kept, row.collectedCpp]).toEqual([AD_A, 0, 0, { unavailable: "no kept purchases" }]);
+    const [s] = await read((tx) => shopSummary(tx, brand, scope(D), NOW));
+    expect([s.provisional, s.coverage.matched]).toEqual([3, 0]);
+    const [r] = await read((tx) => reconciliation(tx, brand, scope(D)));
+    expect(r.buckets.route_not_confirmed.count).toBe(3);
+    expect((await read((tx) => unmatchedOrders(tx, brand, scope(D), "route_not_confirmed"))).map((u) => u.reasonText)).toEqual(
+      Array(3).fill("Route not confirmed: Form orders are matched provisionally until you confirm this route"),
+    );
+  });
+
+  it("maturity", async () => {
+    const cid = await shop();
+    expect(await read((tx) => settleDays(tx, brand))).toEqual({ days: 14, basis: "default", sample: 0 });
+    // 50 settled orders, placed 1 March and collected 1 to 50 days later
+    for (let k = 1; k <= 50; k++) {
+      const at = new Date(Date.parse("2026-03-01T02:00:00Z") + k * 86_400_000).toISOString().slice(0, 19);
+      await sys(async (tx) => {
+        const c = await loadConnectionCtx(tx, cid);
+        await applyOrderSnapshot(tx, c!, order({ id: `86${String(k).padStart(2, "0")}`, cod: 1200, total_price: 1200, status: 16, inserted_at: "2026-03-01T02:00:00", updated_at: at,
+          status_history: [{ status: 16, updated_at: at }] }), "detail", NOW);
+      });
+    }
+    expect(await read((tx) => settleDays(tx, brand))).toEqual({ days: 45, basis: "derived", sample: 50 });
+    await db()`update attribution_settings set maturity_days = 10 where brand_id = ${brand}`;
+    expect(await read((tx) => settleDays(tx, brand))).toEqual({ days: 10, basis: "setting", sample: 50 });
+    // a cohort ending 3 days ago is still collecting: one of three orders settled
+    const day = "2026-06-27";
+    await ingest(cid, collected("8701", null, day));
+    await ingest(cid, { id: "8702", cod: 1200, total_price: 1200, status: 3, inserted_at: `${day}T02:00:00`, updated_at: `${day}T09:00:00`, status_history: [{ status: 3, updated_at: `${day}T09:00:00` }] });
+    await ingest(cid, { id: "8703", cod: 1200, total_price: 1200, status: 1, inserted_at: `${day}T02:00:00`, updated_at: `${day}T09:00:00` });
+    const [s] = await read((tx) => shopSummary(tx, brand, scope(day), NOW));
+    expect([s.mature, s.settledPct, s.placed]).toEqual([false, 33, 3]);
+    const [old] = await read((tx) => shopSummary(tx, brand, scope("2026-03-01"), NOW));
+    expect([old.mature, old.settledPct, old.placed]).toEqual([true, 100, 50]);
+  });
+
+  it("contribution needs verified costs", async () => {
+    const cid = await shop();
+    await twoAds();
+    await seedSpend(brand, ACCT, AD_A, D, 100000n);
+    await ingest(cid, collected("8801", AD_A, D));
+    await ingest(cid, collected("8802", AD_A, D));
+    await ingest(cid, { id: "8803", ad_id: AD_A, link: LINK, cod: 1200, total_price: 1200, status: 6, inserted_at: `${D}T02:00:00`, updated_at: `${D}T05:00:00` });
+    await ingest(cid, { id: "8804", ad_id: AD_A, link: LINK, cod: 1200, total_price: 1200, status: 5, inserted_at: `${D}T02:00:00`, updated_at: `${D}T09:00:00`,
+      status_history: [{ status: 2, updated_at: `${D}T05:00:00` }, { status: 4, updated_at: `${D}T07:00:00` }, { status: 5, updated_at: `${D}T09:00:00` }] });
+    const contribution = async () => (await read((tx) => shopSummary(tx, brand, scope(D), NOW)))[0].contribution;
+    expect(await contribution()).toEqual({ unavailable: "needs your costs: cost of goods, outbound shipping, failed delivery, return costs, payment and COD fees, other variable costs" });
+    const cost = (o: { verified: boolean; outbound: bigint | null }) => db()`
+      insert into pos_cost_inputs (brand_id, connection_id, effective_date, currency, cogs_basis, cogs_value, outbound_shipping_minor, failed_delivery_minor,
+        return_cost_minor, payment_fee_bp, other_variable_minor, verified_by, verified_at)
+      values (${brand}, ${cid}, '2026-05-01', 'PHP', 'per_order', 30000, ${o.outbound}, 5000, 4000, 250, 1000, ${o.verified ? owner.id : null}, ${o.verified ? NOW : null}) returning id`;
+    // a row nobody verified is not a cost
+    await cost({ verified: false, outbound: 8000n });
+    expect(await contribution()).toEqual({ unavailable: "needs your costs: cost of goods, outbound shipping, failed delivery, return costs, payment and COD fees, other variable costs" });
+    const [partial] = await cost({ verified: true, outbound: null });
+    expect(await contribution()).toEqual({ unavailable: "needs your costs: outbound shipping" });
+    await db()`update pos_cost_inputs set superseded_at = ${NOW} where id = ${partial.id}`;
+    await cost({ verified: true, outbound: 8000n });
+    // 240,000 net - 60,000 goods (2 kept) - 24,000 shipping (3 shipped) - 5,000 failed delivery (1) - 0 returns
+    //   - 6,000 fees (2.5% of 240,000 collected) - 2,000 other (2 kept) - 100,000 ad spend
+    expect(await contribution()).toEqual({ value: 43000n });
+  });
+
+  it("readers call no provider (the real guard is the import-graph test in Task 16)", async () => {
+    const ex = await seedPosExample(brand, owner.id, { now: NOW });
+    const count = async () => (await db()<{ calls: number; jobs: number }[]>`select (select count(*)::int from pos_calls) as calls, (select count(*)::int from jobs) as jobs`)[0];
+    const before = await count();
+    await read(async (tx) => {
+      await adReport(tx, brand, ex.scope, NOW);
+      await creativePosReport(tx, brand, ex.scope, NOW);
+      await campaignPosColumns(tx, brand, ex.scope, NOW);
+      await feedState(tx, brand, NOW);
+      await shopSummary(tx, brand, ex.scope, NOW);
+      await cashView(tx, brand, ex.scope.from, ex.scope.to);
+      for (const f of ["all", "no_ad_id", "conflict", "unknown_ad", "route_not_confirmed", "needs_brand"] as const) await unmatchedOrders(tx, brand, ex.scope, f);
+      await orderCount(tx, brand, ex.scope);
+      await settleDays(tx, brand);
+      await reconciliation(tx, brand, ex.scope);
+    });
+    expect(await count()).toEqual(before);
+  });
+
+  it("an order placed at 00:30 Manila belongs to that Manila day", async () => {
+    const now = new Date("2026-12-10T04:00:00Z");
+    const cid = await shop({ watermarkAt: now, at: now });
+    await twoAds();
+    await seedSpend(brand, ACCT, AD_A, "2026-12-01", 50000n);
+    await seedSpend(brand, ACCT, AD_A, "2026-12-02", 50000n);
+    await ingest(cid, { id: "9001", ad_id: AD_A, p_utm_content: AD_A, link: LINK, cod: 1200, total_price: 1200, status: 0, inserted_at: "2026-12-01T16:30:00", updated_at: "2026-12-01T16:30:00" }, now);
+    const placed = async (day: string) => (await read((tx) => adReport(tx, brand, scope(day), now))).rows.find((r) => r.adMetaId === AD_A)!.placed;
+    expect([await placed("2026-12-02"), await placed("2026-12-01")]).toEqual([1, 0]);
+    expect((await read((tx) => adReport(tx, brand, scope("2026-12-02"), now))).boundaryNote).toBeNull();
+    // the same order, credited to an ad account that keeps Los Angeles time: 1 December 08:30 there
+    await db()`update meta_assets set timezone_name = 'America/Los_Angeles' where kind = 'ad_account' and meta_id = ${ACCT}`;
+    expect([await placed("2026-12-02"), await placed("2026-12-01")]).toEqual([0, 1]);
+    expect((await read((tx) => adReport(tx, brand, scope("2026-12-01"), now))).boundaryNote).toBe("Orders are grouped by the ad account's day (UTC-8); the shop's day is Manila.");
+  });
+
+  it("a stopped feed is never a day with no sales", async () => {
+    const now = new Date("2026-12-06T04:00:00Z");
+    const watermark = new Date("2026-12-03T04:00:00Z"); // 3 December, 12:00 PM in Manila
+    const cid = await shop({ watermarkAt: watermark, status: "needs_attention", at: watermark });
+    await twoAds();
+    for (const day of ["2026-12-01", "2026-12-02", "2026-12-04", "2026-12-05"]) await seedSpend(brand, ACCT, AD_A, day, 50000n);
+    await ingest(cid, collected("9101", AD_A, "2026-12-01"), watermark);
+    await ingest(cid, collected("9102", AD_A, "2026-12-02"), watermark);
+    const stale = { unavailable: "Orders not synced since Dec 3, 12:00 PM" };
+    const [s] = await read((tx) => shopSummary(tx, brand, scope("2026-12-04", "2026-12-05"), now));
+    expect([s.feed.stale, s.feed.notSyncedSince, s.collectedCpp, s.netCollectedMinor, s.collectedRoasX100]).toEqual([true, watermark, stale, stale, stale]);
+    const { rows } = await read((tx) => adReport(tx, brand, scope("2026-12-04", "2026-12-05"), now));
+    expect(rows.length).toBeGreaterThan(0);
+    for (const r of rows) expect([r.collectedCpp, r.netCollectedMinor, r.collectedRoasX100, r.costPerPlaced]).toEqual([stale, stale, stale, stale]);
+    expect((await read((tx) => creativePosReport(tx, brand, scope("2026-12-04", "2026-12-05"), now)))[0].collectedCpp).toEqual(stale);
+    expect((await read((tx) => campaignPosColumns(tx, brand, scope("2026-12-04", "2026-12-05"), now))).get(CAMPAIGN_1)?.collectedCpp).toEqual(stale);
+    // days wholly before the watermark keep their values
+    const [before] = await read((tx) => shopSummary(tx, brand, scope("2026-12-01", "2026-12-02"), now));
+    expect([before.feed.stale, before.collectedCpp, before.netCollectedMinor]).toEqual([true, { value: 50000n }, { value: 240000n }]);
+    expect((await read((tx) => feedState(tx, brand, now))).statusText).toBe("Needs attention");
+  });
+
+  it("a creative not recorded at the order's time is unknown, never guessed", async () => {
+    const cid = await shop();
+    const assetId = await twoAds(); // history from 1 January, 00:00 UTC
+    for (const day of ["2025-12-31", "2026-01-01"]) await seedSpend(brand, ACCT, AD_A, day, 50000n);
+    await ingest(cid, collected("9301", AD_A, "2025-12-31"));
+    await ingest(cid, collected("9302", AD_A, "2026-01-01"));
+    const s = scope("2025-12-31", "2026-01-01");
+    const [row] = (await read((tx) => adReport(tx, brand, s, NOW))).rows;
+    expect([row.spendMinor, row.placed, row.kept]).toEqual([100000n, 2, 2]);
+    // the video gets the day and the order it showed; the earlier day and order stay on the ad alone
+    const videos = await read((tx) => creativePosReport(tx, brand, s, NOW));
+    expect(videos.map((v) => [v.assetId, v.spendMinor, v.placed, v.kept, v.notRecorded])).toEqual([[assetId, 50000n, 1, 1, 1]]);
+    expect((await read((tx) => adReport(tx, brand, { ...s, assetId }, NOW))).rows.map((r) => [r.spendMinor, r.placed])).toEqual([[50000n, 1]]);
+  });
+
+  it("ads outside the scope's accounts and other brands' orders are not read", async () => {
+    const cid = await shop();
+    await twoAds();
+    await seedSpend(brand, ACCT, AD_A, D, 100000n);
+    await ingest(cid, collected("9201", AD_A, D));
+    expect((await read((tx) => adReport(tx, brand, { accountIds: ["act_demo_client"], from: D, to: D }, NOW))).rows).toEqual([]);
+    // another brand reads none of it, even with this brand's account in its scope
+    const otherBrand = ids.brands.client;
+    const theirs = await withBrandScope([otherBrand], (tx) => adReport(tx, otherBrand, scope(D), NOW));
+    expect(theirs.rows).toEqual([]);
+    expect(await withBrandScope([otherBrand], (tx) => orderCount(tx, otherBrand, scope(D)))).toBe(0);
+    // the campaign filter keeps the campaign's own ads
+    await seedAd(brand, ACCT, { ad: AD_X, adset: "120210000000000103", campaign: "120210000000000002", name: "Ad X (test)" });
+    await seedSpend(brand, ACCT, AD_X, D, 40000n);
+    expect((await read((tx) => adReport(tx, brand, scope(D, D, { campaignId: CAMPAIGN_1 }), NOW))).rows.map((r) => r.adMetaId)).toEqual([AD_A]);
+  });
+});

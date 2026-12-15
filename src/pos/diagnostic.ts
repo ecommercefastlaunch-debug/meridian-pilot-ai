@@ -3,6 +3,7 @@ import { formatMoney } from "@/lib/money";
 import { untrustedText } from "@/lib/untrusted";
 import { attributionOn } from "@/attribution/settings";
 import { evidenceIds } from "@/attribution/evidence";
+import type { UnknownAdReason } from "@/attribution/labels";
 import { DEFAULT_AD_FIELDS, setRouteState } from "@/attribution/routes";
 import { META_SOURCES, decideMatch, rematchOrder, storedReason, type MatchDecision } from "@/attribution/match";
 import { loadConnection, posAdapterFor, setConnectionStatus } from "./connect";
@@ -36,15 +37,9 @@ export type DiagClass = "matched" | "missing_id" | "unresolved_macro" | "invalid
 export const DIAG_CLASSES: DiagClass[] = ["matched", "missing_id", "unresolved_macro", "invalid_format", "unknown_ad", "conflict", "wrong_shop", "non_meta"];
 type ConflictReason = "ids_disagree" | "wrong_account" | "hierarchy_mismatch" | "ad_not_delivering";
 const CONFLICT_REASONS: ConflictReason[] = ["ids_disagree", "wrong_account", "hierarchy_mismatch", "ad_not_delivering"];
-export type UnknownAdReason = "not_in_mirror" | "insights_not_synced" | "delivery_unknown";
+// the owner's words live in a leaf module so the report readers can use them without reaching this file's provider imports
+export { UNKNOWN_AD_LABEL, type UnknownAdReason } from "@/attribution/labels";
 const UNKNOWN_REASONS: UnknownAdReason[] = ["not_in_mirror", "insights_not_synced", "delivery_unknown"];
-
-/** The owner's words for each reason an ad is unknown (ruling T9-R6: three reasons, each labelled apart). */
-export const UNKNOWN_AD_LABEL: Record<UnknownAdReason, string> = {
-  not_in_mirror: "Not in Ads Pilot yet",
-  insights_not_synced: "Waiting for Meta's numbers",
-  delivery_unknown: "Ads Pilot cannot confirm the ad was running that day",
-};
 
 export type Verdict = "can_confirm" | "needs_check" | "cannot_carry";
 type Source = "list" | "detail" | "webhook";
