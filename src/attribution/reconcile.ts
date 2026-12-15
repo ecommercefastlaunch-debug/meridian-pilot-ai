@@ -50,7 +50,7 @@ type Row = {
  */
 export async function reconciliation(tx: Db, brandId: string, scope: Scope, now: Date): Promise<Row[]> {
   const s = await scopedOrders(tx, brandId, scope, now, { shopDay: true });
-  const { stale, confirmed } = scopeTrust(s, scope.to);
+  const { stale, confirmed: speakersConfirmed, unconfirmed } = scopeTrust(s, scope.to);
   const main = mainCurrency(s.dated, [...s.undated.map((o) => o.currency), ...s.accts.map((a) => s.accounts.get(a)?.currency ?? null)]);
   const currencyOf = (c: string | null) => c ?? main;
 
@@ -92,6 +92,8 @@ export async function reconciliation(tx: Db, brandId: string, scope: Scope, now:
       buckets[b].netMinor += keptValue(o, currency);
     }
     const shop = totals.get(currency) ?? { count: 0, netMinor: 0n };
+    // amounts only when every connection with an order here is confirmed, a retired shop's included (T11-R3)
+    const confirmed = speakersConfirmed && ![...mine, ...lost].some((o) => unconfirmed.has(o.connection_id));
     if (stale !== null)
       return {
         currency,

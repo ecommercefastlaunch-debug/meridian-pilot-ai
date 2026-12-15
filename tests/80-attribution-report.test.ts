@@ -653,20 +653,31 @@ describe("sales attribution: reports", () => {
     await twoAds();
     for (const day of ["2026-12-04", "2026-12-05"]) await seedSpend(brand, ACCT, AD_A, day, 50000n);
     await ingest(b.id, collected("9901", AD_A, "2026-12-04", { shop_id: SHOP_B }), now);
+    await sys((tx) => setRouteState(tx, a.id, brand, "form", "verified", ["ad_id", "p_utm_content"], `user:${owner.id}`, watermark));
+    await seedSpend(brand, ACCT, AD_A, "2026-12-02", 50000n);
+    await ingest(a.id, collected("9900", AD_A, "2026-12-02"), watermark);
     const late = scope("2026-12-04", "2026-12-05");
     const [s] = await read((tx) => shopSummary(tx, brand, late, now));
     expect([s.placed, s.kept, s.netCollectedMinor, s.collectedCpp, s.withheld]).toEqual([1, 1, { value: 120000n }, { value: 100000n }, null]);
     const [row] = (await read((tx) => adReport(tx, brand, late, now))).rows;
     expect([row.placed, row.collectedCpp]).toEqual([1, { value: 100000n }]);
     const feed = await read((tx) => feedState(tx, brand, now));
-    expect([feed.status, feed.stale, feed.moneyConfirmed, feed.retired]).toEqual(["active", false, true, [{ shop: SHOP_A, status: "disconnected" }]]);
+    // the retired shop's orders were never confirmed: the brand's amounts are not all confirmed (T11-R3)
+    expect([feed.status, feed.stale, feed.moneyConfirmed, feed.retired]).toEqual(["active", false, false, [{ shop: SHOP_A, status: "disconnected" }]]);
+    // a scope holding the retired shop's unconfirmed order shows no amount (fix round 3, item 4); its counts stand
+    const hidden = { unavailable: "Amounts not confirmed yet" };
+    const [wide] = await read((tx) => shopSummary(tx, brand, scope("2026-12-01", "2026-12-05"), now));
+    expect([wide.placed, wide.kept, wide.netCollectedMinor, wide.collectedCpp, wide.withheld]).toEqual([2, 2, hidden, hidden, "Amounts not confirmed yet"]);
+    const [wideRow] = (await read((tx) => adReport(tx, brand, scope("2026-12-01", "2026-12-05"), now))).rows;
+    expect([wideRow.placed, wideRow.netCollectedMinor]).toEqual([2, hidden]);
+    expect((await read((tx) => cashView(tx, brand, "2026-12-02", "2026-12-02", now)))[0]).toMatchObject({ collectedMinor: null, unavailable: "Amounts not confirmed yet" });
+    expect((await read((tx) => reconciliation(tx, brand, scope("2026-12-01", "2026-12-05"), now)))[0].shop.netMinor).toBeNull();
     // without shop B, X's days after 3 December are not synced
     await db()`delete from pos_connections where id = ${b.id}`;
     const stale = { unavailable: "Orders not synced since Dec 3, 12:00 PM" };
     const [gone] = await read((tx) => shopSummary(tx, brand, late, now));
     expect([gone.placed, gone.collectedCpp]).toEqual([null, stale]);
     expect((await read((tx) => feedState(tx, brand, now))).status).toBe("disconnected");
-    void a;
   });
 
   it("fix 2.2: each ad's row is judged by its own ad account's feed", async () => {
@@ -731,6 +742,44 @@ describe("sales attribution: reports", () => {
     const [s] = await read((tx) => shopSummary(tx, brand, { accountIds: [Z], from: D, to: D }, NOW));
     expect([s.spendMinor, s.placed, s.kept, s.netCollectedMinor, s.collectedCpp, s.withheld]).toEqual([50000n, null, null, { unavailable: noShop }, { unavailable: noShop }, noShop]);
     expect(await read((tx) => orderCount(tx, brand, { accountIds: [Z], from: D, to: D }, NOW))).toBeNull();
+  });
+
+  it("fix 3.1: two open shops on one ad account cover it only as far as the one furthest behind", async () => {
+    await enableAttribution(brand, owner.id);
+    const shops = async (p: Date, c: Date, statusC = "active") => {
+      await db()`delete from pos_connections where brand_id = ${brand}`;
+      await seedPosConnection(brand, { shopId: SHOP_A, accounts: [ACCT], moneyConfirmed: true, watermarkAt: p });
+      await seedPosConnection(brand, { shopId: SHOP_B, accounts: [ACCT], moneyConfirmed: true, watermarkAt: c, status: statusC });
+    };
+    await twoAds();
+    for (const day of ["2026-12-04", "2026-12-05"]) await seedSpend(brand, ACCT, AD_A, day, 50000n);
+    const behind = { unavailable: "Orders not synced since Dec 3, 12:00 PM" };
+    const late = scope("2026-12-04", "2026-12-05");
+    // (a) P fresh, C's watermark 3 December 12:00 PM: 4 and 5 December are not covered
+    const now = new Date("2026-12-06T04:00:00Z");
+    await shops(now, new Date("2026-12-03T04:00:00Z"));
+    let [s] = await read((tx) => shopSummary(tx, brand, late, now));
+    expect([s.placed, s.collectedCpp]).toEqual([null, behind]);
+    expect((await read((tx) => adReport(tx, brand, late, now))).rows[0].placed).toBeNull();
+    // (b) neither fresh: P at 5 December, C at 3 December: 4 December is not covered
+    await shops(new Date("2026-12-05T04:00:00Z"), new Date("2026-12-03T04:00:00Z"));
+    [s] = await read((tx) => shopSummary(tx, brand, scope("2026-12-04"), now));
+    expect([s.placed, s.collectedCpp]).toEqual([null, behind]);
+    // a refused key beside a healthy shop still blocks its days and shows on Home; it is never "retired"
+    await shops(now, new Date("2026-12-03T04:00:00Z"), "needs_attention");
+    [s] = await read((tx) => shopSummary(tx, brand, late, now));
+    expect([s.placed, s.collectedCpp]).toEqual([null, behind]);
+    const feed = await read((tx) => feedState(tx, brand, now));
+    expect([feed.status, feed.statusText, feed.stale, feed.retired]).toEqual(["needs_attention", "Needs attention", true, []]);
+  });
+
+  it("fix 3.2: with no shop linked, the cash view says so for every day", async () => {
+    await enableAttribution(brand, owner.id);
+    const noShop = "No connected shop sells through these ad accounts";
+    expect(await read((tx) => cashView(tx, brand, "2026-06-01", "2026-06-02", NOW))).toEqual([
+      { date: "2026-06-01", currency: null, collectedMinor: null, refundedMinor: null, unavailable: noShop },
+      { date: "2026-06-02", currency: null, collectedMinor: null, refundedMinor: null, unavailable: noShop },
+    ]);
   });
 
   it("ads outside the scope's accounts and other brands' orders are not read", async () => {
