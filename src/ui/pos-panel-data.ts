@@ -5,7 +5,7 @@ import { untrustedText } from "@/lib/untrusted";
 import { audit } from "@/domain/audit";
 import type { Role } from "@/server/auth";
 import { attributionInstalled, attributionSettings, type AttributionSettings } from "@/attribution/settings";
-import { routeConfig, type RouteState } from "@/attribution/routes";
+import { DEFAULT_AD_FIELDS, routeConfig, type RouteState } from "@/attribution/routes";
 import { feedState, manilaTimeText } from "@/attribution/report";
 import { crmOverlap } from "@/attribution/crosswalk";
 import { TAG_LABEL, TAG_STATES, type TagState } from "@/attribution/tag-audit";
@@ -153,7 +153,8 @@ async function shopOf(tx: Db, brandId: string, c: ConnRow, now: Date, accountCur
     const cfg = await routeConfig(tx, c.id, r.route);
     routes.push({
       route: r.route, label: ROUTE_LABEL[r.route], state: cfg.state, orders: Number(r.orders) || 0, matched: Number(r.matched) || 0,
-      verdict: VERDICT_LABEL[r.verdict] ?? "", canConfirm: c.status !== "disconnected" && cfg.state === "provisional" && cfg.adFields.length > 0,
+      // C1: any route that can carry an ad id may be confirmed, whatever the sample said about it
+      verdict: VERDICT_LABEL[r.verdict] ?? "", canConfirm: c.status !== "disconnected" && cfg.state !== "verified" && DEFAULT_AD_FIELDS[r.route].length > 0,
     });
   }
   const days = (await tx<{ d: string }[]>`

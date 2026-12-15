@@ -365,7 +365,10 @@ type Read = DiagRow & { raw: RawOrder | null; externalId: string | null; orderId
 /**
  * Creates, through `setRouteState` (actor `system:diagnostic`), the route row of each route the stored sample shows that has
  * none: `provisional` when at least one sampled order of the route carries a valid id in the route's default ad fields, else
- * `disabled`. A route that already has a row is left exactly as it is. Returns the routes created.
+ * `disabled`. A route that already has a row keeps it, with one exception (final review C1): a `disabled` route that can carry
+ * an ad id (its default ad fields are not empty) whose current sample carries a valid id moves to `provisional` (a new config
+ * version), so a route the first sample could not support is not disabled for ever. No owner control writes `disabled`, so
+ * this never undoes an owner's choice. Returns the routes created or moved (their other orders are re-matched).
  */
 async function ensureRoutes(tx: Db, ctx: ConnectionCtx, orderIds: string[], now: Date): Promise<RouteKey[]> {
   const stored = await tx<{ route_key: RouteKey; ev_ad_id: string | null; ev_utm_content: string | null }[]>`
@@ -378,8 +381,16 @@ async function ensureRoutes(tx: Db, ctx: ConnectionCtx, orderIds: string[], now:
   const created: RouteKey[] = [];
   for (const route of ROUTE_ORDER) {
     if (!carries.has(route)) continue;
-    const [row] = await tx`select 1 from pos_routes where connection_id = ${ctx.id} and route_key = ${route} limit 1`;
-    if (row) continue;
+    const [row] = await tx<{ state: string }[]>`select state from pos_routes where connection_id = ${ctx.id} and route_key = ${route} and superseded_at is null limit 1`;
+    if (row) {
+      if (row.state === "disabled" && DEFAULT_AD_FIELDS[route].length > 0 && carries.get(route)) {
+        await setRouteState(tx, ctx.id, ctx.brandId, route, "provisional", DEFAULT_AD_FIELDS[route], "system:diagnostic", now);
+        created.push(route);
+      }
+      continue;
+    }
+    const [closed] = await tx`select 1 from pos_routes where connection_id = ${ctx.id} and route_key = ${route} limit 1`;
+    if (closed) continue;
     await setRouteState(tx, ctx.id, ctx.brandId, route, carries.get(route) ? "provisional" : "disabled", DEFAULT_AD_FIELDS[route], "system:diagnostic", now);
     created.push(route);
   }
@@ -499,7 +510,7 @@ export async function runDiagnose(
       const orderIds = reads.map((r) => r.orderId).filter((x): x is string => typeof x === "string");
       // 3. the routes, before any match
       const created = await ensureRoutes(tx, ctx, orderIds, now);
-      // 4. the stored matches, under each route's real state; orders already held on a route just created follow it
+      // 4. the stored matches, under each route's real state; orders already held on a route just created or moved follow it
       for (const id of orderIds) await rematchOrder(tx, id, now);
       if (created.length > 0) {
         const others = await tx<{ id: string }[]>`select id from pos_orders where connection_id = ${connectionId} and route_key = any(${created})

@@ -11,6 +11,9 @@ import { enqueuePosJob, reconcileSlot } from "@/pos/keys";
 import { applyOrderSnapshot, loadConnectionCtx, markDirty } from "@/pos/ledger";
 import { PosApiError, type RawOrder } from "@/pos/types";
 import { loadConnection } from "@/pos/connect";
+import { confirmRoute } from "@/pos/owner";
+import { posPanelData } from "@/ui/pos-panel-data";
+import { withBrandScope } from "@/lib/db";
 import { HANDLERS } from "@/jobs/handlers";
 import type { JobRow } from "@/jobs/queue";
 import { MAX_REFS, UNKNOWN_AD_LABEL, buildDiagnostic, contractOf, inspectFile, runDiagnose, type DiagnosticReport } from "@/pos/diagnostic";
@@ -192,9 +195,45 @@ describe("sales attribution: the 30-order diagnostic", () => {
       { route_key: "chat", state: "disabled", ad_fields: ["ad_id"], config_version: 1 },
       { route_key: "form", state: "provisional", ad_fields: ["ad_id", "p_utm_content"], config_version: 1 },
     ]);
-    // a route that already has a row keeps it: a second run changes no route
+    // a second run whose sample still carries no id on a route changes no route
     await runDiagnose(cid, NOW, { kind: "manual" });
     expect((await db()<{ n: number }[]>`select count(*)::int as n from pos_routes where connection_id = ${cid}`)[0].n).toBe(2);
+  });
+
+  it("C1 a route the first sample could not support becomes provisional once a later sample carries an id, and can be confirmed", async () => {
+    const cid = await shop("900319");
+    await put(cid, order({ id: "9319000000000001", display_id: "91901", shop_id: "900319", conversation_id: "conv_test_9" }));
+    await put(cid, order({ id: "9319000000000002", display_id: "91902", shop_id: "900319", ad_id: AD_A, link: LINK }));
+    await runDiagnose(cid, NOW);
+    const open = () => db()<{ route_key: string; state: string; config_version: number }[]>`
+      select route_key, state, config_version from pos_routes where connection_id = ${cid} and superseded_at is null order by route_key`;
+    expect(await open()).toEqual([
+      { route_key: "chat", state: "disabled", config_version: 1 },
+      { route_key: "form", state: "provisional", config_version: 1 },
+    ]);
+    // the owner sees a confirm control on the chat route anyway: it can carry an ad id
+    const panel1 = (await withBrandScope([brand], (tx) => posPanelData(tx, brand, NOW)))!;
+    const chat1 = panel1.shops.find((s) => s.id === cid)!.routes.find((r) => r.route === "chat")!;
+    expect(chat1).toMatchObject({ state: "disabled", canConfirm: true });
+
+    // a later order on the chat route carries an ad id: the next sample moves the route to provisional (a new version)
+    await put(cid, order({ id: "9319000000000003", display_id: "91903", shop_id: "900319", conversation_id: "conv_test_10", ad_id: AD_B }));
+    await runDiagnose(cid, NOW, { kind: "manual" });
+    expect(await open()).toEqual([
+      { route_key: "chat", state: "provisional", config_version: 2 },
+      { route_key: "form", state: "provisional", config_version: 1 },
+    ]);
+    // the order the first sample stored on that route is decided again under the new version
+    expect(await matchOf(cid, "91901")).toContainEqual({ state: "unattributed", provisional: true, route_config_version: 2 });
+    expect((await matchOf(cid, "91903")).at(-1)).toEqual({ state: "matched", provisional: true, route_config_version: 2 });
+    const panel2 = (await withBrandScope([brand], (tx) => posPanelData(tx, brand, NOW)))!;
+    expect(panel2.shops.find((s) => s.id === cid)!.routes.find((r) => r.route === "chat")).toMatchObject({ state: "provisional", canConfirm: true });
+
+    // confirmed: verified, and the order is matched for good
+    await withBrandScope([brand], (tx) => confirmRoute(tx, brand, cid, "chat", { id: ids.users.owner, role: "owner" }, NOW));
+    await drain(undefined, 50, ["attr_rematch"]);
+    expect((await open()).find((r) => r.route_key === "chat")).toEqual({ route_key: "chat", state: "verified", config_version: 3 });
+    expect((await matchOf(cid, "91903")).at(-1)).toEqual({ state: "matched", provisional: false, route_config_version: 3 });
   });
 
   it("the report holds no customer data", async () => {
