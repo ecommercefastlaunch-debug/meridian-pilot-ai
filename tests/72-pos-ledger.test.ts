@@ -503,6 +503,17 @@ describe("sales attribution: the order ledger", () => {
     expect((await orderRow("42"))[0]).toMatchObject({ brand_id: brand, brand_state: "ok" });
   });
 
+  it("M14 free-text tags are stored only when a brand rule names them", async () => {
+    // no rule on this shop: no tag is kept
+    await apply(ctxA, order({ id: "566", tags: [{ id: 1, name: "MARKER_NOTE call after 6" }, { id: 2, name: "vip" }], status: 1 }), NOW);
+    expect((await orderRow("566"))[0].ev_tags).toBeNull();
+    // a shop with a tag rule keeps that tag only
+    await sys((tx) => tx`insert into pos_brand_rules (brand_id, connection_id, match_field, match_value, target_brand_id)
+      values (${brand}, ${ctxRules.id}, 'tag', 'side-shop-2', ${ids.brands.client})`);
+    await apply(ctxRules, order({ id: "567", shop_id: SHOP_RULES, tags: [{ id: 1, name: "MARKER_NOTE call after 6" }, { id: 2, name: "side-shop-2" }], status: 1 }), NOW);
+    expect((await orderRow("567", ctxRules))[0]).toMatchObject({ ev_tags: ["side-shop-2"], brand_id: ids.brands.client });
+  });
+
   it("an order moved to another brand by a rule takes every row of its own along", async () => {
     const P = "300000000000005";
     await apply(ctxMove, order({ id: "620", shop_id: SHOP_MOVE, cod: 1200, total_price: 1200, status: 16 }), D(4));

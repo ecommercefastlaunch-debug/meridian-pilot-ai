@@ -54,7 +54,7 @@ export const PANCAKE_FIELDS_V1 = {
   refundAt: "inserted_at",
 } as const;
 
-/** ev_tags holds at most 50 entries (Task 1 ruling): the first 50, in the provider's order, are kept; the text is kept whole. */
+/** The snapshot reads at most 50 tags (Task 1 ruling), in the provider's order; the ledger stores only those a brand rule names (final review M14). */
 export const MAX_TAGS = 50;
 
 const F = PANCAKE_FIELDS_V1;

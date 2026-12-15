@@ -139,16 +139,18 @@ function mergedEvidence(cur: OrderRow | undefined, e: Evidence): Evidence {
 }
 
 /** Which brand the order belongs to: the connection's, unless the shop sells for several brands and a rule says otherwise. */
-async function brandOf(tx: Db, conn: ConnectionCtx, ev: Evidence, snapshotTags: string[]): Promise<{ brandId: string; brandState: "ok" | "needs_brand" }> {
+async function brandOf(tx: Db, conn: ConnectionCtx, ev: Evidence, snapshotTags: string[]): Promise<{ brandId: string; brandState: "ok" | "needs_brand"; ruleTags: Set<string> }> {
   const rules = await tx<{ match_field: string; match_value: string; target_brand_id: string; same_tenant: boolean }[]>`
     select r.match_field, r.match_value, r.target_brand_id, (b.tenant_id = ${conn.tenantId}::uuid) as same_tenant
     from pos_brand_rules r join brands b on b.id = r.target_brand_id
     where r.connection_id = ${conn.id} order by r.created_at, r.id`;
-  if (rules.length === 0) return { brandId: conn.brandId, brandState: "ok" };
+  // M14: the tags a rule of this shop names; free-text tags are kept only when they are one of these
+  const ruleTags = new Set(rules.filter((r) => r.match_field === "tag").map((r) => r.match_value));
+  if (rules.length === 0) return { brandId: conn.brandId, brandState: "ok", ruleTags };
   const tags = new Set([...ev.tags, ...snapshotTags]);
   // a rule whose target brand is in another tenant is never followed: nothing is written across tenants
   const hit = rules.find((r) => r.same_tenant && ((r.match_field === "page_id" && ev.pageId === r.match_value) || (r.match_field === "tag" && tags.has(r.match_value))));
-  return hit ? { brandId: hit.target_brand_id, brandState: "ok" } : { brandId: conn.brandId, brandState: "needs_brand" };
+  return hit ? { brandId: hit.target_brand_id, brandState: "ok", ruleTags } : { brandId: conn.brandId, brandState: "needs_brand", ruleTags };
 }
 
 /**
@@ -189,12 +191,14 @@ async function appendEvidence(tx: Db, orderId: string, brandId: string, e: Evide
 }
 
 /** Writes the evidence columns, the route and the brand derived from them; the order's own rows follow a brand move. */
-async function writeEvidenceColumns(tx: Db, cur: OrderRow, ev: Evidence, route: RouteKey, brand: { brandId: string; brandState: string }): Promise<void> {
+async function writeEvidenceColumns(tx: Db, cur: OrderRow, ev: Evidence, route: RouteKey, brand: { brandId: string; brandState: string; ruleTags: Set<string> }): Promise<void> {
+  // M14: order tags are free text a seller types (they can hold a customer's details): only a tag a brand rule names is stored
+  const tags = ev.tags.filter((t) => brand.ruleTags.has(t));
   await tx`update pos_orders set
       ev_ad_id = ${ev.adId}, ev_utm_source = ${ev.utmSource}, ev_utm_medium = ${ev.utmMedium}, ev_utm_campaign = ${ev.utmCampaign},
       ev_utm_term = ${ev.utmTerm}, ev_utm_content = ${ev.utmContent}, ev_post_id = ${ev.postId}, ev_page_id = ${ev.pageId},
       ev_has_conversation = ${ev.hasConversation}, ev_has_fbclid = ${ev.hasFbclid}, ev_link_host = ${ev.linkHost},
-      ev_source_label = ${ev.sourceLabel}, ev_tags = ${ev.tags.length > 0 ? ev.tags : null}::text[],
+      ev_source_label = ${ev.sourceLabel}, ev_tags = ${tags.length > 0 ? tags : null}::text[],
       route_key = ${route}, brand_id = ${brand.brandId}, brand_state = ${brand.brandState}
     where id = ${cur.id}`;
   if (brand.brandId !== cur.brand_id) await moveChildrenToBrand(tx, cur.connection_id, cur.order_external_id, cur.id, brand.brandId);
