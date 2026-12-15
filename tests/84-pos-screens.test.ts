@@ -303,7 +303,7 @@ describe("sales attribution screens: fix round 1", () => {
     await db()`update library_assets set name = ${`Video ${PLANT}`} where brand_id = ${brand} and id = ${ex.assetId}`;
     // an owner's target cost per purchase, so the campaign page has its shadow lines
     await db()`insert into offer_economics (brand_id, offer_id, version, currency, revenue_minor, target_cpp_minor) values (${brand}, ${ids.offers.masterclass}, 1, 'PHP', 120000, 45000)`;
-    const conflict = await ingest(ex.connectionId, { id: "900101902", display_id: "09175550123", ad_id: EXAMPLE_IDS.adA, p_utm_content: EXAMPLE_IDS.adB });
+    const conflict = await ingest(ex.connectionId, { id: "900101902", display_id: "09170000000", ad_id: EXAMPLE_IDS.adA, p_utm_content: EXAMPLE_IDS.adB });
     const linked = await ingest(ex.connectionId, { id: "900101903", display_id: "https://planted.example/x" });
     await ingest(ex.connectionId, { id: "900101904", display_id: "SO-1001" });
 

@@ -162,6 +162,33 @@ file name, so a database that ran an earlier 0017 would not get them. Before dep
 check that this returns one row:
 `select column_name from information_schema.columns where table_name = 'autopilot_settings' and column_name = 'use_activity_log'`.
 
+## Release 0019: sales attribution
+
+One migration, `0019_sales_attribution.sql` (0018 is left to another branch; the migrator applies files in name
+order and tolerates the gap). It adds the per-brand switch (off for every brand), the Pancake POS connections and
+their order ledger, matches, sync intervals, diagnostics, cost inputs, the creative and audience history, the tag
+audit, the simulated shop's storage, the POS call log, and the column `library_creatives.url_tags`. Nothing changes
+for a brand until an owner connects a shop and switches it on. Details: [sales-attribution.md](sales-attribution.md).
+
+1. Take a restore point (point-in-time recovery or `pg_dump`).
+2. `DATABASE_URL=... npm run db:migrate`. 0019 was changed in place during development: apply it only to a database
+   that has never run an earlier 0019 (only disposable test databases have).
+3. Deploy the web app and the Mac worker together, from the same commit (promote in Vercel, then
+   `bash scripts/mac-worker/install.sh <environment>`).
+4. Vercel Deployment Protection must not cover `/api/pos/pancake/<hook id>`, or POS's webhooks get a login page.
+
+**The Mac worker now enqueues one thing.** Once at start, and once each time it regains the database after losing it,
+it queues the current six-hour slot's `pos_reconcile` for every enabled shop not reconciled in six hours. It is a
+one-off on an event, not a timer, and it does nothing for a brand that is switched off. Everything else still comes
+from the refresh Duet calls, webhooks, "Sync now" and the connect step.
+
+No new environment variable. The Pancake key is pasted on the Connections page and stored encrypted with
+`TOKEN_ENCRYPTION_KEYS`; it is never an environment variable. `POS_LIVE_ADAPTER=forbidden` is set by the tests only.
+
+**Rollback:** roll back the web app and the worker together. To remove the schema, run
+`migrations/rollback/0019_down.sql` before `0017_down.sql`. It refuses, and changes nothing, while any imported order
+exists; then switch the brand off instead (jobs stop before any call, the webhook answers 404).
+
 ## Monitoring
 
 - **Health:** `/api/healthz` (web, checks the database) and the worker's `/healthz` (database plus a loop heartbeat, and the commit it runs as `version`; `install.sh` waits for the old worker to exit and only reports success when the new commit answers). Point an uptime monitor at both.

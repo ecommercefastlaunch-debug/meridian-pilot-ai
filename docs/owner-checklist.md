@@ -46,6 +46,31 @@ Only the owner can do these: they need accounts, money or business decisions. Wo
 - [ ] Map one ad account. Watch a day of syncs: spend and results should match Ads Manager for the same dates and attribution setting.
 - [ ] Send one signed test CRM event and confirm it appears as matched or unmatched.
 
+## Pancake POS (sales attribution, optional)
+
+Off until you switch it on per brand. The steps and what is still unverified: [sales-attribution.md](sales-attribution.md#owner-run-checks-need-rds-approval-never-run-by-tests).
+
+- [ ] Create a shop API key in POS (Settings › Apps › Webhook/API › API Key › Add) with these limits: read-only; **no**
+      "View customers" permission; only the warehouses that ship this brand; no IP allow-list (the Mac's address
+      changes). Paste it only into Connections › Pancake POS: never into a file, a chat or an environment variable.
+- [ ] Paste the webhook URL Connections shows (`{APP_URL}/api/pos/pancake/<hook id>`) into POS (Settings › Apps ›
+      Webhook/API › Webhook URL), data type "orders" only, with the header `X-Ads-Pilot-Secret` set to the secret
+      shown once on Connections (open it in Chrome or a current Safari).
+- [ ] Read the 30-order report; confirm three sample amounts and each route that looks right; check three orders you
+      know the origin of.
+- [ ] Choose which source counts sales and profit if a CRM import also runs ("Use Pancake for sales and profit").
+
+Things to know before relying on it:
+
+- **Reconciling every six hours needs the refresh.** Nothing schedules itself (ruling R1). While Duet does not call
+  the refresh (staging today), a shop is read only on a webhook, "Sync now" or a Mac worker restart; Connections
+  says when it was last reconciled.
+- **Ads that reuse a Page or Instagram post send no URL tags** (decision 4), with or without the tag helper; their
+  orders are credited only when the link itself carries the ad id.
+- **Only PHP and VND are valued** (decision 5). Orders in any other currency, USD included, are counted, never valued.
+- **The new-launch tag helper has no screen yet** (decision 12). It is off; turning it on is a database change for now,
+  and it works only while the brand's attribution switch is on too.
+
 ## Before allowing any automated change
 
 - [ ] Use **Stop automation** and **Pause managed delivery** once on a test campaign and confirm both in Ads Manager.

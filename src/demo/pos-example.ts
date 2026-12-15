@@ -8,7 +8,7 @@ import { recordAudience } from "@/attribution/history";
 import { rematchOrder } from "@/attribution/match";
 import type { Scope } from "@/attribution/report";
 import { applyOrderSnapshot, loadConnectionCtx } from "@/pos/ledger";
-import { parseLossless } from "@/pos/pancake/normalize";
+import { parseLossless } from "@/pos/lossless";
 import { SimShop } from "@/pos/sim";
 import type { RawOrder } from "@/pos/types";
 

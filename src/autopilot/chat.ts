@@ -34,7 +34,8 @@ import { dateRange, EST_NOTE, estLabel, matchedLine, ownerNumbers, PROFIT_UNVERI
 import { autopilotTop, heldToday } from "@/ui/autopilot-data";
 import { amount, change, chip, HELD_TODAY, headline, HOLD_GROUP, NO_PLAN_YET, NOTHING_RUNS, NOT_PROMISED_STATES, perDay, PLAN_STATE_LABEL } from "@/ui/cycle/labels";
 import { savepoint, willRunTonight } from "@/cycle/records";
-import { lastChangeText, lastSevenDays, roomLeftShown, verifiedScopeTitle } from "@/ui/home-data";
+import { lastChangeText, lastSevenDays, POS_SOURCE_SENTENCE, posSwitch, roomLeftShown, verifiedScopeTitle } from "@/ui/home-data";
+import { campaignPosColumns, feedState, manilaTimeText, roasText, shopSummary, type Figure, type PosFigures, type ShopSummary } from "@/attribution/report";
 import { loadCampaigns } from "@/ui/campaign-data";
 
 /**
@@ -125,7 +126,7 @@ The person may write in English or Taglish. Tell apart a question (answer it, no
 "This creative" means context.selected_creative; "this campaign" means context.selected_campaign. If what the person means is not on the page and not named, ask which one.
 New tests start only from tonight's plan, never from chat: to test a creative, say it will be considered at noon and that the person approves the plan's launch actions on the Autopilot page. Never propose test_creative or start_tests.
 "Stop looking for new tests" is stop_discovery: it never pauses running ads. To list creatives worth testing set show "candidates"; for what you did today set show "activity"; for recurring jobs set show "routines"; for tonight's plan with a link to each action set show "tonight"; for what was held today and why set show "held". The server attaches the verified records and their links, so do not list them yourself and never write a link, a web address or an id in your reply.
-How the ads are doing comes from owner_numbers (the same figures as the Home page, for the dates it names) and verified_profit. Name where the figures come from with their "source" line, for example "Meta, synced 6:02 PM". Quote only figures given there; a figure given as "unknown: ..." is missing, say why. The estimate is not verified profit: say so. tonight is the Autopilot page's own line about tonight. held_today lists what the plan held today: to say why something was held, use its stored reason from the names block (held), word for word; never work out a reason yourself.
+How the ads are doing comes from owner_numbers (the same figures as the Home page, for the dates it names) and verified_profit. Name where the figures come from with their "source" line, for example "Meta, synced 6:02 PM". Quote only figures given there; a figure given as "unknown: ..." is missing, say why. The estimate is not verified profit: say so. collected_sales, when present, is the brand's Pancake POS orders by order date set beside Meta's spend: orders are "matched to" an ad, never "caused by" it; "collected" means collected per POS status; never add these figures to Meta's purchases or to verified_profit, and quote them only as given. tonight is the Autopilot page's own line about tonight. held_today lists what the plan held today: to say why something was held, use its stored reason from the names block (held), word for word; never work out a reason yourself.
 Autopilot now runs as a daily cycle: a plan is published at 8 PM, the person reviews it, and approved actions run at 10 PM. todays_plan lists tonight's plan for the selected account with each action's id.
 To disapprove one action use disapprove_action with its id (done right away). approve_action (one action), approve_all and disapprove_all (plan_id), edit_action (an action's daily budget, which can only make the change smaller, or a test's start time as YYYY-MM-DD HH:MM, Manila time) and run_approved_now (every account's approved actions, after review closes) wait for the person's Confirm; say so. Propose approve_action only when the person asked to approve. Use only ids from todays_plan; never guess one.
 pause_autopilot pauses the daily cycle (ads keep running as they are; nothing runs at 10 PM). resume_autopilot turns it back on and needs the owner's Confirm.
@@ -205,7 +206,7 @@ export interface ChatNames {
  * Aggregated facts for the model: no customer-level data, no tokens, ids and numbers only. Third-party text
  * is returned apart, in names, for the untrusted block.
  */
-async function facts(tx: Tx, brandId: string, sel: ChatContext, role: Role): Promise<{ f: Record<string, unknown>; names: ChatNames }> {
+export async function facts(tx: Tx, brandId: string, sel: ChatContext, role: Role): Promise<{ f: Record<string, unknown>; names: ChatNames }> {
   const s = await getSettings(tx, brandId);
   const now = await appNow(tx);
   const acct = sel.account ?? s.accountIds[0] ?? (await tx<{ meta_id: string }[]>`select ag.meta_id from asset_grants ag join meta_assets ma on ma.id = ag.asset_id where ag.brand_id = ${brandId} and ma.kind = 'ad_account' limit 1`)[0]?.meta_id ?? null;
@@ -235,6 +236,7 @@ async function facts(tx: Tx, brandId: string, sel: ChatContext, role: Role): Pro
   const campaigns = (await loadCampaigns(tx, brandId, inScope.map((a) => a.meta_id), since, until)).slice(0, 20);
   const owner = role === "owner";
   const numbers = await ownerFacts(tx, brandId, inScope.map((a) => a.meta_id), window, now, owner);
+  const collected = await collectedSalesFact(tx, brandId, inScope.map((a) => a.meta_id), window, now);
   const top = await autopilotTop(tx, brandId, now, owner);
   const held = owner ? await heldFacts(tx, brandId, top.lines, manilaDate(now)) : null;
   const tests = await tx<{ id: string; state: string; state_reason: string | null; spend_minor: bigint; evidence: Record<string, unknown>; daily_budget_minor: bigint; adset_meta_id: string | null; campaign_meta_id: string | null; hypothesis: string }[]>`
@@ -268,6 +270,8 @@ async function facts(tx: Tx, brandId: string, sel: ChatContext, role: Role): Pro
     accounts: Object.fromEntries(brandAccounts.map((a) => [a.meta_id, untrustedText(a.name, 80) || "Ad account"])),
     held: held?.names ?? {},
   };
+  // the campaigns collected_sales names that the campaign list for these dates does not: their names, cleaned, in the same block
+  for (const [id, name] of collected?.names ?? []) if (!(id in names.campaigns)) names.campaigns[id] = name;
   const f = jsonSafe({
     account_timezone: tz,
     now_local: `${localDate(tz, now)} ${localTime(tz, now)} (${["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"][localWeekday(tz, now)]}), time zone ${tz}`,
@@ -293,6 +297,8 @@ async function facts(tx: Tx, brandId: string, sel: ChatContext, role: Role): Pro
     owner_numbers: numbers.accounts,
     verified_profit: numbers.verified,
     data_source: numbers.source,
+    // sales attribution (only while the brand's switch is on and it has a shop): scoped totals, never a per-order row
+    ...(collected ? { collected_sales: collected.fact } : {}),
     tonight: top.lines.map((l) => ({ account_id: l.accountId, text: l.text })),
     tonight_source: top.source,
     held_today: held?.facts ?? "shown to the owner only",
@@ -344,6 +350,9 @@ async function ownerFacts(tx: Db, brandId: string, accountIds: string[], window:
     }
   }
   // titled as Home titles it: the brand's figure for the currency, "all PHP accounts" when only some of them are asked about
+  // Pancake POS is the brand's source for sales and profit (the owner's choice, R8): Home's own sentence, and the CRM figure is not read
+  const sw = owner ? await posSwitch(tx, brandId) : null;
+  if (sw?.state === "on" && sw.authority === "pos") return { accounts, verified: POS_SOURCE_SENTENCE, source: await sourceLine(tx, brandId, accountIds, now) };
   const all = owner ? await tx<{ meta_id: string; currency: string | null }[]>`select g.meta_id, ma.currency from asset_grants g join meta_assets ma on ma.id = g.asset_id where g.brand_id = ${brandId} and g.kind = 'ad_account'` : [];
   const rows = owner ? await readFact(tx, "verified", (sp) => verifiedProfit(sp, brandId, window, now)) : [];
   const verified = !owner ? "shown to the owner only" : rows === null ? FACT_UNREADABLE : rows.filter((v) => currencies.has(v.currency)).map((v) => ({
@@ -352,6 +361,86 @@ async function ownerFacts(tx: Db, brandId: string, accountIds: string[], window:
     orders_matched: v.matched ? matchedLine(v.matched.matched, v.matched.total) : null, not_final: v.notFinal,
   }));
   return { accounts, verified, source: await sourceLine(tx, brandId, accountIds, now) };
+}
+
+/** Where collected_sales comes from, and what "collected" means (R2). */
+export const POS_FACT_SOURCE = "Pancake POS, by order date";
+export const COLLECTED_BASIS = "Collected (per POS status)";
+/** How many campaigns collected_sales names, biggest spend first. */
+const TOP_CAMPAIGNS = 5;
+
+/**
+ * The brand's collected POS sales for the chat (sales attribution, Task 16): the same readers as Home's block (`shopSummary`,
+ * `feedState`) and the campaign list's POS columns, for the accounts and dates asked about. Null, and so no fact at all, when
+ * migration 0019 is not applied, the switch is off or the brand has no shop (Home shows nothing new then either). Totals only:
+ * no order number, order id, shop id, ad id, address or key, and no per-order row. Every figure is a formatted string or
+ * "unknown: <reason>"; a figure the feed or unconfirmed amounts make untrustworthy is the reader's own reason, never 0. A read
+ * that fails is "could not be read" and the turn goes on. Campaign names are returned apart, cleaned, for the names block.
+ */
+async function collectedSalesFact(tx: Db, brandId: string, accountIds: string[], window: Window, now: Date): Promise<{ fact: Record<string, unknown>; names: Array<[string, string]> } | null> {
+  const sw = await posSwitch(tx, brandId);
+  if (sw.state !== "on") return null;
+  const head = { source: POS_FACT_SOURCE, collected_basis: COLLECTED_BASIS, window: dateRange(window) };
+  const scope = { accountIds, from: window.from, to: window.to };
+  const read = await readFact(tx, "collected_sales", async (sp) => ({
+    summaries: await shopSummary(sp, brandId, scope, now),
+    campaigns: await campaignPosColumns(sp, brandId, scope, now),
+    feed: await feedState(sp, brandId, now),
+  }));
+  if (!read) return { fact: { ...head, error: FACT_UNREADABLE }, names: [] };
+  const top = [...read.campaigns.entries()]
+    .sort(([ia, a], [ib, b]) => {
+      const sa = a.spendMinor ?? -1n, sb = b.spendMinor ?? -1n;
+      return sa !== sb ? (sb > sa ? 1 : -1) : (b.placed ?? -1) - (a.placed ?? -1) || ia.localeCompare(ib);
+    })
+    .slice(0, TOP_CAMPAIGNS);
+  const ids = top.map(([id]) => id);
+  const named = ids.length ? await tx<{ meta_id: string; name: string | null }[]>`
+    select distinct on (meta_id) meta_id, name from meta_objects where brand_id = ${brandId} and level = 'campaign' and meta_id = any(${ids}) order by meta_id, last_synced_at desc nulls last` : [];
+  const f = read.feed;
+  return {
+    fact: {
+      ...head,
+      per_currency: read.summaries.map(posCurrencyFacts),
+      feeds: {
+        orders_synced: f.watermarkAt ? manilaTimeText(f.watermarkAt) : "not synced yet",
+        meta_synced: f.metaSyncedAt ? manilaTimeText(f.metaSyncedAt) : "not synced yet",
+        stale: f.stale ? (f.notSyncedSince ? `Orders not synced since ${manilaTimeText(f.notSyncedSince)}` : "Orders not synced yet") : "no",
+      },
+      top_campaigns: top.map(([id, c]) => ({ id, placed: countFact(c.placed, posWhy(c)), kept: countFact(c.kept, posWhy(c)), collected_cpp: moneyFigure(c.collectedCpp, c.currency) })),
+    },
+    names: named.map((n) => [n.meta_id, untrustedText(n.name, 80) || "Campaign"] as [string, string]),
+  };
+}
+
+const moneyFigure = (f: Figure<bigint>, currency: string) => ("value" in f ? formatMoney(f.value, currency) : UNKNOWN(f.unavailable));
+const ratioFigure = (f: Figure<number>) => ("value" in f ? roasText(f.value) : UNKNOWN(f.unavailable));
+const countFact = (n: number | null, why: string) => (n === null ? UNKNOWN(why) : String(n));
+/** Why a reader left a count or amount out: its own reason. */
+const posWhy = (s: PosFigures & { withheld?: string | null }) => s.withheld ?? ("unavailable" in s.netCollectedMinor ? s.netCollectedMinor.unavailable : "not known");
+
+/** One currency of the shop summary, as the chat states it. */
+function posCurrencyFacts(s: ShopSummary): Record<string, string> {
+  const cur = s.currency;
+  const why = posWhy(s);
+  const pending = s.pendingMoney && s.pendingMoney > 0 ? ` (incomplete: ${s.pendingMoney} orders pending)` : "";
+  const c = s.coverage;
+  return {
+    currency: cur,
+    spend: s.spendMinor !== null ? formatMoney(s.spendMinor, cur) : UNKNOWN("Meta's spend for these dates is missing or incomplete"),
+    net_collected: "value" in s.netCollectedMinor ? `${formatMoney(s.netCollectedMinor.value, cur)}${pending}` : UNKNOWN(s.netCollectedMinor.unavailable),
+    kept_purchases: countFact(s.kept, why),
+    placed: countFact(s.placed, why),
+    collected_cpp: moneyFigure(s.collectedCpp, cur),
+    collected_roas: ratioFigure(s.collectedRoasX100),
+    settled: s.settledPct === null ? UNKNOWN(why) : `${s.settledPct}%`,
+    still_collecting: s.settledPct === null ? UNKNOWN(why) : s.mature ? "no" : "yes",
+    pending_cod: s.pendingCod === null ? UNKNOWN(why)
+      : `${s.pendingCod.orders} orders delivered, not collected yet${s.pendingCod.minor === null ? ` (amount unknown: ${why})` : `, ${formatMoney(s.pendingCod.minor, cur)}`}`,
+    coverage: c === null ? UNKNOWN(why) : c.eligible === 0 ? "no order here came on a route that can carry an ad id"
+      : `${c.matched} of ${c.eligible} orders matched to an ad${c.netMatchedMinor === null || c.netEligibleMinor === null ? "" : `, ${formatMoney(c.netMatchedMinor, cur)} of ${formatMoney(c.netEligibleMinor, cur)}`}`,
+    unmatched_orders: s.unmatched === null ? UNKNOWN(why) : String(s.unmatched.orders),
+  };
 }
 
 /** One account's figures, word for word as Home prints them. Exported for the agreement test. */

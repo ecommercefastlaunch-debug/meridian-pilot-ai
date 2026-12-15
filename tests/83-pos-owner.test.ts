@@ -283,7 +283,7 @@ describe("sales attribution: the owner's controls", () => {
     const cid = await activeShop();
     expect(await scoped((tx) => runDiagnosticAgain(tx, brand, cid, owner, NOW))).toBe(true);
     expect(await scoped((tx) => runDiagnosticAgain(tx, brand, cid, owner, NOW))).toBe(false);
-    expect(await scoped((tx) => runDiagnosticAgain(tx, brand, cid, owner, NOW, ["#EX-1001", "EX-1002", "09171234567", "EX-1001"]))).toBe(true);
+    expect(await scoped((tx) => runDiagnosticAgain(tx, brand, cid, owner, NOW, ["#EX-1001", "EX-1002", "09170000000", "EX-1001"]))).toBe(true);
     const jobs = await jobsOf(cid, "pos_diagnose");
     expect(jobs.map((j) => j.payload)).toEqual([
       { connectionId: cid, kind: "manual", refs: [] },
@@ -291,7 +291,7 @@ describe("sales attribution: the owner's controls", () => {
     ]);
     for (const j of jobs) expect([j.lane, j.idempotency_key.startsWith(`pos_diagnose:${cid}:manual:`), j.run_after.getTime() <= Date.now()]).toEqual([posLane(cid), true, true]);
     // a phone number is never stored, not even in a job's payload
-    expect(JSON.stringify(await db()`select payload from jobs where kind = 'pos_diagnose'`)).not.toContain("09171234567");
+    expect(JSON.stringify(await db()`select payload from jobs where kind = 'pos_diagnose'`)).not.toContain("09170000000");
     const many = Array.from({ length: 31 }, (_, i) => `EX-${2000 + i}`);
     expect((await scoped((tx) => runDiagnosticAgain(tx, brand, cid, owner, NOW, many)).catch((e) => e)).message).toBe("Type at most 30 order numbers.");
     // a shop that needs attention may run it (T10-R1); a paused one may not

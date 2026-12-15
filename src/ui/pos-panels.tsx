@@ -232,7 +232,7 @@ function Shop({ data, shop }: { data: PosPanelData; shop: PanelShop }) {
         {shop.amountsLine ? <p className="mt-1">{shop.amountsLine}</p> : <p className="mt-1 text-ink-soft">Three sample orders appear here after the first report.</p>}
         {!shop.moneyConfirmedAt && shop.samples.length ? (
           <ul className="mt-1 space-y-1">
-            {shop.samples.map((s) => <li key={s.displayRef}>Order {s.displayRef}: {s.amount}, placed {s.placedManila}</li>)}
+            {shop.samples.map((s, i) => <li key={i}>Order {s.displayRef}: {s.amount}, placed {s.placedManila}</li>)}
           </ul>
         ) : null}
         {shop.canConfirmAmounts ? (

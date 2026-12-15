@@ -3,7 +3,7 @@ import { safeEqualHex, sha256Hex } from "@/lib/crypto";
 import { attributionInstalled } from "@/attribution/settings";
 import { markDirty } from "@/pos/ledger";
 import { enqueueDrain, enqueueReconcile, type ConnRef } from "@/pos/keys";
-import { parseLossless } from "@/pos/pancake/normalize";
+import { parseLossless } from "@/pos/lossless";
 import { InboundError } from "./inbound";
 
 /**

@@ -1,4 +1,4 @@
-import { beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { db, drain, DemoAdapter, sys } from "./helpers";
 import { at, countingFactory, cycleBrand, cycleSeed, demoAdset, launchMoveId, secondAccount, setNow, stampSync, measurableStep } from "./cycle-helpers";
 import { makeDemoVideo } from "@/demo/seed";
@@ -35,6 +35,10 @@ import { lastChangeText } from "@/ui/home-data";
  * place the daily cycle writes to Meta; these cases check it writes once, only what review left standing,
  * inside the standing authorization, and stops the moment automation is stopped.
  */
+// a cutoff case does several full syncs on the simulated adapter; on a loaded machine one can pass the suite's 30 s default
+// without anything being wrong, so this file allows more (only time to finish: every assertion stays as it is)
+vi.setConfig({ testTimeout: 120_000 });
+
 const D = "2026-12-12";
 const NEXT = "2026-12-13";
 const NOON = at(D, "12:00");
@@ -57,7 +61,8 @@ let brand: string;
 let acct: string;
 let ids: DemoIds;
 let owner: { id: string; role: "owner" };
-let launchAsset: string; // the top-ranked ready Drive creative (has a prepared video)
+let launchAsset: string; // the top-ranked ready Drive creative (has a prepared video); launchMove sets it to the one the rules offer
+let initialLaunchAsset: string;
 
 /** Puts the demo Meta objects back as the plan expects them and re-syncs the mirror. */
 async function resetMeta() {
@@ -78,11 +83,20 @@ async function launchKey(): Promise<string> {
 const plans = () => sys((tx) => currentPlans(tx, brand, D));
 const moveOf = (kind: string, metaId?: string) => `${kind}:${metaId ?? ""}`;
 
-/** The launch_test move the rules offer today (the top-ranked creative). */
+/**
+ * The launch_test move the rules offer today (the top-ranked creative), and launchAsset becomes that move's creative. Several
+ * creatives share the top rank here (three Drive creatives at 90 in beforeAll), and the rules break a tie of rank by the order the
+ * rows come back in, which any update of a candidate row (this file's beforeEach makes several) can change. A case that changes
+ * the planned creative must change the one the plan launches, not the one that happened to come first in beforeAll.
+ */
 async function launchMove(): Promise<string> {
   const ev = await sys((tx) => decisionEvidence(tx, brand, acct, NOON));
   const m = ev.allowedMoves.find((x) => x.kind === "launch_test");
   expect(m, "a launch_test move is offered").toBeTruthy();
+  const key = m!.moveId.slice("launch_test:".length).split("@")[0];
+  const [c] = await db()<{ asset_id: string | null }[]>`select asset_id from discovery_candidates where brand_id = ${brand} and key = ${key}`;
+  expect(c?.asset_id, "the offered creative has a library row").toBeTruthy();
+  launchAsset = c.asset_id!;
   return m!.moveId;
 }
 
@@ -149,6 +163,13 @@ beforeAll(async () => {
   await sys((tx) => createFolderBatch(tx, { brandId: brand, userId: ids.users.owner, offerId: ids.offers.masterclass, links: ["https://drive.google.com/drive/folders/fld_cutoff"], paths: [], remember: false }));
   await drain(undefined, 60, ["launch_scan", "launch_import", "launch_covers"]);
   await db()`update variants set internal_screening = 'passed' where offer_id = ${ids.offers.masterclass} and internal_screening = 'needs_review'`;
+  // One import transaction gives both clips the same created_at, and refreshCandidates lists Drive videos by created_at alone: a
+  // tie comes back in the order the rows happen to lie on disk, which a later update of a row can flip, and the flip moves the
+  // "same opening line" penalty from one clip to the other between two refreshes. Spread the tie by file name, so the order never
+  // depends on the disk: cutoff-a stays the newest. (launchMove handles the other tie: equal ranks.)
+  await db()`update videos v set created_at = v.created_at - make_interval(secs => r.n * 0.001)
+    from (select id, row_number() over (partition by created_at order by original_filename, id) - 1 as n from videos where brand_id = ${brand}) r
+    where v.id = r.id and r.n > 0`;
   await sys((tx) => syncLocalAssets(tx, brand));
   await sys((tx) => refreshCandidates(tx, brand));
 
@@ -165,10 +186,11 @@ beforeAll(async () => {
   for (const d of ["2026-12-06", "2026-12-07", "2026-12-08", "2026-12-09", "2026-12-10", "2026-12-11"]) await seed.insight(READY, d, PHP(200), 2);
 
   const [top] = await db()<{ asset_id: string }[]>`select asset_id from discovery_candidates where brand_id = ${brand} and status = 'eligible' and video_id is not null and asset_id is not null order by rank desc limit 1`;
-  launchAsset = top.asset_id;
+  launchAsset = initialLaunchAsset = top.asset_id;
 }, 180_000);
 
 beforeEach(async () => {
+  launchAsset = initialLaunchAsset;
   await db()`truncate plan_review_events`;
   await db()`delete from daily_plans where brand_id = ${brand}`;
   await db()`delete from cycle_runs where brand_id = ${brand}`;
@@ -1669,9 +1691,11 @@ describe("freshness at the cutoff (finish-core)", () => {
       const started = Date.now();
       await runCutoff(brand, TEN, { caller: "test", factory: c.factory, syncBudgetMs: 300 });
       const elapsed = Date.now() - started;
-      // whatever the abandoned sync still had in hand has landed by now
-      await new Promise((r) => setTimeout(r, Math.max(200, 2000 - elapsed)));
-      const [early] = await db()<{ meta_id: string }[]>`select meta_id from meta_objects where meta_id = ${EARLY}`;
+      // whatever the abandoned sync still had in hand lands on its own time: wait for it (a fixed sleep was too short on a busy machine)
+      let early: { meta_id: string } | undefined;
+      for (const until = Date.now() + 20_000; !early && Date.now() < until; await new Promise((r) => setTimeout(r, 100))) {
+        [early] = await db()<{ meta_id: string }[]>`select meta_id from meta_objects where meta_id = ${EARLY}`;
+      }
       expect(early).toBeTruthy(); // the ad set page came back in time and was applied
       const rows = await actionsNow();
       expect(byMove(rows, moveOf("pause", LOSER)).execStatus).toBe("executed");

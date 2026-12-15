@@ -1,5 +1,5 @@
 import { hashObject } from "@/lib/crypto";
-import { PosApiError, type Minor, type NormalizeCtx, type NormalizedOrder, type RawOrder } from "@/pos/types";
+import type { Minor, NormalizeCtx, NormalizedOrder, RawOrder } from "@/pos/types";
 
 /**
  * Turns a Pancake order into the ledger's NormalizedOrder (design sections 6.2 to 6.4, 7.1 and 8.1). This is the only
@@ -65,38 +65,8 @@ const TOP_LEVEL_FIELDS: string[] = [
 ];
 const UTM = ["source", "medium", "campaign", "term", "content"] as const;
 
-const badJson = () => new PosApiError({ status: 0, endpoint: "parse", kind: "bad_json" });
-
-/** The significant digits of a number written in decimal or exponent form (sign, point, exponent and outer zeros removed). */
-function significantDigits(text: string): string {
-  const mantissa = text.split(/[eE]/)[0].replace(/^[-+]/, "").replace(".", "");
-  return mantissa.replace(/^0+/, "").replace(/0+$/, "");
-}
-
-/**
- * JSON.parse that loses nothing. An integer token that is not a safe integer becomes its source digits as a string (ids
- * survive); any other number that cannot be held exactly, or an unsafe number whose source text is not available, throws
- * PosApiError kind 'bad_json'. Never rounds.
- */
-export function parseLossless(text: string): unknown {
-  const reviver = (_key: string, value: unknown, context?: { source?: string }): unknown => {
-    if (typeof value !== "number") return value;
-    const source = context?.source;
-    if (source === undefined) {
-      if (Number.isSafeInteger(value) || (Number.isFinite(value) && !Number.isInteger(value))) return value;
-      throw badJson();
-    }
-    if (/^-?\d+$/.test(source)) return Number.isSafeInteger(value) ? value : source;
-    if (Number.isFinite(value) && significantDigits(String(value)) === significantDigits(source)) return value;
-    throw badJson();
-  };
-  try {
-    return JSON.parse(text, reviver as (this: unknown, key: string, value: unknown) => unknown);
-  } catch (err) {
-    if (err instanceof PosApiError) throw err;
-    throw badJson();
-  }
-}
+/** The lossless JSON parser lives in its own module (no provider code), so the webhook route and the demo can use it; kept here too. */
+export { parseLossless } from "@/pos/lossless";
 
 const CURRENCIES = new Map<string, { currency: string; mul: bigint; div: bigint }>([
   ["PHP", { currency: "PHP", mul: 100n, div: 1n }], // whole pesos

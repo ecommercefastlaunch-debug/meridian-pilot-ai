@@ -14,6 +14,7 @@ import { normalizeOrder, parsePosTime, PANCAKE_FIELDS_V1 } from "./pancake/norma
 import { SimPosAdapter } from "./sim";
 import { PosApiError, type KindRule, type PosAdapter, type PosHooks, type PosListPage, type PosListQuery, type PosShopInfo, type RawOrder } from "./types";
 import { enqueuePosJob, enqueueReconcile, posLane, type ConnRef } from "./keys";
+import { POS_STATUS_TEXT, type PosStatusCode } from "./status-text";
 
 /**
  * The Pancake connection store (sales attribution plan, Task 5; design 6.1, 7.2, 7.3 and 7.5).
@@ -26,18 +27,8 @@ import { enqueuePosJob, enqueueReconcile, posLane, type ConnRef } from "./keys";
  * Brands. Every owner function takes the brand the actor's role was computed for and acts only on that brand's connections:
  * a connection of another brand or tenant reads as none, never as "forbidden". Callers run them inside that brand's scope.
  */
-export type PosStatusCode = "key_refused" | "ip_not_allowed" | "permission_missing" | "locked" | "ids_not_as_documented" | "contract_violation" | "unreachable";
-
-/** Our own plain words for each status code. Never the provider's message (for error 114 that holds an IP address). */
-export const POS_STATUS_TEXT: Record<PosStatusCode, string> = {
-  key_refused: "Pancake refused the API key. Replace the key.",
-  ip_not_allowed: "Pancake does not accept calls from this computer's network address. Allow it in the key's IP list in Pancake, or remove the IP limit.",
-  permission_missing: "The API key is missing a permission Ads Pilot needs to read the shop and its orders. Give the key those view permissions in Pancake.",
-  locked: "Pancake locked the key for a few minutes after refused attempts. Ads Pilot will try again by itself.",
-  ids_not_as_documented: "Order ids do not behave as documented, so nothing was imported.",
-  contract_violation: "Pancake answered in a way Ads Pilot does not expect, so syncing stopped and nothing was guessed.",
-  unreachable: "Ads Pilot could not reach Pancake.",
-};
+export { POS_STATUS_TEXT, type PosStatusCode } from "./status-text";
+export { takePendingSecret } from "./hook-secret";
 
 /** What the checks verified about this shop's answers. The connect check owns idField, listDetailAgree, timeForm, listFields and detailFields. */
 export interface PosContract {
@@ -226,27 +217,6 @@ export async function connectPos(
   await audit(tx, { brandId: i.brandId, tenantId, actor: `user:${i.actor.id}`, action: "pos.connected", target: connectionId, detail: { shopId, adAccountIds: accounts } });
   if (!paused) await enqueuePosJob(tx, { id: connectionId, brandId: i.brandId, tenantId }, "pos_check", checkKey(connectionId, i.now));
   return { connectionId, hookId, created };
-}
-
-/**
- * Hands the pending webhook secret to an owner, once: one statement reads and clears it, so a second call (or a second tab)
- * gets null. The Connections page renders the value in its server-rendered body and nowhere else.
- *
- * `brandId` is the brand the actor's role was computed for; a connection of any other brand reads as none (null). Callers
- * run this inside that brand's scope (`withBrandScope([brandId], ...)`).
- */
-export async function takePendingSecret(tx: Db, brandId: string, connectionId: string, actor: Actor): Promise<string | null> {
-  ownerOnly(actor, "see the webhook secret");
-  if (!UUID.test(connectionId) || !UUID.test(brandId)) return null;
-  const [r] = await tx<{ c: string; v: number }[]>`
-    with old as (
-      select id, pending_secret_ciphertext as c, pending_secret_key_version as v from pos_connections
-      where id = ${connectionId} and brand_id = ${brandId} and pending_secret_ciphertext is not null for update
-    )
-    update pos_connections p set pending_secret_ciphertext = null, pending_secret_key_version = null
-    from old where p.id = old.id and p.brand_id = ${brandId}
-    returning old.c, old.v`;
-  return r ? decryptSecret(r.c, r.v) : null;
 }
 
 /**

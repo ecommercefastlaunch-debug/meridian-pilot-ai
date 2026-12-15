@@ -1,10 +1,13 @@
 import type { Db } from "@/lib/db";
 import { deleteObject } from "@/media/storage";
 import { audit } from "./audit";
+import { attributionInstalled } from "@/attribution/settings";
 
 /** Apply each brand's retention settings. Audit entries are kept (append-only). */
 export async function applyRetention(db: Db): Promise<Record<string, number>> {
   const out: Record<string, number> = {};
+  // sales attribution (migration 0019): its tables are pruned only where they exist, so without 0019 this is exactly as before
+  const pos = await attributionInstalled(db);
   const brands = await db<{ id: string; insights_retention_days: number; video_retention_days: number; crm_retention_days: number }[]>`
     select id, insights_retention_days, video_retention_days, crm_retention_days from brands`;
   for (const b of brands) {
@@ -19,8 +22,14 @@ export async function applyRetention(db: Db): Promise<Record<string, number>> {
       if (v.thumbnail_key) await deleteObject(v.thumbnail_key).catch(() => undefined);
       await db`delete from videos where id = ${v.id}`;
     }
-    if (ins.length || crm.length || vids.length) await audit(db, { brandId: b.id, actor: "system:retention", action: "retention.applied", detail: { insights: ins.length, crm: crm.length, videos: vids.length } });
-    out[b.id] = ins.length + crm.length + vids.length;
+    // imported POS orders follow the brand's own reporting setting, by the day they were placed (their events, adjustments and
+    // matches go with them). Order-less history rows (the creative and audience timelines) are never pruned here: a re-match
+    // resolves the creative from them again
+    const orders = pos ? await db`delete from pos_orders where brand_id = ${b.id} and placed_at < now() - make_interval(days => ${b.insights_retention_days}) returning 1` : [];
+    if (ins.length || crm.length || vids.length || orders.length) {
+      await audit(db, { brandId: b.id, actor: "system:retention", action: "retention.applied", detail: { insights: ins.length, crm: crm.length, videos: vids.length, ...(orders.length ? { pos_orders: orders.length } : {}) } });
+    }
+    out[b.id] = ins.length + crm.length + vids.length + orders.length;
   }
   await db`delete from jobs where status in ('succeeded','cancelled') and finished_at < now() - interval '30 days'`;
   await db`delete from oauth_states where expires_at < now() - interval '1 day'`;
@@ -29,6 +38,12 @@ export async function applyRetention(db: Db): Promise<Record<string, number>> {
   await db`delete from webhook_deliveries where received_at < now() - interval '30 days'`;
   // the Meta call log only feeds hourly budgets and the Connections usage line
   await db`delete from meta_calls where at < now() - interval '7 days'`;
+  if (pos) {
+    await db`delete from pos_diagnostic_runs where created_at < now() - interval '90 days'`;
+    await db`delete from pos_sync_intervals where state = 'done' and coalesce(finished_at, range_end) < now() - interval '90 days'`;
+    // the POS call log only feeds the Connections usage line, like meta_calls
+    await db`delete from pos_calls where at < now() - interval '7 days'`;
+  }
   return out;
 }
 

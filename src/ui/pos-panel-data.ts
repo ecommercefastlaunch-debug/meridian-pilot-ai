@@ -9,7 +9,9 @@ import { routeConfig, type RouteState } from "@/attribution/routes";
 import { feedState, manilaTimeText } from "@/attribution/report";
 import { crmOverlap } from "@/attribution/crosswalk";
 import { TAG_LABEL, TAG_STATES, type TagState } from "@/attribution/tag-audit";
-import { POS_STATUS_TEXT, takePendingSecret, type PosStatusCode } from "@/pos/connect";
+import { POS_STATUS_TEXT, type PosStatusCode } from "@/pos/status-text";
+import { takePendingSecret } from "@/pos/hook-secret";
+import { refOk } from "@/pos/refs";
 import type { DiagnosticReport } from "@/pos/diagnostic";
 import type { RouteKey } from "@/pos/route";
 import { waitingJobs, workerStatus } from "@/ui/worker-status";
@@ -91,10 +93,21 @@ export interface PosPanelData {
   waiting: number | null;
   macLine: string | null;
   tagAudit: { counts: Record<TagState, number>; labels: Record<TagState, string>; total: number; handMadeNotTracked: number };
-  crmOverlap: number;
+  /** Orders that also arrive through the CRM import (linked in `pos_order_xref`); null while that link is not measured (never 0). */
+  crmOverlap: number | null;
   crmLine: string | null;
   accounts: Array<{ metaId: string; name: string; currency: string | null; linked: boolean }>;
 }
+
+/**
+ * The CRM overlap line while no link between CRM events and Pancake orders has been made (nothing links them yet, ruling
+ * T16-R1): the count is not known, so it is never shown as 0.
+ */
+export const CRM_NOT_MEASURED = "Order records that arrive through both the CRM import and Pancake: Not measured yet. Only the chosen source is counted.";
+
+/** A diagnostic sample's order number as the panel prints it: only when fit to show (`refOk`), as the drawer does. */
+export const sampleRef = (v: unknown): string => (typeof v === "string" && refOk(v) ? v : typeof v === "number" && Number.isSafeInteger(v) && refOk(String(v)) ? String(v) : NO_REF);
+export const NO_REF = "(number not shown)";
 
 type ConnRow = {
   id: string; shop_external_id: string; shop_label: string | null; status: string; status_code: PosStatusCode | null; watermark_at: Date | null;
@@ -152,7 +165,7 @@ async function shopOf(tx: Db, brandId: string, c: ConnRow, now: Date, accountCur
     from pos_cost_inputs where connection_id = ${c.id} and brand_id = ${brandId} and superseded_at is null order by effective_date desc, created_at desc`;
   const shown = await secretShownAt(tx, brandId, c.id);
   const samples = Array.isArray(report?.money?.samples)
-    ? report.money.samples.slice(0, 3).map((s) => ({ displayRef: String(s.displayRef), amount: String(s.amount), placedManila: String(s.placedManila) }))
+    ? report.money.samples.slice(0, 3).map((s) => ({ displayRef: sampleRef(s.displayRef), amount: String(s.amount), placedManila: String(s.placedManila) }))
     : [];
   const open = c.status !== "disconnected";
   return {
@@ -212,7 +225,7 @@ export async function posPanelData(tx: Db, brandId: string, now: Date): Promise<
     brandId, settings, connection: null, statusLine: null, reconcileLine: null, diagnostic: null, routes: [], countMismatchDays: [], shops: [], disconnected: [], retired: [],
     waiting: null, macLine: null,
     tagAudit: { counts: Object.fromEntries(TAG_STATES.map((s) => [s, 0])) as Record<TagState, number>, labels: { ...TAG_LABEL }, total: 0, handMadeNotTracked: 0 },
-    crmOverlap: 0, crmLine: null,
+    crmOverlap: null, crmLine: null,
     accounts: grants.map((g) => ({ metaId: g.meta_id, name: untrustedText(g.name ?? "", 80) || g.meta_id, currency: g.currency, linked: false })),
   };
   if (!settings.enabled) return empty;
@@ -260,8 +273,9 @@ export async function posPanelData(tx: Db, brandId: string, now: Date): Promise<
     waiting,
     macLine: waiting === null ? null : `Mac offline: ${waiting} tasks waiting`,
     tagAudit: { counts, labels: { ...TAG_LABEL }, total: tags.reduce((a, t) => a + t.n, 0), handMadeNotTracked: tags.reduce((a, t) => a + t.hand, 0) },
-    crmOverlap: overlap,
-    crmLine: overlap > 0 ? `${overlap} order records arrive through both the CRM import and Pancake. Only the chosen source is counted.` : null,
+    crmOverlap: overlap > 0 ? overlap : null,
+    crmLine: overlap > 0 ? `${overlap} order records arrive through both the CRM import and Pancake. Only the chosen source is counted.`
+      : shops.length || disconnected.length ? CRM_NOT_MEASURED : null,
     accounts: empty.accounts.map((a) => ({ ...a, linked: linkedAll.has(a.metaId) })),
   };
 }

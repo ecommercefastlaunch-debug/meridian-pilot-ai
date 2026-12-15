@@ -87,7 +87,7 @@ describe("sales attribution: the provider contract", () => {
     expect(parsePosTime("2026-12-01T16:30:00.123456")).toEqual(new Date("2026-12-01T16:30:00.123Z"));
     expect(parsePosTime("01/12/2026")).toBeNull();
     expect(parsePosTime("2026-02-31T00:00:00")).toBeNull();
-    expect(parsePosTime(1764606600)).toBeNull();
+    expect(parsePosTime(1700000000)).toBeNull();
     expect(parsePosTime(null)).toBeNull();
     expect((normalizeOrder(order({ id: "7", inserted_at: "soon" }), NCTX_A) as NormalizedOrder).timeState).toBe("unparsed");
     const late = norm(order({ id: "8", inserted_at: "2026-12-01T17:05:00", status_history: [{ status: 0, updated_at: "2026-12-01T17:05:00" }] }));
