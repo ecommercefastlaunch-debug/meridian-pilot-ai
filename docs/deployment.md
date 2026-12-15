@@ -178,7 +178,8 @@ for a brand until an owner connects a shop and switches it on. Details: [sales-a
 4. Vercel Deployment Protection must not cover `/api/pos/pancake/<hook id>`, or POS's webhooks get a login page.
 
 **The Mac worker now enqueues one thing.** Once at start, and once each time it regains the database after losing it,
-it queues the current six-hour slot's `pos_reconcile` for every enabled shop not reconciled in six hours. It is a
+it queues the current six-hour slot's `pos_reconcile` for every active shop of an enabled brand whose orders
+watermark (how far its orders have been read) is more than six hours old or was never set. It is a
 one-off on an event, not a timer, and it does nothing for a brand that is switched off. Everything else still comes
 from the refresh Duet calls, webhooks, "Sync now" and the connect step.
 

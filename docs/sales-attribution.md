@@ -54,7 +54,7 @@ Nothing arms a future run of itself. Every trigger is an event or the refresh Du
 | A webhook from POS | The order's re-read, or the current slot's reconcile when the hint names no order | When POS sends one |
 | "Sync now" (owner) | The current slot's reconcile | On the button |
 | Connecting a shop, saving a new key | The connection check, then the sample report and the history import | Once |
-| The Mac worker starting, or regaining the database | The current slot's reconcile for enabled connections not reconciled in six hours | Once per event |
+| The Mac worker starting, or regaining the database | The current slot's reconcile for each active connection of an enabled brand whose orders watermark is more than six hours old or not set | Once per event |
 | A backfill or drain with more to read | Its own next page or interval, to run now | Immediately, same unit of work |
 
 A window that is not finished waits for the next trigger. Banned: a job choosing a later `run_after` for itself.
@@ -152,6 +152,6 @@ Nothing here runs in tests or CI; each step touches a real shop, a real database
 - **Remove the schema:** `migrations/rollback/0019_down.sql`, before `0017_down.sql` (0018 belongs to another
   branch). It refuses, and changes nothing, while `pos_orders` holds any row: once a shop has been imported, roll
   back the code and leave the schema, or switch the brand off.
-- **Retention:** the nightly retention drops orders older than the brand's own insights retention (by order date),
-  diagnostic runs and finished sync intervals after 90 days, and the POS call log after 7 days. The creative and
+- **Retention:** the nightly retention drops orders older than the brand's own insights retention (by order date;
+  an old order that a kept return, exchange or replacement still points to stays), diagnostic runs and finished sync intervals after 90 days, and the POS call log after 7 days. The creative and
   audience history is never pruned: re-matching an order reads it.

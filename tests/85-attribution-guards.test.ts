@@ -97,8 +97,10 @@ async function featureOn(brand: string, ownerId: string, account: string, now: D
   await seedPosExample(brand, ownerId, { now, account, mirror: false });
   await sys((tx) => runTagAudit(tx, brand, now));
   await sys((tx) => snapshotHistory(tx, brand, now));
-  const [s] = await db()<{ enabled: boolean; tag_helper: boolean }[]>`select enabled, tag_helper from attribution_settings where brand_id = ${brand}`;
-  expect(s).toEqual({ enabled: true, tag_helper: false });
+  // fully on: Pancake is also the brand's source for sales and profit (the owner's choice, R8); the tag helper stays off
+  await db()`update attribution_settings set purchase_authority = 'pos' where brand_id = ${brand}`;
+  const [s] = await db()<{ enabled: boolean; tag_helper: boolean; purchase_authority: string }[]>`select enabled, tag_helper, purchase_authority from attribution_settings where brand_id = ${brand}`;
+  expect(s).toEqual({ enabled: true, tag_helper: false, purchase_authority: "pos" });
   const [n] = await db()<{ orders: number; matches: number; tags: number; hist: number }[]>`
     select (select count(*)::int from pos_orders where brand_id = ${brand}) as orders,
       (select count(*)::int from pos_order_matches where brand_id = ${brand} and is_current) as matches,
@@ -232,19 +234,24 @@ const filesUnder = (dir: string): string[] =>
 const inZone = (r: string) => /^src\/(attribution|pos)\//.test(r) || r === "src/domain/url-tags.ts";
 
 /** Walks every non-type import from `roots`; returns the edges into the zone and the zone files reached. */
-function walk(roots: string[]): { entries: Edge[]; zone: Set<string>; reached: Set<string> } {
+function walk(roots: string[], plant: Edge[] = []): { entries: Edge[]; edges: Edge[]; zone: Set<string>; reached: Set<string> } {
   const seen = new Set<string>();
   const entries: Edge[] = [];
+  const edges: Edge[] = [];
   const zone = new Set<string>();
   const stack = [...roots];
   while (stack.length) {
     const f = stack.pop()!;
     if (seen.has(f)) continue;
     seen.add(f);
-    for (const i of importsOf(f)) {
-      if (i.typeOnly) continue;
-      const to = resolveSpec(f, i.spec);
+    // `plant` adds an import a file does not have, so the test can prove a new edge would be caught
+    const targets = [
+      ...importsOf(f).filter((i) => !i.typeOnly).map((i) => resolveSpec(f, i.spec)),
+      ...plant.filter((e) => e.from === rel(f)).map((e) => path.join(ROOT, e.to)),
+    ];
+    for (const to of targets) {
       if (!to) continue;
+      edges.push({ from: rel(f), to: rel(to) });
       if (inZone(rel(to))) {
         zone.add(rel(to));
         if (!inZone(rel(f))) entries.push({ from: rel(f), to: rel(to) });
@@ -252,8 +259,28 @@ function walk(roots: string[]): { entries: Edge[]; zone: Set<string>; reached: S
       stack.push(to);
     }
   }
-  return { entries, zone, reached: new Set([...seen].map(rel)) };
+  return { entries, edges, zone, reached: new Set([...seen].map(rel)) };
 }
+
+/**
+ * The bridges: files outside the new code that the live path loads and that load the new code themselves. Each is pinned to
+ * the live-path files that load it today, so a NEW live-path import of an existing bridge fails here, not only a new edge
+ * into the new code.
+ */
+const BRIDGE_IMPORTERS: Record<string, string[]> = {
+  // Home's switch read: only the chat reaches it
+  "src/ui/home-data.ts": ["src/autopilot/chat.ts"],
+  // tick (and through it pos/schedule): only the refresh Duet calls
+  "src/jobs/scheduler.ts": ["src/cycle/refresh.ts"],
+  // structure sync (records audiences): the refresh, the freshness check and the library sync
+  "src/domain/sync.ts": ["src/cycle/freshness.ts", "src/cycle/refresh.ts", "src/library/sync.ts"],
+  // the library sync (keeps url_tags): the Drive inbox, launch sources, media and organic inventory
+  "src/library/sync.ts": ["src/drive/inbox.ts", "src/launch/sources.ts", "src/library/media.ts", "src/library/organic.ts"],
+};
+
+/** For each bridge, the reached files that import it (sorted, unique). */
+const bridgeImporters = (g: { edges: Edge[] }) =>
+  Object.fromEntries(Object.keys(BRIDGE_IMPORTERS).map((b) => [b, [...new Set(g.edges.filter((e) => e.to === b).map((e) => e.from))].sort()]));
 
 /** The live Autopilot: the cycle, the agents, the Autopilot (the chat included: it is a reader), the guards, rules, budget, executor, launch. */
 const LIVE_ROOTS = () => [
@@ -340,9 +367,20 @@ describe("sales attribution: the live Autopilot is untouched (A6.2, R4)", () => 
     const found = new Set(g.entries.map((e) => `${e.from} -> ${e.to}`));
     for (const e of ENTRY_EDGES) expect(found.has(`${e.from} -> ${e.to}`), `allowed edge not found: ${e.from} -> ${e.to}`).toBe(true);
     for (const z of g.zone) expect(ZONE_ALLOWED.has(z), `the live path reaches ${z}`).toBe(true);
+    // each bridge is loaded by exactly the live-path files named for it
+    expect(bridgeImporters(g)).toEqual(BRIDGE_IMPORTERS);
+    expect(g.edges.some((e) => e.from === "src/jobs/scheduler.ts" && e.to === "src/pos/schedule.ts")).toBe(true);
     // the launch call sites reach only the tag builder, and it reaches only the logger
     expect(importsOf(path.join(SRC, "domain", "url-tags.ts")).filter((i) => !i.typeOnly).map((i) => resolveSpec(path.join(SRC, "domain", "url-tags.ts"), i.spec)).map((r) => (r ? rel(r) : r))).toEqual(["src/lib/log.ts"]);
 
+    // a planted new live-path import of an existing bridge is caught, and so is a planted new edge into the new code
+    const planted = walk(LIVE_ROOTS(), [{ from: "src/cycle/plans.ts", to: "src/ui/home-data.ts" }, { from: "src/cycle/moves.ts", to: "src/domain/sync.ts" }]);
+    expect(bridgeImporters(planted)["src/ui/home-data.ts"]).toEqual(["src/autopilot/chat.ts", "src/cycle/plans.ts"]);
+    expect(bridgeImporters(planted)["src/domain/sync.ts"]).toContain("src/cycle/moves.ts");
+    expect(bridgeImporters(planted)).not.toEqual(BRIDGE_IMPORTERS);
+    const into = walk(LIVE_ROOTS(), [{ from: "src/cycle/plans.ts", to: "src/pos/sync.ts" }]);
+    expect(into.entries.filter((e) => !allowed.has(`${e.from} -> ${e.to}`))).toEqual([{ from: "src/cycle/plans.ts", to: "src/pos/sync.ts" }]);
+    expect([...into.zone].filter((z) => !ZONE_ALLOWED.has(z))).toContain("src/pos/sync.ts");
     // the walker is not blind: it follows a dynamic import, skips a type-only one and refuses what it cannot resolve
     expect(walk([path.join(SRC, "jobs", "scheduler.ts")]).zone.has("src/pos/schedule.ts")).toBe(true);
     expect(() => resolveSpec(path.join(SRC, "x.ts"), "@/no/such/module")).toThrow(/Cannot resolve/);
@@ -569,6 +607,20 @@ describe("sales attribution: retention and an older database", () => {
       await rematchOrder(tx, r.orderId!, now);
       return r.orderId!;
     });
+    // two returns of orders placed 100 days ago: one return placed 10 days ago (kept, so its original must stay: the cascade
+    // would otherwise unlink it), one placed 95 days ago (both go)
+    const at = (d: number) => new Date(now.getTime() - d * 86_400_000).toISOString().slice(0, 19);
+    const plain = (id: string, placed: string, o: Record<string, unknown> = {}) => order({ id, display_id: `EX-${id.slice(-4)}`, shop_id: EXAMPLE_IDS.shop, cod: 1200, total_price: 1200, inserted_at: placed, updated_at: placed, ...o });
+    const linked = await sys(async (tx) => {
+      const ctx = (await loadConnectionCtx(tx, ex.connectionId))!;
+      const ids: Record<string, string> = {};
+      for (const [id, placed, o] of [["900101991", at(100), {}], ["900101992", at(10), { order_returned_ids: ["900101991"], total_price: 400, cod: 400 }],
+        ["900101993", at(100), {}], ["900101994", at(95), { order_returned_ids: ["900101993"], total_price: 400, cod: 400 }]] as const)
+        ids[id] = (await applyOrderSnapshot(tx, ctx, plain(id, placed, o), "detail", now)).orderId!;
+      return ids;
+    });
+    const links = async () => db()<{ ret: string; orig: string | null }[]>`select o.order_external_id as ret, l.related_order_id::text as orig from pos_order_links l join pos_orders o on o.id = l.order_id where l.brand_id = ${brand} order by 1`;
+    expect(await links()).toEqual([{ ret: "900101992", orig: linked["900101991"] }, { ret: "900101994", orig: linked["900101993"] }]);
     await db()`update brands set insights_retention_days = 60 where id = ${brand}`;
     const daysAgo = (d: number) => new Date(now.getTime() - d * 86_400_000);
     await db()`insert into pos_diagnostic_runs (connection_id, brand_id, kind, state, report, created_at) values
@@ -592,7 +644,10 @@ describe("sales attribution: retention and an older database", () => {
     // the old order and its match are gone; the example's 25 stay
     expect(await db()`select 1 from pos_orders where id = ${oldId}`).toHaveLength(0);
     expect(await db()`select 1 from pos_order_matches where order_id = ${oldId}`).toHaveLength(0);
-    expect((await db()<{ n: number }[]>`select count(*)::int as n from pos_orders where brand_id = ${brand}`)[0].n).toBe(25);
+    expect((await db()<{ n: number }[]>`select count(*)::int as n from pos_orders where brand_id = ${brand}`)[0].n).toBe(27);
+    // the kept return still points at its original; the old pair is gone
+    expect(await links()).toEqual([{ ret: "900101992", orig: linked["900101991"] }]);
+    expect((await db()<{ id: string }[]>`select order_external_id as id from pos_orders where brand_id = ${brand} and order_external_id like '9001019%' order by 1`).map((r) => r.id)).toEqual(["900101991", "900101992"]);
     expect((await db()<{ n: number }[]>`select count(*)::int as n from pos_diagnostic_runs where brand_id = ${brand} and created_at < ${daysAgo(90)}`)[0].n).toBe(0);
     expect((await db()<{ n: number }[]>`select count(*)::int as n from pos_diagnostic_runs where brand_id = ${brand}`)[0].n).toBeGreaterThanOrEqual(1);
     expect((await db()<{ state: string }[]>`select state from pos_sync_intervals where brand_id = ${brand} order by range_start`).map((r) => r.state)).toEqual(["pending", "done"]);
@@ -652,21 +707,38 @@ describe("sales attribution: documents and the repository", () => {
       path.join(ROOT, "src/demo/pos-example.ts"), path.join(ROOT, "scripts/seed-pos-demo.ts"), ...glob("e2e", /^pos-.*\.spec\.ts$/),
     ];
     expect(files.length).toBeGreaterThan(20);
-    // A long number is an id only in the fixture ranges, or synthetic by construction: six or more of one digit in a row, the
-    // counting sequence 1234567890…, or 2^53 + 1 (the precision probe). UUIDs and decimal fractions are not ids.
+    // A long number is an id only in the fixture ranges, or one of the synthetic values these files use on purpose, listed
+    // here one by one (a new one must be added by name). UUIDs are not ids; decimal digits are checked like any number.
     const RANGES = ["9000", "1202100", "1000000", "2000000"];
-    const synthetic = (v: string) => RANGES.some((r) => v.startsWith(r)) || v === "12345678901234567" || /(\d)\1{5}/.test(v)
-      || "12345678901234567890".startsWith(v) || v === "9007199254740993";
+    const SYNTHETIC = new Set([
+      "12345678901234567", // the brief's 17-digit example
+      "9007199254740993", // 2^53 + 1, the lossless parser's precision probe (tests/71)
+      "12345678901234567891", // a fraction too long for a double (tests/71)
+      "00000000000000000001", // the fraction of 1.00000000000000000001 (tests/77)
+      "1700000000", // a Unix time a date parser must refuse (tests/71)
+      "0000000000", "120219999999999998", "120219999999999999", // ids that must be refused or are unknown (tests/78)
+      "300000000000001", "300000000000005", "300000000000006", "300000000000008", "300000000000009", // Page ids (tests/72)
+      "6003000000001", "23850000000000001", // an interest and a custom audience in targeting (tests/73, 80, 81, the demo)
+      "09170000000", "639170000000", "9170000000", // a phone-shaped order number that must never be stored (tests/79, 83, 84, 85)
+      "1234567890", "123456789012", // long plain order numbers that are not phone-shaped (tests/79, 85)
+    ]);
+    // tests/79's diagnostic orders: 9301… to 9409…, zeros, then at most one digit (some are built in a template)
+    const DIAGNOSTIC_IDS = /^9[34]0\d0+\d?$/;
+    const synthetic = (v: string) => RANGES.some((r) => v.startsWith(r)) || SYNTHETIC.has(v) || DIAGNOSTIC_IDS.test(v);
+    // the rule is tight: a phone-shaped value, a run of one digit and an id outside the ranges are all refused
+    // (built from pieces, so this file does not hold them itself)
+    for (const v of ["0917" + "1234567", "1".repeat(10), "0".repeat(13), "1202112" + "34567890", "9310" + "0".repeat(9) + "017"]) expect(synthetic(v), v).toBe(false);
     // e-mail addresses only on names reserved for examples and local use (the demo's own users log in as …@demo.local)
     const RESERVED = /\.(local|test|example|invalid|localhost)$|(^|\.)example\.(com|net|org)$/;
     const PLANTED = /["']?(bill_full_name|bill_phone_number|full_address|customer_name|phone_number|bill_email|email|note|customer_note)["']?\s*:\s*["'`]([^"'`]*)["'`]/g;
     const bad: string[] = [];
     for (const f of files) {
       const text = readFileSync(f, "utf8");
-      const plain = text.replace(UUID_G, "").replace(/\.\d+/g, ".");
+      const plain = text.replace(UUID_G, "");
       for (const m of plain.matchAll(/(?<![A-Za-z0-9_])\d{10,}(?![A-Za-z0-9_])/g)) if (!synthetic(m[0])) bad.push(`${rel(f)}: number ${m[0]}`);
       for (const m of text.matchAll(/@([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)/g)) if (!RESERVED.test(m[1])) bad.push(`${rel(f)}: address @${m[1]}`);
-      for (const m of text.matchAll(/\+63(\d*)/g)) if (!synthetic(m[1])) bad.push(`${rel(f)}: +63${m[1]}`);
+      // +63 only before a listed synthetic number (bare, it appears only in this file's own pattern)
+      for (const m of text.matchAll(/\+63(\d*)/g)) if (!(SYNTHETIC.has(m[1]) || (m[1] === "" && rel(f) === "tests/85-attribution-guards.test.ts"))) bad.push(`${rel(f)}: +63${m[1]}`);
       for (const m of text.matchAll(PLANTED)) if (m[2] !== "" && !m[2].startsWith("MARKER_")) bad.push(`${rel(f)}: ${m[1]} "${m[2]}"`);
     }
     expect(bad).toEqual([]);

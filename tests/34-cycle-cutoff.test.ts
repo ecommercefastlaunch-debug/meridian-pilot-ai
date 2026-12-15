@@ -85,9 +85,11 @@ const moveOf = (kind: string, metaId?: string) => `${kind}:${metaId ?? ""}`;
 
 /**
  * The launch_test move the rules offer today (the top-ranked creative), and launchAsset becomes that move's creative. Several
- * creatives share the top rank here (three Drive creatives at 90 in beforeAll), and the rules break a tie of rank by the order the
- * rows come back in, which any update of a candidate row (this file's beforeEach makes several) can change. A case that changes
- * the planned creative must change the one the plan launches, not the one that happened to come first in beforeAll.
+ * creatives share the top rank here (three Drive creatives at 90 in beforeAll). The planner's evidence orders a tie of rank by
+ * candidate key (`byRank` in src/cycle/evidence.ts, keys hold random UUIDs) and numbers the candidates in that order, and the
+ * moves keep it (a stable sort by that number in src/cycle/moves.ts); beforeAll's own pick (`order by rank desc limit 1`)
+ * follows the rows' order instead. When the two disagreed, a case marked the wrong creative's copy and the launch ran. A case
+ * that changes the planned creative must change the one the plan launches, not the one that happened to come first.
  */
 async function launchMove(): Promise<string> {
   const ev = await sys((tx) => decisionEvidence(tx, brand, acct, NOON));

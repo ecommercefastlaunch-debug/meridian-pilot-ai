@@ -14,7 +14,7 @@
  */
 import { readFileSync } from "node:fs";
 import { inspectFile } from "@/pos/diagnostic";
-import { parseLossless } from "@/pos/pancake/normalize";
+import { parseLossless } from "@/pos/lossless";
 
 const USAGE = "Usage: npx tsx scripts/pos-inspect.ts <file.json> [--shop <shop id>]";
 const SHOP = /^[0-9A-Za-z_-]{1,64}$/;

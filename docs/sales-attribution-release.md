@@ -9,9 +9,10 @@ called Meta, Pancake or Webcake, and nothing touched staging. What the feature d
 | Check | Command | Result |
 |---|---|---|
 | Type check | `npm run typecheck` | passed, no errors |
-| Unit and integration tests | `npm test` (local test database) | 81 files, 1,576 tests passed, none failed or skipped (1,119 s) |
+| Unit and integration tests | `npm test` (local test database) | 81 files, 1,576 tests passed, none failed or skipped (1,084 s) |
 | Production build | `npm run build` | compiled; one warning, the existing one about the Drive folder reader tracing the project (not this feature) |
-| Browser test of the Connections panel | `npx playwright test e2e/pos-connections.spec.ts` (own database, port 3201) | 4 of 4 passed (laptop and phone layouts, the report run again, a viewer sees no panel) |
+| Full browser suite (the final release gate) | `npm run test:e2e` | Not run yet: it runs once, as the last gate after the review of the whole branch, and its result is recorded here then |
+| Browser test of the Connections panel only (Task 16 check, not the gate) | `npx playwright test e2e/pos-connections.spec.ts` (own database, port 3201) | 4 of 4 passed (laptop and phone layouts, the report run again, a viewer sees no panel) |
 | CI split | `node scripts/ci-shard.mjs --check 5` | all 81 test files are in exactly one job; about 470 to 477 s per job |
 | Live Autopilot files | `git diff --stat cf107e5 -- src/cycle/numbers.ts src/cycle/increases.ts src/cycle/evidence.ts src/cycle/moves.ts src/cycle/cutoff.ts src/cycle/refresh.ts src/jobs/queue.ts src/domain/guards.ts src/domain/rules.ts src/domain/crm.ts` | no output: none changed |
 | The cutoff tests, alone, five times | `npx vitest run tests/34-cycle-cutoff.test.ts` | 121 of 121 passed each time (43 s a run) |
@@ -19,10 +20,11 @@ called Meta, Pancake or Webcake, and nothing touched staging. What the feature d
 The acceptance tests of the owner's brief that guard the live Autopilot are in `tests/85-attribution-guards.test.ts`:
 
 - **A6.2** the planner's and the 10 PM run's inputs are byte-identical with the feature on and off, in one database and
-  across two fresh databases running the same day (same writes to Meta in the same order, same cutoff report, same
+  across two fresh databases running the same day, "on" meaning the switch on and Pancake chosen as the source for sales and profit (same writes to Meta in the same order, same cutoff report, same
   counts of tracking health, CRM events, tests, plan actions, authorizations and alerts).
 - The whole import graph from the live path (the cycle, the agents, the Autopilot, guards, rules, budget, executor,
-  launch) reaches the new code only through nine named edges, and never a provider client, the ledger or a POS job.
+  launch) reaches the new code only through nine named edges, and never a provider client, the ledger or a POS job;
+  each bridge file (Home's data, the scheduler, the two syncs) is pinned to the live-path files that load it today.
 - No POS or attribution code passes `runAfter`: nothing arms its own future run.
 - A second import of every order leaves every match as it was.
 - **A6.6** a brand switched off: every POS job stops before any call, the webhook answers 404, `tick` queues nothing,
@@ -45,8 +47,9 @@ the design's section 7.7 (Pancake's ids, time filter, fields, time zone, currenc
 RD's creatives; whether today's hand-made ads carry a usable id; whether the ad id survives the landing page, redirects
 and the handoff to Pancake; and whether Pancake's own Ads report agrees.
 
-The full browser suite was not run: only the Connections panel changed on screen in this step (the CRM overlap line
-and how a sample's order number is printed), so only its browser test ran.
+The full browser suite (`npm run test:e2e`) has not run yet: it is the final release gate, run once after the review of
+the whole branch, and its result goes in the table above. In this step only the Connections panel changed on screen (the
+CRM overlap line and how a sample's order number is printed), so only that panel's browser test ran, as a check.
 
 ## Changed files
 
@@ -54,7 +57,7 @@ and how a sample's order number is printed), so only its browser test ran.
 
 ```
  .env.example                                                  |    4 +
- docs/deployment.md                                            |   27 +
+ docs/deployment.md                                            |   28 +
  docs/owner-checklist.md                                       |   25 +
  docs/sales-attribution.md                                     |  157 +++++
  docs/superpowers/plans/2026-12-14-sales-attribution.md        | 1162 ++++++++++++++++++++++++++++++++++++
@@ -91,7 +94,7 @@ and how a sample's order number is printed), so only its browser test ran.
  src/attribution/tag-audit.ts                                  |  105 ++++
  src/autopilot/chat.ts                                         |   95 ++-
  src/demo/pos-example.ts                                       |  263 ++++++++
- src/domain/retention.ts                                       |   19 +-
+ src/domain/retention.ts                                       |   28 +-
  src/domain/schedule.ts                                        |    3 +-
  src/domain/sync.ts                                            |   10 +
  src/domain/url-tags.ts                                        |   92 +++
@@ -143,7 +146,7 @@ and how a sample's order number is printed), so only its browser test ran.
  src/ui/unmatched-drawer.tsx                                   |   98 +++
  src/worker/main.ts                                            |   12 +-
  src/worker/run.ts                                             |   81 ++-
- tests/34-cycle-cutoff.test.ts                                 |   38 +-
+ tests/34-cycle-cutoff.test.ts                                 |   40 +-
  tests/42-offline-guard.test.ts                                |    6 +-
  tests/64-worker-reaper.test.ts                                |  173 +++++-
  tests/70-attribution-schema.test.ts                           |  200 +++++++
@@ -161,12 +164,12 @@ and how a sample's order number is printed), so only its browser test ran.
  tests/82-url-tags.test.ts                                     |  398 +++++++++++++
  tests/83-pos-owner.test.ts                                    |  657 ++++++++++++++++++++
  tests/84-pos-screens.test.ts                                  |  474 +++++++++++++++
- tests/85-attribution-guards.test.ts                           |  677 +++++++++++++++++++++
+ tests/85-attribution-guards.test.ts                           |  749 +++++++++++++++++++++++
  tests/fixtures/pos/orders.json                                |   32 +
  tests/pos-fixtures.ts                                         |   37 ++
  tests/pos-helpers.ts                                          |  137 +++++
  tests/setup-env.ts                                            |    8 +-
- 113 files changed, 21458 insertions(+), 57 deletions(-)
+ 113 files changed, 21542 insertions(+), 57 deletions(-)
 ```
 
 ## Sample output of the offline inspector

@@ -23,9 +23,18 @@ export async function applyRetention(db: Db): Promise<Record<string, number>> {
       await db`delete from videos where id = ${v.id}`;
     }
     // imported POS orders follow the brand's own reporting setting, by the day they were placed (their events, adjustments and
-    // matches go with them). Order-less history rows (the creative and audience timelines) are never pruned here: a re-match
-    // resolves the creative from them again
-    const orders = pos ? await db`delete from pos_orders where brand_id = ${b.id} and placed_at < now() - make_interval(days => ${b.insights_retention_days}) returning 1` : [];
+    // matches go with them). An old order that a kept order still links to (a return, exchange or replacement placed inside the
+    // window) stays: deleting it would cascade and unlink the newer order. Order-less history rows (the creative and audience
+    // timelines) are never pruned here: a re-match resolves the creative from them again
+    const orders = pos ? await db`
+      with cutoff as (select now() - make_interval(days => ${b.insights_retention_days}) as at)
+      delete from pos_orders o using cutoff
+      where o.brand_id = ${b.id} and o.placed_at < cutoff.at
+        and not exists (
+          select 1 from pos_order_links l join pos_orders k on k.id = l.order_id
+          where l.brand_id = ${b.id} and (k.placed_at is null or k.placed_at >= cutoff.at)
+            and (l.related_order_id = o.id or (l.related_order_id is null and k.connection_id = o.connection_id and l.related_external_id = o.order_external_id)))
+      returning 1` : [];
     if (ins.length || crm.length || vids.length || orders.length) {
       await audit(db, { brandId: b.id, actor: "system:retention", action: "retention.applied", detail: { insights: ins.length, crm: crm.length, videos: vids.length, ...(orders.length ? { pos_orders: orders.length } : {}) } });
     }
