@@ -614,6 +614,22 @@ describe("sales attribution: the Connections panel's data", () => {
     expect(await line()).toBe("Webhook: last change received Dec 9, 11:00 AM");
   });
 
+  it("T14 an owner of another brand asking for this brand's connection secret gets nothing, and the secret is not consumed", async () => {
+    await enableAttribution(brand, owner.id);
+    const r = await scoped((tx) => connectPos(tx, { brandId: brand, shopId: SHOP_A, apiKey: PLANTED_KEY, adAccountIds: [ACCT], actor: owner, now: NOW }));
+    const other = ids.brands.shop;
+    // the other brand's scope and id, this brand's connection
+    expect(await withBrandScope([other], (tx) => posPanelSecret(tx, other, r.connectionId, owner))).toBeNull();
+    // both brands in scope, but the role was computed for the other brand
+    expect(await withBrandScope([other, brand], (tx) => posPanelSecret(tx, other, r.connectionId, owner))).toBeNull();
+    expect(await auditOf("pos.hook_secret_shown")).toEqual([]);
+    const [pending] = await db()<{ p: boolean }[]>`select pending_secret_ciphertext is not null as p from pos_connections where id = ${r.connectionId}`;
+    expect(pending.p).toBe(true);
+    // this brand's owner still gets it, once
+    const secret = await scoped((tx) => posPanelSecret(tx, brand, r.connectionId, owner));
+    expect(typeof secret).toBe("string");
+  });
+
   it("the secret is shown once and never leaves the server-rendered body", async () => {
     await enableAttribution(brand, owner.id);
     const r = await scoped((tx) => connectPos(tx, { brandId: brand, shopId: SHOP_A, apiKey: PLANTED_KEY, adAccountIds: [ACCT], actor: owner, now: NOW }));
