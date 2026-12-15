@@ -49,8 +49,8 @@ type Row = {
  * are not confirmed every amount is null and `balanced` compares the counts.
  */
 export async function reconciliation(tx: Db, brandId: string, scope: Scope, now: Date): Promise<Row[]> {
-  const s = await scopedOrders(tx, brandId, scope, { shopDay: true });
-  const { stale, confirmed } = scopeTrust(s, scope.to, now);
+  const s = await scopedOrders(tx, brandId, scope, now, { shopDay: true });
+  const { stale, confirmed } = scopeTrust(s, scope.to);
   const main = mainCurrency(s.dated, [...s.undated.map((o) => o.currency), ...s.accts.map((a) => s.accounts.get(a)?.currency ?? null)]);
   const currencyOf = (c: string | null) => c ?? main;
 

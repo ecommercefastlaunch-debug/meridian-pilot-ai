@@ -105,6 +105,8 @@ export interface FeedState {
   stale: boolean;
   notSyncedSince: Date | null;
   moneyConfirmed: boolean;
+  /** Shops that no longer speak for any ad account because an active shop replaced them (named apart, not the brand's status). */
+  retired: Array<{ shop: string; status: string }>;
 }
 /**
  * `withheld` says why fields are null: a feed that does not cover the scope nulls every count and amount below (and the
@@ -189,48 +191,119 @@ const divHalfUp = (a: bigint, b: bigint): bigint => (a * 2n + b) / (b * 2n);
 
 // ------------------------------------------------------------------------------------------ the feed
 
-interface ConnRow { id: string; status: string; watermark_at: Date | null; last_reconciled_at: Date | null; last_applied_at: Date | null; money_confirmed_at: Date | null }
+interface ConnRow {
+  id: string;
+  shop: string;
+  status: string;
+  watermark_at: Date | null;
+  last_reconciled_at: Date | null;
+  last_applied_at: Date | null;
+  money_confirmed_at: Date | null;
+}
+interface Link { connection_id: string; account: string }
 
 /** Every connection of the brand, disconnected ones included (a disconnected shop is a stopped feed, not an empty one). */
 async function connectionsOf(tx: Db, brandId: string): Promise<ConnRow[]> {
   return tx<ConnRow[]>`
-    select id::text as id, status, watermark_at, last_reconciled_at, last_applied_at, money_confirmed_at from pos_connections
-    where brand_id = ${brandId} order by created_at, id`;
+    select id::text as id, coalesce(shop_label, shop_external_id) as shop, status, watermark_at, last_reconciled_at, last_applied_at, money_confirmed_at
+    from pos_connections where brand_id = ${brandId} order by created_at, id`;
 }
 
-/** A connection is a stopped or late feed when it is not `active` (disconnected included) or its watermark is over 12 hours old. */
-const isStale = (c: ConnRow, now: Date) => c.status !== "active" || c.watermark_at === null || c.watermark_at.getTime() < now.getTime() - STALE_AFTER_MS;
-
-/**
- * The last Manila day a watermark covers completely: the day before the watermark's own day (a watermark at 12:00 PM covers
- * the morning only, so its day is not covered; a watermark at midnight covers the day that just ended).
- */
-const lastCoveredDay = (watermark: Date) => addDaysLocal(dayIn(MANILA, watermark), -1);
-
-/**
- * Why the figures of a scope cannot be trusted, from the given connections: "Orders not synced since <Manila time>" when one
- * of them is stale and the scope reaches past the last day its watermark covers (the oldest watermark of the stale ones);
- * "Orders not synced yet" when a stale one was never synced. Null when the feed covers the scope.
- */
-function staleFor(conns: ConnRow[], to: string, now: Date): string | null {
-  const stale = conns.filter((c) => isStale(c, now));
-  if (stale.length === 0) return null;
-  if (stale.some((c) => c.watermark_at === null)) return "Orders not synced yet";
-  const w = new Date(Math.min(...stale.map((c) => c.watermark_at!.getTime())));
-  return to > lastCoveredDay(w) ? `Orders not synced since ${manilaTimeText(w)}` : null;
+/** Which ad accounts each connection of the brand may earn credit for. */
+async function linksOf(tx: Db, brandId: string): Promise<Link[]> {
+  return tx<Link[]>`select connection_id::text as connection_id, ad_account_meta_id as account from pos_shop_accounts where brand_id = ${brandId}`;
 }
 
-/** Amounts are confirmed when every one of the given connections has been confirmed by an owner (and there is one). */
-const confirmedFor = (conns: ConnRow[]) => conns.length > 0 && conns.every((c) => c.money_confirmed_at !== null);
+export const NO_SHOP = "No connected shop sells through these ad accounts";
+const NOT_SYNCED_YET = "Orders not synced yet";
+const notSyncedSince = (w: Date) => `Orders not synced since ${manilaTimeText(w)}`;
 
 /**
- * The POS feed of the brand, every connection included. `stale` when a connection exists and it is not `active` (a
- * disconnected, paused or failing shop is a stopped feed) or its watermark is more than 12 hours before `now`;
- * `notSyncedSince` is then the oldest watermark of the stale ones. `connected`: a connection that is not disconnected exists.
+ * The feed of one ad account (ruling T11-R2: coverage is judged per ad account). The connections that speak for the account
+ * are its ACTIVE ones when it has any, else all of its connections (a retired shop speaks only when nothing replaced it).
+ * - `fresh`: an active connection's watermark is at most 12 hours old: every day is covered.
+ * - otherwise every day that ENDS by `end` (the newest watermark of the connections that speak) is covered; later days are not.
+ * - `confirmed`: every connection that speaks has its amounts confirmed by an owner.
+ * - `hasShop`: some connection, of any status, sells through the account.
+ */
+interface Coverage { hasShop: boolean; fresh: boolean; end: Date | null; confirmed: boolean; speakers: ConnRow[] }
+
+function coverageOf(account: string, conns: ConnRow[], links: Link[], now: Date): Coverage {
+  const linked = conns.filter((c) => links.some((l) => l.connection_id === c.id && l.account === account));
+  if (linked.length === 0) return { hasShop: false, fresh: false, end: null, confirmed: false, speakers: [] };
+  const active = linked.filter((c) => c.status === "active");
+  const speakers = active.length > 0 ? active : linked;
+  const fresh = active.some((c) => c.watermark_at !== null && c.watermark_at.getTime() >= now.getTime() - STALE_AFTER_MS);
+  const marks = speakers.map((c) => c.watermark_at).filter((w): w is Date => w !== null).map((w) => w.getTime());
+  return { hasShop: true, fresh, end: marks.length ? new Date(Math.max(...marks)) : null, confirmed: speakers.every((c) => c.money_confirmed_at !== null), speakers };
+}
+
+/** The instant a local day ends: the next local midnight (the offset sampled at that midnight itself, so 23- and 25-hour days end right). */
+function dayEnd(tz: string, day: string): Date {
+  const wall = Date.parse(`${addDaysLocal(day, 1)}T00:00:00Z`);
+  let t = wall - tzOffsetMs(tz, new Date(wall));
+  for (let i = 0; i < 3; i++) {
+    const again = wall - tzOffsetMs(tz, new Date(t));
+    if (again === t) break;
+    t = again;
+  }
+  return new Date(t);
+}
+
+/** Whether `day` (on the calendar of `tz`) is covered: the feed is fresh, or the day ended by the watermark that speaks. */
+const covers = (c: Coverage, tz: string, day: string) => c.fresh || (c.end !== null && dayEnd(tz, day).getTime() <= c.end.getTime());
+
+/** Why `day` of the account is not covered, in the owner's words; null when it is. */
+function uncovered(c: Coverage, tz: string, day: string): string | null {
+  if (!c.hasShop) return NO_SHOP;
+  if (covers(c, tz, day)) return null;
+  return c.end === null ? NOT_SYNCED_YET : notSyncedSince(c.end);
+}
+
+/** The feed as the readers need it: each ad account's coverage, from every connection and link of the brand. */
+interface Feed { conns: ConnRow[]; links: Link[]; now: Date; cov: (account: string) => Coverage }
+
+async function feedOf(tx: Db, brandId: string, now: Date): Promise<Feed> {
+  const conns = await connectionsOf(tx, brandId);
+  const links = await linksOf(tx, brandId);
+  const memo = new Map<string, Coverage>();
+  const cov = (account: string) => {
+    let c = memo.get(account);
+    if (!c) memo.set(account, (c = coverageOf(account, conns, links, now)));
+    return c;
+  };
+  return { conns, links, now, cov };
+}
+
+/**
+ * Whether a set of (ad account, calendar) pairs is trustworthy through `to`: the first reason one of them is not covered (the
+ * oldest watermark first), and whether every one has its amounts confirmed. No pair: no shop.
+ */
+function trustOf(feed: Feed, pairs: Array<{ account: string; tz: string }>, to: string): { stale: string | null; confirmed: boolean } {
+  if (pairs.length === 0) return { stale: NO_SHOP, confirmed: false };
+  const misses = pairs.map((p) => ({ p, c: feed.cov(p.account) })).filter(({ p, c }) => uncovered(c, p.tz, to) !== null);
+  misses.sort((a, b) => (a.c.end?.getTime() ?? -Infinity) - (b.c.end?.getTime() ?? -Infinity));
+  const stale = misses.length ? uncovered(misses[0].c, misses[0].p.tz, to) : null;
+  return { stale, confirmed: pairs.every((p) => feed.cov(p.account).confirmed) };
+}
+
+const STATUS_RANK: Record<string, number> = { active: 0, pending: 1, checking: 2, paused: 3, disconnected: 4, needs_attention: 5 };
+
+/**
+ * The POS feed of the brand, judged per ad account (T11-R2). For each ad account the connections that speak are its active
+ * ones, else all of its connections; `status` is the worst state among the speakers of every account (a connection linked to
+ * no account speaks for itself), and `retired` names the shops that no longer speak because an active shop replaced them on
+ * every account they sold through. `stale` when some account's feed is not fresh; `notSyncedSince` is the oldest watermark
+ * among those. `moneyConfirmed` when every account's speakers are confirmed. `connected`: a connection not disconnected exists.
  */
 export async function feedState(tx: Db, brandId: string, now: Date): Promise<FeedState> {
-  const all = await connectionsOf(tx, brandId);
-  const live = all.filter((c) => c.status !== "disconnected");
+  const feed = await feedOf(tx, brandId, now);
+  const { conns, links } = feed;
+  const accounts = [...new Set(links.map((l) => l.account))];
+  const covs = accounts.map((a) => feed.cov(a));
+  const unlinked = conns.filter((c) => !links.some((l) => l.connection_id === c.id));
+  const speakers = [...new Map([...covs.flatMap((c) => c.speakers), ...unlinked].map((c) => [c.id, c])).values()];
+  const retired = conns.filter((c) => !speakers.some((s) => s.id === c.id)).map((c) => ({ shop: c.shop, status: c.status }));
   const [h] = await tx<{ n: number }[]>`
     select count(*)::int as n from pos_order_refresh f join pos_connections c on c.id = f.connection_id
     where f.brand_id = ${brandId} and c.status <> 'disconnected' and f.applied_seq < f.requested_seq`;
@@ -240,20 +313,23 @@ export async function feedState(tx: Db, brandId: string, now: Date): Promise<Fee
     const t = xs.filter((x): x is Date => x !== null).map((x) => x.getTime());
     return t.length ? new Date(Math.max(...t)) : null;
   };
-  const staleOnes = all.filter((c) => isStale(c, now));
-  const status = all.length === 0 ? null : (all.find((c) => c.status !== "active")?.status ?? "active");
+  const late = covs.filter((c) => !c.fresh);
+  const lateUnlinked = unlinked.filter((c) => c.status !== "active" || c.watermark_at === null || c.watermark_at.getTime() < now.getTime() - STALE_AFTER_MS);
+  const status = speakers.length === 0 ? null : speakers.map((c) => c.status).sort((a, b) => (STATUS_RANK[b] ?? 9) - (STATUS_RANK[a] ?? 9))[0];
+  const stale = late.length > 0 || lateUnlinked.length > 0;
   return {
-    connected: live.length > 0,
+    connected: conns.some((c) => c.status !== "disconnected"),
     status,
     statusText: status === null ? null : (STATUS_TEXT[status] ?? null),
-    lastReconciledAt: minOf(all.map((c) => c.last_reconciled_at)),
-    watermarkAt: minOf(all.map((c) => c.watermark_at)),
-    lastAppliedAt: maxOf(all.map((c) => c.last_applied_at)),
+    lastReconciledAt: minOf(speakers.map((c) => c.last_reconciled_at)),
+    watermarkAt: minOf(speakers.map((c) => c.watermark_at)),
+    lastAppliedAt: maxOf(speakers.map((c) => c.last_applied_at)),
     pendingHints: h.n,
     metaSyncedAt: m?.at ?? null,
-    stale: staleOnes.length > 0,
-    notSyncedSince: staleOnes.length > 0 ? minOf(staleOnes.map((c) => c.watermark_at)) : null,
-    moneyConfirmed: confirmedFor(all),
+    stale,
+    notSyncedSince: stale ? minOf([...late.map((c) => c.end), ...lateUnlinked.map((c) => c.watermark_at)]) : null,
+    moneyConfirmed: speakers.length > 0 && covs.every((c) => c.confirmed) && unlinked.every((c) => c.money_confirmed_at !== null),
+    retired,
   };
 }
 
@@ -324,19 +400,20 @@ export interface ScopeShops {
   shopAccts: string[];
   /** A scope shop is also linked to an ad account outside the scope. */
   partly: boolean;
+  /** Every connection and link of the brand, each ad account's coverage. */
+  feed: Feed;
 }
 
 /** The scope's shops: every connection linked (pos_shop_accounts) to one of the scope's ad accounts. */
-export async function scopeShops(tx: Db, brandId: string, scope: Scope): Promise<ScopeShops> {
+export async function scopeShops(tx: Db, brandId: string, scope: Scope, now: Date): Promise<ScopeShops> {
   const accounts = await accountsOf(tx, brandId);
   const accts = scopeAccounts(scope, accounts);
-  const links = await tx<{ connection_id: string; account: string }[]>`
-    select connection_id::text as connection_id, ad_account_meta_id as account from pos_shop_accounts where brand_id = ${brandId}`;
-  const ids = new Set(links.filter((l) => accts.includes(l.account)).map((l) => l.connection_id));
-  const conns = (await connectionsOf(tx, brandId)).filter((c) => ids.has(c.id));
-  const mine = links.filter((l) => ids.has(l.connection_id));
+  const feed = await feedOf(tx, brandId, now);
+  const ids = new Set(feed.links.filter((l) => accts.includes(l.account)).map((l) => l.connection_id));
+  const conns = feed.conns.filter((c) => ids.has(c.id));
+  const mine = feed.links.filter((l) => ids.has(l.connection_id));
   const shopAccts = accts.filter((a) => mine.some((l) => l.account === a));
-  return { accounts, accts, conns, shopAccts, partly: mine.some((l) => !accts.includes(l.account)) };
+  return { accounts, accts, conns, shopAccts, partly: mine.some((l) => !accts.includes(l.account)), feed };
 }
 
 /**
@@ -350,9 +427,10 @@ export async function scopedOrders(
   tx: Db,
   brandId: string,
   scope: Scope,
+  now: Date,
   o: { shopDay?: boolean } = {},
 ): Promise<ScopeShops & { dated: ScopedOrder[]; undated: ScopedOrder[] }> {
-  const shops = await scopeShops(tx, brandId, scope);
+  const shops = await scopeShops(tx, brandId, scope, now);
   if (shops.conns.length === 0) return { ...shops, dated: [], undated: [] };
   // every zone is within a day of UTC: read a margin, then cut on each order's own date
   const lo = new Date(`${addDaysLocal(scope.from, -2)}T00:00:00Z`);
@@ -593,12 +671,17 @@ function figures(a: Acc, c: Ctx): PosFigures {
   };
 }
 
-/** The context of one read over the scope's shops: whether their feed covers the scope, confirmed amounts, cohort maturity. */
-async function contextOf(tx: Db, brandId: string, scope: Scope, now: Date, conns: ConnRow[]): Promise<Ctx> {
+/** The pairs (ad account, calendar) the shop figures of a scope rest on: each shop account on its own day and on Manila's. */
+const shopPairs = (s: ScopeShops) => s.shopAccts.flatMap((a) => [{ account: a, tz: s.accounts.get(a)?.tz ?? MANILA }, { account: a, tz: MANILA }]);
+
+/** Whether the cohort of a scope is mature: its newest day is older than the shop's time to settle. */
+async function matureOf(tx: Db, brandId: string, scope: Scope, now: Date): Promise<boolean> {
   const settle = await settleDays(tx, brandId);
-  const mature = addDaysLocal(scope.to, settle.days) < dayIn(MANILA, now);
-  return { stale: staleFor(conns, scope.to, now), confirmed: confirmedFor(conns), mature };
+  return addDaysLocal(scope.to, settle.days) < dayIn(MANILA, now);
 }
+
+/** Two contexts as one (a total over several ad accounts): the first reason wins, amounts confirmed only when both are. */
+const both = (a: Ctx, b: Ctx): Ctx => ({ stale: a.stale ?? b.stale, confirmed: a.confirmed && b.confirmed, mature: a.mature });
 
 // ------------------------------------------------------------------------------------------ ads, creatives, campaigns
 
@@ -614,7 +697,10 @@ interface AdModel {
   audience: Map<string, string>;
   orders: ScopedOrder[];
   dated: ScopedOrder[];
-  ctx: Ctx;
+  /** The context of a total over these ads: each ad judged by its own ad account's feed, on that account's day (T11-R2). */
+  ctxOf: (ads: Iterable<string>) => Ctx;
+  /** The context of the scope's accounts together (counts that span them, like `levelOnly`). */
+  scopeCtx: Ctx;
   accts: string[];
   accounts: Map<string, Account>;
   spendRows: SpendRow[];
@@ -622,9 +708,9 @@ interface AdModel {
 
 /** Spend and headline orders of the scope, per ad and asset, before any total is formed. */
 async function adModel(tx: Db, brandId: string, scope: Scope, now: Date): Promise<AdModel> {
-  const s = await scopedOrders(tx, brandId, scope);
+  const s = await scopedOrders(tx, brandId, scope, now);
   const { dated, accounts, accts } = s;
-  const ctx = await contextOf(tx, brandId, scope, now, s.conns);
+  const mature = await matureOf(tx, brandId, scope, now);
   const spendRows = await pickedSpend(tx, brandId, "ad", accts, accounts, scope.from, scope.to);
   const orders = dated.filter((o) => headline(o) && o.m_ad !== null && o.m_account !== null && accts.includes(o.m_account));
 
@@ -665,14 +751,24 @@ async function adModel(tx: Db, brandId: string, scope: Scope, now: Date): Promis
     where brand_id = ${brandId} and adset_meta_id = any(${adsets}::text[]) and valid_from < ${end}
     order by adset_meta_id, valid_from desc`) audience.set(r.adset, r.kind);
 
-  return { units: inScope, meta, info, audience, orders, dated, ctx, accts, accounts, spendRows };
+  const accountCtx = (account: string): Ctx => ({ ...trustOf(s.feed, [{ account, tz: accounts.get(account)?.tz ?? MANILA }], scope.to), mature });
+  const ctxOf = (ads: Iterable<string>): Ctx => {
+    let ctx: Ctx | null = null;
+    for (const ad of ads) {
+      const c = accountCtx(info.get(ad)?.account ?? "");
+      ctx = ctx === null ? c : both(ctx, c);
+    }
+    return ctx ?? { stale: NO_SHOP, confirmed: false, mature };
+  };
+  const scopeCtx: Ctx = { ...trustOf(s.feed, accts.filter((a) => s.feed.cov(a).hasShop).map((a) => ({ account: a, tz: accounts.get(a)?.tz ?? MANILA })), scope.to), mature };
+  return { units: inScope, meta, info, audience, orders, dated, ctxOf, scopeCtx, accts, accounts, spendRows };
 }
 
 function adRowOf(m: AdModel, ad: string, acc: Acc): AdRow {
   const i = m.info.get(ad)!;
   const meta = m.meta.get(ad);
   return {
-    ...figures(acc, m.ctx),
+    ...figures(acc, m.ctxOf([ad])),
     adMetaId: ad,
     adName: meta?.name ?? ad,
     adsetMetaId: i.adset,
@@ -709,7 +805,7 @@ export async function adReport(tx: Db, brandId: string, scope: Scope, now: Date)
   const sorted = sortBy([...byAd.entries()], ([, a]) => (a.spendIncomplete ? null : a.spend), ([, a]) => a.placed, ([ad]) => ad);
   const rows = sorted.map(([ad, acc]) => adRowOf(m, ad, acc));
 
-  const levelOnly = m.ctx.stale !== null ? null : m.dated.filter((o) => bucketOf(o) === "adset_or_campaign" && o.m_account !== null && m.accts.includes(o.m_account)
+  const levelOnly = m.scopeCtx.stale !== null ? null : m.dated.filter((o) => bucketOf(o) === "adset_or_campaign" && o.m_account !== null && m.accts.includes(o.m_account)
     && (!scope.campaignId || o.m_campaign === scope.campaignId)).length;
 
   let spendNotByAdMinor: bigint | null = null;
@@ -773,9 +869,11 @@ export async function creativePosReport(tx: Db, brandId: string, scope: Scope, n
     if (i >= 0) notRecorded.set(i, (notRecorded.get(i) ?? 0) + 1);
   }
 
-  const counts = m.ctx.stale === null;
-  return ordered.map((g, i) => ({
-    ...figures(g.acc, m.ctx),
+  return ordered.map((g, i) => {
+    const ctx = m.ctxOf(g.ads.keys());
+    const counts = ctx.stale === null;
+    return {
+    ...figures(g.acc, ctx),
     assetId: g.asset,
     ads: sortBy([...g.ads.entries()], ([, a]) => (a.spendIncomplete ? null : a.spend), ([, a]) => a.placed, ([ad]) => ad).map(([ad, acc]) => adRowOf(m, ad, acc)),
     postOnly: !counts ? null : posts.filter((o) => {
@@ -783,21 +881,23 @@ export async function creativePosReport(tx: Db, brandId: string, scope: Scope, n
       return a !== undefined && a.length === 1 && a[0] === g.asset;
     }).length,
     notRecorded: counts ? (notRecorded.get(i) ?? 0) : null,
-  }));
+    };
+  });
 }
 
 /** The POS columns of the campaign list, by campaign id: the campaign's ads' spend and their orders, by order date. */
 export async function campaignPosColumns(tx: Db, brandId: string, scope: Scope, now: Date): Promise<Map<string, PosFigures>> {
   const m = await adModel(tx, brandId, scope, now);
-  const byCampaign = new Map<string, Acc>();
+  const byCampaign = new Map<string, { acc: Acc; ads: Set<string> }>();
   for (const u of m.units) {
     const c = m.info.get(u.ad)?.campaign;
     if (!c) continue;
-    const acc = byCampaign.get(c) ?? emptyAcc(u.acc.currency);
-    merge(acc, u.acc);
-    byCampaign.set(c, acc);
+    const g = byCampaign.get(c) ?? { acc: emptyAcc(u.acc.currency), ads: new Set<string>() };
+    merge(g.acc, u.acc);
+    g.ads.add(u.ad);
+    byCampaign.set(c, g);
   }
-  return new Map([...byCampaign.entries()].map(([c, acc]) => [c, figures(acc, m.ctx)]));
+  return new Map([...byCampaign.entries()].map(([c, g]) => [c, figures(g.acc, m.ctxOf(g.ads))]));
 }
 
 // ------------------------------------------------------------------------------------------ the shop
@@ -892,14 +992,18 @@ async function contributionOf(tx: Db, brandId: string, currency: string, scope: 
  * through ad accounts outside this selection"), the counts and net sales stand. Orders that need a brand are in no figure
  * (only in their reconciliation bucket). An order without a currency is counted in the main currency's summary and never
  * valued. Spend in another currency makes every ratio "different currencies". What the feed or unconfirmed amounts make
- * untrustworthy is null, with `withheld` saying why.
+ * untrustworthy is null, with `withheld` saying why: the shops' feed is judged per ad account (T11-R2), each account on its
+ * own day and on Manila's. A scope none of whose accounts any shop sells through gives no POS figure at all, only Meta's
+ * spend, with "No connected shop sells through these ad accounts".
  */
 export async function shopSummary(tx: Db, brandId: string, scope: Scope, now: Date): Promise<ShopSummary[]> {
-  const s = await scopedOrders(tx, brandId, scope);
-  const ctx = await contextOf(tx, brandId, scope, now, s.conns);
+  const s = await scopedOrders(tx, brandId, scope, now);
+  // the shops' accounts, each on its own day and on Manila's; none at all: "No connected shop sells through these ad accounts"
+  const ctx: Ctx = { ...trustOf(s.feed, shopPairs(s), scope.to), mature: await matureOf(tx, brandId, scope, now) };
   const feed = await feedState(tx, brandId, now);
   const orders = shopOrders(s);
-  const spend = await pickedSpend(tx, brandId, "ad", s.shopAccts, s.accounts, scope.from, scope.to);
+  // Meta's spend stands beside the reason even when no shop sells through the scope's accounts
+  const spend = await pickedSpend(tx, brandId, "ad", s.shopAccts.length ? s.shopAccts : s.accts, s.accounts, scope.from, scope.to);
   const spendCurrencies = [...new Set(spend.map((r) => r.currency))].sort();
   const main = mainCurrency(orders, [...spendCurrencies, ...s.accts.map((a) => s.accounts.get(a)?.currency ?? null)]);
   const currencies = [...new Set([...orders.map((o) => o.currency ?? main ?? ""), ...spendCurrencies])];
@@ -971,8 +1075,8 @@ export async function shopSummary(tx: Db, brandId: string, scope: Scope, now: Da
  * A late refund is one row on the day it happened, never a negative sale in that day's cohort. Not in here: return value (no
  * cash moved), courier fees (a cost), refunded shipping (never counted as sales).
  *
- * Fail closed over every shop of the brand: a day the stale feed's watermark does not cover is one row with no currency, no
- * amount and the reason ("a day with no movement" is never shown for it); with amounts not confirmed, every row keeps its
+ * Fail closed over every ad account a shop of the brand sells through, each judged per account (T11-R2): from the first day
+ * one of them does not cover, each day is one row with no currency, no amount and the reason ("a day with no movement" is never shown for it); with amounts not confirmed, every row keeps its
  * date and currency and loses its amounts, with the reason. A covered day without movement has no row.
  */
 export async function cashView(
@@ -982,20 +1086,19 @@ export async function cashView(
   to: string,
   now: Date,
 ): Promise<Array<{ date: string; currency: string | null; collectedMinor: bigint | null; refundedMinor: bigint | null; unavailable: string | null }>> {
-  const conns = await connectionsOf(tx, brandId);
-  const confirmed = confirmedFor(conns);
-  // the first day the feed does not cover, when it is stale
-  const stale = conns.filter((c) => isStale(c, now));
+  // every ad account a shop of the brand sells through, judged per account on Manila's calendar (T11-R2)
+  const feed = await feedOf(tx, brandId, now);
+  const pairs = [...new Set(feed.links.map((l) => l.account))].map((account) => ({ account, tz: MANILA }));
+  const confirmed = pairs.length > 0 && trustOf(feed, pairs, from).confirmed;
+  // the first day the feed does not cover, and why
   let staleText: string | null = null;
   let firstUncovered: string | null = null;
-  if (stale.length) {
-    if (stale.some((c) => c.watermark_at === null)) {
-      staleText = "Orders not synced yet";
-      firstUncovered = from;
-    } else {
-      const w = new Date(Math.min(...stale.map((c) => c.watermark_at!.getTime())));
-      staleText = `Orders not synced since ${manilaTimeText(w)}`;
-      firstUncovered = addDaysLocal(lastCoveredDay(w), 1);
+  for (let d = from; d <= to; d = addDaysLocal(d, 1)) {
+    const t = trustOf(feed, pairs, d).stale;
+    if (t !== null) {
+      staleText = t;
+      firstUncovered = d;
+      break;
     }
   }
   const rows = await tx<{ occurred_at: Date; currency: string; kind: string; amount_minor: bigint }[]>`
@@ -1014,7 +1117,7 @@ export async function cashView(
   }
   if (!confirmed) for (const v of out.values()) Object.assign(v, { collectedMinor: null, refundedMinor: null, unavailable: NOT_CONFIRMED });
   if (firstUncovered !== null)
-    for (let d = firstUncovered < from ? from : firstUncovered; d <= to; d = addDaysLocal(d, 1))
+    for (let d = firstUncovered; d <= to; d = addDaysLocal(d, 1))
       out.set(`${d}|`, { date: d, currency: null, collectedMinor: null, refundedMinor: null, unavailable: staleText });
   return [...out.values()].sort((a, b) => a.date.localeCompare(b.date) || (a.currency ?? "").localeCompare(b.currency ?? ""));
 }
@@ -1060,16 +1163,26 @@ const FILTER: Record<UnmatchedFilter, (o: ScopedOrder) => boolean> = {
 /**
  * The drawer's rows (§12.5): each unmatched order of the scope with its number, date, stage, route and reason. `candidates`
  * are the distinct valid ad ids the order ever carried under `ad_id` or `p_utm_content` (from `pos_order_evidence`). No
- * customer field exists to show. A list of the orders Ads Pilot holds, not a count: the screen shows the feed state beside it.
+ * customer field exists to show. Only days the shops' feed covers are listed; `unavailable` says why when the scope reaches
+ * a day it does not (never an empty list that would read as "nothing unmatched").
  */
 export async function unmatchedOrders(
   tx: Db,
   brandId: string,
   scope: Scope,
   filter: UnmatchedFilter,
-): Promise<Array<{ orderId: string; displayRef: string; placedAt: Date; stage: Stage; route: RouteKey; reasonText: string; candidates: string[] }>> {
-  const { dated } = await scopedOrders(tx, brandId, scope);
-  const picked = dated.filter(FILTER[filter] ?? FILTER.all)
+  now: Date,
+): Promise<{ rows: Array<{ orderId: string; displayRef: string; placedAt: Date; stage: Stage; route: RouteKey; reasonText: string; candidates: string[] }>; unavailable: string | null }> {
+  const s = await scopedOrders(tx, brandId, scope, now);
+  // days the feed does not cover list nothing, and say so: an empty list there would read as "nothing unmatched"
+  const pairs = shopPairs(s);
+  const unavailable = trustOf(s.feed, pairs, scope.to).stale;
+  const covered = new Map<string, boolean>();
+  const isCovered = (day: string) => {
+    if (!covered.has(day)) covered.set(day, trustOf(s.feed, pairs, day).stale === null);
+    return covered.get(day)!;
+  };
+  const picked = s.dated.filter((o) => isCovered(o.cohort)).filter(FILTER[filter] ?? FILTER.all)
     .sort((a, b) => a.placed_at!.getTime() - b.placed_at!.getTime() || (a.display_ref ?? a.order_external_id).localeCompare(b.display_ref ?? b.order_external_id));
   const evidence = new Map<string, string[]>();
   if (picked.length) {
@@ -1084,7 +1197,7 @@ export async function unmatchedOrders(
       evidence.set(r.order_id, list);
     }
   }
-  return picked.map((o) => ({
+  const rows = picked.map((o) => ({
     orderId: o.id,
     displayRef: o.display_ref ?? o.order_external_id,
     placedAt: o.placed_at!,
@@ -1093,6 +1206,7 @@ export async function unmatchedOrders(
     reasonText: reasonText(o),
     candidates: evidence.get(o.id) ?? [],
   }));
+  return { rows, unavailable };
 }
 
 /**
@@ -1100,12 +1214,12 @@ export async function unmatchedOrders(
  * Null when the feed does not cover the scope.
  */
 export async function orderCount(tx: Db, brandId: string, scope: Scope, now: Date): Promise<number | null> {
-  const s = await scopedOrders(tx, brandId, scope);
-  if (staleFor(s.conns, scope.to, now) !== null) return null;
+  const s = await scopedOrders(tx, brandId, scope, now);
+  if (trustOf(s.feed, shopPairs(s), scope.to).stale !== null) return null;
   return shopOrders(s).length;
 }
 
-/** For reconcile.ts: whether the feed covers the scope and whether amounts are confirmed, over the scope's shops. */
-export function scopeTrust(s: ScopeShops, to: string, now: Date): { stale: string | null; confirmed: boolean } {
-  return { stale: staleFor(s.conns, to, now), confirmed: confirmedFor(s.conns) };
+/** For reconcile.ts: whether the shops' feed covers the scope on the shop's own (Manila) day, and whether amounts are confirmed. */
+export function scopeTrust(s: ScopeShops, to: string): { stale: string | null; confirmed: boolean } {
+  return trustOf(s.feed, s.shopAccts.map((a) => ({ account: a, tz: MANILA })), to);
 }
