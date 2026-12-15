@@ -18,6 +18,7 @@ import { applySnapshot } from "@/domain/objects";
 import { authorize, effectivePolicy } from "@/domain/policy";
 import { currentInputHash, hasValidApproval, type ProposalRow } from "@/domain/proposals";
 import { localDate } from "@/domain/slots";
+import { urlTagsFor } from "@/domain/url-tags";
 import { activeAuthorization, cycleState } from "@/cycle/authorization";
 
 /**
@@ -493,7 +494,7 @@ async function ensureLaunchRow(tx: Db, batch: BatchCtx["batch"], t: BatchCtx["t"
   const plan: FolderPlan = {
     objective: t.objective, optimization_goal: t.optimization_goal, custom_event_type: t.custom_event_type, countries: t.countries, age_min: t.age_min, age_max: t.age_max,
     placements: t.placements, special_ad_categories: sac === "NONE" || sac === "REVIEW_REQUIRED" ? [] : [sac], start_time: t.start_at.toISOString(), end_time: t.end_at.toISOString(),
-    campaign_name: name, adset_name_prefix: name.slice(0, 80), url_tags: "utm_source=facebook&utm_medium=paid&utm_campaign={{campaign.id}}&utm_content={{ad.id}}",
+    campaign_name: name, adset_name_prefix: name.slice(0, 80), url_tags: (await urlTagsFor(tx, batch.brand_id, t.destination_url)).tags,
     hypothesis: `Launch from folder: ${batch.name}`, adset_mode: "shared", budget_basis: t.budget_basis, lifetime_budget_minor: t.lifetime_budget_minor?.toString() ?? null,
     existing_adset_meta_id: t.existing_adset_meta_id,
     ads: items.map((i) => {

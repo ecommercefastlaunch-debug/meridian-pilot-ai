@@ -15,6 +15,7 @@ import { audit, raiseAlert, resolveAlert } from "./audit";
 import { reserveBudget, settleReservation } from "./budget";
 import { accountContext, preflight } from "./guards";
 import { createPausedLaunch, prepareLaunch, type LaunchPlan } from "./launch";
+import { urlTagsFor } from "./url-tags";
 import { launchFootprint, MONEY_STAYS } from "@/launch/publish";
 import { presetDef, type Preset } from "./measurement";
 import { applySnapshot } from "./objects";
@@ -732,7 +733,7 @@ async function createLaunchForItem(tx: Db, it: ItemRow, t: TemplateRow, start: D
   const plan: LaunchPlan = {
     objective: t.objective, optimization_goal: t.optimization_goal, custom_event_type: t.custom_event_type, countries: t.countries, age_min: t.age_min, age_max: t.age_max,
     placements: t.placements, special_ad_categories: sac === "NONE" || sac === "REVIEW_REQUIRED" ? [] : [sac], start_time: start.toISOString(), end_time: end.toISOString(),
-    campaign_name: name, adset_name_prefix: name.slice(0, 60), url_tags: "utm_source=facebook&utm_medium=paid&utm_campaign={{campaign.id}}&utm_content={{ad.id}}",
+    campaign_name: name, adset_name_prefix: name.slice(0, 60), url_tags: (await urlTagsFor(tx, it.brand_id, t.destination_url)).tags,
     hypothesis: it.status_reason ?? "Scheduled creative test",
   };
   const [l] = await tx<{ id: string }[]>`insert into launches (brand_id, offer_id, ad_account_meta_id, page_meta_id, ig_meta_id, dataset_meta_id, conversion_event, destination_url,

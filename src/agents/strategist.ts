@@ -5,6 +5,7 @@ import { audit } from "@/domain/audit";
 import { effectivePolicy } from "@/domain/policy";
 import { presetDef, type Preset } from "@/domain/measurement";
 import type { LaunchPlan } from "@/domain/launch";
+import { urlTagsFor } from "@/domain/url-tags";
 import { agentProvider } from "./llm";
 
 /**
@@ -98,7 +99,7 @@ export async function proposeLaunch(db: Db, i: StrategistInput): Promise<{ launc
     special_ad_categories: sac === "NONE" || sac === "REVIEW_REQUIRED" ? [] : [sac],
     campaign_name: i.campaignName?.trim() ? i.campaignName.trim().slice(0, 200) : `${offer.name} · ${h.primary_variable} test`,
     adset_name_prefix: offer.name.slice(0, 40),
-    url_tags: "utm_source=facebook&utm_medium=paid&utm_campaign={{campaign.id}}&utm_content={{ad.id}}",
+    url_tags: (await urlTagsFor(db, i.brandId, destination)).tags,
     hypothesis: h.hypothesis,
   };
 
