@@ -133,7 +133,7 @@ function withoutUuids(v: unknown): string {
 // owner's review, the 10 PM cutoff through countingFactory.
 const D = "2026-12-12";
 const PHP = (n: number) => BigInt(Math.round(n * 100));
-const IDENTITY = "inbox@demo-project.iam.gserviceaccount.com";
+const IDENTITY = "inbox@guard.test";
 const TEST = "demo_g85_test", LOSER = "demo_g85_lose", READY = "demo_g85_ready";
 const OBJECTS = [
   { adset: TEST, campaign: "demo_g85_c_test", name: "Guard test 1", budget: PHP(300) },
@@ -162,7 +162,7 @@ async function cycleWorld() {
   // I10: two prepared Drive creatives (as tests/34 sets them up), so the day can launch a test
   await sys(async (tx) => {
     await FixtureDriveClient.folder(tx, "fld_guardday", "Guard creatives", null, [IDENTITY]);
-    await createGoogleConnection(tx, w.ids.tenantId, { kind: "fixture" }, w.ids.users.owner);
+    await createGoogleConnection(tx, w.ids.tenantId, { kind: "fixture", identityEmail: IDENTITY }, w.ids.users.owner);
   });
   for (const n of ["a", "b"]) {
     const clip = await makeDemoVideo(2 + "ab".indexOf(n), n === "a" ? "A" : "B");
