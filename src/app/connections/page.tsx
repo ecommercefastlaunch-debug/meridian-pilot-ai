@@ -1,4 +1,5 @@
 import Link from "next/link";
+import { headers } from "next/headers";
 import { usageFor } from "@/meta/guard";
 import { sql, withBrandScope } from "@/lib/db";
 import { env } from "@/lib/env";
@@ -15,6 +16,13 @@ import { googleSignInAvailable } from "@/server/google-oauth";
 import { workerStatus } from "@/ui/worker-status";
 import { connectionsLine } from "@/domain/activity";
 import { untrustedText } from "@/lib/untrusted";
+import { appNow } from "@/lib/clock";
+import { log } from "@/lib/log";
+import { posPanelData, posPanelSecret, type PosPanelData } from "@/ui/pos-panel-data";
+import { PancakePanel } from "@/ui/pos-panels";
+
+/** Rendered per request: the Pancake panel may take a webhook secret for its one showing (never from a cache or a prefetch). */
+export const dynamic = "force-dynamic";
 
 interface Conn {
   id: string; environment: string; adapter: string; meta_user_name: string | null; scopes: string[]; declined_scopes: string[]; token_type: string | null; access_tier: string | null;
@@ -22,7 +30,35 @@ interface Conn {
   assets: bigint; ad_accounts: bigint;
 }
 
-export default async function Connections({ searchParams }: { searchParams: Promise<{ msg?: string; error?: string; connected?: string; declined?: string; b?: string; edit?: string }> }) {
+/**
+ * The Pancake POS panel's data for each brand this person owns, and the webhook secret of a shop that has one waiting: taken
+ * (read and cleared) in the same transaction as the data, only by a real page request, never a prefetch, so a prefetch cannot
+ * use up the one showing. A brand whose panel cannot be read shows that, and the rest of the page stands.
+ */
+async function pancakePanels(brandIds: string[], userId: string, prefetch: boolean): Promise<Map<string, { data: PosPanelData | null; secrets: Record<string, string> } | { failed: true }>> {
+  const out = new Map<string, { data: PosPanelData | null; secrets: Record<string, string> } | { failed: true }>();
+  for (const brandId of brandIds) {
+    try {
+      out.set(brandId, await withBrandScope([brandId], async (tx) => {
+        const now = await appNow(tx);
+        const before = await posPanelData(tx, brandId, now);
+        const secrets: Record<string, string> = {};
+        if (!before || prefetch) return { data: before, secrets };
+        for (const shop of before.shops.filter((s) => s.secretPending)) {
+          const secret = await posPanelSecret(tx, brandId, shop.id, { id: userId, role: "owner" });
+          if (secret) secrets[shop.id] = secret;
+        }
+        return { data: Object.keys(secrets).length ? await posPanelData(tx, brandId, now) : before, secrets };
+      }));
+    } catch (err) {
+      log.warn("pancake panel could not be read", { brandId, errorClass: err instanceof Error ? err.name : "error" });
+      out.set(brandId, { failed: true });
+    }
+  }
+  return out;
+}
+
+export default async function Connections({ searchParams }: { searchParams: Promise<{ msg?: string; error?: string; connected?: string; declined?: string; b?: string; edit?: string; pos?: string }> }) {
   const sp = await searchParams;
   const user = await requireUser();
   const brands = await brandsForUser(user);
@@ -53,6 +89,11 @@ export default async function Connections({ searchParams }: { searchParams: Prom
     from google_connections where tenant_id = ${user.tenantId} and environment = ${appEnv} and status <> 'revoked' order by created_at`;
   const google = googleSignInAvailable();
   const mac = await workerStatus(sql(), appEnv);
+  const h = await headers();
+  const prefetch = h.get("next-router-prefetch") !== null || h.get("next-router-segment-prefetch") !== null || h.get("purpose") === "prefetch"
+    || (h.get("sec-purpose") ?? "").includes("prefetch");
+  const pancake = await pancakePanels(editable.map((b) => b.id), user.id, prefetch);
+  const posFlash = (id: string) => (sp.pos === "1" && sp.b === id ? { msg: sp.msg, error: sp.error } : {});
   return (
     <div className="mx-auto max-w-5xl px-4 py-6">
       <div className="mb-6 flex items-center justify-between text-sm">
@@ -135,6 +176,12 @@ export default async function Connections({ searchParams }: { searchParams: Prom
 
       <GoogleDrivePanel conns={googleConns} isOwner={isOwner} unavailable={google.ok ? null : google.reason} />
       <MacWorkerPanel status={mac} appEnv={appEnv} />
+      {editable.map((b) => {
+        const p = pancake.get(b.id);
+        if (!p) return null;
+        if ("failed" in p) return <p key={b.id} className="mt-10 text-sm text-stop">Pancake POS · {b.name}: could not be read. The rest of this page is unaffected.</p>;
+        return p.data ? <PancakePanel key={b.id} brandName={b.name} data={p.data} secrets={p.secrets} {...posFlash(b.id)} /> : null;
+      })}
 
       {ws ? (
         <section aria-labelledby="brand-assets" className="mt-10">
@@ -144,7 +191,7 @@ export default async function Connections({ searchParams }: { searchParams: Prom
             {editable.map((b) => (
               <BrandAssetSetup key={b.id} brandId={b.id} brandName={b.name} data={brandSetup(ws, b.id, brandNames)} canEdit base={`/connections?b=${b.id}`}
                 editId={sp.b === b.id ? sp.edit : undefined}
-                msg={sp.b === b.id ? sp.msg : undefined} error={sp.b === b.id ? sp.error : undefined} />
+                msg={sp.b === b.id && sp.pos !== "1" ? sp.msg : undefined} error={sp.b === b.id && sp.pos !== "1" ? sp.error : undefined} />
             ))}
           </div>
           <p className="mt-3 text-xs text-ink-soft">Business Managers you are not in still appear when they own an ad account you can use, under their ID. Missing something? Reconnect Meta above and it is looked up again.</p>

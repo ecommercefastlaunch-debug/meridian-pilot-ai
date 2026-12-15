@@ -6,7 +6,7 @@ import { evidenceIds } from "@/attribution/evidence";
 import type { UnknownAdReason } from "@/attribution/labels";
 import { DEFAULT_AD_FIELDS, setRouteState } from "@/attribution/routes";
 import { META_SOURCES, decideMatch, rematchOrder, storedReason, type MatchDecision } from "@/attribution/match";
-import { loadConnection, posAdapterFor, setConnectionStatus } from "./connect";
+import { loadConnection, posAdapterFor } from "./connect";
 import { enqueuePosJob, enqueueReconcile, type ConnRef } from "./keys";
 import { LEDGER_FIELDS, applyOrderSnapshot, loadConnectionCtx, markRemoved, xrefBrandClashes, type ConnectionCtx } from "./ledger";
 import { PANCAKE_FIELDS_V1 as F, normalizeOrder, parseLossless, parsePosTime } from "./pancake/normalize";
@@ -113,7 +113,7 @@ const PH_MOBILE = /^(?:09|\+?639)\d{9}$/;
  * is plain digits, nothing the untrusted-text cleaner would remove (a number with phone-style separators, such as
  * 0917-123-4567). Plain digit strings of any other shape (1234567890, 123456789012) are order numbers and are kept.
  */
-const refOk = (s: string) => REF.test(s) && !PH_MOBILE.test(s) && (/^[0-9]+$/.test(s) || untrustedText(s, 64) === s);
+export const refOk = (s: string) => REF.test(s) && !PH_MOBILE.test(s) && (/^[0-9]+$/.test(s) || untrustedText(s, 64) === s);
 const refText = (v: unknown): string | null => {
   const s = typeof v === "string" ? v : typeof v === "number" && Number.isSafeInteger(v) ? String(v) : null;
   return s !== null && refOk(s) ? s : null;
@@ -395,6 +395,15 @@ async function ensureRoutes(tx: Db, ctx: ConnectionCtx, orderIds: string[], now:
 }
 
 /**
+ * The diagnostic's status write, gated as every job's is: never a disconnected or paused shop, and only while the key the run
+ * read with is still the connection's key (a run with an old key never speaks for a key saved since).
+ */
+async function setStatusForKey(tx: Db, connectionId: string, status: "active" | "needs_attention", code: "ids_not_as_documented" | null, stamp: string | null): Promise<void> {
+  await tx`update pos_connections set status = ${status}, status_code = ${code}
+    where id = ${connectionId} and status not in ('disconnected', 'paused') and key_saved_at is not distinct from ${stamp}::text::timestamptz`;
+}
+
+/**
  * The diagnostic run for one connection (job `pos_diagnose`). Auto (and "Run again" without numbers), in this order:
  * (1) one list page of recent orders (basis `updated_at`, the 30 days before the backfill cutoff), the 30 most recent picked
  * by their own times, and one detail read for each row of this shop (another shop's row is counted `wrong_shop`, not read
@@ -524,10 +533,10 @@ export async function runDiagnose(
       values (${connectionId}, ${ctx.brandId}, ${kind}, ${contractOk ? "done" : "contract_failed"}, ${reads.length}, ${tx.json(report as never)})
       returning id`;
     const ref: ConnRef = { id: ctx.id, brandId: ctx.brandId, tenantId: ctx.tenantId };
-    if (!contractOk) await setConnectionStatus(tx, connectionId, "needs_attention", "ids_not_as_documented");
+    if (!contractOk) await setStatusForKey(tx, connectionId, "needs_attention", "ids_not_as_documented", stamp);
     else if (!refs) {
       // T10-R1: the owner's run proved the contract on a shop that needed attention: it reads again
-      if (pre.status !== "active") await setConnectionStatus(tx, connectionId, "active", null);
+      if (pre.status !== "active") await setStatusForKey(tx, connectionId, "active", null, stamp);
       // an empty sample counts as clean: the sync's own proof checks the contract on its first page that carries orders
       // a listed sample proves the id contract on 30 orders, as the sync's own proof does on a page
       if (reads.some((r) => r.list !== null))

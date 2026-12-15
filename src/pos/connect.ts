@@ -152,7 +152,8 @@ const checkKey = (connectionId: string, savedAt: Date) => `pos_check:${connectio
  * The owner saves a shop id, its read-only API key and the ad accounts that may earn credit. A new connection gets a random
  * hook id and webhook secret (stored hashed, and encrypted until shown once); the same brand saving the same shop again
  * reuses its row (a disconnected row is revived, so history stays attached) and makes no new secret. Every save stores the key
- * as a new saved key (the stored key is never decrypted to compare) and queues one `pos_check` for it. Never returns either
+ * as a new saved key (the stored key is never decrypted to compare) and queues one `pos_check` for it, except on a paused
+ * connection, which stays paused with the new key and is checked only when the owner resumes it (T14-R2). Never returns either
  * secret. Callers run this inside the scope of `i.brandId`, the brand the actor's role was computed for.
  */
 export async function connectPos(
@@ -182,8 +183,8 @@ export async function connectPos(
     and status <> 'disconnected' and brand_id <> ${i.brandId} limit 1`;
   if (held) throw new UserError(NO_SHOP_BRAND);
 
-  const [own] = await tx<{ id: string; hook_id: string }[]>`
-    select id, hook_id from pos_connections
+  const [own] = await tx<{ id: string; hook_id: string; status: string }[]>`
+    select id, hook_id, status from pos_connections
     where brand_id = ${i.brandId} and provider = 'pancake' and environment = ${environment} and shop_external_id = ${shopId}
     order by (status <> 'disconnected') desc, created_at desc limit 1 for update`;
 
@@ -191,6 +192,7 @@ export async function connectPos(
   let connectionId: string;
   let hookId: string;
   let created = false;
+  let paused = false;
   if (!own) {
     hookId = randomToken(24);
     const { ciphertext: secretSealed, keyVersion: secretVersion, sha256: secretHash } = sealNewSecret();
@@ -205,9 +207,12 @@ export async function connectPos(
   } else {
     connectionId = own.id;
     hookId = own.hook_id;
-    // every save through the form stores the key as new; the stored key is never decrypted here to compare
+    paused = own.status === "paused";
+    // every save through the form stores the key as new; the stored key is never decrypted here to compare. A paused shop
+    // stays paused (T14-R2): its key is stored and nothing is checked until the owner resumes it
     await shopGuarded(tx, (d) => d`update pos_connections set key_ciphertext = ${key.ciphertext}, key_version = ${key.keyVersion}, key_saved_at = ${i.now},
-        status = 'checking', status_code = null, backfill_cutoff_at = coalesce(backfill_cutoff_at, ${i.now}), watermark_at = coalesce(watermark_at, ${i.now})
+        status = case when status = 'paused' then 'paused' else 'checking' end, status_code = case when status = 'paused' then status_code else null end,
+        backfill_cutoff_at = coalesce(backfill_cutoff_at, ${i.now}), watermark_at = coalesce(watermark_at, ${i.now})
         where id = ${connectionId}`);
   }
 
@@ -219,7 +224,7 @@ export async function connectPos(
       await tx`insert into pos_shop_accounts (connection_id, brand_id, ad_account_meta_id) values (${connectionId}, ${i.brandId}, ${a}) on conflict do nothing`;
   }
   await audit(tx, { brandId: i.brandId, tenantId, actor: `user:${i.actor.id}`, action: "pos.connected", target: connectionId, detail: { shopId, adAccountIds: accounts } });
-  await enqueuePosJob(tx, { id: connectionId, brandId: i.brandId, tenantId }, "pos_check", checkKey(connectionId, i.now));
+  if (!paused) await enqueuePosJob(tx, { id: connectionId, brandId: i.brandId, tenantId }, "pos_check", checkKey(connectionId, i.now));
   return { connectionId, hookId, created };
 }
 
@@ -263,8 +268,9 @@ export async function newHookSecret(tx: Db, brandId: string, connectionId: strin
 
 /**
  * An owner replaces the API key. The webhook (hook id, secret hash, pending secret) is untouched; one `pos_check` runs for the
- * new key. A connection of another brand than `brandId` (the brand the actor's role was computed for) reads as none. Callers
- * run this inside that brand's scope.
+ * new key, except on a paused connection, which stays paused and is checked when the owner resumes it (T14-R2). A connection
+ * of another brand than `brandId` (the brand the actor's role was computed for) reads as none. Callers run this inside that
+ * brand's scope.
  */
 export async function replaceKey(tx: Db, brandId: string, connectionId: string, apiKey: string, actor: Actor, now: Date): Promise<void> {
   ownerOnly(actor, "replace the Pancake key");
@@ -276,16 +282,20 @@ export async function replaceKey(tx: Db, brandId: string, connectionId: string, 
   if (!c) throw new UserError(NO_CONNECTION);
   if (c.status === "disconnected") throw new UserError("This shop is disconnected. Connect it again with the form.");
   const key = encryptSecret(k);
-  await tx`update pos_connections set key_ciphertext = ${key.ciphertext}, key_version = ${key.keyVersion}, key_saved_at = ${now}, status = 'checking', status_code = null
+  const paused = c.status === "paused";
+  // a paused shop keeps its state (T14-R2): the key is stored, nothing is checked until the owner resumes it
+  if (paused) await tx`update pos_connections set key_ciphertext = ${key.ciphertext}, key_version = ${key.keyVersion}, key_saved_at = ${now}
+    where id = ${connectionId} and brand_id = ${brandId}`;
+  else await tx`update pos_connections set key_ciphertext = ${key.ciphertext}, key_version = ${key.keyVersion}, key_saved_at = ${now}, status = 'checking', status_code = null
     where id = ${connectionId} and brand_id = ${brandId}`;
   await audit(tx, { brandId: c.brand_id, tenantId: c.tenant_id, actor: `user:${actor.id}`, action: "pos.key_replaced", target: connectionId, detail: {} });
-  await enqueuePosJob(tx, { id: connectionId, brandId: c.brand_id, tenantId: c.tenant_id }, "pos_check", checkKey(connectionId, now));
+  if (!paused) await enqueuePosJob(tx, { id: connectionId, brandId: c.brand_id, tenantId: c.tenant_id }, "pos_check", checkKey(connectionId, now));
 }
 
 /**
- * An owner disconnects the shop: the key is erased, the status is 'disconnected', imported orders are kept. A connection of
- * another brand than `brandId` (the brand the actor's role was computed for) reads as none. Callers run this inside that
- * brand's scope.
+ * An owner disconnects the shop: the key and any webhook secret not yet shown are erased, the status is 'disconnected',
+ * imported orders are kept. A connection of another brand than `brandId` (the brand the actor's role was computed for) reads
+ * as none. Callers run this inside that brand's scope.
  */
 export async function disconnectPos(tx: Db, brandId: string, connectionId: string, actor: Actor): Promise<void> {
   ownerOnly(actor, "disconnect Pancake");
@@ -294,7 +304,9 @@ export async function disconnectPos(tx: Db, brandId: string, connectionId: strin
     select c.brand_id, b.tenant_id, c.status, c.shop_external_id from pos_connections c join brands b on b.id = c.brand_id
     where c.id = ${connectionId} and c.brand_id = ${brandId} for update of c`;
   if (!c) throw new UserError(NO_CONNECTION);
-  await tx`update pos_connections set status = 'disconnected', status_code = null, key_ciphertext = null, key_version = null
+  // a webhook secret never shown is dropped with the key: nothing can be taken after a disconnect (T14-R2)
+  await tx`update pos_connections set status = 'disconnected', status_code = null, key_ciphertext = null, key_version = null,
+      pending_secret_ciphertext = null, pending_secret_key_version = null
     where id = ${connectionId} and brand_id = ${brandId}`;
   if (c.status !== "disconnected")
     await audit(tx, { brandId: c.brand_id, tenantId: c.tenant_id, actor: `user:${actor.id}`, action: "pos.disconnected", target: connectionId, detail: { shopId: c.shop_external_id } });
@@ -320,15 +332,6 @@ export async function loadConnection(tx: Db, connectionId: string): Promise<PosC
     lastReconciledAt: r.last_reconciled_at, lastHintAt: r.last_hint_at, lastAppliedAt: r.last_applied_at, moneyConfirmedAt: r.money_confirmed_at,
     keySavedAt: r.key_saved_at, hookId: r.hook_id, contract: readContract(r.contract),
   };
-}
-
-/**
- * Sets a connection's status and code. A disconnected or paused connection is never changed here (only the owner's own
- * controls move it out of those states), so a provider answer that arrives late cannot bring a disconnected shop back.
- */
-export async function setConnectionStatus(tx: Db, connectionId: string, status: string, code: PosStatusCode | null): Promise<void> {
-  if (!UUID.test(connectionId)) return;
-  await tx`update pos_connections set status = ${status}, status_code = ${code} where id = ${connectionId} and status not in ('disconnected', 'paused')`;
 }
 
 /**
