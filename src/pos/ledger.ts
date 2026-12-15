@@ -390,6 +390,14 @@ export async function applyOrderSnapshot(
   if (cur) {
     const cmp = compareTimes(n.sourceUpdatedAt, cur.source_updated_at);
     const equalListAfterDetail = cmp === 0 && from === "list" && cur.applied_from === "detail";
+    // I1 follow-up: a 404 removed the order but a read of the SAME time now succeeds and does not itself say removed. The
+    // early returns below would keep it removed until POS edits it, so it is restored here (removal only: nothing else of the
+    // stored row is taken from this read, which keeps the ordering gate; a genuinely older read, cmp < 0, never restores)
+    const restore = cmp === 0 && cur.removed && !(has(raw, F.removed) && n.removed) && (has(raw, F.status) ? n.statusCode : cur.status_code) !== REMOVED_STATUS;
+    if (restore && (n.payloadSha256 === cur.payload_sha256 || equalListAfterDetail)) {
+      await restoreRemoved(tx, conn, cur, has(raw, F.status) ? n.statusCode : cur.status_code, now, sha16);
+      return { orderId: cur.id, outcome: "updated", dirty: false, rematch: true };
+    }
     if (cmp === 0 && n.payloadSha256 === cur.payload_sha256) return { orderId: cur.id, outcome: "unchanged", dirty: false, rematch: false };
     if (cmp < 0 || equalListAfterDetail) {
       // no state changes; evidence the row has none of is still merged
@@ -601,6 +609,29 @@ export async function markRemoved(tx: Db, conn: ConnectionCtx, orderExternalId: 
     await enqueueRematch(tx, { orderId: o, brandId: orig.brand_id, tenantId: conn.tenantId }, reason);
   }
   return { orderId: cur.id, changed: true };
+}
+
+/** Pancake's "deleted" status: it maps to the removed stage whatever the removed flag says. */
+const REMOVED_STATUS = 7;
+
+/**
+ * I1 follow-up: the reverse of `markRemoved` for an order a later successful read of the same time proves exists. Only the
+ * removal is undone: the flag, the stage re-derived from the status, the return value it gives its original back, retained
+ * value, and the re-match an applied snapshot queues. Every other stored value stays (the read is not newer).
+ */
+async function restoreRemoved(tx: Db, conn: ConnectionCtx, cur: OrderRow, statusCode: number | null, now: Date, sha16: string): Promise<void> {
+  await tx`update pos_orders set removed = false, stage = ${stageOf(statusCode)}, status_code = ${statusCode}, applied_at = ${now} where id = ${cur.id}`;
+  const self = (await readRow(tx, conn.id, cur.order_external_id))!;
+  const links = (await tx<{ related_external_id: string }[]>`
+    select related_external_id from pos_order_links where order_id = ${cur.id} and kind = 'return_of'`).map((l) => l.related_external_id);
+  const originalsMoved = links.length > 0 ? await syncReturnValue(tx, conn, self, links, links, now) : [];
+  await refreshRetained(tx, cur.id);
+  const reason = `restored:${sha16}:${now.toISOString()}`;
+  await enqueueRematch(tx, { orderId: cur.id, brandId: cur.brand_id, tenantId: conn.tenantId }, reason);
+  for (const o of originalsMoved) {
+    const [orig] = await tx<{ brand_id: string }[]>`select brand_id from pos_orders where id = ${o}`;
+    await enqueueRematch(tx, { orderId: o, brandId: orig.brand_id, tenantId: conn.tenantId }, reason);
+  }
 }
 
 /** Asks for a fresh detail read of one order: `requested_seq + 1`. The row is dirty while `applied_seq < requested_seq`. */

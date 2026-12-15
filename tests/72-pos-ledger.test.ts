@@ -701,4 +701,51 @@ describe("sales attribution: the order ledger", () => {
     await apply(ctxA, order({ id: "693", status: 1, updated_at: t(1), is_removed: true }), NOW);
     expect((await orderRow("693"))[0]).toMatchObject({ stage: "removed", removed: true });
   });
+
+  describe("I1 follow-up: an unchanged order a 404 removed is restored by its next successful read", () => {
+    const t = (d: number) => `2026-12-0${d}T04:00:00`;
+    const rematches = async (ext: string) => (await db()<{ idempotency_key: string }[]>`
+      select j.idempotency_key from jobs j join pos_orders o on o.id = (j.payload->>'orderId')::uuid
+      where j.kind = 'attr_rematch' and o.connection_id = ${ctxA.id} and o.order_external_id = ${ext} order by j.created_at`).map((r) => r.idempotency_key);
+    const removedThenBack = async (ext: string, from: "list" | "detail") => {
+      const snap = order({ id: ext, status: 2, updated_at: t(2), cod: 900, total_price: 900 });
+      await apply(ctxA, snap, D(2));
+      expect((await orderRow(ext))[0]).toMatchObject({ stage: "shipped", removed: false });
+      await sys((tx) => markRemoved(tx, ctxA, ext, D(3)));
+      expect((await orderRow(ext))[0]).toMatchObject({ stage: "removed", removed: true });
+      const before = (await rematches(ext)).length;
+      // the very same snapshot (same updated_at, same body), read again
+      await apply(ctxA, snap, D(4), from);
+      expect((await orderRow(ext))[0]).toMatchObject({ stage: "shipped", removed: false });
+      expect((await rematches(ext)).length).toBe(before + 1);
+    };
+
+    it("(1) read again by detail", async () => {
+      await removedThenBack("694", "detail");
+    });
+
+    it("(2) read again by a list at the same time", async () => {
+      await removedThenBack("695", "list");
+    });
+
+    it("(3) a snapshot that really says removed keeps it removed", async () => {
+      for (const [ext, extra] of [["696", { status: 7 }], ["697", { status: 3, is_removed: true }]] as const) {
+        const snap = order({ id: ext, updated_at: t(2), cod: 900, total_price: 900, ...extra });
+        await apply(ctxA, snap, D(2));
+        await sys((tx) => markRemoved(tx, ctxA, ext, D(3)));
+        await apply(ctxA, snap, D(4));
+        await apply(ctxA, snap, D(4), "list");
+        expect((await orderRow(ext))[0]).toMatchObject({ stage: "removed" });
+      }
+    });
+
+    it("(4) a genuinely older snapshot still cannot overwrite newer data", async () => {
+      await apply(ctxA, order({ id: "698", status: 3, updated_at: t(3), cod: 900, total_price: 900 }), D(3));
+      await sys((tx) => markRemoved(tx, ctxA, "698", D(4)));
+      const stored = (await orderRow("698"))[0];
+      expect(await apply(ctxA, order({ id: "698", status: 1, updated_at: t(2), cod: 500, total_price: 500 }), D(5))).toMatchObject({ outcome: "stale" });
+      expect((await orderRow("698"))[0]).toMatchObject({ stage: "removed", removed: true, status_code: stored.status_code, merchandise_minor: stored.merchandise_minor,
+        source_updated_at: stored.source_updated_at, payload_sha256: stored.payload_sha256 });
+    });
+  });
 });
