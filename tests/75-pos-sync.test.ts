@@ -4,8 +4,11 @@ import { AD_A, SHOP_A, SHOP_B, enableAttribution, seedPosConnection, seedSpend }
 import type { DemoIds } from "@/demo/seed";
 import { stableStringify } from "@/lib/crypto";
 import { SimPosAdapter, SimShop, type SimFault } from "@/pos/sim";
-import { enqueue } from "@/jobs/queue";
+import { NonRetryableError, enqueue } from "@/jobs/queue";
 import { setAttributionEnabled } from "@/attribution/settings";
+import { POS_HANDLERS, POS_KINDS, cleanPosJobErrors } from "@/pos/jobs";
+import { HANDLERS } from "@/jobs/handlers";
+import { LaneDeferred } from "@/meta/lanes";
 import { dirtyBatch, markDirty } from "@/pos/ledger";
 import { enqueueDrain, enqueueReconcile, posLane } from "@/pos/keys";
 import { POS_STATUS_TEXT, loadConnection } from "@/pos/connect";
@@ -699,6 +702,42 @@ describe("sales attribution: backfill, reconcile and drain", () => {
     await sys((tx) => tx`update pos_order_refresh set applied_seq = requested_seq where connection_id = ${id}`);
     await runReconcile(id, at(NOW.getTime() + H));
     expect(await sys((tx) => dirtyBatch(tx, id, 10))).toEqual([]);
+  });
+
+  it("M16 a POS job's error reaches jobs.last_error and the worker log without any value from the failure", async () => {
+    await fresh();
+    // every POS kind runs through the cleaner, in the worker's own registry
+    for (const kind of POS_KINDS) {
+      expect(HANDLERS[kind]).toBe(POS_HANDLERS[kind]);
+      expect((POS_HANDLERS[kind] as { cleansErrors?: boolean }).cleansErrors).toBe(true);
+    }
+    // a driver error that quotes a value from the failure, thrown inside a POS job run by the worker loop
+    const marker = "MARKER_NAME 0917";
+    const driver = () => Object.assign(new Error(`invalid input syntax for type uuid: "${marker}"`), { code: "22P02" });
+    const real = HANDLERS.pos_reconcile;
+    HANDLERS.pos_reconcile = cleanPosJobErrors("pos_reconcile", async () => { throw driver(); });
+    await sys((tx) => enqueue(tx, { kind: "pos_reconcile", lane: posLane("00000000-0000-0000-0000-000000000000"), brandId: brand, tenantId: ids.tenantId,
+      payload: { connectionId: "00000000-0000-0000-0000-000000000000" }, idempotencyKey: "t75:m16" }));
+    const logged: string[] = [];
+    const spies = (["log", "warn", "error"] as const).map((m) => vi.spyOn(console, m).mockImplementation((...x) => { logged.push(x.map(String).join(" ")); }));
+    const silent = process.env.LOG_SILENT;
+    delete process.env.LOG_SILENT;
+    try {
+      await drain(undefined, 5, ["pos_reconcile"]);
+    } finally {
+      HANDLERS.pos_reconcile = real;
+      for (const sp of spies) sp.mockRestore();
+      if (silent !== undefined) process.env.LOG_SILENT = silent;
+    }
+    const [j] = await jobsLike("t75:m16");
+    expect(j.last_error).toBe("pos_reconcile could not finish (22P02)");
+    expect(logged.join("\n")).toContain("pos_reconcile could not finish (22P02)");
+    expect(`${j.last_error}\n${logged.join("\n")}`).not.toMatch(/MARKER|0917/);
+    // an error without a database code: the plain word "error"
+    await expect(cleanPosJobErrors("pos_drain", async () => { throw new TypeError(`cannot read ${marker}`); })({} as never)).rejects.toThrow(/^pos_drain could not finish \(error\)$/);
+    // our own errors keep their words and their class
+    const keep = [new NonRetryableError(POS_STATUS_TEXT.key_refused), new PosApiError({ status: 429, endpoint: "GET /shops/{shop}/orders", kind: "rate" }), new LaneDeferred("pos:x", 1, "wait")];
+    for (const err of keep) await expect(cleanPosJobErrors("pos_reconcile", async () => { throw err; })({} as never)).rejects.toBe(err);
   });
 
   it("I6 orders left without a match while the switch was off are queued again at the next slot", async () => {

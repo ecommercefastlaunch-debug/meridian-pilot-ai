@@ -1,5 +1,6 @@
 import { withSystem, type Db } from "@/lib/db";
 import { safeEqualHex, sha256Hex } from "@/lib/crypto";
+import { cleanErrorText } from "@/lib/clean-error";
 import { attributionInstalled } from "@/attribution/settings";
 import { markDirty } from "@/pos/ledger";
 import { enqueueDrain, enqueueReconcile, type ConnRef } from "@/pos/keys";
@@ -71,8 +72,7 @@ type HookRow = { id: string; brand_id: string; tenant_id: string; status: string
 
 /** A database failure, without its message: a driver error can quote a value from the delivery. */
 function sanitized(err: unknown): Error {
-  const code = (err as { code?: unknown })?.code;
-  const e = new Error(`could not record the hint (${typeof code === "string" && /^[0-9A-Z]{5}$/.test(code) ? code : "error"})`);
+  const e = new Error(cleanErrorText(err, "could not record the hint"));
   e.name = "PosHintError";
   return e;
 }
