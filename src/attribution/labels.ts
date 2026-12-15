@@ -26,3 +26,9 @@ export const PENDING_COD_BASIS: Record<PendingCodBasis, string> = {
 export const PENDING_COD_UNREADABLE = "an amount could not be read";
 /** Final review M5: a scope with no orders has no settled share. */
 export const NO_ORDERS = "No orders";
+
+/** Final review M12: Disconnect erases the key, so the owner types this word first (the server checks it). */
+export const DISCONNECT_WORD = "DISCONNECT";
+export const DISCONNECT_TYPED = `Type ${DISCONNECT_WORD} to erase this shop's key and stop reading it.`;
+/** Final review M11: what the "Use Pancake for sales and profit" control does not change. */
+export const AUTOPILOT_KEEPS_CRM = "Autopilot's decisions keep using the CRM figures until you approve that separately.";

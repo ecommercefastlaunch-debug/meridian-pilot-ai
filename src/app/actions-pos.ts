@@ -6,7 +6,7 @@ import { UserError } from "@/lib/errors";
 import { parseDecimalToMinor } from "@/lib/money";
 import type { Role, SessionUser } from "@/server/auth";
 import { field, runAction } from "@/server/action-runner";
-import { connectPos, disconnectPos, newHookSecret, replaceKey } from "@/pos/connect";
+import { confirmDisconnect, connectPos, disconnectPos, newHookSecret, replaceKey } from "@/pos/connect";
 import {
   checkAgain, confirmAmounts, confirmRoute, deleteImportedOrders, pausePos, resumePos, runDiagnosticAgain, saveCostInputs, setPurchaseAuthority,
   switchAttribution, syncNow,
@@ -76,6 +76,7 @@ export async function newHookSecretAction(fd: FormData) {
 export async function disconnectPosAction(fd: FormData) {
   backToPanel(fd);
   return runAction(fd, ["owner"], async (u, brandId) => {
+    confirmDisconnect(field(fd, "typed"));
     await withBrandScope([brandId], (tx) => disconnectPos(tx, brandId, connectionOf(fd), actorOf(u, brandId)));
     return "Shop disconnected. Its key is erased; its imported orders are kept until you remove the shop.";
   });

@@ -18,7 +18,10 @@ import { setRouteState } from "@/attribution/routes";
 import { rematchOrder } from "@/attribution/match";
 import { feedState } from "@/attribution/report";
 import { verifiedProfit } from "@/cycle/numbers";
-import { POS_STATUS_TEXT, connectPos, disconnectPos, newHookSecret, replaceKey } from "@/pos/connect";
+import { POS_STATUS_TEXT, connectPos, confirmDisconnect, disconnectPos, newHookSecret, replaceKey } from "@/pos/connect";
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { PancakePanel } from "@/ui/pos-panels";
 import * as connectModule from "@/pos/connect";
 import { applyOrderSnapshot, loadConnectionCtx } from "@/pos/ledger";
 import { posLane } from "@/pos/keys";
@@ -612,6 +615,17 @@ describe("sales attribution: the Connections panel's data", () => {
     // a paused shop is not expected to hear anything: no hint
     await sys((tx) => tx`update pos_connections set status = 'paused' where id = ${cid}`);
     expect(await line()).toBe("Webhook: last change received Dec 9, 11:00 AM");
+  });
+
+  it("M11/M12 Disconnect asks for a typed word, and the Pancake source control says Autopilot keeps the CRM figures", async () => {
+    await activeShop();
+    const data = (await scoped((tx) => posPanelData(tx, brand, NOW)))!;
+    const page = renderToStaticMarkup(createElement(PancakePanel, { brandName: "Brand", data, msg: undefined, error: undefined }));
+    expect(page).toContain("Type DISCONNECT to erase this shop&#x27;s key and stop reading it");
+    expect(page).toContain("Autopilot&#x27;s decisions keep using the CRM figures until you approve that separately.");
+    // the server checks the word, whatever the form sends
+    for (const typed of ["", "disconnect now", "DELETE"]) expect(() => confirmDisconnect(typed)).toThrow("Type DISCONNECT to erase this shop's key and stop reading it.");
+    expect(() => confirmDisconnect(" DISCONNECT ")).not.toThrow();
   });
 
   it("T14 an owner of another brand asking for this brand's connection secret gets nothing, and the secret is not consumed", async () => {

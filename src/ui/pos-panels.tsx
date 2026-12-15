@@ -7,7 +7,7 @@ import { BTN, Button, Field, FlashMessages, inputCls, Tag } from "@/ui/component
 import { when } from "@/ui/format";
 import { STATUS_TAG, WEBHOOK_HEADER, type PanelShop, type PosPanelData } from "@/ui/pos-panel-data";
 import { TAG_STATES } from "@/attribution/tag-audit";
-import { UNKNOWN_AD_LABEL } from "@/attribution/labels";
+import { AUTOPILOT_KEEPS_CRM, DISCONNECT_TYPED, UNKNOWN_AD_LABEL } from "@/attribution/labels";
 
 /**
  * The Connections page's Pancake POS panel for one brand (sales attribution design §12.1), for that brand's owners only. A
@@ -267,7 +267,15 @@ function Shop({ data, shop }: { data: PosPanelData; shop: PanelShop }) {
         {shop.canResume ? (
           <form action={resumePosAction}><Hidden brandId={data.brandId} connectionId={shop.id} /><Button pendingLabel="Resuming…">Resume</Button></form>
         ) : null}
-        <form action={disconnectPosAction}><Hidden brandId={data.brandId} connectionId={shop.id} /><button className={`${quietLink} text-stop`}>Disconnect</button></form>
+        <form action={disconnectPosAction} className="flex min-w-0 flex-wrap items-end gap-2">
+          <Hidden brandId={data.brandId} connectionId={shop.id} />
+          <div className="min-w-0 basis-48">
+            <Field label={DISCONNECT_TYPED.replace(/\.$/, "")}>
+              <input name="typed" autoComplete="off" required maxLength={12} className={inputCls} />
+            </Field>
+          </div>
+          <Button tone="stop" pendingLabel="Disconnecting…">Disconnect</Button>
+        </form>
       </div>
     </li>
   );
@@ -380,7 +388,7 @@ export function PancakePanel({ brandName, data, msg, error }: {
             <h3 className="font-semibold">Source for sales and profit</h3>
             {data.settings.purchaseAuthority === "pos" ? (
               <>
-                <p className="mt-1">Pancake POS is the source for sales and profit.</p>
+                <p className="mt-1">Pancake POS is the source for sales and profit. {AUTOPILOT_KEEPS_CRM}</p>
                 <form action={setAuthorityAction} className="mt-2">
                   <Hidden brandId={data.brandId} />
                   <input type="hidden" name="authority" value="crm" />
@@ -390,6 +398,7 @@ export function PancakePanel({ brandName, data, msg, error }: {
             ) : (
               <>
                 <p className="mt-1">The CRM import is the source for sales and profit. Pancake figures are shown beside it, labelled.</p>
+                <p className="mt-1">Switching changes the figures you see. {AUTOPILOT_KEEPS_CRM}</p>
                 <form action={setAuthorityAction} className="mt-2 space-y-2">
                   <Hidden brandId={data.brandId} />
                   <input type="hidden" name="authority" value="pos" />

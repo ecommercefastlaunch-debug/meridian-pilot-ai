@@ -1,4 +1,5 @@
 import { withSystem, type Db, type Tx } from "@/lib/db";
+import { DISCONNECT_TYPED, DISCONNECT_WORD } from "@/attribution/labels";
 import { env } from "@/lib/env";
 import { appNow } from "@/lib/clock";
 import { decryptSecret, encryptSecret, randomToken, sha256Hex } from "@/lib/crypto";
@@ -273,6 +274,11 @@ export async function replaceKey(tx: Db, brandId: string, connectionId: string, 
  * imported orders are kept. A connection of another brand than `brandId` (the brand the actor's role was computed for) reads
  * as none. Callers run this inside that brand's scope.
  */
+/** Final review M12: Disconnect erases the key, so the owner types DISCONNECT first; checked here, on the server, as Remove shop's DELETE. */
+export function confirmDisconnect(typed: unknown): void {
+  if (String(typed ?? "").trim() !== DISCONNECT_WORD) throw new UserError(DISCONNECT_TYPED);
+}
+
 export async function disconnectPos(tx: Db, brandId: string, connectionId: string, actor: Actor): Promise<void> {
   ownerOnly(actor, "disconnect Pancake");
   if (!UUID.test(connectionId) || !UUID.test(brandId)) throw new UserError(NO_CONNECTION);
